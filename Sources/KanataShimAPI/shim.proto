@@ -1,0 +1,66 @@
+// shim.proto — kanata ↔ kanata-pod-shim IPC contract (UDS gRPC)
+// Code generation (grpc-swift-2) is added in S4.
+// Keep this file as the single source of truth for the contract.
+
+syntax = "proto3";
+package kanata.shim.v1;
+option swift_prefix = "ShimV1_";
+
+// ---- Status ----
+
+message StatusRequest {}
+
+message StatusResponse {
+    string pod_uid     = 1;
+    string vm_state    = 2;  // "starting" | "running" | "stopping" | "stopped"
+    int64  boot_time   = 3;  // Unix timestamp (seconds) when VM finished booting
+}
+
+// ---- Exec ----
+
+message ExecRequest {
+    string container_id = 1;
+    string process_id   = 2;
+    repeated string command = 3;
+    bool   tty          = 4;
+    uint32 tty_rows     = 5;
+    uint32 tty_cols     = 6;
+}
+
+// Bidirectional streaming: client sends StdinChunk/ResizeEvent, server sends StdoutChunk/StderrChunk/ExitEvent.
+message ExecClientMessage {
+    oneof payload {
+        bytes  stdin_chunk  = 1;
+        ResizeEvent resize  = 2;
+        bool   stdin_close  = 3;
+    }
+}
+
+message ExecServerMessage {
+    oneof payload {
+        bytes stdout_chunk = 1;
+        bytes stderr_chunk = 2;
+        int32 exit_code    = 3;
+    }
+}
+
+message ResizeEvent {
+    uint32 rows = 1;
+    uint32 cols = 2;
+}
+
+// ---- StopVM ----
+
+message StopVMRequest {
+    uint32 timeout_seconds = 1;
+}
+
+message StopVMResponse {}
+
+// ---- Service ----
+
+service PodShim {
+    rpc Status(StatusRequest)   returns (StatusResponse);
+    rpc Exec(ExecRequest)       returns (stream ExecServerMessage);
+    rpc StopVM(StopVMRequest)   returns (StopVMResponse);
+}

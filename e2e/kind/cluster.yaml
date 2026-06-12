@@ -1,0 +1,13 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+# K8s 1.36 で Beta・デフォルト有効のフィーチャーゲート。
+# kind のトップレベル featureGates は全コンポーネント(apiserver / controller-manager / scheduler / kubelet)に配布される。
+# ClusterConfiguration.featureGates は kubeadm 自身のゲート用のため Kubernetes コンポーネントのゲートはここに書く。
+# kanata は SPDY を実装せず WebSocket パススルー(KEP-4006 Phase 2)に依存するため
+# ExtendWebSocketsToKubelet と NodeDeclaredFeatures を明示する(S3 スパイクで実証)。
+featureGates:
+  ExtendWebSocketsToKubelet: true
+  NodeDeclaredFeatures: true
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5

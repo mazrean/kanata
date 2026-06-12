@@ -1,0 +1,514 @@
+.PHONY: check-toolchain bootstrap fetch-kernel build sign \
+        spike-s1 spike-s2 spike-s2-testd spike-s2-testa spike-s3 spike-s4 spike-s3-test \
+        build-nat-kernel fetch-nat-kernel-source \
+        kind-up kind-down test clean distclean
+
+# ---------------------------------------------------------------------------
+# Toolchain
+# ---------------------------------------------------------------------------
+# この Mac の /Applications/Xcode.app は 16.4(Swift 6.1)のままだが、
+# CLT 26.5 が Swift 6.3 + macOS 26 SDK を提供する。xcode-select を変えずに
+# CLT を使うため DEVELOPER_DIR で切り替える(環境変数で上書き可)。
+export DEVELOPER_DIR ?= /Library/Developer/CommandLineTools
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+ARTIFACTS_DIR    := .artifacts
+KERNEL_DIR       := $(ARTIFACTS_DIR)/kernel
+KERNEL_DEST      := $(KERNEL_DIR)/vmlinux
+KERNEL_ARCHIVE   := $(ARTIFACTS_DIR)/kata-static-3.17.0-arm64.tar.xz
+KERNEL_URL       := https://github.com/kata-containers/kata-containers/releases/download/3.17.0/kata-static-3.17.0-arm64.tar.xz
+KERNEL_SHA256    := 647c7612e6edf789d5e14698c48c99d8bac15ad139ffaa1c8bb7d229f748d181
+KERNEL_INNER     := ./opt/kata/share/kata-containers/vmlinux.container
+
+# NAT カーネル (linux-6.18.5, containerization 付属の config-arm64 + Dockerfile ベース)
+# build-nat-kernel は Docker が復旧してから実行する。fetch-nat-kernel-source は Docker 不要。
+NAT_KERNEL_VERSION  := 6.18.5
+NAT_KERNEL_ARCHIVE  := $(ARTIFACTS_DIR)/linux-$(NAT_KERNEL_VERSION).tar.xz
+NAT_KERNEL_URL      := https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$(NAT_KERNEL_VERSION).tar.xz
+NAT_KERNEL_SHA256   := 189d1f409cef8d0d234210e04595172df392f8cb297e14b447ed95720e2fd940
+NAT_KERNEL_DIR      := $(ARTIFACTS_DIR)/nat-kernel
+NAT_KERNEL_DEST     := $(NAT_KERNEL_DIR)/vmlinux
+# containerization チェックアウト内の kernel ビルドリソース
+CTRZ_KERNEL_DIR     := .build/checkouts/containerization/kernel
+# Docker イメージ名 (build-nat-kernel が使用)
+NAT_BUILD_IMAGE     := kanata-kernel-build:$(NAT_KERNEL_VERSION)
+
+# CLT(非 Xcode)での swift build は .build/arch-apple-macosx/{debug,release} に出力する
+BUILD_DIR        := .build/$(shell uname -m)-apple-macosx/debug
+RELEASE_DIR      := .build/$(shell uname -m)-apple-macosx/release
+ENTITLEMENTS     := signing/vm.entitlements
+
+# Binaries that need VM entitlements (add to this list as spike targets are added)
+VM_BINARIES      := kanata kanata-pod-shim spike-s1-pod spike-s2-gateway spike-s4-parent spike-s4-shim
+
+KIND_CLUSTER     := kanata-dev
+KIND_CONFIG      := e2e/kind/cluster.yaml
+
+# ---------------------------------------------------------------------------
+# check-toolchain: require macOS 26+, Swift 6.2+, arm64, mise
+# ---------------------------------------------------------------------------
+check-toolchain:
+	@echo "==> Checking toolchain requirements"
+	@arch=$$(uname -m); \
+	if [ "$$arch" != "arm64" ]; then \
+		echo "ERROR: arm64 required, got $$arch"; exit 1; \
+	fi
+	@sw_vers_str=$$(sw_vers -productVersion); \
+	major=$$(echo "$$sw_vers_str" | cut -d. -f1); \
+	if [ "$$major" -lt 26 ] 2>/dev/null; then \
+		echo "ERROR: macOS 26 (Tahoe) or later required, got $$sw_vers_str"; \
+		echo "  -> Install Xcode 26 and upgrade macOS"; \
+		exit 1; \
+	fi; \
+	echo "  macOS $$sw_vers_str OK"
+	@swift_ver=$$(swift --version 2>/dev/null | sed -n 's/.*Apple Swift version \([0-9][0-9.]*\).*/\1/p' | head -1); \
+	if [ -z "$$swift_ver" ]; then \
+		echo "ERROR: swift not found. Install Xcode 26."; exit 1; \
+	fi; \
+	major=$$(echo "$$swift_ver" | cut -d. -f1); \
+	minor=$$(echo "$$swift_ver" | cut -d. -f2); \
+	if [ "$$major" -lt 6 ] || { [ "$$major" -eq 6 ] && [ "$$minor" -lt 2 ]; }; then \
+		echo "ERROR: Swift 6.2+ required, got $$swift_ver"; \
+		echo "  -> Install Xcode 26 and run: sudo xcode-select -s /Applications/Xcode26.app"; \
+		exit 1; \
+	fi; \
+	echo "  Swift $$swift_ver OK"
+	@if ! command -v mise >/dev/null 2>&1; then \
+		echo "ERROR: mise not found."; \
+		echo "  -> Install: curl https://mise.run | sh"; \
+		exit 1; \
+	fi; \
+	echo "  mise $$(mise --version 2>/dev/null | head -1) OK"
+	@echo "==> Toolchain OK"
+
+# ---------------------------------------------------------------------------
+# bootstrap: mise install + fetch-kernel
+# ---------------------------------------------------------------------------
+bootstrap: fetch-kernel
+	@echo "==> Installing mise tools"
+	mise install
+	@echo "==> Bootstrap complete"
+
+# ---------------------------------------------------------------------------
+# fetch-kernel: download kata 3.17.0 kernel and pin sha256
+# ---------------------------------------------------------------------------
+fetch-kernel: $(KERNEL_DEST)
+
+$(KERNEL_DEST): $(KERNEL_ARCHIVE)
+	@echo "==> Extracting kernel"
+	@mkdir -p $(KERNEL_DIR)
+	@tmp_dir=$$(mktemp -d); \
+	tar -xJf $(KERNEL_ARCHIVE) --strip-components=0 -C "$$tmp_dir" \
+	    --wildcards "./opt/kata/share/kata-containers/vmlinux*" 2>/dev/null || \
+	tar -xJf $(KERNEL_ARCHIVE) --strip-components=0 -C "$$tmp_dir" \
+	    "./opt/kata/share/kata-containers/vmlinux.container" \
+	    "./opt/kata/share/kata-containers/vmlinux-6.12.28-153"; \
+	inner="$$tmp_dir/opt/kata/share/kata-containers/vmlinux.container"; \
+	if [ -L "$$inner" ]; then \
+	    real="$$tmp_dir/opt/kata/share/kata-containers/$$(readlink $$inner)"; \
+	    cp "$$real" $(KERNEL_DEST); \
+	else \
+	    cp "$$inner" $(KERNEL_DEST); \
+	fi; \
+	rm -rf "$$tmp_dir"
+	@echo "==> Kernel at $(KERNEL_DEST)"
+
+$(KERNEL_ARCHIVE):
+	@echo "==> Downloading kata kernel archive (~170 MB, may take a while)"
+	@mkdir -p $(ARTIFACTS_DIR)
+	@curl -fL -o $(KERNEL_ARCHIVE).tmp "$(KERNEL_URL)"
+	@echo "==> Verifying sha256"
+	@actual=$$(shasum -a 256 $(KERNEL_ARCHIVE).tmp | awk '{print $$1}'); \
+	if [ "$$actual" != "$(KERNEL_SHA256)" ]; then \
+		echo "ERROR: sha256 mismatch: expected $(KERNEL_SHA256) got $$actual"; \
+		rm -f $(KERNEL_ARCHIVE).tmp; exit 1; \
+	fi
+	@mv $(KERNEL_ARCHIVE).tmp $(KERNEL_ARCHIVE)
+	@echo "==> Archive OK"
+
+# ---------------------------------------------------------------------------
+# build: swift build + codesign VM binaries
+# ---------------------------------------------------------------------------
+build:
+	@echo "==> Building (requires Xcode 26 / Swift 6.2+)"
+	swift build
+	@$(MAKE) sign
+
+# ---------------------------------------------------------------------------
+# sign: codesign all VM-capable binaries with virtualization entitlement
+# ---------------------------------------------------------------------------
+sign:
+	@echo "==> Signing VM binaries"
+	@for bin in $(VM_BINARIES); do \
+		path="$(BUILD_DIR)/$$bin"; \
+		if [ -f "$$path" ]; then \
+			codesign --force --sign - --entitlements $(ENTITLEMENTS) "$$path"; \
+			echo "  signed $$path"; \
+		else \
+			echo "  skip $$path (not found)"; \
+		fi; \
+	done
+
+# ---------------------------------------------------------------------------
+# Spike convenience targets
+# spike-sN は ArgumentParser の DEBUG チェック(AsyncParsableCommand + @available)を
+# 回避するため release ビルドで実行する。DEBUG ビルドでは failAsyncPlatform が
+# 呼ばれてしまうため。
+# ---------------------------------------------------------------------------
+spike-s1: build
+	@echo "==> Building spike-s1-pod (release)"
+	swift build --product spike-s1-pod -c release
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/spike-s1-pod
+	@echo "==> Running spike-s1-pod"
+	$(RELEASE_DIR)/spike-s1-pod
+
+spike-s2: build
+	@echo "==> Building spike-s2-gateway (release)"
+	swift build --product spike-s2-gateway -c release
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/spike-s2-gateway
+	@echo "==> Running spike-s2-gateway"
+	$(RELEASE_DIR)/spike-s2-gateway
+
+spike-s2-testd: build
+	@echo "==> Building spike-s2-gateway (release)"
+	swift build --product spike-s2-gateway -c release
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/spike-s2-gateway
+	@echo "==> Running spike-s2-gateway --test-d"
+	$(RELEASE_DIR)/spike-s2-gateway --test-d
+
+spike-s3: build
+	@echo "==> Running spike-s3-exec-server"
+	$(BUILD_DIR)/spike-s3-exec-server
+
+spike-s4: build
+	@echo "==> Building spike-s4 (release)"
+	swift build --product spike-s4-shim -c release
+	swift build --product spike-s4-parent -c release
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/spike-s4-shim
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/spike-s4-parent
+	@mkdir -p $(ARTIFACTS_DIR)/logs
+	@echo "==> Running spike-s4 T1/T2/T3/T6 (real VM boot in each shim)"
+	$(RELEASE_DIR)/spike-s4-parent run \
+	    --shim-binary $(RELEASE_DIR)/spike-s4-shim \
+	    --artifacts-dir $(ARTIFACTS_DIR)/logs \
+	    --shim-artifacts-dir $(ARTIFACTS_DIR)
+	@echo "==> Running spike-s4 T4 (parent clean exit → shim + VM survive)"
+	@rm -f $(ARTIFACTS_DIR)/logs/s4-t4.sock $(ARTIFACTS_DIR)/logs/s4-t4.pid \
+	       $(ARTIFACTS_DIR)/logs/s4-t4-boot.txt $(ARTIFACTS_DIR)/logs/s4-t4-vmip.txt
+	$(RELEASE_DIR)/spike-s4-parent spawn-detached \
+	    --shim-binary $(RELEASE_DIR)/spike-s4-shim \
+	    --socket-path $(ARTIFACTS_DIR)/logs/s4-t4.sock \
+	    --pod-uid uid-t4 \
+	    --pid-file $(ARTIFACTS_DIR)/logs/s4-t4.pid \
+	    --boot-time-file $(ARTIFACTS_DIR)/logs/s4-t4-boot.txt \
+	    --vm-ip-file $(ARTIFACTS_DIR)/logs/s4-t4-vmip.txt \
+	    --artifacts-dir $(ARTIFACTS_DIR)
+	$(RELEASE_DIR)/spike-s4-parent verify-survival \
+	    --socket-path $(ARTIFACTS_DIR)/logs/s4-t4.sock \
+	    --pid-file $(ARTIFACTS_DIR)/logs/s4-t4.pid \
+	    --boot-time-file $(ARTIFACTS_DIR)/logs/s4-t4-boot.txt \
+	    --vm-ip-file $(ARTIFACTS_DIR)/logs/s4-t4-vmip.txt \
+	    --label T4 \
+	    --artifacts-dir $(ARTIFACTS_DIR)/logs
+	@kill $$(cat $(ARTIFACTS_DIR)/logs/s4-t4.pid 2>/dev/null) 2>/dev/null || true
+	@echo "==> Running spike-s4 T5 (parent SIGKILL → shim + VM survive)"
+	@rm -f $(ARTIFACTS_DIR)/logs/s4-t5.sock $(ARTIFACTS_DIR)/logs/s4-t5.pid \
+	       $(ARTIFACTS_DIR)/logs/s4-t5-boot.txt $(ARTIFACTS_DIR)/logs/s4-t5-vmip.txt
+	@$(RELEASE_DIR)/spike-s4-parent spawn-detached \
+	    --shim-binary $(RELEASE_DIR)/spike-s4-shim \
+	    --socket-path $(ARTIFACTS_DIR)/logs/s4-t5.sock \
+	    --pod-uid uid-t5 \
+	    --pid-file $(ARTIFACTS_DIR)/logs/s4-t5.pid \
+	    --boot-time-file $(ARTIFACTS_DIR)/logs/s4-t5-boot.txt \
+	    --vm-ip-file $(ARTIFACTS_DIR)/logs/s4-t5-vmip.txt \
+	    --artifacts-dir $(ARTIFACTS_DIR) \
+	    --linger-seconds 10 \
+	    & SD_PID=$$!; \
+	    for i in $$(seq 1 300); do \
+	        [ -f $(ARTIFACTS_DIR)/logs/s4-t5-boot.txt ] && break; sleep 0.5; \
+	    done; \
+	    kill -9 $$SD_PID 2>/dev/null || true; \
+	    wait $$SD_PID 2>/dev/null || true
+	$(RELEASE_DIR)/spike-s4-parent verify-survival \
+	    --socket-path $(ARTIFACTS_DIR)/logs/s4-t5.sock \
+	    --pid-file $(ARTIFACTS_DIR)/logs/s4-t5.pid \
+	    --boot-time-file $(ARTIFACTS_DIR)/logs/s4-t5-boot.txt \
+	    --vm-ip-file $(ARTIFACTS_DIR)/logs/s4-t5-vmip.txt \
+	    --label T5 \
+	    --artifacts-dir $(ARTIFACTS_DIR)/logs
+	@kill $$(cat $(ARTIFACTS_DIR)/logs/s4-t5.pid 2>/dev/null) 2>/dev/null || true
+	@echo "==> spike-s4 complete — see $(ARTIFACTS_DIR)/logs/s4-results.log"
+
+# spike-s3-test: テストマトリクス (1)-(7) を kind クラスタに対して実行する
+# 前提: make kind-up 済みで kubectl context が kind-kanata-dev であること
+# 各テストの実コマンドと実出力(exit code 含む)を表示する。
+spike-s3-test: build
+	@set -e; \
+	echo "==> spike-s3-test: テストマトリクス開始"; \
+	echo "  kind context: kind-kanata-dev"; \
+	kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタが起動していない。make kind-up を先に実行"; exit 1); \
+	\
+	echo "--- :10250 先行プロセス掃除 ---"; \
+	PIDS=$$(lsof -ti :10250 2>/dev/null || true); \
+	if [ -n "$$PIDS" ]; then \
+		echo "  kill PID: $$PIDS"; \
+		echo "$$PIDS" | xargs kill -9 2>/dev/null || true; \
+		sleep 1; \
+	else \
+		echo "  :10250 は空き"; \
+	fi; \
+	\
+	echo "--- exec server 起動 (バックグラウンド) ---"; \
+	$(BUILD_DIR)/spike-s3-exec-server 2>&1 & S3_PID=$$!; \
+	trap "echo '--- cleanup: kill $$S3_PID ---'; kill $$S3_PID 2>/dev/null || true; wait $$S3_PID 2>/dev/null || true" EXIT; \
+	echo "  PID=$$S3_PID"; \
+	sleep 1; \
+	if ! kill -0 $$S3_PID 2>/dev/null; then \
+		echo "ERROR: exec server がすぐに終了した(bind 失敗の可能性)。lsof -i :10250 で確認"; \
+		exit 1; \
+	fi; \
+	echo "  サーバー起動確認 OK(PID=$$S3_PID)"; \
+	echo "  Node/Pod 登録待ち 10 秒..."; \
+	sleep 10; \
+	\
+	echo ""; \
+	echo "--- Node/Pod 状態確認 ---"; \
+	kubectl --context kind-kanata-dev get node kanata-spike -o wide 2>&1 || true; \
+	echo "  declaredFeatures:"; \
+	kubectl --context kind-kanata-dev get node kanata-spike \
+		-o jsonpath='{.status.declaredFeatures}' 2>&1 || true; \
+	echo ""; \
+	kubectl --context kind-kanata-dev get pod kanata-spike-pod -n default 2>&1 || true; \
+	\
+	echo ""; \
+	echo "=== テスト [1]: non-tty stdout: echo hello ==="; \
+	echo "  cmd: kubectl exec -- echo hello"; \
+	T1_OUT=$$(kubectl --context kind-kanata-dev exec -n default kanata-spike-pod \
+		--request-timeout=15s -- echo hello 2>&1); T1_EXIT=$$?; \
+	echo "  stdout: $$T1_OUT"; \
+	echo "  exit: $$T1_EXIT"; \
+	if [ "$$T1_EXIT" -eq 0 ] && [ "$$T1_OUT" = "hello" ]; then \
+		echo "  RESULT: PASS"; \
+	else \
+		echo "  RESULT: FAIL"; \
+	fi; \
+	\
+	echo ""; \
+	echo "=== テスト [2]: stderr 分離: echo err >&2 ==="; \
+	echo "  cmd: kubectl exec -- sh -c 'echo err >&2'"; \
+	T2_STDOUT=$$(kubectl --context kind-kanata-dev exec -n default kanata-spike-pod \
+		--request-timeout=15s -- sh -c 'echo err >&2' 2>/dev/null); T2_EXIT=$$?; \
+	T2_STDERR=$$(kubectl --context kind-kanata-dev exec -n default kanata-spike-pod \
+		--request-timeout=15s -- sh -c 'echo err >&2' 2>&1 1>/dev/null); \
+	echo "  stdout: '$$T2_STDOUT'"; \
+	echo "  stderr: '$$T2_STDERR'"; \
+	echo "  exit: $$T2_EXIT"; \
+	if [ "$$T2_EXIT" -eq 0 ] && [ -z "$$T2_STDOUT" ] && [ "$$T2_STDERR" = "err" ]; then \
+		echo "  RESULT: PASS"; \
+	else \
+		echo "  RESULT: FAIL"; \
+	fi; \
+	\
+	echo ""; \
+	echo "=== テスト [3]: stdin half-close: printf data | exec -i cat ==="; \
+	echo "  cmd: printf 'hello-stdin' | kubectl exec -i -- cat"; \
+	T3_OUT=$$(printf 'hello-stdin' | kubectl --context kind-kanata-dev exec -i \
+		-n default kanata-spike-pod --request-timeout=15s -- cat 2>/dev/null); T3_EXIT=$$?; \
+	echo "  stdout: '$$T3_OUT'"; \
+	echo "  exit: $$T3_EXIT"; \
+	if [ "$$T3_EXIT" -eq 0 ] && [ "$$T3_OUT" = "hello-stdin" ]; then \
+		echo "  RESULT: PASS"; \
+	else \
+		echo "  RESULT: FAIL"; \
+	fi; \
+	\
+	echo ""; \
+	echo "=== テスト [4]: -it tty + resize (サーバーログで ch4 確認) ==="; \
+	echo "  cmd: script -q /dev/null kubectl exec -it -- sh -c 'tty; exit 0'"; \
+	T4_OUT=$$(script -q /dev/null kubectl --context kind-kanata-dev exec -it \
+		-n default kanata-spike-pod --request-timeout=10s -- sh -c 'tty; exit 0' 2>&1); T4_EXIT=$$?; \
+	echo "  stdout: '$$T4_OUT'"; \
+	echo "  exit: $$T4_EXIT"; \
+	if echo "$$T4_OUT" | grep -q '/dev/'; then \
+		echo "  RESULT: PASS (TTY デバイスパスが返った)"; \
+	else \
+		echo "  RESULT: FAIL (TTY デバイスパスなし)"; \
+	fi; \
+	\
+	echo ""; \
+	echo "=== テスト [5]: exit code 伝播: sh -c 'exit 3' ==="; \
+	echo "  cmd: kubectl exec -- sh -c 'exit 3'"; \
+	set +e; \
+	kubectl --context kind-kanata-dev exec -n default kanata-spike-pod \
+		--request-timeout=15s -- sh -c 'exit 3' 2>&1; \
+	T5_EXIT=$$?; \
+	set -e; \
+	echo "  exit: $$T5_EXIT (want 3)"; \
+	if [ "$$T5_EXIT" -eq 3 ]; then \
+		echo "  RESULT: PASS"; \
+	else \
+		echo "  RESULT: FAIL"; \
+	fi; \
+	\
+	echo ""; \
+	echo "=== テスト [6]: 10MB 大出力 ==="; \
+	echo "  cmd: kubectl exec -- dd if=/dev/zero bs=1048576 count=10 | wc -c"; \
+	T6_BYTES=$$(kubectl --context kind-kanata-dev exec -n default kanata-spike-pod \
+		--request-timeout=60s -- dd if=/dev/zero bs=1048576 count=10 2>/dev/null | wc -c); T6_EXIT=$$?; \
+	echo "  received bytes: $$T6_BYTES (want 10485760)"; \
+	echo "  exit: $$T6_EXIT"; \
+	if [ "$$T6_EXIT" -eq 0 ] && [ "$$T6_BYTES" -eq 10485760 ]; then \
+		echo "  RESULT: PASS"; \
+	else \
+		echo "  RESULT: FAIL"; \
+	fi; \
+	\
+	echo ""; \
+	echo "=== テスト [7]: ネガティブ: declaredFeatures 削除 → SPDY フォールバック確認 ==="; \
+	echo "  declaredFeatures を空に patch..."; \
+	kubectl --context kind-kanata-dev patch node kanata-spike \
+		--subresource=status --type=merge \
+		-p '{"status":{"declaredFeatures":[]}}' 2>&1 || true; \
+	sleep 2; \
+	echo "  cmd: kubectl exec -- echo neg-test (フォールバック後)"; \
+	kubectl --context kind-kanata-dev exec -n default kanata-spike-pod \
+		--request-timeout=15s -- echo neg-test 2>&1 || true; \
+	echo "  apiserver log (SPDY/websocket 関連):"; \
+	kubectl --context kind-kanata-dev -n kube-system logs \
+		$$(kubectl --context kind-kanata-dev -n kube-system get pod \
+			-l component=kube-apiserver -o jsonpath='{.items[0].metadata.name}') \
+		--tail=30 2>&1 | grep -iE 'spdy|websocket|ExtendWebSocket|exec|kanata' | tail -20 || \
+		echo "  (ログなし / grep 該当なし)"; \
+	echo "  NOTE: apiserver ログに SPDY upgrading または WebSocket passthrough の記録を手動確認すること"; \
+	\
+	echo ""; \
+	echo "==> spike-s3-test 完了"
+
+# ---------------------------------------------------------------------------
+# NAT カーネルビルド: linux-6.18.5 + containerization の config-arm64
+#
+# 手順:
+#   1. fetch-nat-kernel-source  — カーネルソース取得 (Docker 不要)
+#   2. build-nat-kernel         — Docker でビルドイメージを作成してカーネルをビルド
+#
+# containerization の Makefile は `container` CLI を使うが、ここでは docker に読み替える。
+# Dockerfile と build.sh / config-arm64 は containerization チェックアウトからそのまま使用。
+# 出力: $(NAT_KERNEL_DEST) = .artifacts/nat-kernel/vmlinux
+# ---------------------------------------------------------------------------
+
+# Step 1: カーネルソースのダウンロード (Docker 不要、事前準備として実行可)
+fetch-nat-kernel-source: $(NAT_KERNEL_ARCHIVE)
+
+$(NAT_KERNEL_ARCHIVE):
+	@echo "==> Downloading linux-$(NAT_KERNEL_VERSION) source (~150 MB)"
+	@mkdir -p $(ARTIFACTS_DIR)
+	@curl -fL -o $(NAT_KERNEL_ARCHIVE).tmp "$(NAT_KERNEL_URL)"
+	@echo "==> Verifying sha256"
+	@actual=$$(shasum -a 256 $(NAT_KERNEL_ARCHIVE).tmp | awk '{print $$1}'); \
+	if [ "$$actual" != "$(NAT_KERNEL_SHA256)" ]; then \
+		echo "ERROR: sha256 mismatch: expected $(NAT_KERNEL_SHA256) got $$actual"; \
+		rm -f $(NAT_KERNEL_ARCHIVE).tmp; exit 1; \
+	fi
+	@mv $(NAT_KERNEL_ARCHIVE).tmp $(NAT_KERNEL_ARCHIVE)
+	@echo "==> Source archive OK: $(NAT_KERNEL_ARCHIVE)"
+
+# Step 2: Docker でビルドイメージを作成してカーネルをビルド
+# 注意: Docker デーモンが起動していることが必要。
+#       containerization の Makefile は `container` CLI を使うが、ここでは docker に読み替えた:
+#         container build  → docker build
+#         container run    → docker run
+#         --cwd /kernel    → -w /kernel (docker run の作業ディレクトリ指定)
+#       その他の引数 (--cpus, --rm, --memory, -v, --env) はそのまま docker でも有効。
+#       build.sh と config-arm64 は containerization チェックアウトをそのまま参照する。
+build-nat-kernel: $(NAT_KERNEL_DEST)
+
+$(NAT_KERNEL_DEST): $(NAT_KERNEL_ARCHIVE)
+	@echo "==> Building NAT kernel (linux-$(NAT_KERNEL_VERSION))"
+	@echo "==> Docker 必須: デーモンが起動していることを確認してください"
+	@docker info >/dev/null 2>&1 || (echo "ERROR: Docker デーモンが起動していません"; exit 1)
+	@mkdir -p $(NAT_KERNEL_DIR)
+	@echo "==> Step 1: ビルドイメージ作成 ($(NAT_BUILD_IMAGE))"
+	docker build \
+		$(CTRZ_KERNEL_DIR)/image \
+		-f $(CTRZ_KERNEL_DIR)/image/Dockerfile \
+		-t $(NAT_BUILD_IMAGE)
+	@echo "==> Step 2: カーネルビルド (build.sh を Docker コンテナ内で実行)"
+	@# source.tar.xz をビルドコンテキストとして kernel/ ディレクトリにコピー
+	@cp $(NAT_KERNEL_ARCHIVE) $(CTRZ_KERNEL_DIR)/source.tar.xz
+	docker run \
+		--cpus 8 \
+		--rm \
+		--memory 16g \
+		-v $(abspath $(CTRZ_KERNEL_DIR)):/kernel \
+		--env LOCALVERSION=-kanata-nat \
+		-w /kernel \
+		$(NAT_BUILD_IMAGE) \
+		/bin/bash -c "./build.sh"
+	@echo "==> Copying vmlinux to $(NAT_KERNEL_DEST)"
+	@cp $(CTRZ_KERNEL_DIR)/vmlinux $(NAT_KERNEL_DEST)
+	@rm -f $(CTRZ_KERNEL_DIR)/source.tar.xz $(CTRZ_KERNEL_DIR)/vmlinux
+	@echo "==> NAT kernel built: $(NAT_KERNEL_DEST)"
+
+# ---------------------------------------------------------------------------
+# spike-s2-testa: Test A (masquerade あり) + Test B を NAT カーネルで実行
+# D2 の知見: クライアントのルート設定を先に (gateway セットアップ前に client route add)
+#            Pod VM のデフォルトルートを gateway に向ける必要がある
+# ---------------------------------------------------------------------------
+spike-s2-testa: build
+	@echo "==> Building spike-s2-gateway (release)"
+	swift build --product spike-s2-gateway -c release
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/spike-s2-gateway
+	@echo "==> Checking NAT kernel"
+	@if [ ! -f "$(NAT_KERNEL_DEST)" ]; then \
+		echo "ERROR: NAT カーネルが見つかりません: $(NAT_KERNEL_DEST)"; \
+		echo "  -> make fetch-nat-kernel-source && make build-nat-kernel を先に実行してください"; \
+		exit 1; \
+	fi
+	@echo "==> Cleaning stale S2 rootfs images (block device collision 回避)"
+	@rm -f $(ARTIFACTS_DIR)/rootfs/initfs-s2.img \
+	        $(ARTIFACTS_DIR)/rootfs/s2-client-rootfs.img \
+	        $(ARTIFACTS_DIR)/rootfs/s2-gateway-rootfs.img \
+	        $(ARTIFACTS_DIR)/rootfs/s2-target-rootfs.img
+	@echo "==> Running Test A with NAT kernel ($(NAT_KERNEL_DEST))"
+	$(RELEASE_DIR)/spike-s2-gateway \
+		--gateway-kernel $(NAT_KERNEL_DEST) \
+		--test-a \
+		--skip-test-b
+
+# ---------------------------------------------------------------------------
+# kind cluster
+# ---------------------------------------------------------------------------
+kind-up:
+	@echo "==> Creating kind cluster $(KIND_CLUSTER)"
+	kind create cluster --name $(KIND_CLUSTER) --config $(KIND_CONFIG)
+
+kind-down:
+	@echo "==> Deleting kind cluster $(KIND_CLUSTER)"
+	kind delete cluster --name $(KIND_CLUSTER)
+
+# ---------------------------------------------------------------------------
+# test
+# ---------------------------------------------------------------------------
+# CLT 26.5 では Testing.framework と lib_TestingInterop.dylib が
+# /Library/Developer/CommandLineTools/Library/Developer/{Frameworks,usr/lib}
+# にあるため、コンパイル時フレームワーク検索パスと実行時 rpath を両方渡す。
+SWIFT_TESTING_FLAGS := \
+  -Xswiftc -F/Library/Developer/CommandLineTools/Library/Developer/Frameworks \
+  -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
+  -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/usr/lib
+
+test:
+	@echo "==> Running tests (requires CLT 26.5 / Swift 6.3.2)"
+	swift test $(SWIFT_TESTING_FLAGS)
+
+# ---------------------------------------------------------------------------
+# clean / distclean
+# ---------------------------------------------------------------------------
+clean:
+	swift package clean
+
+distclean: clean
+	rm -rf $(ARTIFACTS_DIR)
