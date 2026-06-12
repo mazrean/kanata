@@ -505,8 +505,8 @@ func callStatus(socketPath: String, logger: Logger) async -> ShimV1_StatusRespon
 
 func callStopVM(socketPath: String, logger: Logger) async -> Bool {
     do {
-        var req = ShimV1_StopVMRequest()
-        req.timeoutSeconds = 5
+        var req = ShimV1_StopPodRequest()
+        req.gracePeriodSeconds = 5
         _ = try await withGRPCClient(
             transport: .http2NIOPosix(
                 target: .unixDomainSocket(path: socketPath),
@@ -514,7 +514,7 @@ func callStopVM(socketPath: String, logger: Logger) async -> Bool {
             )
         ) { grpcClient in
             let client = PodShim.Client(wrapping: grpcClient)
-            return try await client.stopVM(req)
+            return try await client.stopPod(req)
         }
         return true
     } catch {

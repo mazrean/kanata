@@ -219,11 +219,19 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
         return resp
     }
 
-    func stopVM(
-        request: ShimV1_StopVMRequest,
+    func createPod(
+        request: ShimV1_CreatePodRequest,
         context: GRPCCore.ServerContext
-    ) async throws -> ShimV1_StopVMResponse {
-        logger.info("StopVM RPC called")
+    ) async throws -> ShimV1_CreatePodResponse {
+        // S4 spike: VM は起動済み。CreatePod は未対応。
+        throw GRPCCore.RPCError(code: .unimplemented, message: "S4 spike does not support CreatePod")
+    }
+
+    func stopPod(
+        request: ShimV1_StopPodRequest,
+        context: GRPCCore.ServerContext
+    ) async throws -> ShimV1_StopPodResponse {
+        logger.info("StopPod RPC called")
         Task { [weak self] in
             guard let self else { return }
             try? await Task.sleep(nanoseconds: 100_000_000)
@@ -232,7 +240,7 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
             logger.info("VM stopped, exiting")
             exit(0)
         }
-        return ShimV1_StopVMResponse()
+        return ShimV1_StopPodResponse()
     }
 }
 

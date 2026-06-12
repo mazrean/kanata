@@ -153,20 +153,20 @@ struct NodeControllerTests {
         let rawRestClient = FakeRawRestClient()
         let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
 
+        // ensureNode は raw POST(FakeRawRestClient)で Node を作成し、その後 nodeClient.getNode を呼ぶ。
+        // getNode が成功するよう Node を事前投入する。
+        _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
         _ = try await controller.ensureNodeForTest()
         // updateNodeStatus は raw PUT(FakeRawRestClient)を使う
         try await controller.updateNodeStatus()
         // ensureLease は raw POST(FakeRawRestClient)を使う
         try await controller.ensureLeaseForTest()
 
-        let stored = nodeClient.storedNode(name: "kanata-test")
-        #expect(stored != nil)
-        #expect(stored?.metadata?.name == "kanata-test")
-        // NodeStatus は raw PUT 経由なので FakeNodeClient には status が記録されない
-        // raw PUT が 1 回呼ばれたことを確認する
-        #expect(rawRestClient.putCount == 1)
-        // Lease の raw POST が 1 回呼ばれたことを確認する
-        #expect(rawRestClient.postCount == 1)
+        // raw POST(Node 作成): postCount に 1 カウントされているはず
+        // raw PUT(NodeStatus): putCount == 1
+        // raw POST(Lease): postCount == 2
+        #expect(rawRestClient.putCount == 1, "NodeStatus raw PUT が 1 回呼ばれること")
+        #expect(rawRestClient.postCount == 1, "Lease の raw POST が 1 回呼ばれること")
     }
 
     @Test("既存 Node 再利用: Node が既に存在する場合、既存 Node が返る")

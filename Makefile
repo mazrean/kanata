@@ -2,15 +2,16 @@
         spike-s1 spike-s2 spike-s2-testd spike-s2-testa spike-s3 spike-s4 spike-s3-test \
         spike-s5 \
         build-nat-kernel fetch-nat-kernel-source \
-        kind-up kind-down e2e-m1 test clean distclean
+        netd-install netd-uninstall xpc-gate two-shim \
+        shim-smoke \
+        kind-up kind-down e2e-m1 e2e-m2 test clean distclean
 
 # ---------------------------------------------------------------------------
 # Toolchain
 # ---------------------------------------------------------------------------
-# この Mac の /Applications/Xcode.app は 16.4(Swift 6.1)のままだが、
-# CLT 26.5 が Swift 6.3 + macOS 26 SDK を提供する。xcode-select を変えずに
-# CLT を使うため DEVELOPER_DIR で切り替える(環境変数で上書き可)。
-export DEVELOPER_DIR ?= /Library/Developer/CommandLineTools
+# 基準ツールチェーンは Xcode 26.5(Swift 6.3 + macOS 26 SDK + Testing.framework)。
+# CLT のみの環境で使う場合は DEVELOPER_DIR=/Library/Developer/CommandLineTools を
+# 環境変数で渡す(ただし swift test には Testing.framework の検索パス追加が必要)。
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -42,7 +43,18 @@ RELEASE_DIR      := .build/$(shell uname -m)-apple-macosx/release
 ENTITLEMENTS     := signing/vm.entitlements
 
 # Binaries that need VM entitlements (add to this list as spike targets are added)
-VM_BINARIES      := kanata kanata-pod-shim spike-s1-pod spike-s2-gateway spike-s4-parent spike-s4-shim spike-s5-proc-a spike-s5-proc-b spike-s5-proc-net
+VM_BINARIES      := kanata kanata-pod-shim kanata-netd spike-s1-pod spike-s2-gateway spike-s4-parent spike-s4-shim spike-s5-proc-a spike-s5-proc-b spike-s5-proc-net spike-xpc-gate
+
+# kanata-netd launchd plist
+NETD_SERVICE     := io.kanata.netd
+NETD_PLIST       := $(HOME)/Library/LaunchAgents/$(NETD_SERVICE).plist
+# 注意: netd を SIGKILL すると vmnet のサブネット予約がシステム側に残留する
+# (再起動まで解放されない)。その場合はサブネットを変えて復旧する。192.168.200.0 は
+# 2026-06-13 の SIGKILL 事故でリーク済み。
+NETD_SUBNET      := 192.168.210.0
+NETD_MASK        := 255.255.255.0
+
+XPC_GATE_RESULT  := /tmp/xpc-gate-result.txt
 
 KIND_CLUSTER     := kanata-dev
 KIND_CONFIG      := e2e/kind/cluster.yaml
@@ -538,17 +550,151 @@ kind-down:
 # ---------------------------------------------------------------------------
 # test
 # ---------------------------------------------------------------------------
-# CLT 26.5 では Testing.framework と lib_TestingInterop.dylib が
+# CLT のみの環境では Testing.framework が
 # /Library/Developer/CommandLineTools/Library/Developer/{Frameworks,usr/lib}
-# にあるため、コンパイル時フレームワーク検索パスと実行時 rpath を両方渡す。
+# にあるため、DEVELOPER_DIR=CLT のときだけ検索パスと rpath を渡す。
+ifeq ($(DEVELOPER_DIR),/Library/Developer/CommandLineTools)
 SWIFT_TESTING_FLAGS := \
   -Xswiftc -F/Library/Developer/CommandLineTools/Library/Developer/Frameworks \
   -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
   -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/usr/lib
+else
+SWIFT_TESTING_FLAGS :=
+endif
 
 test:
-	@echo "==> Running tests (requires CLT 26.5 / Swift 6.3.2)"
+	@echo "==> Running tests (requires Xcode 26+ / Swift 6.2+)"
 	swift test $(SWIFT_TESTING_FLAGS)
+
+# ---------------------------------------------------------------------------
+# kanata-netd launchd 登録 / 削除
+# ---------------------------------------------------------------------------
+
+# netd-install: kanata-netd を launchd ユーザーエージェントとして登録し起動する。
+# launchd 経由の起動なしで手動テストしたい場合は直接 kanata-netd を実行する。
+netd-install: build
+	@echo "==> kanata-netd launchd 登録: $(NETD_SERVICE)"
+	@echo "==> Generating plist: $(NETD_PLIST)"
+	@python3 -c " \
+import os; \
+netd_bin = os.path.abspath('$(BUILD_DIR)/kanata-netd'); \
+plist = '''<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>io.kanata.netd</string>\n    <key>ProgramArguments</key>\n    <array>\n        <string>''' + netd_bin + '''</string>\n        <string>--subnet</string>\n        <string>$(NETD_SUBNET)</string>\n        <string>--mask</string>\n        <string>$(NETD_MASK)</string>\n    </array>\n    <key>MachServices</key>\n    <dict>\n        <key>io.kanata.netd</key>\n        <true/>\n    </dict>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n    <key>StandardOutPath</key>\n    <string>/tmp/kanata-netd.log</string>\n    <key>StandardErrorPath</key>\n    <string>/tmp/kanata-netd.log</string>\n</dict>\n</plist>\n'''; \
+open('$(NETD_PLIST)', 'w').write(plist) \
+"
+	@launchctl bootout gui/$$(id -u) $(NETD_PLIST) 2>/dev/null || true
+	@launchctl bootstrap gui/$$(id -u) $(NETD_PLIST)
+	@echo "==> kanata-netd 起動完了 (ログ: /tmp/kanata-netd.log)"
+	@echo "    launchctl print gui/$$(id -u)/$(NETD_SERVICE) で状態確認"
+
+netd-uninstall:
+	@echo "==> kanata-netd launchd 削除: $(NETD_SERVICE)"
+	@launchctl bootout gui/$$(id -u) $(NETD_PLIST) 2>/dev/null || true
+	@rm -f "$(NETD_PLIST)"
+	@echo "==> 完了"
+
+# ---------------------------------------------------------------------------
+# xpc-gate: ADR-0008 必須ゲート実証 (2 独立プロセス版)
+#
+# 前提:
+#   make netd-install  — kanata-netd を launchd Mach service として起動 (NETD_SUBNET=192.168.200.0)
+#   make fetch-kernel  — .artifacts/kernel/vmlinux が存在すること
+#
+# 検証シナリオ:
+#   1. spike-xpc-gate orchestrate が posix_spawn で 2 つの独立クライアントプロセスを起動
+#   2. 各クライアント (boot-vm) が io.kanata.netd に NetdClient() (launchd モード) で接続
+#      → blob 受領 → 別プロセスで vmnet_network_create_with_serialization → NATNetworkInterface → VM ブート
+#   3. VM-B → VM-A ping PASS で ADR-0008 ゲート通過
+#
+# kanata-netd は NETD_SUBNET (192.168.200.0) で起動している必要がある。
+# ---------------------------------------------------------------------------
+XPC_GATE_SUBNET  := $(NETD_SUBNET)
+
+xpc-gate: build
+	@echo "==> Building spike-xpc-gate (release)"
+	swift build --product spike-xpc-gate -c release
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/spike-xpc-gate
+	@echo "==> Checking kernel"
+	@if [ ! -f "$(ARTIFACTS_DIR)/kernel/vmlinux" ]; then \
+		echo "ERROR: kernel が見つかりません: $(ARTIFACTS_DIR)/kernel/vmlinux"; \
+		echo "  -> make fetch-kernel を先に実行してください"; \
+		exit 1; \
+	fi
+	@echo "==> Checking kanata-netd (launchd)"
+	@if ! launchctl print "gui/$$(id -u)/$(NETD_SERVICE)" >/dev/null 2>&1; then \
+		echo "ERROR: kanata-netd が launchd に登録されていません"; \
+		echo "  -> make netd-install を先に実行してください"; \
+		exit 1; \
+	fi
+	@echo "==> Cleaning stale xpc-gate2 rootfs images"
+	@rm -f $(ARTIFACTS_DIR)/rootfs/xpc-gate2-initfs-*.img \
+	        $(ARTIFACTS_DIR)/rootfs/xpc-gate2-rootfs-*.img
+	@rm -f $(XPC_GATE_RESULT)
+	@echo "==> Running xpc-gate (2 独立プロセス)"
+	$(RELEASE_DIR)/spike-xpc-gate orchestrate \
+		--artifacts-dir $(ARTIFACTS_DIR) \
+		--subnet-str $(XPC_GATE_SUBNET) \
+		--result-path $(XPC_GATE_RESULT) \
+		--self-binary $(RELEASE_DIR)/spike-xpc-gate
+	@echo ""
+	@echo "==> ADR-0008 ゲート結果:"
+	@if [ -f "$(XPC_GATE_RESULT)" ]; then \
+		cat $(XPC_GATE_RESULT); \
+	else \
+		echo "  結果ファイルなし"; \
+	fi
+	@echo "==> xpc-gate 完了"
+
+# ---------------------------------------------------------------------------
+# two-shim: ADR-0008 実プロセス境界ゲート + #17 二 shim プローブ
+#
+# 前提:
+#   make netd-install  — kanata-netd を launchd Mach service として起動 (subnet 192.168.200.0)
+#   make fetch-kernel  — .artifacts/kernel/vmlinux が存在すること
+#
+# 検証シナリオ:
+#   1. kanata-pod-shim を 2 プロセス spawn
+#      Shim-A: nginx:alpine、IP 192.168.200.10
+#      Shim-B: alpine:3.21、wget -qO- http://192.168.200.10、IP 192.168.200.11
+#   2. Shim-B の container exit_code == 0 → ADR-0008 PASS
+# ---------------------------------------------------------------------------
+TWO_SHIM_RESULT := /tmp/two-shim-result.txt
+
+two-shim: build
+	@echo "==> Building spike-two-shim + kanata-pod-shim (release)"
+	swift build --product spike-two-shim -c release
+	swift build --product kanata-pod-shim -c release
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/spike-two-shim
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/kanata-pod-shim
+	@echo "==> Checking kernel"
+	@if [ ! -f "$(ARTIFACTS_DIR)/kernel/vmlinux" ]; then \
+		echo "ERROR: kernel が見つかりません: $(ARTIFACTS_DIR)/kernel/vmlinux"; \
+		echo "  -> make fetch-kernel を先に実行してください"; \
+		exit 1; \
+	fi
+	@echo "==> Checking kanata-netd (launchd)"
+	@if ! launchctl print "gui/$$(id -u)/$(NETD_SERVICE)" >/dev/null 2>&1; then \
+		echo "ERROR: kanata-netd が launchd に登録されていません"; \
+		echo "  -> make netd-install を先に実行してください"; \
+		exit 1; \
+	fi
+	@echo "==> Cleaning stale two-shim artifacts"
+	@rm -f /tmp/kanata-two-shim/shim-*.sock /tmp/kanata-two-shim/shim-*.pid
+	@rm -f $(TWO_SHIM_RESULT)
+	@echo "==> Running spike-two-shim"
+	$(RELEASE_DIR)/spike-two-shim \
+		--shim-binary $(RELEASE_DIR)/kanata-pod-shim \
+		--artifacts-dir $(ARTIFACTS_DIR) \
+		--kernel-path $(KERNEL_DEST) \
+		--subnet $(NETD_SUBNET) \
+		--result-path $(TWO_SHIM_RESULT)
+	@echo ""
+	@echo "==> two-shim 結果:"
+	@if [ -f "$(TWO_SHIM_RESULT)" ]; then \
+		cat $(TWO_SHIM_RESULT); \
+	else \
+		echo "  結果ファイルなし"; \
+	fi
+	@echo "==> two-shim 完了"
 
 # ---------------------------------------------------------------------------
 # e2e-m1: M1 受け入れテスト (Ready/NotReady 遷移の自動検証)
@@ -565,6 +711,49 @@ e2e-m1: build
 	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
 		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
 	@bash e2e/e2e-m1.sh
+
+# ---------------------------------------------------------------------------
+# shim-smoke: kanata-pod-shim スモークテスト
+#
+# netd XPC ゲートが不要なスタンドアロンモード:
+#   1. spike-xpc-gate と同じ方法で vmnet + NetdServer を直接起動
+#   2. kanata-pod-shim をサブプロセスとして起動、CreatePod RPC を送信
+#   3. Status RPC で running 状態を確認
+#   4. StopPod RPC で停止
+#
+# 注意: この目標は kanata-netd (launchd Mach service) がなくても動作しない。
+#       shim は NetdClient() (launchd モード) で接続を試みるため。
+#       完全なスモークテストは e2e-m2 で行う。
+#       この目標はビルドとコードサインの確認のみ。
+# ---------------------------------------------------------------------------
+SHIM_SMOKE_SOCKET := /tmp/kanata-shim-smoke.sock
+SHIM_SMOKE_POD_UID := smoke-test-pod-uid
+
+shim-smoke: build
+	@echo "==> shim-smoke: kanata-pod-shim ビルド確認"
+	@echo "  binary: $(BUILD_DIR)/kanata-pod-shim"
+	@ls -la $(BUILD_DIR)/kanata-pod-shim
+	@echo "  entitlements: $(ENTITLEMENTS)"
+	@codesign -dv $(BUILD_DIR)/kanata-pod-shim 2>&1 | grep -E "(TeamIdentifier|Entitlements|Identifier)" || true
+	@echo "==> shim-smoke: 完了 (完全な統合テストは e2e-m2 で)"
+
+# ---------------------------------------------------------------------------
+# e2e-m2: M2 受け入れテスト (Pod Running + IP + kanata 再起動生存)
+#
+# 前提: make kind-up 済み、make build 済み、kanata-netd 起動中
+# テストシナリオ:
+#   T1: kanata 起動 → Node Ready
+#   T2: nginx Pod apply (toleration + nodeSelector)
+#   T3: 120s 以内に Running + Pod IP
+#   T4: Mac から Pod IP に curl → nginx 応答
+#   T5: kanata kill -9 → 再起動 → Pod Running のまま (restartCount/podIP 不変)
+#   T6: kubectl delete pod → 削除完了 + shim プロセス消滅
+# ---------------------------------------------------------------------------
+e2e-m2: build
+	@echo "==> e2e-m2: ビルド済み kanata で M2 受け入れテストを実行"
+	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
+	@bash e2e/e2e-m2.sh
 
 # ---------------------------------------------------------------------------
 # clean / distclean

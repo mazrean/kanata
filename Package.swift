@@ -10,6 +10,7 @@ let package = Package(
         // Main executables
         .executable(name: "kanata", targets: ["kanata"]),
         .executable(name: "kanata-pod-shim", targets: ["kanata-pod-shim"]),
+        .executable(name: "kanata-netd", targets: ["kanata-netd"]),
 
         // Spike executables (ADR-0007: removed after spike evaluation)
         .executable(name: "spike-s1-pod", targets: ["spike-s1-pod"]),
@@ -20,9 +21,12 @@ let package = Package(
         .executable(name: "spike-s5-proc-a", targets: ["spike-s5-proc-a"]),
         .executable(name: "spike-s5-proc-b", targets: ["spike-s5-proc-b"]),
         .executable(name: "spike-s5-proc-net", targets: ["spike-s5-proc-net"]),
+        .executable(name: "spike-xpc-gate", targets: ["spike-xpc-gate"]),
+        .executable(name: "spike-two-shim", targets: ["spike-two-shim"]),
 
         // Libraries
         .library(name: "KanataCore", targets: ["KanataCore"]),
+        .library(name: "NetdXPC", targets: ["NetdXPC"]),
     ],
     dependencies: [
         .package(
@@ -80,6 +84,14 @@ let package = Package(
         // MARK: - Core library
 
         .target(
+            name: "NetdXPC",
+            dependencies: [
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/NetdXPC"
+        ),
+
+        .target(
             name: "KanataCore",
             dependencies: [
                 .product(name: "Containerization", package: "containerization"),
@@ -106,7 +118,9 @@ let package = Package(
             name: "PodController",
             dependencies: [
                 "KanataCore",
+                "PodRuntime",
                 .product(name: "SwiftkubeClient", package: "client"),
+                .product(name: "SwiftkubeModel", package: "model"),
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/PodController"
@@ -115,6 +129,9 @@ let package = Package(
             name: "PodRuntime",
             dependencies: [
                 "KanataCore",
+                "KanataShimAPI",
+                .product(name: "GRPCCore", package: "grpc-swift-2"),
+                .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/PodRuntime"
@@ -171,10 +188,31 @@ let package = Package(
             dependencies: [
                 "KanataCore",
                 "KanataShimAPI",
+                "NetdXPC",
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationOCI", package: "containerization"),
+                .product(name: "ContainerizationExtras", package: "containerization"),
+                .product(name: "GRPCCore", package: "grpc-swift-2"),
+                .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Logging", package: "swift-log"),
             ],
-            path: "Sources/kanata-pod-shim"
+            path: "Sources/kanata-pod-shim",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+            ]
+        ),
+        .executableTarget(
+            name: "kanata-netd",
+            dependencies: [
+                "NetdXPC",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/kanata-netd",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+            ]
         ),
 
         // MARK: - Spikes (ADR-0007: delete targets after evaluation)
@@ -297,6 +335,33 @@ let package = Package(
                 .linkedFramework("vmnet"),
             ]
         ),
+        .executableTarget(
+            name: "spike-xpc-gate",
+            dependencies: [
+                "NetdXPC",
+                "SpikeSupport",
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationExtras", package: "containerization"),
+                .product(name: "ContainerizationOCI", package: "containerization"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/spikes/spike-xpc-gate",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+            ]
+        ),
+        .executableTarget(
+            name: "spike-two-shim",
+            dependencies: [
+                "KanataShimAPI",
+                .product(name: "GRPCCore", package: "grpc-swift-2"),
+                .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/spikes/spike-two-shim"
+        ),
 
         // MARK: - Tests
 
@@ -324,6 +389,26 @@ let package = Package(
                 "KubeletServer",
             ],
             path: "Tests/KubeletServerTests"
+        ),
+        .testTarget(
+            name: "PodControllerTests",
+            dependencies: [
+                "KanataCore",
+                "PodController",
+                "PodRuntime",
+                .product(name: "SwiftkubeClient", package: "client"),
+                .product(name: "SwiftkubeModel", package: "model"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Tests/PodControllerTests"
+        ),
+        .testTarget(
+            name: "PodRuntimeTests",
+            dependencies: [
+                "PodRuntime",
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Tests/PodRuntimeTests"
         ),
     ]
 )

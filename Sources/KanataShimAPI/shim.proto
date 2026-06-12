@@ -1,20 +1,70 @@
 // shim.proto — kanata ↔ kanata-pod-shim IPC contract (UDS gRPC)
-// Code generation (grpc-swift-2) is added in S4.
-// Keep this file as the single source of truth for the contract.
+// Hand-written Swift stubs in ShimMessages.swift / ShimService.swift.
+// Code generation (grpc-swift-2 protoc plugin) deferred to M3+.
 
 syntax = "proto3";
 package kanata.shim.v1;
 option swift_prefix = "ShimV1_";
 
+// ---- CreatePod ----
+// kanata が shim を起動した直後に一度だけ呼ぶ。
+// shim はこのリクエストを受け取って VM をブートし、完了後に応答する。
+
+message ContainerSpec {
+    string id          = 1;   // コンテナ ID (= Kubernetes container name)
+    string image       = 2;   // OCI イメージ参照 (e.g. docker.io/library/alpine:latest)
+    repeated string command = 3;
+    repeated string args    = 4;
+    repeated string env     = 5;   // "KEY=VALUE" 形式
+    string working_dir = 6;
+    int64  cpu_milli   = 7;   // millicores
+    int64  memory_bytes = 8;
+}
+
+message CreatePodRequest {
+    string pod_uid        = 1;
+    string pod_name       = 2;
+    string namespace      = 3;
+    string assigned_ip    = 4;   // 192.168.x.y — kanata が割り当てた IP
+    string netd_service   = 5;   // io.kanata.netd (XPC Mach service 名)
+    string rootfs_path    = 6;   // ext4 イメージのホスト側パス
+    string kernel_path    = 7;   // vmlinux のパス
+    string artifacts_dir  = 8;   // .artifacts ディレクトリ
+    ContainerSpec container = 9;
+}
+
+message CreatePodResponse {
+    string pod_uid   = 1;
+    string assigned_ip = 2;  // 実際に設定された IP
+    int64  boot_time = 3;    // Unix 秒
+}
+
 // ---- Status ----
 
 message StatusRequest {}
+
+message ContainerStatus {
+    string id    = 1;
+    string state = 2;  // "waiting" | "running" | "terminated"
+    int32  exit_code = 3;
+    string reason    = 4;
+}
 
 message StatusResponse {
     string pod_uid     = 1;
     string vm_state    = 2;  // "starting" | "running" | "stopping" | "stopped"
     int64  boot_time   = 3;  // Unix timestamp (seconds) when VM finished booting
+    string assigned_ip = 4;
+    repeated ContainerStatus containers = 5;
 }
+
+// ---- StopPod ----
+
+message StopPodRequest {
+    uint32 grace_period_seconds = 1;
+}
+
+message StopPodResponse {}
 
 // ---- Exec ----
 
@@ -49,18 +99,11 @@ message ResizeEvent {
     uint32 cols = 2;
 }
 
-// ---- StopVM ----
-
-message StopVMRequest {
-    uint32 timeout_seconds = 1;
-}
-
-message StopVMResponse {}
-
 // ---- Service ----
 
 service PodShim {
-    rpc Status(StatusRequest)   returns (StatusResponse);
-    rpc Exec(ExecRequest)       returns (stream ExecServerMessage);
-    rpc StopVM(StopVMRequest)   returns (StopVMResponse);
+    rpc CreatePod(CreatePodRequest) returns (CreatePodResponse);
+    rpc Status(StatusRequest)       returns (StatusResponse);
+    rpc StopPod(StopPodRequest)     returns (StopPodResponse);
+    rpc Exec(ExecRequest)           returns (stream ExecServerMessage);
 }

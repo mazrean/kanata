@@ -162,7 +162,22 @@ S5-4 は同一プロセス内での検証。実行したのは「1 プロセス�
 | S5-3 (C API 直接 + serialization blob ファイル渡し) | **FAIL** | xpc_object_t の分解・再構築で L2 共有失敗 |
 | S5-4 (apple/container 忠実再現: disable_dhcp + raw xpc_object_t) | **PASS (inproc)** | 同一プロセス内で VM-B → VM-A ping 5/5 PASS (rtt ~0.5ms)。XPC 越しは未実証 |
 
-**採用アーキテクチャ** → `docs/adr/0008-network-ownership.md` 参照。M2 で実 XPC 越しの動作を必須検証。
+**採用アーキテクチャ** → `docs/adr/0008-network-ownership.md` 参照。
+
+## M2-a XPC ゲート結果 — **PASS (2026-06-13)**
+
+S5-4 で未実証だった「プロセス境界越え deserialize → 同一 L2 参加」を M2 で本番経路で実証した。
+
+**実行構成**:
+- kanata-netd: launchd LaunchAgent `io.kanata.netd` として起動 (plist に MachServices キー必須)
+- クライアント A (PID 8762): `NetdClient()` → Mach service 接続 → blob 受領 → `vmnet_network_create_with_serialization` → VM ブート (192.168.200.10)
+- クライアント B (PID 8785): `NetdClient()` → Mach service 接続 → blob 受領 → `vmnet_network_create_with_serialization` → VM ブート (192.168.200.11)
+
+**結果**: VM 間 ping 5/5 PASS、0% パケットロス、rtt avg 0.753ms
+
+S5-4 (inproc, rtt ~0.5ms) と同等の結果が独立 2 プロセス間でも得られた。ADR-0008 ゲート条件を満たし **VERIFIED**。
+
+**教訓**: launchd XPC service の plist には `MachServices` キーが必須。省略すると netd のリスナーが `Connection invalid` で失敗し KeepAlive 再起動ループになる。詳細は `docs/adr/0008-network-ownership.md` §実装ノート。
 
 ## 技術的観察
 

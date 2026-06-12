@@ -6,13 +6,21 @@ import GRPCProtobuf
 
 // MARK: - PodShim namespace
 
-
 public enum PodShim: Sendable {
     public static let descriptor = GRPCCore.ServiceDescriptor(
         fullyQualifiedService: "kanata.shim.v1.PodShim"
     )
 
     public enum Method: Sendable {
+        public enum CreatePod: Sendable {
+            public typealias Input = ShimV1_CreatePodRequest
+            public typealias Output = ShimV1_CreatePodResponse
+            public static let descriptor = GRPCCore.MethodDescriptor(
+                service: PodShim.descriptor,
+                method: "CreatePod",
+                type: .unary
+            )
+        }
         public enum Status: Sendable {
             public typealias Input = ShimV1_StatusRequest
             public typealias Output = ShimV1_StatusResponse
@@ -22,69 +30,89 @@ public enum PodShim: Sendable {
                 type: .unary
             )
         }
-        public enum StopVM: Sendable {
-            public typealias Input = ShimV1_StopVMRequest
-            public typealias Output = ShimV1_StopVMResponse
+        public enum StopPod: Sendable {
+            public typealias Input = ShimV1_StopPodRequest
+            public typealias Output = ShimV1_StopPodResponse
             public static let descriptor = GRPCCore.MethodDescriptor(
                 service: PodShim.descriptor,
-                method: "StopVM",
+                method: "StopPod",
                 type: .unary
             )
         }
         public static let descriptors: [GRPCCore.MethodDescriptor] = [
+            CreatePod.descriptor,
             Status.descriptor,
-            StopVM.descriptor,
+            StopPod.descriptor,
         ]
     }
 }
 
 // MARK: - Server protocols
 
-
 extension PodShim {
     public protocol StreamingServiceProtocol: GRPCCore.RegistrableRPCService {
+        func createPod(
+            request: GRPCCore.StreamingServerRequest<ShimV1_CreatePodRequest>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_CreatePodResponse>
+
         func status(
             request: GRPCCore.StreamingServerRequest<ShimV1_StatusRequest>,
             context: GRPCCore.ServerContext
         ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_StatusResponse>
 
-        func stopVM(
-            request: GRPCCore.StreamingServerRequest<ShimV1_StopVMRequest>,
+        func stopPod(
+            request: GRPCCore.StreamingServerRequest<ShimV1_StopPodRequest>,
             context: GRPCCore.ServerContext
-        ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_StopVMResponse>
+        ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_StopPodResponse>
     }
 
     public protocol ServiceProtocol: PodShim.StreamingServiceProtocol {
+        func createPod(
+            request: GRPCCore.ServerRequest<ShimV1_CreatePodRequest>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.ServerResponse<ShimV1_CreatePodResponse>
+
         func status(
             request: GRPCCore.ServerRequest<ShimV1_StatusRequest>,
             context: GRPCCore.ServerContext
         ) async throws -> GRPCCore.ServerResponse<ShimV1_StatusResponse>
 
-        func stopVM(
-            request: GRPCCore.ServerRequest<ShimV1_StopVMRequest>,
+        func stopPod(
+            request: GRPCCore.ServerRequest<ShimV1_StopPodRequest>,
             context: GRPCCore.ServerContext
-        ) async throws -> GRPCCore.ServerResponse<ShimV1_StopVMResponse>
+        ) async throws -> GRPCCore.ServerResponse<ShimV1_StopPodResponse>
     }
 
     public protocol SimpleServiceProtocol: PodShim.ServiceProtocol {
+        func createPod(
+            request: ShimV1_CreatePodRequest,
+            context: GRPCCore.ServerContext
+        ) async throws -> ShimV1_CreatePodResponse
+
         func status(
             request: ShimV1_StatusRequest,
             context: GRPCCore.ServerContext
         ) async throws -> ShimV1_StatusResponse
 
-        func stopVM(
-            request: ShimV1_StopVMRequest,
+        func stopPod(
+            request: ShimV1_StopPodRequest,
             context: GRPCCore.ServerContext
-        ) async throws -> ShimV1_StopVMResponse
+        ) async throws -> ShimV1_StopPodResponse
     }
 }
 
 // MARK: - Default implementations (streaming → unary → simple)
 
-
 extension PodShim.StreamingServiceProtocol {
     public func registerMethods<Transport>(with router: inout GRPCCore.RPCRouter<Transport>)
     where Transport: GRPCCore.ServerTransport {
+        router.registerHandler(
+            forMethod: PodShim.Method.CreatePod.descriptor,
+            deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_CreatePodRequest>(),
+            serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_CreatePodResponse>(),
+            handler: { req, ctx in try await self.createPod(request: req, context: ctx) }
+        )
         router.registerHandler(
             forMethod: PodShim.Method.Status.descriptor,
             deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_StatusRequest>(),
@@ -92,16 +120,27 @@ extension PodShim.StreamingServiceProtocol {
             handler: { req, ctx in try await self.status(request: req, context: ctx) }
         )
         router.registerHandler(
-            forMethod: PodShim.Method.StopVM.descriptor,
-            deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_StopVMRequest>(),
-            serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_StopVMResponse>(),
-            handler: { req, ctx in try await self.stopVM(request: req, context: ctx) }
+            forMethod: PodShim.Method.StopPod.descriptor,
+            deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_StopPodRequest>(),
+            serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_StopPodResponse>(),
+            handler: { req, ctx in try await self.stopPod(request: req, context: ctx) }
         )
     }
 }
 
-
 extension PodShim.ServiceProtocol {
+    public func createPod(
+        request: GRPCCore.StreamingServerRequest<ShimV1_CreatePodRequest>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_CreatePodResponse> {
+        GRPCCore.StreamingServerResponse(
+            single: try await self.createPod(
+                request: GRPCCore.ServerRequest(stream: request),
+                context: context
+            )
+        )
+    }
+
     public func status(
         request: GRPCCore.StreamingServerRequest<ShimV1_StatusRequest>,
         context: GRPCCore.ServerContext
@@ -114,12 +153,12 @@ extension PodShim.ServiceProtocol {
         )
     }
 
-    public func stopVM(
-        request: GRPCCore.StreamingServerRequest<ShimV1_StopVMRequest>,
+    public func stopPod(
+        request: GRPCCore.StreamingServerRequest<ShimV1_StopPodRequest>,
         context: GRPCCore.ServerContext
-    ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_StopVMResponse> {
+    ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_StopPodResponse> {
         GRPCCore.StreamingServerResponse(
-            single: try await self.stopVM(
+            single: try await self.stopPod(
                 request: GRPCCore.ServerRequest(stream: request),
                 context: context
             )
@@ -127,8 +166,17 @@ extension PodShim.ServiceProtocol {
     }
 }
 
-
 extension PodShim.SimpleServiceProtocol {
+    public func createPod(
+        request: GRPCCore.ServerRequest<ShimV1_CreatePodRequest>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.ServerResponse<ShimV1_CreatePodResponse> {
+        GRPCCore.ServerResponse(
+            message: try await self.createPod(request: request.message, context: context),
+            metadata: [:]
+        )
+    }
+
     public func status(
         request: GRPCCore.ServerRequest<ShimV1_StatusRequest>,
         context: GRPCCore.ServerContext
@@ -139,12 +187,12 @@ extension PodShim.SimpleServiceProtocol {
         )
     }
 
-    public func stopVM(
-        request: GRPCCore.ServerRequest<ShimV1_StopVMRequest>,
+    public func stopPod(
+        request: GRPCCore.ServerRequest<ShimV1_StopPodRequest>,
         context: GRPCCore.ServerContext
-    ) async throws -> GRPCCore.ServerResponse<ShimV1_StopVMResponse> {
+    ) async throws -> GRPCCore.ServerResponse<ShimV1_StopPodResponse> {
         GRPCCore.ServerResponse(
-            message: try await self.stopVM(request: request.message, context: context),
+            message: try await self.stopPod(request: request.message, context: context),
             metadata: [:]
         )
     }
@@ -152,9 +200,16 @@ extension PodShim.SimpleServiceProtocol {
 
 // MARK: - Client
 
-
 extension PodShim {
     public protocol ClientProtocol: Sendable {
+        func createPod<Result>(
+            request: GRPCCore.ClientRequest<ShimV1_CreatePodRequest>,
+            serializer: some GRPCCore.MessageSerializer<ShimV1_CreatePodRequest>,
+            deserializer: some GRPCCore.MessageDeserializer<ShimV1_CreatePodResponse>,
+            options: GRPCCore.CallOptions,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_CreatePodResponse>) async throws -> Result
+        ) async throws -> Result where Result: Sendable
+
         func status<Result>(
             request: GRPCCore.ClientRequest<ShimV1_StatusRequest>,
             serializer: some GRPCCore.MessageSerializer<ShimV1_StatusRequest>,
@@ -163,12 +218,12 @@ extension PodShim {
             onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StatusResponse>) async throws -> Result
         ) async throws -> Result where Result: Sendable
 
-        func stopVM<Result>(
-            request: GRPCCore.ClientRequest<ShimV1_StopVMRequest>,
-            serializer: some GRPCCore.MessageSerializer<ShimV1_StopVMRequest>,
-            deserializer: some GRPCCore.MessageDeserializer<ShimV1_StopVMResponse>,
+        func stopPod<Result>(
+            request: GRPCCore.ClientRequest<ShimV1_StopPodRequest>,
+            serializer: some GRPCCore.MessageSerializer<ShimV1_StopPodRequest>,
+            deserializer: some GRPCCore.MessageDeserializer<ShimV1_StopPodResponse>,
             options: GRPCCore.CallOptions,
-            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StopVMResponse>) async throws -> Result
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StopPodResponse>) async throws -> Result
         ) async throws -> Result where Result: Sendable
     }
 
@@ -177,6 +232,23 @@ extension PodShim {
 
         public init(wrapping client: GRPCCore.GRPCClient<Transport>) {
             self.client = client
+        }
+
+        public func createPod<Result>(
+            request: GRPCCore.ClientRequest<ShimV1_CreatePodRequest>,
+            serializer: some GRPCCore.MessageSerializer<ShimV1_CreatePodRequest>,
+            deserializer: some GRPCCore.MessageDeserializer<ShimV1_CreatePodResponse>,
+            options: GRPCCore.CallOptions = .defaults,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_CreatePodResponse>) async throws -> Result = { try $0.message }
+        ) async throws -> Result where Result: Sendable {
+            try await self.client.unary(
+                request: request,
+                descriptor: PodShim.Method.CreatePod.descriptor,
+                serializer: serializer,
+                deserializer: deserializer,
+                options: options,
+                onResponse: handleResponse
+            )
         }
 
         public func status<Result>(
@@ -196,16 +268,16 @@ extension PodShim {
             )
         }
 
-        public func stopVM<Result>(
-            request: GRPCCore.ClientRequest<ShimV1_StopVMRequest>,
-            serializer: some GRPCCore.MessageSerializer<ShimV1_StopVMRequest>,
-            deserializer: some GRPCCore.MessageDeserializer<ShimV1_StopVMResponse>,
+        public func stopPod<Result>(
+            request: GRPCCore.ClientRequest<ShimV1_StopPodRequest>,
+            serializer: some GRPCCore.MessageSerializer<ShimV1_StopPodRequest>,
+            deserializer: some GRPCCore.MessageDeserializer<ShimV1_StopPodResponse>,
             options: GRPCCore.CallOptions = .defaults,
-            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StopVMResponse>) async throws -> Result = { try $0.message }
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StopPodResponse>) async throws -> Result = { try $0.message }
         ) async throws -> Result where Result: Sendable {
             try await self.client.unary(
                 request: request,
-                descriptor: PodShim.Method.StopVM.descriptor,
+                descriptor: PodShim.Method.StopPod.descriptor,
                 serializer: serializer,
                 deserializer: deserializer,
                 options: options,
@@ -217,8 +289,32 @@ extension PodShim {
 
 // MARK: - Convenience helpers for ClientProtocol
 
-
 extension PodShim.ClientProtocol {
+    public func createPod<Result>(
+        request: GRPCCore.ClientRequest<ShimV1_CreatePodRequest>,
+        options: GRPCCore.CallOptions = .defaults,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_CreatePodResponse>) async throws -> Result = { try $0.message }
+    ) async throws -> Result where Result: Sendable {
+        try await self.createPod(
+            request: request,
+            serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_CreatePodRequest>(),
+            deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_CreatePodResponse>(),
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    public func createPod(
+        _ message: ShimV1_CreatePodRequest,
+        metadata: GRPCCore.Metadata = [:],
+        options: GRPCCore.CallOptions = .defaults
+    ) async throws -> ShimV1_CreatePodResponse {
+        try await self.createPod(
+            request: GRPCCore.ClientRequest(message: message, metadata: metadata),
+            options: options
+        )
+    }
+
     public func status<Result>(
         request: GRPCCore.ClientRequest<ShimV1_StatusRequest>,
         options: GRPCCore.CallOptions = .defaults,
@@ -244,26 +340,26 @@ extension PodShim.ClientProtocol {
         )
     }
 
-    public func stopVM<Result>(
-        request: GRPCCore.ClientRequest<ShimV1_StopVMRequest>,
+    public func stopPod<Result>(
+        request: GRPCCore.ClientRequest<ShimV1_StopPodRequest>,
         options: GRPCCore.CallOptions = .defaults,
-        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StopVMResponse>) async throws -> Result = { try $0.message }
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StopPodResponse>) async throws -> Result = { try $0.message }
     ) async throws -> Result where Result: Sendable {
-        try await self.stopVM(
+        try await self.stopPod(
             request: request,
-            serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_StopVMRequest>(),
-            deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_StopVMResponse>(),
+            serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_StopPodRequest>(),
+            deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_StopPodResponse>(),
             options: options,
             onResponse: handleResponse
         )
     }
 
-    public func stopVM(
-        _ message: ShimV1_StopVMRequest,
+    public func stopPod(
+        _ message: ShimV1_StopPodRequest,
         metadata: GRPCCore.Metadata = [:],
         options: GRPCCore.CallOptions = .defaults
-    ) async throws -> ShimV1_StopVMResponse {
-        try await self.stopVM(
+    ) async throws -> ShimV1_StopPodResponse {
+        try await self.stopPod(
             request: GRPCCore.ClientRequest(message: message, metadata: metadata),
             options: options
         )

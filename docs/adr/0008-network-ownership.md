@@ -1,6 +1,6 @@
 # ADR-0008 — VmnetNetwork 所有: ネットワークオーナープロセスが C API で作成・raw xpc_object_t を shim に配布
 
-- Status: Accepted
+- Status: Accepted — **M2-a XPC ゲート VERIFIED (2026-06-13)**
 - Date: 2026-06-13
 - Deciders: mazrean
 
@@ -71,12 +71,38 @@ kanata → kanata-netd (VmnetNetwork 所有、常駐)
 - **kanata-netd が SPOF**: kanata-netd が crash するとノード全 Pod のネットワークが消滅する。apple/container も同じ設計で出荷しており、設計上受け入れられるトレードオフ
 - kanata-netd の再起動で vmnet_network_ref が解放されると既存 shim は再接続して新しい ref を取り直す必要がある
 
-### M2 必須検証ゲート
+### M2 必須検証ゲート — **VERIFIED (2026-06-13)**
 
-**実 XPC 接続越しの raw xpc_object_t 転送は M2 の kanata-netd 統合テストで必須検証。**
-S5-4 は同一プロセス内でのみ動作を確認しており、XPC プロセス境界を越えた転送の動作は
-apple/container の上流実績を根拠とした判断。M2 の kanata-netd 実装で実 XPC 接続を確立し
-VM 間 ping が通ることを確認すること。失敗した場合はこの ADR を再検討する。
+**launchd Mach service (io.kanata.netd) + 独立 2 クライアントプロセスで実証済み。**
+
+実行環境:
+- kanata-netd: launchd LaunchAgent として起動 (MachServices: io.kanata.netd)
+- クライアント A: PID 8762 — NetdClient() → blob 受領 → vmnet_network_create_with_serialization → VM ブート
+- クライアント B: PID 8785 — NetdClient() → blob 受領 → vmnet_network_create_with_serialization → VM ブート
+- VM 間 ping: 5/5 PASS、0% パケットロス、rtt avg 0.753ms
+
+実証された核心: **別プロセスが deserialize した vmnet_network_ref が同一 L2 に参加できる。**
+xpc-gate ゲート実行日: 2026-06-13
+
+## 実装ノート
+
+### launchd XPC service の plist に MachServices キーが必須
+
+kanata-netd を launchd LaunchAgent として登録する際、plist に **`MachServices` キーが必須**。
+省略すると launchd がサービス名 (`io.kanata.netd`) を予約しないため、
+netd 自身のリスナー作成が `Connection invalid` で失敗し KeepAlive で再起動ループに陥る。
+クライアント側の接続も同様に `Connection invalid` で失敗する。
+
+```xml
+<key>MachServices</key>
+<dict>
+    <key>io.kanata.netd</key>
+    <true/>
+</dict>
+```
+
+この設定がないと「XPC リスナーが作れない → KeepAlive で再起動 → 同じ失敗を繰り返す」
+という症状になる。症状だけ見るとクライアント側の問題に見えるが、原因は plist 側にある。
 
 ## 実証データ
 
@@ -90,3 +116,4 @@ S5 スパイク全テスト結果: `docs/spikes/05-cross-process-vmnet.md`
 | S5-4: disable_dhcp + raw xpc_object_t 直接渡し + NATNetworkInterface | **PASS (ping 5/5, rtt ~0.5ms)** |
 | vmnet_network_configuration_disable_dhcp の必要性 | 必要 (apple/container と同様) |
 | raw xpc_object_t を複数回 vmnet_network_create_with_serialization に渡せるか | 可能 (S5-4 で実証) |
+| **M2-a XPC ゲート: 実プロセス境界越え deserialize → 2VM → ping** | **PASS (2026-06-13, PID 8762/8785, ping 5/5, rtt avg 0.753ms)** |

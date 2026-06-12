@@ -4,6 +4,8 @@ import KanataCore
 import KubeletServer
 import Logging
 import NodeController
+import PodController
+import PodRuntime
 import SwiftkubeClient
 
 @main
@@ -27,6 +29,22 @@ struct Kanata: AsyncParsableCommand {
 
     @Option(help: "Kubernetes context name (empty = current context).")
     var kubeContext: String = ""
+
+    @Option(help: "Path to kanata-pod-shim binary (default: same dir as kanata).")
+    var shimBinary: String = ""
+
+    @Option(help: "Directory for OCI image cache and rootfs images.")
+    var artifactsDir: String = ".artifacts"
+
+    // デフォルトは ~/.kanata/run (非 root で書ける)。M8 launchd 化後は /var/run/kanata に変更。
+    @Option(help: "Run directory for shim sockets and PID files (default: ~/.kanata/run).")
+    var runDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/run"
+
+    @Option(help: "vmnet subnet base address for Pod IPs (e.g. 192.168.200.0).")
+    var podSubnet: String = "192.168.200.0"
+
+    @Option(help: "Launchd Mach service name for kanata-netd.")
+    var netdService: String = "io.kanata.netd"
 
     mutating func run() async throws {
         bootstrapLogging()
@@ -59,13 +77,46 @@ struct Kanata: AsyncParsableCommand {
             logger: logger
         )
 
+        // shimBinary が空の場合は kanata と同ディレクトリの kanata-pod-shim を使う
+        let resolvedShimBinary: String
+        if shimBinary.isEmpty {
+            let execDir = URL(fileURLWithPath: CommandLine.arguments[0])
+                .deletingLastPathComponent().path
+            resolvedShimBinary = "\(execDir)/kanata-pod-shim"
+        } else {
+            resolvedShimBinary = shimBinary
+        }
+        logger.info("PodRuntime: shim binary", metadata: ["path": .string(resolvedShimBinary)])
+
+        let podRuntime = PodRuntimeImpl(
+            shimBinary: resolvedShimBinary,
+            kernelPath: kernelPath,
+            artifactsDir: artifactsDir,
+            netdService: netdService,
+            runDir: runDir,
+            podSubnet: podSubnet,
+            logger: Logger(label: "kanata.runtime")
+        )
+
+        let podController = PodController(
+            config: kanataConfig,
+            podClient: kubeClient,
+            eventClient: kubeClient,
+            rawRestClient: rawRestClient,
+            podRuntime: podRuntime,
+            logger: Logger(label: "kanata.podcontroller")
+        )
+
         let serverConfig = KubeletServerConfig(port: kubeletPort)
         let kubeletServer = KubeletServer(config: serverConfig, logger: logger)
 
-        // NodeController を起動してから KubeletServer を並行起動する
+        // NodeController / PodController / KubeletServer を並行起動する
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 try await nodeController.start()
+            }
+            group.addTask {
+                try await podController.start()
             }
             group.addTask {
                 try await kubeletServer.start()

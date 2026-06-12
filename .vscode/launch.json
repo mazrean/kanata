@@ -199,6 +199,66 @@
       "target": "spike-s5-proc-net",
       "configuration": "release",
       "preLaunchTask": "swift: Build Release spike-s5-proc-net"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug kanata-netd",
+      "target": "kanata-netd",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug kanata-netd"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release kanata-netd",
+      "target": "kanata-netd",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release kanata-netd"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug spike-xpc-gate",
+      "target": "spike-xpc-gate",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug spike-xpc-gate"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release spike-xpc-gate",
+      "target": "spike-xpc-gate",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release spike-xpc-gate"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug spike-two-shim",
+      "target": "spike-two-shim",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug spike-two-shim"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release spike-two-shim",
+      "target": "spike-two-shim",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release spike-two-shim"
     }
   ]
 }

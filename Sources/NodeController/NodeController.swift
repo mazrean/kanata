@@ -245,6 +245,7 @@ public actor NodeController {
         let allocatable: [String: Quantity] = [
             "cpu": Quantity(integerLiteral: allocatableCPUs),
             "memory": Quantity("\(allocatableMemBytes / 1024)Ki") ?? Quantity(integerLiteral: 0),
+            "pods": Quantity(integerLiteral: 110),
         ]
         let capacity: [String: Quantity] = [
             "cpu": Quantity(integerLiteral: totalCPUs),
@@ -299,6 +300,19 @@ public actor NodeController {
 
         // declaredFeatures を常にマージ(上書きではなく確保)
         statusDict["declaredFeatures"] = ["ExtendWebSocketsToKubelet"]
+
+        // allocatable を明示的に組み立てる。
+        // SwiftkubeModel の Quantity エンコード + JSONSerialization 往復で
+        // pods エントリが欠落する場合があるため、直接辞書で設定する。
+        let totalCPUs = ProcessInfo.processInfo.activeProcessorCount
+        let allocatableCPUs = max(1, totalCPUs - config.reservedCPUs)
+        let totalMemBytes = totalPhysicalMemoryBytes()
+        let allocatableMemBytes = max(0, totalMemBytes - config.reservedMemoryBytes)
+        statusDict["allocatable"] = [
+            "cpu": "\(allocatableCPUs)",
+            "memory": "\(allocatableMemBytes / 1024)Ki",
+            "pods": "110",
+        ] as [String: String]
 
         // /status サブリソースへの PUT でも metadata.labels は body の内容で
         // 上書きされるため、labels を明示的に含める。
