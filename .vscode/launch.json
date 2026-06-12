@@ -1,0 +1,204 @@
+{
+  "configurations": [
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug kanata",
+      "target": "kanata",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug kanata"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release kanata",
+      "target": "kanata",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release kanata"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug kanata-pod-shim",
+      "target": "kanata-pod-shim",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug kanata-pod-shim"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release kanata-pod-shim",
+      "target": "kanata-pod-shim",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release kanata-pod-shim"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug spike-s1-pod",
+      "target": "spike-s1-pod",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug spike-s1-pod"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release spike-s1-pod",
+      "target": "spike-s1-pod",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release spike-s1-pod"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug spike-s2-gateway",
+      "target": "spike-s2-gateway",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug spike-s2-gateway"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release spike-s2-gateway",
+      "target": "spike-s2-gateway",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release spike-s2-gateway"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug spike-s3-exec-server",
+      "target": "spike-s3-exec-server",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug spike-s3-exec-server"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release spike-s3-exec-server",
+      "target": "spike-s3-exec-server",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release spike-s3-exec-server"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug spike-s4-parent",
+      "target": "spike-s4-parent",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug spike-s4-parent"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release spike-s4-parent",
+      "target": "spike-s4-parent",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release spike-s4-parent"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug spike-s4-shim",
+      "target": "spike-s4-shim",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug spike-s4-shim"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release spike-s4-shim",
+      "target": "spike-s4-shim",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release spike-s4-shim"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug spike-s5-proc-a",
+      "target": "spike-s5-proc-a",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug spike-s5-proc-a"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release spike-s5-proc-a",
+      "target": "spike-s5-proc-a",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release spike-s5-proc-a"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug spike-s5-proc-b",
+      "target": "spike-s5-proc-b",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug spike-s5-proc-b"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release spike-s5-proc-b",
+      "target": "spike-s5-proc-b",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release spike-s5-proc-b"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug spike-s5-proc-net",
+      "target": "spike-s5-proc-net",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug spike-s5-proc-net"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release spike-s5-proc-net",
+      "target": "spike-s5-proc-net",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release spike-s5-proc-net"
+    }
+  ]
+}

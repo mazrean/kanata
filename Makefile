@@ -1,7 +1,8 @@
 .PHONY: check-toolchain bootstrap fetch-kernel build sign \
         spike-s1 spike-s2 spike-s2-testd spike-s2-testa spike-s3 spike-s4 spike-s3-test \
+        spike-s5 \
         build-nat-kernel fetch-nat-kernel-source \
-        kind-up kind-down test clean distclean
+        kind-up kind-down e2e-m1 test clean distclean
 
 # ---------------------------------------------------------------------------
 # Toolchain
@@ -41,7 +42,7 @@ RELEASE_DIR      := .build/$(shell uname -m)-apple-macosx/release
 ENTITLEMENTS     := signing/vm.entitlements
 
 # Binaries that need VM entitlements (add to this list as spike targets are added)
-VM_BINARIES      := kanata kanata-pod-shim spike-s1-pod spike-s2-gateway spike-s4-parent spike-s4-shim
+VM_BINARIES      := kanata kanata-pod-shim spike-s1-pod spike-s2-gateway spike-s4-parent spike-s4-shim spike-s5-proc-a spike-s5-proc-b spike-s5-proc-net
 
 KIND_CLUSTER     := kanata-dev
 KIND_CONFIG      := e2e/kind/cluster.yaml
@@ -388,6 +389,51 @@ spike-s3-test: build
 	echo "==> spike-s3-test 完了"
 
 # ---------------------------------------------------------------------------
+# spike-s5: S5-1 クロスプロセス VmnetNetwork 共有スパイク
+#
+# 2 つの独立プロセス (proc-a / proc-b) がそれぞれ VmnetNetwork を作り VM を 1 台ずつ起動する。
+# VM-B から VM-A に ping して同一 L2 に乗るかを確認する。
+#
+# --fixed-subnet を渡すと両プロセスが同一サブネット 192.168.108.0/24 を指定する。
+# 指定しない場合は vmnet がランダムにサブネットを割り当てる。
+#
+# 前提: make fetch-kernel 済み (kata prebuilt kernel が .artifacts/kernel/vmlinux にある)
+# ---------------------------------------------------------------------------
+S5_RESULT       := /tmp/s5-result.txt
+
+# spike-s5: S5-4 apple/container 忠実再現
+# proc-net (vmnet 所有・VM なし・disable_dhcp) が raw xpc_object_t を
+# 同一プロセス内で 2 回 deserialize → VM-A / VM-B を NATNetworkInterface でブート → ping
+spike-s5: build
+	@echo "==> Building spike-s5-proc-net (release)"
+	swift build --product spike-s5-proc-net -c release
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/spike-s5-proc-net
+	@echo "==> Checking kernel"
+	@if [ ! -f "$(ARTIFACTS_DIR)/kernel/vmlinux" ]; then \
+		echo "ERROR: kernel が見つかりません: $(ARTIFACTS_DIR)/kernel/vmlinux"; \
+		echo "  -> make fetch-kernel を先に実行してください"; \
+		exit 1; \
+	fi
+	@echo "==> Cleaning stale S5 rootfs images"
+	@rm -f $(ARTIFACTS_DIR)/rootfs/s5net-initfs-a.img \
+	        $(ARTIFACTS_DIR)/rootfs/s5net-rootfs-a.img \
+	        $(ARTIFACTS_DIR)/rootfs/s5net-initfs-b.img \
+	        $(ARTIFACTS_DIR)/rootfs/s5net-rootfs-b.img
+	@rm -f $(S5_RESULT)
+	@echo "==> Running spike-s5-proc-net (S5-4 inproc: raw xpc_object_t × 2)"
+	$(RELEASE_DIR)/spike-s5-proc-net \
+		--artifacts-dir $(ARTIFACTS_DIR) \
+		--result-path $(S5_RESULT)
+	@echo ""
+	@echo "==> S5-4 結果:"
+	@if [ -f "$(S5_RESULT)" ]; then \
+		cat $(S5_RESULT); \
+	else \
+		echo "  結果ファイルなし"; \
+	fi
+	@echo "==> spike-s5 完了"
+
+# ---------------------------------------------------------------------------
 # NAT カーネルビルド: linux-6.18.5 + containerization の config-arm64
 #
 # 手順:
@@ -503,6 +549,22 @@ SWIFT_TESTING_FLAGS := \
 test:
 	@echo "==> Running tests (requires CLT 26.5 / Swift 6.3.2)"
 	swift test $(SWIFT_TESTING_FLAGS)
+
+# ---------------------------------------------------------------------------
+# e2e-m1: M1 受け入れテスト (Ready/NotReady 遷移の自動検証)
+#
+# 前提: make kind-up 済み、make build 済み
+# テストシナリオ:
+#   T1: kanata 起動 → Node Ready (60s 以内)
+#   T2: labels / taint / declaredFeatures / kubeletEndpointPort assert
+#   T3: SIGTERM → Node NotReady
+#   T4: kanata 再起動 → Node Ready 復帰
+# ---------------------------------------------------------------------------
+e2e-m1: build
+	@echo "==> e2e-m1: ビルド済み kanata で M1 受け入れテストを実行"
+	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
+	@bash e2e/e2e-m1.sh
 
 # ---------------------------------------------------------------------------
 # clean / distclean

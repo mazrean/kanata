@@ -116,21 +116,17 @@ vminitd `CreateProcess` RPC と組み合わせて実装する。
 
 ### クロスプロセス VmnetNetwork 共有 (survey §4 レジスタ #3)
 
-**状態: 未検証 — M1 送り**
+**状態: 解決済み (2026-06-13) — ADR-0008 Accepted**
 
-ストレッチ課題として「別プロセスの shim 2 つが同一 VmnetNetwork インスタンスに参加できるか」を
-検証する予定だったが、M0 の時間内に実施できなかった。
+S5 スパイク (`docs/spikes/05-cross-process-vmnet.md`) で4案を実証した。S5-4 PASS。
 
-- **何が未明か**: `VmnetNetwork` は現在 shim プロセス内でインスタンスを生成・所有している。
-  別プロセスの shim が同一 L2 ネットワークに参加するには、`VmnetNetwork` の参照を
-  プロセス跨ぎで共有 (または再アタッチ) できる必要がある。これが可能かどうか不明。
+- **S5-1**: 同一サブネット指定で 2 つ目が `VMNET_FAILURE` — reserve 競合
+- **S5-2**: `VmnetNetwork.reference` が `private` — serialization 不可
+- **S5-3**: C API 直接 + blob ファイル渡し — xpc_object_t 分解・再構築で L2 共有失敗
+- **S5-4**: `vmnet_network_configuration_disable_dhcp` + raw `xpc_object_t` をそのまま渡す → **VM 間 ping 5/5 PASS**
 
-- **M1 への影響**: Pod 間通信 (同一ノードの VM どうし) の実現方式を左右する。
-  もし不可能なら、ネットワーク所有を別デーモン (network-manager shim 等) に分離する
-  アーキテクチャが必要になる可能性がある。
-
-- **参照**: survey §4 レジスタ #3 — `VmnetNetwork` の VMXNET3 実装が非公開 API を
-  経由しているかどうか、またプロセス外共有の可否の調査が必要。
+→ ネットワークオーナープロセス (kanata-netd 相当) が raw `xpc_object_t` を保持・配布し、
+  各 shim が `vmnet_network_create_with_serialization(rawXpcObj)` + `NATNetworkInterface(reference:)` で VM ブートする方式を採用 (ADR-0008)。
 
 ## 出典
 

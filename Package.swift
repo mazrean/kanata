@@ -17,6 +17,9 @@ let package = Package(
         .executable(name: "spike-s3-exec-server", targets: ["spike-s3-exec-server"]),
         .executable(name: "spike-s4-parent", targets: ["spike-s4-parent"]),
         .executable(name: "spike-s4-shim", targets: ["spike-s4-shim"]),
+        .executable(name: "spike-s5-proc-a", targets: ["spike-s5-proc-a"]),
+        .executable(name: "spike-s5-proc-b", targets: ["spike-s5-proc-b"]),
+        .executable(name: "spike-s5-proc-net", targets: ["spike-s5-proc-net"]),
 
         // Libraries
         .library(name: "KanataCore", targets: ["KanataCore"]),
@@ -29,6 +32,10 @@ let package = Package(
         .package(
             url: "https://github.com/swiftkube/client.git",
             .upToNextMinor(from: "0.26.0")
+        ),
+        .package(
+            url: "https://github.com/swift-server/async-http-client.git",
+            .upToNextMajor(from: "1.29.1")
         ),
         .package(
             url: "https://github.com/swiftkube/model.git",
@@ -76,6 +83,8 @@ let package = Package(
             name: "KanataCore",
             dependencies: [
                 .product(name: "Containerization", package: "containerization"),
+                .product(name: "AsyncHTTPClient", package: "async-http-client"),
+                .product(name: "SwiftkubeClient", package: "client"),
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/KanataCore"
@@ -88,6 +97,7 @@ let package = Package(
             dependencies: [
                 "KanataCore",
                 .product(name: "SwiftkubeClient", package: "client"),
+                .product(name: "SwiftkubeModel", package: "model"),
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/NodeController"
@@ -114,6 +124,7 @@ let package = Package(
             dependencies: [
                 "KanataCore",
                 .product(name: "Hummingbird", package: "hummingbird"),
+                .product(name: "HummingbirdTLS", package: "hummingbird"),
                 .product(name: "HummingbirdWebSocket", package: "hummingbird-websocket"),
                 .product(name: "Logging", package: "swift-log"),
             ],
@@ -241,6 +252,51 @@ let package = Package(
             ],
             path: "Sources/spikes/spike-s4-shim"
         ),
+        .executableTarget(
+            name: "spike-s5-proc-a",
+            dependencies: [
+                "SpikeSupport",
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationExtras", package: "containerization"),
+                .product(name: "ContainerizationOCI", package: "containerization"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/spikes/spike-s5-proc-a",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+            ]
+        ),
+        .executableTarget(
+            name: "spike-s5-proc-b",
+            dependencies: [
+                "SpikeSupport",
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationExtras", package: "containerization"),
+                .product(name: "ContainerizationOCI", package: "containerization"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/spikes/spike-s5-proc-b",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+            ]
+        ),
+        .executableTarget(
+            name: "spike-s5-proc-net",
+            dependencies: [
+                "SpikeSupport",
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationExtras", package: "containerization"),
+                .product(name: "ContainerizationOCI", package: "containerization"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/spikes/spike-s5-proc-net",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+            ]
+        ),
 
         // MARK: - Tests
 
@@ -250,6 +306,17 @@ let package = Package(
                 "KanataCore",
             ],
             path: "Tests/KanataCoreTests"
+        ),
+        .testTarget(
+            name: "NodeControllerTests",
+            dependencies: [
+                "KanataCore",
+                "NodeController",
+                .product(name: "SwiftkubeClient", package: "client"),
+                .product(name: "SwiftkubeModel", package: "model"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Tests/NodeControllerTests"
         ),
         .testTarget(
             name: "KubeletServerTests",

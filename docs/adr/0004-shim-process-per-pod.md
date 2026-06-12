@@ -66,9 +66,10 @@ M1 以降で `protoc-gen-swift` + `protoc-gen-grpc-swift-2` による codegen �
 
 - kanata が crash/restart しても Pod VM は動き続ける — restart 後に同じ UDS に再接続して引き継げる
 - VmnetNetwork を shim が所有するため、kanata 側のネットワーク参照は shim 経由になる
-- **未解決: クロスプロセス VmnetNetwork 共有** — 複数 shim が同一 L2 ネットワークに参加できるかは
-  未検証 (M1 送り)。不可能な場合は network-manager shim 等の分離アーキテクチャが必要になる可能性がある
-  (survey §4 レジスタ #3 参照)
+- **解決済み (2026-06-13): クロスプロセス VmnetNetwork 共有** — S5 スパイク S5-4 で
+  `vmnet_network_configuration_disable_dhcp` + raw `xpc_object_t` 直接渡しにより VM 間 ping 5/5 PASS を実証。
+  ADR-0008 にてネットワークオーナープロセス + raw xpc_object_t 配布方式を確定。
+  (`docs/adr/0008-network-ownership.md`, `docs/spikes/05-cross-process-vmnet.md`)
 - `Exec` RPC は M1 で実装 — M0 では exec を shim 経由で行わない
 - shim プロセス数 = Pod 数のため、プロセス起動コストとソケット数がスケールに比例する
 

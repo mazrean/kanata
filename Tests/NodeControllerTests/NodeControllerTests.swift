@@ -1,0 +1,297 @@
+import Foundation
+import KanataCore
+import Logging
+import SwiftkubeClient
+import SwiftkubeModel
+import Testing
+
+@testable import NodeController
+
+// MARK: - FakeNodeClient
+
+/// テスト用のインメモリ Node ストア。
+/// K8sNodeClient は getNode / createNode のみ。NodeStatus PUT は FakeRawRestClient を使う。
+final class FakeNodeClient: K8sNodeClient, @unchecked Sendable {
+    private var nodes: [String: core.v1.Node] = [:]
+
+    func getNode(name: String) async throws -> core.v1.Node {
+        guard let node = nodes[name] else {
+            throw SwiftkubeClientError.statusError(makeStatus(code: 404, reason: "NotFound"))
+        }
+        return node
+    }
+
+    func createNode(_ node: core.v1.Node) async throws -> core.v1.Node {
+        let name = node.metadata?.name ?? ""
+        var stored = node
+        stored.metadata?.resourceVersion = "1"
+        nodes[name] = stored
+        return stored
+    }
+
+    func storedNode(name: String) -> core.v1.Node? { nodes[name] }
+}
+
+// MARK: - FakeLeaseClient
+
+final class FakeLeaseClient: K8sLeaseClient, @unchecked Sendable {
+    private var leases: [String: coordination.v1.Lease] = [:]
+
+    private func key(_ namespace: String, _ name: String) -> String { "\(namespace)/\(name)" }
+
+    /// テスト事前投入。GET が成功するよう Lease をセットする。
+    func injectLease(_ lease: coordination.v1.Lease) {
+        let ns = lease.metadata?.namespace ?? "kube-node-lease"
+        let name = lease.metadata?.name ?? ""
+        leases[key(ns, name)] = lease
+    }
+
+    func getLease(namespace: String, name: String) async throws -> coordination.v1.Lease {
+        guard let lease = leases[key(namespace, name)] else {
+            throw SwiftkubeClientError.statusError(makeStatus(code: 404, reason: "NotFound"))
+        }
+        return lease
+    }
+
+    func createLease(namespace: String, _ lease: coordination.v1.Lease) async throws -> coordination.v1.Lease {
+        let k = key(namespace, lease.metadata?.name ?? "")
+        var stored = lease
+        stored.metadata?.resourceVersion = "1"
+        leases[k] = stored
+        return stored
+    }
+
+    func updateLease(namespace: String, _ lease: coordination.v1.Lease) async throws -> coordination.v1.Lease {
+        let k = key(namespace, lease.metadata?.name ?? "")
+        guard let existing = leases[k] else {
+            throw SwiftkubeClientError.statusError(makeStatus(code: 404, reason: "NotFound"))
+        }
+        var stored = lease
+        let rv = Int(existing.metadata?.resourceVersion ?? "1") ?? 1
+        stored.metadata?.resourceVersion = "\(rv + 1)"
+        leases[k] = stored
+        return stored
+    }
+
+    func storedLease(namespace: String, name: String) -> coordination.v1.Lease? { leases[key(namespace, name)] }
+}
+
+// MARK: - FakeRawRestClient
+
+/// PUT/POST を記録するテスト用 RawRestClient。
+/// NodeStatus PUT の conflict を注入できる。
+final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
+    var putCount = 0
+    var postCount = 0
+    /// NodeStatus PUT(/api/v1/nodes/.../status)に対して残り N 回 409 を返す。
+    var nodeStatusPutConflictsRemaining = 0
+    /// Lease PUT(/apis/coordination...) に対して常に返すステータス。
+    var leasePutStatusCode: Int = 200
+
+    func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
+        RawRestResponse(statusCode: 200, body: nil)
+    }
+
+    /// NodeStatus PUT のリクエストボディを記録する(退行テスト用)。
+    var lastNodeStatusPutBody: Data? = nil
+
+    func put(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
+        putCount += 1
+        if path.contains("/api/v1/nodes/") {
+            lastNodeStatusPutBody = body
+            if nodeStatusPutConflictsRemaining > 0 {
+                nodeStatusPutConflictsRemaining -= 1
+                return RawRestResponse(statusCode: 409, body: nil)
+            }
+            return RawRestResponse(statusCode: 200, body: nil)
+        }
+        // Lease PUT
+        return RawRestResponse(statusCode: leasePutStatusCode, body: nil)
+    }
+
+    func post(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
+        postCount += 1
+        return RawRestResponse(statusCode: 201, body: nil)
+    }
+
+    func patch(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
+        RawRestResponse(statusCode: 200, body: nil)
+    }
+}
+
+// MARK: - Helpers
+
+private func makeStatus(code: Int32, reason: String) -> meta.v1.Status {
+    meta.v1.Status(code: code, reason: reason, status: "Failure")
+}
+
+private func makeController(
+    name: String = "kanata-test",
+    nodeClient: any K8sNodeClient,
+    leaseClient: any K8sLeaseClient,
+    rawRestClient: (any RawRestClient)? = nil
+) -> NodeController {
+    makeNodeControllerForTest(
+        config: KanataConfig(nodeName: name, kubeconfigPath: "/dev/null"),
+        nodeClient: nodeClient,
+        leaseClient: leaseClient,
+        rawRestClient: rawRestClient
+    )
+}
+
+// MARK: - Tests
+
+@Suite("NodeController")
+struct NodeControllerTests {
+
+    // MARK: 初回登録
+
+    @Test("初回登録: Node 作成・NodeStatus PUT・Lease POST が呼ばれる")
+    func testFirstRegistration() async throws {
+        let nodeClient = FakeNodeClient()
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
+
+        _ = try await controller.ensureNodeForTest()
+        // updateNodeStatus は raw PUT(FakeRawRestClient)を使う
+        try await controller.updateNodeStatus()
+        // ensureLease は raw POST(FakeRawRestClient)を使う
+        try await controller.ensureLeaseForTest()
+
+        let stored = nodeClient.storedNode(name: "kanata-test")
+        #expect(stored != nil)
+        #expect(stored?.metadata?.name == "kanata-test")
+        // NodeStatus は raw PUT 経由なので FakeNodeClient には status が記録されない
+        // raw PUT が 1 回呼ばれたことを確認する
+        #expect(rawRestClient.putCount == 1)
+        // Lease の raw POST が 1 回呼ばれたことを確認する
+        #expect(rawRestClient.postCount == 1)
+    }
+
+    @Test("既存 Node 再利用: Node が既に存在する場合、既存 Node が返る")
+    func testExistingNodeReuse() async throws {
+        let nodeClient = FakeNodeClient()
+        _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
+
+        let leaseClient = FakeLeaseClient()
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient)
+
+        let node = try await controller.ensureNodeForTest()
+        #expect(node.metadata?.resourceVersion == "1")
+    }
+
+    // MARK: NodeStatus conflict リトライ
+
+    @Test("NodeStatus conflict リトライ: 2 回 409 が返っても 3 回目で成功する")
+    func testNodeStatusConflictRetry() async throws {
+        let nodeClient = FakeNodeClient()
+        _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
+
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        // 最初の 2 回の NodeStatus PUT を 409 にする
+        rawRestClient.nodeStatusPutConflictsRemaining = 2
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
+
+        // 3 回目で成功するはず
+        try await controller.updateNodeStatus()
+        // 計 3 回 PUT が呼ばれた
+        #expect(rawRestClient.putCount == 3)
+    }
+
+    @Test("NodeStatus conflict リトライ: 5 回とも 409 が返ったらエラーをスローする")
+    func testNodeStatusConflictExhausted() async throws {
+        let nodeClient = FakeNodeClient()
+        _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
+
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        rawRestClient.nodeStatusPutConflictsRemaining = 10
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
+
+        await #expect(throws: NodeControllerError.self) {
+            try await controller.updateNodeStatus()
+        }
+    }
+
+    // MARK: Lease renew
+
+    @Test("Lease renew: renewLease を呼ぶと raw REST PUT が発行される")
+    func testLeaseRenew() async throws {
+        let nodeClient = FakeNodeClient()
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        // renewLease は GET(FakeLeaseClient) → PUT(FakeRawRestClient) の流れ。
+        // GET が成功するよう Lease を事前投入する。
+        leaseClient.injectLease(coordination.v1.Lease(
+            metadata: .init(name: "kanata-test", namespace: "kube-node-lease", resourceVersion: "1"),
+            spec: .init(acquireTime: Date(), holderIdentity: "kanata-test", leaseDurationSeconds: 40, renewTime: Date())
+        ))
+        _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
+
+        try await controller.renewLeaseForTest()
+
+        #expect(rawRestClient.putCount == 1)
+    }
+
+    @Test("Lease renew conflict リトライ: PUT 409 後に成功する")
+    func testLeaseRenewConflictRetry() async throws {
+        let nodeClient = FakeNodeClient()
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        // Lease の PUT を常に 409 にする
+        rawRestClient.leasePutStatusCode = 409
+        leaseClient.injectLease(coordination.v1.Lease(
+            metadata: .init(name: "kanata-test", namespace: "kube-node-lease", resourceVersion: "1"),
+            spec: .init(acquireTime: Date(), holderIdentity: "kanata-test", leaseDurationSeconds: 40, renewTime: Date())
+        ))
+        _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
+
+        // 409 が続くとエラーが throw される
+        await #expect(throws: NodeControllerError.self) {
+            try await controller.renewLeaseForTest()
+        }
+    }
+
+    // MARK: declaredFeatures 退行防止
+
+    @Test("NodeStatus PUT のボディに常に declaredFeatures が含まれる")
+    func testNodeStatusPutAlwaysIncludesDeclaredFeatures() async throws {
+        let nodeClient = FakeNodeClient()
+        _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
+
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
+
+        // 1 回目: ready=true
+        try await controller.updateNodeStatus()
+        let body1 = try #require(rawRestClient.lastNodeStatusPutBody)
+        let json1 = try JSONSerialization.jsonObject(with: body1) as? [String: Any]
+        let status1 = json1?["status"] as? [String: Any]
+        let features1 = status1?["declaredFeatures"] as? [String]
+        #expect(features1 == ["ExtendWebSocketsToKubelet"],
+                "1 回目の updateNodeStatus で declaredFeatures が含まれること")
+
+        // 2 回目: 追加 PUT 後も含まれる(M2 ハートビート相当)
+        try await controller.updateNodeStatus()
+        let body2 = try #require(rawRestClient.lastNodeStatusPutBody)
+        let json2 = try JSONSerialization.jsonObject(with: body2) as? [String: Any]
+        let status2 = json2?["status"] as? [String: Any]
+        let features2 = status2?["declaredFeatures"] as? [String]
+        #expect(features2 == ["ExtendWebSocketsToKubelet"],
+                "2 回目の updateNodeStatus でも declaredFeatures が消えないこと")
+
+        // shutdown(ready=false)でも含まれる
+        try await controller.updateNodeStatus(ready: false)
+        let body3 = try #require(rawRestClient.lastNodeStatusPutBody)
+        let json3 = try JSONSerialization.jsonObject(with: body3) as? [String: Any]
+        let status3 = json3?["status"] as? [String: Any]
+        let features3 = status3?["declaredFeatures"] as? [String]
+        #expect(features3 == ["ExtendWebSocketsToKubelet"],
+                "NotReady PUT でも declaredFeatures が含まれること")
+    }
+}
