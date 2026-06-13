@@ -188,6 +188,11 @@ final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
     var lastPodStatusPutBody: Data? = nil
     var podStatusPutConflictsRemaining = 0
 
+    /// POST されたイベントボディ
+    var postedEventBodies: [Data] = []
+    /// POST されたパス(ボディと同インデックス)
+    var postedEventPaths: [String] = []
+
     func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
         RawRestResponse(statusCode: 200, body: nil)
     }
@@ -203,7 +208,11 @@ final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
         return RawRestResponse(statusCode: 200, body: nil)
     }
     func post(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
-        RawRestResponse(statusCode: 201, body: nil)
+        if path.contains("/events") {
+            postedEventBodies.append(body)
+            postedEventPaths.append(path)
+        }
+        return RawRestResponse(statusCode: 201, body: nil)
     }
     func patch(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
         RawRestResponse(statusCode: 200, body: nil)
@@ -475,61 +484,94 @@ struct PodControllerTests {
         let json = try JSONSerialization.jsonObject(with: body) as? [String: Any]
         let status = json?["status"] as? [String: Any]
         #expect(status?["phase"] as? String == "Failed")
-        // Warning Event が発行される
-        let warnEvents = eventClient.emittedEvents.filter { $0.type == "Warning" }
-        #expect(!warnEvents.isEmpty)
+        // Warning Event が rawRestClient.post で発行される
+        // postedEventBodies に 1 件以上あり、type=Warning が含まれることを確認
+        #expect(!rawClient.postedEventBodies.isEmpty, "Warning Event が POST されていない")
+        let hasWarning = rawClient.postedEventBodies.contains { data in
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+            return json["type"] as? String == "Warning"
+        }
+        #expect(hasWarning, "type=Warning の Event が見つからない")
     }
 
-    // MARK: v1.Event metadata.name 退行防止
+    // MARK: v1.Event 発行 (raw POST) 退行防止
+    // emitEvent は rawRestClient.post で直接 /api/v1/namespaces/{ns}/events に送る。
+    // SwiftkubeClient.createEvent は metadata.name バリデーションで全件 badRequest になるため不使用。
 
-    @Test("emitEvent: metadata.name が設定される(podName. プレフィクス)")
+    @Test("emitEvent: POST ボディに metadata.name が podName. プレフィクスで設定される")
     func testEmitEventMetadataNameIsSet() async throws {
         let podClient = FakePodClient()
-        let eventClient = FakeEventClient()
+        let rawClient = FakeRawRestClient()
         let pod = makePod(uid: "event-uid", name: "event-pod")
         let controller = makeController(
             podClient: podClient,
-            eventClient: eventClient
+            eventClient: FakeEventClient(),
+            rawRestClient: rawClient
         )
 
-        // emitEventForTest を直接呼んでイベントの metadata.name を検証する
         try await controller.emitEventForTest(
             pod: pod, reason: "Pulling", message: "Pulling images", eventType: "Normal"
         )
 
-        #expect(!eventClient.emittedEvents.isEmpty, "emitEvent が 1 件も呼ばれていない")
-        let event = try #require(eventClient.emittedEvents.first)
-        let name = event.metadata.name
-        #expect(name != nil, "metadata.name が nil — SwiftkubeClient の name 必須バリデーションを通過できない")
-        if let name {
-            #expect(name.hasPrefix("event-pod."), "metadata.name が 'podName.' プレフィクスで始まらない: \(name)")
-            #expect(!name.isEmpty, "metadata.name が空文字")
-        }
+        #expect(!rawClient.postedEventBodies.isEmpty, "emitEvent が POST を 1 件も送っていない")
+        let bodyData = try #require(rawClient.postedEventBodies.first)
+        let json = try #require(
+            try JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
+        )
+        let metadata = try #require(json["metadata"] as? [String: Any])
+        let name = try #require(metadata["name"] as? String)
+
+        #expect(name.hasPrefix("event-pod."),
+                "metadata.name が 'event-pod.' プレフィクスで始まらない: \(name)")
+        #expect(!name.isEmpty, "metadata.name が空文字")
     }
 
-    @Test("emitEvent: name 必須バリデーションを通過する(退行防止)")
-    func testEmitEventPassesNameValidation() async throws {
+    @Test("emitEvent: POST ボディに involvedObject・reason・reportingComponent が含まれる")
+    func testEmitEventPostBodyContents() async throws {
         let podClient = FakePodClient()
-        // enforceNameRequired = true で SwiftkubeClient 相当のバリデーションを有効化
-        let eventClient = FakeEventClient()
-        eventClient.enforceNameRequired = true
-        let pod = makePod(uid: "validate-uid", name: "validate-pod")
+        let rawClient = FakeRawRestClient()
+        let pod = makePod(uid: "body-uid", name: "body-pod", namespace: "default")
         let controller = makeController(
             podClient: podClient,
-            eventClient: eventClient
+            eventClient: FakeEventClient(),
+            rawRestClient: rawClient
         )
 
-        // emitEvent は内部で catch しているため外には throw しない。
-        // nameValidationFailureCount = 0 であれば name が正しく設定されて
-        // バリデーションを通過した証明になる。
         try await controller.emitEventForTest(
-            pod: pod, reason: "Pulling", message: "Pulling images", eventType: "Normal"
+            pod: pod, reason: "Started", message: "Pod VM started", eventType: "Normal"
         )
 
-        #expect(eventClient.nameValidationFailureCount == 0,
-                "name が nil のまま createEvent が呼ばれた(\(eventClient.nameValidationFailureCount)回)")
-        #expect(!eventClient.emittedEvents.isEmpty,
-                "name バリデーション通過後に emittedEvents が空")
+        #expect(!rawClient.postedEventBodies.isEmpty, "POST が送られていない")
+        let bodyData = try #require(rawClient.postedEventBodies.first)
+        let json = try #require(
+            try JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
+        )
+
+        // involvedObject に Pod の name/namespace/uid が含まれる
+        let involvedObj = try #require(json["involvedObject"] as? [String: Any])
+        #expect(involvedObj["name"] as? String == "body-pod")
+        #expect(involvedObj["namespace"] as? String == "default")
+        #expect(involvedObj["uid"] as? String == "body-uid")
+        #expect(involvedObj["kind"] as? String == "Pod")
+
+        // reason と reportingComponent が含まれる
+        #expect(json["reason"] as? String == "Started")
+        #expect(json["reportingComponent"] as? String == "kanata")
+
+        // eventTime は MicroTime 型(マイクロ秒 6 桁 .000000Z 必須)で、
+        // iso8601String は秒精度しか返さないため省略する。
+        // absent であること、または含む場合は ".000000" を含むことを確認。
+        if let eventTimeStr = json["eventTime"] as? String {
+            #expect(
+                eventTimeStr.contains(".000000"),
+                "eventTime が MicroTime 形式でない: \(eventTimeStr)"
+            )
+        }
+
+        // POST パスが /api/v1/namespaces/default/events
+        let postedPath = try #require(rawClient.postedEventPaths.first)
+        #expect(postedPath == "/api/v1/namespaces/default/events",
+                "Event POST パスが期待と異なる: \(postedPath)")
     }
 
     // MARK: 2 Pod 同時稼働 (ADR-0008 ゲート回帰防止)

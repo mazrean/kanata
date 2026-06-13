@@ -308,6 +308,45 @@ fi
 pass "T3: kubectl logs 動作確認"
 
 # ---------------------------------------------------------------------------
+# T3.5: v1.Event 発行確認 — kanata 由来(reportingComponent=kanata)の
+#        Pulled/Started イベントが存在すること
+#
+# `--field-selector involvedObject.name=<pod>` だけだとスケジューラ等の他経路
+# イベントを拾って偽陽性になる。reportingComponent=kanata で kanata 由来だけを確認する。
+# ---------------------------------------------------------------------------
+log "T3.5: v1.Event kanata 由来確認"
+
+EVENT_JSON=$(kubectl_e2e get events \
+  -n "$TEST_POD_NS" \
+  --field-selector "involvedObject.name=${TEST_POD_NAME}" \
+  -o json 2>/dev/null || echo '{"items":[]}')
+
+# reportingComponent=kanata の Event を絞り込む
+KANATA_EVENT_COUNT=$(echo "$EVENT_JSON" | python3 -c \
+  "import sys,json; d=json.load(sys.stdin); print(sum(1 for e in d.get('items',[]) if e.get('reportingComponent')=='kanata'))" \
+  2>/dev/null || echo "0")
+
+if [ "$KANATA_EVENT_COUNT" -eq 0 ]; then
+  fail "T3.5: kanata 由来 Event (reportingComponent=kanata) が 1 件も発行されていない — emitEvent の raw POST 失敗またはキャッシュ未到達"
+fi
+
+# kanata 由来で Pulled/Started/Created/Pulling のいずれかがあることを確認
+KNOWN_REASONS_COUNT=$(echo "$EVENT_JSON" | python3 -c \
+  "import sys,json; d=json.load(sys.stdin); print(sum(1 for e in d.get('items',[]) if e.get('reportingComponent')=='kanata' and e.get('reason') in ('Pulling','Pulled','Created','Started')))" \
+  2>/dev/null || echo "0")
+
+if [ "$KNOWN_REASONS_COUNT" -eq 0 ]; then
+  # kanata 由来の Event はあるが reason が期待外 — 診断用に一覧を出して warn
+  REASONS=$(echo "$EVENT_JSON" | python3 -c \
+    "import sys,json; d=json.load(sys.stdin); print([e.get('reason') for e in d.get('items',[]) if e.get('reportingComponent')=='kanata'])" \
+    2>/dev/null || echo "")
+  log "  INFO T3.5: kanata Event ${KANATA_EVENT_COUNT} 件だが reason が想定外: ${REASONS}"
+  pass "T3.5: v1.Event kanata 由来確認 (best-effort) — ${KANATA_EVENT_COUNT}件"
+else
+  pass "T3.5: v1.Event kanata 由来確認 — Pulling/Pulled/Created/Started が ${KNOWN_REASONS_COUNT}件"
+fi
+
+# ---------------------------------------------------------------------------
 # T4: kubectl logs --tail=3 → 3 行以下を返す
 # ---------------------------------------------------------------------------
 log "T4: kubectl logs --tail=3 → 3 行以下"

@@ -559,41 +559,63 @@ public actor PodController {
         let uid = pod.metadata?.uid ?? ""
         let now = Date()
 
-        // K8s 慣例: metadata.name = "<involvedObject.name>.<16進タイムスタンプ>"
-        // SwiftkubeClient は metadata.name が nil だと badRequest を返すため必須。
+        // K8s 慣例: metadata.name = "<involvedObject.name>.<16進ミリ秒タイムスタンプ>"
         let eventName = "\(podName).\(String(UInt64(now.timeIntervalSince1970 * 1000), radix: 16))"
+        let nowStr = iso8601String(now)
 
-        let event = core.v1.Event(
-            metadata: meta.v1.ObjectMeta(
-                name: eventName,
-                namespace: namespace
-            ),
-            action: reason,
-            count: 1,
-            eventTime: now,
-            firstTimestamp: now,
-            involvedObject: core.v1.ObjectReference(
-                apiVersion: "v1",
-                kind: "Pod",
-                name: podName,
-                namespace: namespace,
-                uid: uid
-            ),
-            lastTimestamp: now,
-            message: message,
-            reason: reason,
-            reportingComponent: "kanata",
-            reportingInstance: config.nodeName,
-            source: core.v1.EventSource(
-                component: "kanata",
-                host: config.nodeName
-            ),
-            type: eventType
-        )
+        // SwiftkubeClient の create は内部バリデーションが metadata.name を要求するが
+        // 実際の HTTP リクエスト構築時に弾かれる(M3 から全件 badRequest)。
+        // Node status PUT と同じく rawRestClient で直接 POST する。
+        //
+        // eventTime は MicroTime 型(マイクロ秒 6 桁 .000000Z 必須)で、
+        // iso8601String が返す秒精度 "...Z" を送ると API が 400 を返す(M1 Lease で同問題)。
+        // firstTimestamp/lastTimestamp は Time 型(秒精度)なので iso8601String のままで OK。
+        // eventTime は optional なので省略する。
+        let body: [String: Any] = [
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": [
+                "name": eventName,
+                "namespace": namespace,
+            ] as [String: Any],
+            "action": reason,
+            "count": 1,
+            "firstTimestamp": nowStr,
+            "involvedObject": [
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "name": podName,
+                "namespace": namespace,
+                "uid": uid,
+            ] as [String: Any],
+            "lastTimestamp": nowStr,
+            "message": message,
+            "reason": reason,
+            "reportingComponent": "kanata",
+            "reportingInstance": config.nodeName,
+            "source": [
+                "component": "kanata",
+                "host": config.nodeName,
+            ] as [String: Any],
+            "type": eventType,
+        ]
+
         do {
-            _ = try await eventClient.createEvent(namespace: namespace, event)
+            let data = try JSONSerialization.data(withJSONObject: body)
+            let path = "/api/v1/namespaces/\(namespace)/events"
+            let resp = try await rawRestClient.post(path: path, body: data)
+            guard (200..<300).contains(resp.statusCode) else {
+                let bodyStr = resp.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                logger.warning("PodController: event emit failed",
+                               metadata: ["reason": .string(reason),
+                                          "statusCode": .stringConvertible(resp.statusCode),
+                                          "body": .string(bodyStr)])
+                return
+            }
+            logger.debug("PodController: event emitted",
+                         metadata: ["reason": .string(reason), "pod": .string(podName)])
         } catch {
-            logger.warning("PodController: event emit failed",
+            logger.warning("PodController: event emit error",
                            metadata: ["reason": .string(reason), "error": .string("\(error)")])
         }
     }
