@@ -470,6 +470,14 @@ public struct Resolver: Sendable {
             }
         }
 
+        // restartPolicy
+        let restartPolicy: RestartPolicy
+        switch pod.spec?.restartPolicy ?? "Always" {
+        case "OnFailure": restartPolicy = .onFailure
+        case "Never":     restartPolicy = .never
+        default:          restartPolicy = .always
+        }
+
         return PodSpec(
             uid: uid,
             namespace: namespace,
@@ -478,7 +486,8 @@ public struct Resolver: Sendable {
             containers: containerSpecs,
             volumes: podVolumeSpecs,
             cpus: cpus,
-            memoryBytes: memoryBytes
+            memoryBytes: memoryBytes,
+            restartPolicy: restartPolicy
         )
     }
 

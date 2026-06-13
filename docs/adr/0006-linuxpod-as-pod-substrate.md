@@ -48,28 +48,39 @@ VM ブート時間: 333 ms (M3 Mac、目標 1 s 以内を達成)。
 `containerization` 0.33.4 の `LinuxPod` を kanata の Pod 基盤として採用する。
 net ns 共有・cgroup v2・vmnet (entitlement のみ) がすべて成立している。
 
-### コンテナ再起動戦略: M0-M5 は代替 A (VM 再起動)
+### コンテナ再起動戦略: 代替 A (VM 再起動) を最終決定
 
-M0-M5 では **代替 A (Pod VM ごと再起動)** を採用する。
+**代替 A (Pod VM ごと再起動)** を kanata の恒久的な再起動戦略として採用する。
 
-- `restartPolicy: Never` 以外はコンテナ dead 時に Pod 全体 (VM) を再起動
-- **K8s セマンティクス逸脱の明示**: 本来は単独コンテナ再起動が仕様。VM 再起動では
-  同一 Pod の他コンテナも巻き添えになり `restartCount` が加算される
-- 単一コンテナ Pod では M5 まで差が出ないため許容する
+M6 (2026-06-13) で代替 B の実現可能性を `LinuxPod.swift` ソースで検証した結果、**代替 B は不可と確定した**:
 
-### M6 での最終判断
+- `LinuxPod.execInContainer` は `container.state == .started` を guard する
+  (`.build/index-build/checkouts/containerization/Sources/Containerization/LinuxPod.swift:1051`)
+- `LinuxPod.startContainer` は `container.state == .created` のみ受け付ける (line 724)
+- コンテナ状態機械は `.registered → .created → .started → .stopped` で逆遷移 API がない
+- 停止済みコンテナに対して CreateProcess を投げる方法がなく、
+  既存 rootfs を再利用した軽量再起動は LinuxPod API 上実現不可能
 
-M6 (restartPolicy/probes 実装フェーズ) で以下を行う:
+#### 代替 A の利点
 
-1. 代替 B のプローブを 30 分実施 (`vsock` + `CreateProcess` + 既存 rootfs パス)
-2. 結果に応じて A のまま継続するか B に移行するかを決定
+- **K8s の「コンテナ再起動で rootfs リセット」セマンティクスに合致する**。
+  VM を再起動するとイメージが再 unpack されコンテナ内の書き込み層がリセットされる。
+  代替 B (既存 rootfs 再利用) では逆に書き込み層が残るため、むしろ K8s 仕様に反する。
+- 実装コストが低く、`CrashLoopBackOff` / `restartCount` / `lastState` を正確に実装できる
+
+#### 代替 A の欠点・制約
+
+- **multi-container Pod では 1 コンテナの再起動が他コンテナを巻き添えにする**。
+  `restartCount` はコンテナ単位ではなく Pod 全体のリスタート回数になる。
+  単一コンテナ Pod (kanata の主要ユースケース) では K8s 仕様との差は出ない。
+- VM 再起動コスト (~370 ms) が `restartPolicy: Always` の最小再起動間隔になる
 
 ## Consequences
 
-- M0-M5 では複数コンテナ Pod のコンテナ単独再起動は非対応
-- VM 再起動コスト (~370 ms) が `restartPolicy: Always` の重さになる
-- M6 で代替 B を選んだ場合、`KanataShimAPI` に `RestartContainer` RPC を追加し
-  `vsock + vminitd` の実装が必要になる
+- 複数コンテナ Pod のコンテナ単独再起動は非対応(VM 全体再起動のみ)
+- VM 再起動コスト (~370 ms) が `restartPolicy: Always` の最小再起動間隔になる
+- VM 再起動により rootfs がリセットされ、K8s の「コンテナ再起動で書き込み層リセット」
+  セマンティクスを自然に満たす
 - `containerization` の API 変更に対して `LinuxPod` の主要 API を追跡する必要がある
   (現在 `.exact("0.33.4")` でピン止め)
 

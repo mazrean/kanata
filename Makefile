@@ -4,7 +4,7 @@
         build-nat-kernel fetch-nat-kernel-source \
         netd-install netd-uninstall xpc-gate two-shim \
         shim-smoke \
-        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 test clean distclean
+        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 test clean distclean
 
 # ---------------------------------------------------------------------------
 # Toolchain
@@ -809,6 +809,25 @@ e2e-m5: build
 	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
 		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
 	@bash e2e/e2e-m5.sh
+
+# ---------------------------------------------------------------------------
+# e2e-m6: M6 受け入れテスト (CrashLoop / readiness probe / liveness probe / graceful)
+#
+# 前提: make kind-up 済み、make build 済み、kanata-netd 起動中
+# テストシナリオ:
+#   T1: kanata 起動 → Node Ready
+#   T2: CrashLoop (restartPolicy:Always + exit 1) → restartCount >= 2 + CrashLoopBackOff
+#   T3: readiness probe (exec) → NotReady → ファイル作成 → Ready
+#   T4: liveness probe (exec) → 失敗 → コンテナ再起動
+#   T5: graceful termination (SIGTERM trap + grace 超過で SIGKILL)
+#   T6: kanata kill -9 → 再起動 → restartCount 復元
+#   T7: Pod 削除
+# ---------------------------------------------------------------------------
+e2e-m6: build
+	@echo "==> e2e-m6: ビルド済み kanata で M6 受け入れテストを実行"
+	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
+	@bash e2e/e2e-m6.sh
 
 # ---------------------------------------------------------------------------
 # clean / distclean

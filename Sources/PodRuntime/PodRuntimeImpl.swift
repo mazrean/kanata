@@ -24,7 +24,7 @@ import Logging
 
 // MARK: - PodRuntimeImpl
 
-public actor PodRuntimeImpl: PodRuntime {
+public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     private let shimBinary: String
     private let kernelPath: String
     private let artifactsDir: String
@@ -39,6 +39,8 @@ public actor PodRuntimeImpl: PodRuntime {
     // getPodStatus が nil を返すとPodController が再起動を試みるのを防ぐため、
     // startPod 実行中は "Pending" を返す。
     private var startingPods: Set<String> = []
+    // 再起動中 (restartPod が進行中) の Pod UID セット。二重再起動を防ぐ。
+    private var restartingPods: Set<String> = []
     // 割り当て済み IP セット
     private var allocatedIPs: Set<String> = []
     // shim exit 時に PodController へ通知するコールバック
@@ -217,20 +219,58 @@ public actor PodRuntimeImpl: PodRuntime {
         }
 
         guard entry.isAlive else {
-            // shim プロセスが終了した。exit code 0 なら全コンテナが正常終了 (Succeeded)、
-            // それ以外なら異常終了 (Failed) として最終状態を返す。
-            // この値を返した後 cleanup して runningShims から除去する。
+            // 再起動が進行中(backoff 待機 or VM 再スポーン中)なら CrashLoopBackOff 状態を返す。
+            // ここで終端処理 / cleanup に落とすと backoff 待機中に Pod が消える。
+            // K8s では CrashLoopBackOff の Pod は phase=Running のまま・container は not-ready で
+            // restartCount が増加する。restartCount / lastState を載せた状態を返すことで
+            // PodController がそれを K8s に PUT し、kubectl から観測できる。
+            // (backoff ウィンドウは 10〜300s と長いので確実に PUT される。)
+            if restartingPods.contains(uid) {
+                return makeBackoffStatus(entry: entry)
+            }
+            // shim プロセスが終了した。exit code を取得する。
+            // シムは終了直前にコンテナ代表 exit code を <socket>.exit へ書く。
+            // シムプロセス自身の終了コードは常に 0 なのでファイルを優先して読む。
+            // (recoverPods 由来でも waitpid 不可だがファイルは残るので拾える)
             let exitCode: Int32
-            if let pid = entry.recoveredPID {
-                // recoverPods 由来: プロセスが消えているだけなので waitpid できない
-                // exit code 不明 → 正常終了扱い (restartPolicy: Never の正常停止想定)
+            if let code = readShimExitCode(socketPath: entry.socketPath) {
+                exitCode = code
+            } else if entry.recoveredPID != nil {
+                // ファイルが無く再接続由来 → 不明なので正常終了扱い
                 exitCode = 0
-                _ = pid
             } else {
                 exitCode = entry.process.terminationStatus
             }
             logger.info("PodRuntime: shim process exited",
                         metadata: ["uid": .string(uid), "exit_code": "\(exitCode)"])
+
+            // restartPolicy に応じて再起動するか終端状態を返すか判断する
+            let shouldRestart: Bool
+            switch entry.pod.restartPolicy {
+            case .always:
+                shouldRestart = true
+            case .onFailure:
+                shouldRestart = exitCode != 0
+            case .never:
+                shouldRestart = false
+            }
+
+            if shouldRestart && !restartingPods.contains(uid) {
+                logger.info("PodRuntime: shim exited, scheduling restart",
+                            metadata: ["uid": .string(uid),
+                                       "restartPolicy": .string(entry.pod.restartPolicy.rawValue)])
+                // lastState として前インスタンスの終了情報を entry に記録しておく
+                var mutableEntry = entry
+                mutableEntry.lastExitCode = exitCode
+                mutableEntry.lastFinishedAt = Date()
+                runningShims[uid] = mutableEntry
+                // triggerRestart は restartCount/backoff を自分で管理する(restartCount を +1 する)
+                await triggerRestart(uid: uid)
+                // restartCount を反映した entry で CrashLoopBackOff 状態を返す
+                let updated = runningShims[uid] ?? mutableEntry
+                return makeBackoffStatus(entry: updated)
+            }
+
             let finalPhase = exitCode == 0 ? "Succeeded" : "Failed"
             let finalStatus = makeFinalStatus(pod: entry.pod, ip: entry.assignedIP,
                                               bootTime: entry.bootTime, phase: finalPhase,
@@ -243,7 +283,9 @@ public actor PodRuntimeImpl: PodRuntime {
             return nil
         }
 
-        return statusFromResponse(statusResp, pod: entry.pod, ip: entry.assignedIP, bootTime: entry.bootTime)
+        return statusFromResponse(statusResp, pod: entry.pod, ip: entry.assignedIP,
+                                  bootTime: entry.bootTime, restartCount: Int32(entry.restartCount),
+                                  lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt)
     }
 
     // MARK: - recoverPods
@@ -267,6 +309,38 @@ public actor PodRuntimeImpl: PodRuntime {
                   let pid = Int32(pidStr.trimmingCharacters(in: .whitespacesAndNewlines)),
                   kill(pid, 0) == 0
             else {
+                // シムが死んでいる。restartPolicy が再起動ありなら CrashLoopBackOff の
+                // backoff 待機中(シムは毎クラッシュで exit する)の可能性が高い。
+                // meta を消さず restartCount/backoff を保って entry を復元し、再起動ループに戻す。
+                // (消すと PodController が新規 startPod 扱いして restartCount が 0 に戻ってしまう。)
+                if meta.pod.restartPolicy != .never {
+                    allocatedIPs.insert(meta.ip)
+                    // process は never-run の Process() (isAlive=false)。直後に triggerRestart で
+                    // restartingPods に入るため、getPodStatus は makeBackoffStatus を返し
+                    // process.terminationStatus に触れない(performRestart も isAlive=false で skip)。
+                    let entry = ShimEntry(
+                        uid: uid,
+                        process: Process(),
+                        socketPath: meta.socketPath,
+                        pidFilePath: meta.pidFilePath,
+                        assignedIP: meta.ip,
+                        bootTime: Date(),
+                        pod: meta.pod,
+                        recoveredPID: nil,
+                        restartCount: meta.restartCount,
+                        backoffSeconds: meta.backoffSeconds,
+                        lastExitCode: meta.lastExitCode,
+                        lastFinishedAt: meta.lastFinishedAt
+                    )
+                    runningShims[uid] = entry
+                    logger.info("PodRuntime: recovered crash-looping pod (shim dead) — resuming restart",
+                                metadata: ["uid": .string(uid),
+                                           "restart_count": .stringConvertible(meta.restartCount)])
+                    // restartCount を保ったまま再起動をスケジュールする。
+                    await triggerRestart(uid: uid)
+                    recovered.append(makeBackoffStatus(entry: runningShims[uid] ?? entry))
+                    continue
+                }
                 logger.info("PodRuntime: stale shim (pid dead)", metadata: ["uid": .string(uid)])
                 try? fm.removeItem(atPath: metaPath)
                 continue
@@ -294,12 +368,18 @@ public actor PodRuntimeImpl: PodRuntime {
                 assignedIP: meta.ip,
                 bootTime: bootTime,
                 pod: meta.pod,
-                recoveredPID: pid
+                recoveredPID: pid,
+                restartCount: meta.restartCount,
+                backoffSeconds: meta.backoffSeconds,
+                lastExitCode: meta.lastExitCode,
+                lastFinishedAt: meta.lastFinishedAt
             )
             runningShims[uid] = entry
 
             let status = statusFromResponse(
-                statusResp, pod: meta.pod, ip: meta.ip, bootTime: bootTime)
+                statusResp, pod: meta.pod, ip: meta.ip, bootTime: bootTime,
+                restartCount: Int32(meta.restartCount),
+                lastExitCode: meta.lastExitCode, lastFinishedAt: meta.lastFinishedAt)
             recovered.append(status)
 
             logger.info("PodRuntime: recovered pod", metadata: [
@@ -523,7 +603,9 @@ public actor PodRuntimeImpl: PodRuntime {
 
     // MARK: - Private: metadata persistence
 
-    private func persistMeta(uid: String, ip: String, socketPath: String, pidFilePath: String, pod: PodSpec) {
+    private func persistMeta(uid: String, ip: String, socketPath: String, pidFilePath: String, pod: PodSpec,
+                             restartCount: Int = 0, backoffSeconds: Double = 10.0,
+                             lastExitCode: Int32? = nil, lastFinishedAt: Date? = nil) {
         let metaPath = "\(runDir)/\(uid).meta"
 
         func toContainerJSON(_ c: ContainerSpec) -> [String: Any] {
@@ -543,7 +625,7 @@ public actor PodRuntimeImpl: PodRuntime {
         let volumesJSON: [[String: Any]] = pod.volumes.map { v in
             ["name": v.name, "hostPath": v.hostPath, "readOnly": v.readOnly]
         }
-        let dict: [String: Any] = [
+        var dict: [String: Any] = [
             "uid": uid,
             "namespace": pod.namespace,
             "name": pod.name,
@@ -553,7 +635,13 @@ public actor PodRuntimeImpl: PodRuntime {
             "initContainers": pod.initContainers.map(toContainerJSON),
             "containers": pod.containers.map(toContainerJSON),
             "volumes": volumesJSON,
+            "restartPolicy": pod.restartPolicy.rawValue,
+            // 再起動状態。kanata 再起動をまたいで CrashLoopBackOff の restartCount/backoff を保つ。
+            "restartCount": restartCount,
+            "backoffSeconds": backoffSeconds,
         ]
+        if let lastExitCode { dict["lastExitCode"] = Int(lastExitCode) }
+        if let lastFinishedAt { dict["lastFinishedAt"] = lastFinishedAt.timeIntervalSince1970 }
         if let data = try? JSONSerialization.data(withJSONObject: dict) {
             try? data.write(to: URL(fileURLWithPath: metaPath))
         }
@@ -565,6 +653,10 @@ public actor PodRuntimeImpl: PodRuntime {
         let socketPath: String
         let pidFilePath: String
         let pod: PodSpec
+        let restartCount: Int
+        let backoffSeconds: Double
+        let lastExitCode: Int32?
+        let lastFinishedAt: Date?
     }
 
     private func readMeta(path: String) -> ShimMeta? {
@@ -620,11 +712,26 @@ public actor PodRuntimeImpl: PodRuntime {
             return VolumeSpec(name: vname, hostPath: hp, readOnly: v["readOnly"] as? Bool ?? false)
         }
 
+        let restartPolicy: RestartPolicy
+        switch dict["restartPolicy"] as? String ?? "Always" {
+        case "OnFailure": restartPolicy = .onFailure
+        case "Never":     restartPolicy = .never
+        default:          restartPolicy = .always
+        }
+
         let pod = PodSpec(
             uid: uid, namespace: namespace, name: name,
-            initContainers: initContainers, containers: containers, volumes: volumes
+            initContainers: initContainers, containers: containers, volumes: volumes,
+            restartPolicy: restartPolicy
         )
-        return ShimMeta(uid: uid, ip: ip, socketPath: socketPath, pidFilePath: pidFilePath, pod: pod)
+        let restartCount = dict["restartCount"] as? Int ?? 0
+        let backoffSeconds = dict["backoffSeconds"] as? Double ?? 10.0
+        let lastExitCode = (dict["lastExitCode"] as? Int).map { Int32($0) }
+        let lastFinishedAt = (dict["lastFinishedAt"] as? Double).map { Date(timeIntervalSince1970: $0) }
+
+        return ShimMeta(uid: uid, ip: ip, socketPath: socketPath, pidFilePath: pidFilePath, pod: pod,
+                        restartCount: restartCount, backoffSeconds: backoffSeconds,
+                        lastExitCode: lastExitCode, lastFinishedAt: lastFinishedAt)
     }
 
     // MARK: - Private: status helpers
@@ -652,7 +759,8 @@ public actor PodRuntimeImpl: PodRuntime {
         )
     }
 
-    private func makeRunningStatus(pod: PodSpec, ip: String, bootTime: Date) -> PodRuntimeStatus {
+    private func makeRunningStatus(pod: PodSpec, ip: String, bootTime: Date,
+                                   restartCount: Int32 = 0) -> PodRuntimeStatus {
         PodRuntimeStatus(
             podUID: pod.uid,
             phase: "Running",
@@ -661,6 +769,7 @@ public actor PodRuntimeImpl: PodRuntime {
                 ContainerRuntimeStatus(
                     name: c.name,
                     ready: true,
+                    restartCount: restartCount,
                     image: c.image,
                     imageID: "\(c.image)@sha256:kanata",
                     containerID: "kanata://\(pod.uid)/\(c.name)",
@@ -682,11 +791,51 @@ public actor PodRuntimeImpl: PodRuntime {
         )
     }
 
+    /// CrashLoopBackOff 中(backoff 待機 / VM 再スポーン中)の Pod 状態。
+    /// K8s 同様 phase は Running のまま、container は not-ready、restartCount が増加し、
+    /// lastState.terminated に前インスタンスの終了情報を載せる。
+    private func makeBackoffStatus(entry: ShimEntry) -> PodRuntimeStatus {
+        let pod = entry.pod
+        func waitingStatus(_ c: ContainerSpec) -> ContainerRuntimeStatus {
+            ContainerRuntimeStatus(
+                name: c.name,
+                ready: false,
+                restartCount: Int32(entry.restartCount),
+                image: c.image,
+                imageID: "\(c.image)@sha256:kanata",
+                containerID: "kanata://\(pod.uid)/\(c.name)",
+                startedAt: nil,
+                lastExitCode: entry.lastExitCode,
+                lastFinishedAt: entry.lastFinishedAt
+            )
+        }
+        return PodRuntimeStatus(
+            podUID: pod.uid,
+            phase: "Running",
+            podIP: entry.assignedIP,
+            containerStatuses: pod.containers.map(waitingStatus),
+            initContainerStatuses: pod.initContainers.map { c in
+                ContainerRuntimeStatus(
+                    name: c.name,
+                    ready: false,
+                    image: c.image,
+                    imageID: "\(c.image)@sha256:kanata",
+                    containerID: "kanata://\(pod.uid)/\(c.name)",
+                    startedAt: nil
+                )
+            },
+            startTime: entry.bootTime
+        )
+    }
+
     private func statusFromResponse(
         _ resp: ShimV1_StatusResponse,
         pod: PodSpec,
         ip: String,
-        bootTime: Date
+        bootTime: Date,
+        restartCount: Int32 = 0,
+        lastExitCode: Int32? = nil,
+        lastFinishedAt: Date? = nil
     ) -> PodRuntimeStatus {
         let phase: String
         switch resp.vmState {
@@ -706,11 +855,13 @@ public actor PodRuntimeImpl: PodRuntime {
             return ContainerRuntimeStatus(
                 name: cs.id,
                 ready: ready,
-                restartCount: 0,
+                restartCount: restartCount,
                 image: image,
                 imageID: image.isEmpty ? "" : "\(image)@sha256:kanata",
                 containerID: "kanata://\(pod.uid)/\(cs.id)",
-                startedAt: ready ? bootTime : nil
+                startedAt: ready ? bootTime : nil,
+                lastExitCode: lastExitCode,
+                lastFinishedAt: lastFinishedAt
             )
         }
 
@@ -718,7 +869,7 @@ public actor PodRuntimeImpl: PodRuntime {
         let respAppStatuses  = resp.containers.filter { appNames.contains($0.id)  }.map(toRuntimeStatus)
 
         // shim から情報が来ていない場合はフォールバック
-        let fallback = makeRunningStatus(pod: pod, ip: ip, bootTime: bootTime)
+        let fallback = makeRunningStatus(pod: pod, ip: ip, bootTime: bootTime, restartCount: restartCount)
 
         return PodRuntimeStatus(
             podUID: pod.uid,
@@ -752,19 +903,250 @@ public actor PodRuntimeImpl: PodRuntime {
             assignedIP: meta.ip,
             bootTime: bootTime,
             pod: meta.pod,
-            recoveredPID: pid
+            recoveredPID: pid,
+            restartCount: meta.restartCount,
+            backoffSeconds: meta.backoffSeconds,
+            lastExitCode: meta.lastExitCode,
+            lastFinishedAt: meta.lastFinishedAt
         )
         runningShims[uid] = entry
 
-        return statusFromResponse(statusResp, pod: meta.pod, ip: meta.ip, bootTime: bootTime)
+        return statusFromResponse(statusResp, pod: meta.pod, ip: meta.ip, bootTime: bootTime,
+                                  restartCount: Int32(meta.restartCount),
+                                  lastExitCode: meta.lastExitCode, lastFinishedAt: meta.lastFinishedAt)
     }
 
     private func cleanup(entry: ShimEntry) {
         runningShims.removeValue(forKey: entry.uid)
         releaseIP(entry.assignedIP)
         try? FileManager.default.removeItem(atPath: entry.socketPath)
+        try? FileManager.default.removeItem(atPath: "\(entry.socketPath).exit")
         try? FileManager.default.removeItem(atPath: entry.pidFilePath)
         try? FileManager.default.removeItem(atPath: "\(runDir)/\(entry.uid).meta")
+    }
+
+    /// シムが終了直前に書き出したコンテナ代表 exit code を読む。
+    /// 無ければ nil(シム未終了 or 書き出し前)。
+    private func readShimExitCode(socketPath: String) -> Int32? {
+        let path = "\(socketPath).exit"
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+            logger.debug("PodRuntime: exit file not found or unreadable", metadata: ["path": .string(path)])
+            return nil
+        }
+        let code = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        logger.debug("PodRuntime: exit file read", metadata: ["path": .string(path), "code": "\(code as Any)"])
+        return code
+    }
+
+    // MARK: - ContainerRestarter
+
+    /// liveness probe 失敗などで呼ばれる。ADR-0006 Case A: Pod の VM ごと再起動する。
+    public func restartContainer(podUID: String, containerName: String) async {
+        logger.info("PodRuntime: restartContainer called",
+                    metadata: ["uid": .string(podUID), "container": .string(containerName)])
+        await triggerRestart(uid: podUID)
+    }
+
+    // MARK: - Private: restart
+
+    /// Pod を VM ごと再起動する。backoff/二重再起動チェック付き。
+    private func triggerRestart(uid: String) async {
+        // 起動中・再起動中なら二重起動を防ぐ
+        guard !startingPods.contains(uid), !restartingPods.contains(uid) else {
+            logger.debug("PodRuntime: restart skipped (already starting/restarting)",
+                         metadata: ["uid": .string(uid)])
+            return
+        }
+
+        guard var entry = runningShims[uid] else {
+            logger.warning("PodRuntime: restart requested but no runningShims entry",
+                           metadata: ["uid": .string(uid)])
+            return
+        }
+
+        // restartPolicy チェック
+        let policy = entry.pod.restartPolicy
+        guard policy != .never else {
+            logger.info("PodRuntime: restart skipped (restartPolicy: Never)",
+                        metadata: ["uid": .string(uid)])
+            return
+        }
+
+        // exit code がわかる場合 OnFailure チェック
+        if policy == .onFailure {
+            let exitCode: Int32
+            if let code = readShimExitCode(socketPath: entry.socketPath) {
+                exitCode = code
+            } else if entry.recoveredPID != nil {
+                exitCode = 0
+            } else {
+                exitCode = entry.isAlive ? 0 : entry.process.terminationStatus
+            }
+            guard exitCode != 0 else {
+                logger.info("PodRuntime: restart skipped (restartPolicy: OnFailure, exit 0)",
+                            metadata: ["uid": .string(uid)])
+                return
+            }
+        }
+
+        // CrashLoopBackOff: クラッシュごとに backoffSeconds だけ待ってから再起動する。
+        // 待機秒数は 10s → 20s → 40s → … → 300s cap で、再起動のたびに倍化する。
+        // restartCount はクラッシュごとに +1 する。
+        // (以前は backoffDeadline を performRestart が引き継がず毎回 nil リセットされ、
+        //  常に即時再起動になって backoff が一切効いていなかった。)
+        restartingPods.insert(uid)
+
+        let waitSeconds = entry.backoffSeconds
+        entry.restartCount += 1
+        entry.backoffSeconds = min(entry.backoffSeconds * 2, 300.0)
+        // backoffDeadline は status 表示用に「再起動予定時刻」を記録する。
+        entry.backoffDeadline = Date().addingTimeInterval(waitSeconds)
+        runningShims[uid] = entry
+
+        logger.info("PodRuntime: scheduling restart (CrashLoopBackOff)",
+                    metadata: ["uid": .string(uid),
+                               "restart_count": .stringConvertible(entry.restartCount),
+                               "wait_seconds": .stringConvertible(Int(waitSeconds)),
+                               "next_backoff_seconds": .stringConvertible(entry.backoffSeconds)])
+
+        Task { [weak self] in
+            if waitSeconds > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(waitSeconds * 1_000_000_000))
+            }
+            guard let self else { return }
+            await self.performRestart(uid: uid)
+        }
+    }
+
+    /// 実際に shim を停止 → 再スポーンする。actor のコンテキストで実行される。
+    private func performRestart(uid: String) async {
+        defer { restartingPods.remove(uid) }
+
+        guard let entry = runningShims[uid] else {
+            logger.warning("PodRuntime: performRestart: entry not found",
+                           metadata: ["uid": .string(uid)])
+            return
+        }
+
+        let restartCount = entry.restartCount
+        let pod = entry.pod
+        let ip = entry.assignedIP
+
+        logger.info("PodRuntime: performing VM restart",
+                    metadata: ["uid": .string(uid),
+                               "restart_count": .stringConvertible(restartCount)])
+
+        // 古い shim を停止: SIGTERM → 5s 待機 → SIGKILL
+        if entry.isAlive {
+            entry.process.terminate()
+            for _ in 0..<50 {
+                if !entry.isAlive { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            if entry.isAlive {
+                kill(entry.process.processIdentifier, SIGKILL)
+            }
+        }
+
+        // 古い shim ファイルを掃除(IP は再利用するので解放しない)
+        // .exit は前インスタンスの exit code が残るので必ず消す(再クラッシュ時に新しい値で上書きされる)
+        try? FileManager.default.removeItem(atPath: entry.socketPath)
+        try? FileManager.default.removeItem(atPath: "\(entry.socketPath).exit")
+        try? FileManager.default.removeItem(atPath: entry.pidFilePath)
+        runningShims.removeValue(forKey: uid)
+
+        // 新しい shim をスポーン
+        let socketPath = entry.socketPath
+        let pidFilePath = entry.pidFilePath
+
+        let proc: Process
+        do {
+            proc = try spawnShim(uid: uid, socketPath: socketPath, pidFilePath: pidFilePath)
+        } catch {
+            logger.error("PodRuntime: restart spawnShim failed — will retry after backoff",
+                         metadata: ["uid": .string(uid), "error": "\(error)"])
+            // entry を backoff 状態で復元し、再度 triggerRestart がスケジュールされるよう
+            // exitCallback → reconcilePod → getPodStatus → triggerRestart の流れを維持する
+            let retryEntry = ShimEntry(
+                uid: uid, process: Process(), socketPath: socketPath, pidFilePath: pidFilePath,
+                assignedIP: ip, bootTime: entry.bootTime, pod: pod, recoveredPID: nil,
+                restartCount: restartCount, backoffSeconds: entry.backoffSeconds,
+                backoffDeadline: Date().addingTimeInterval(entry.backoffSeconds),
+                lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt
+            )
+            runningShims[uid] = retryEntry
+            await exitCallback?(uid)
+            return
+        }
+
+        guard await waitForReady(process: proc, timeout: 30) else {
+            proc.terminate()
+            logger.error("PodRuntime: restart READY timeout — will retry after backoff",
+                         metadata: ["uid": .string(uid)])
+            let retryEntry = ShimEntry(
+                uid: uid, process: Process(), socketPath: socketPath, pidFilePath: pidFilePath,
+                assignedIP: ip, bootTime: entry.bootTime, pod: pod, recoveredPID: nil,
+                restartCount: restartCount, backoffSeconds: entry.backoffSeconds,
+                backoffDeadline: Date().addingTimeInterval(entry.backoffSeconds),
+                lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt
+            )
+            runningShims[uid] = retryEntry
+            await exitCallback?(uid)
+            return
+        }
+
+        let createResp: ShimV1_CreatePodResponse
+        do {
+            createResp = try await callCreatePod(socketPath: socketPath, pod: pod, assignedIP: ip)
+        } catch {
+            proc.terminate()
+            logger.error("PodRuntime: restart CreatePod RPC failed — will retry after backoff",
+                         metadata: ["uid": .string(uid), "error": "\(error)"])
+            let retryEntry = ShimEntry(
+                uid: uid, process: Process(), socketPath: socketPath, pidFilePath: pidFilePath,
+                assignedIP: ip, bootTime: entry.bootTime, pod: pod, recoveredPID: nil,
+                restartCount: restartCount, backoffSeconds: entry.backoffSeconds,
+                backoffDeadline: Date().addingTimeInterval(entry.backoffSeconds),
+                lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt
+            )
+            runningShims[uid] = retryEntry
+            await exitCallback?(uid)
+            return
+        }
+
+        let bootTime = Date(timeIntervalSince1970: TimeInterval(createResp.bootTime))
+        persistMeta(uid: uid, ip: ip, socketPath: socketPath, pidFilePath: pidFilePath, pod: pod,
+                    restartCount: restartCount, backoffSeconds: entry.backoffSeconds,
+                    lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt)
+
+        // restartCount / backoff / lastState を前回の entry から引き継ぐ
+        // (runningShims は既に removeValue 済みなので entry の値を使う)
+        let newEntry = ShimEntry(
+            uid: uid,
+            process: proc,
+            socketPath: socketPath,
+            pidFilePath: pidFilePath,
+            assignedIP: ip,
+            bootTime: bootTime,
+            pod: pod,
+            recoveredPID: nil,
+            restartCount: restartCount,
+            backoffSeconds: entry.backoffSeconds,
+            // backoffDeadline を引き継がないと再起動成功のたびに nil リセットされ
+            // 次のクラッシュが必ず「即時再起動」パスに落ちて backoff が一切効かなくなる。
+            backoffDeadline: entry.backoffDeadline,
+            lastExitCode: entry.lastExitCode,
+            lastFinishedAt: entry.lastFinishedAt
+        )
+        runningShims[uid] = newEntry
+
+        logger.info("PodRuntime: VM restarted successfully",
+                    metadata: ["uid": .string(uid),
+                               "restart_count": .stringConvertible(restartCount),
+                               "ip": .string(ip)])
+
+        // PodController に再起動完了を通知 (status を Running に更新させる)
+        await exitCallback?(uid)
     }
 }
 
@@ -781,6 +1163,46 @@ struct ShimEntry: Sendable {
     /// recoverPods で再接続した場合のシム PID。
     /// この場合 process は dummyProc (isRunning=false) なので PID で生存確認する。
     let recoveredPID: Int32?
+    /// 再起動回数。CrashLoopBackOff の表示と backoff 計算に使う。
+    var restartCount: Int
+    /// 現在の backoff 待機秒数。10s→20s→40s→…→300s cap。再起動成功後も維持する。
+    var backoffSeconds: Double
+    /// 次回再起動が許可される時刻。backoff 待機中は nil 以外。
+    var backoffDeadline: Date?
+    /// 前インスタンスの終了 exit code。K8s lastState.terminated.exitCode に対応。再起動後のみ non-nil。
+    var lastExitCode: Int32?
+    /// 前インスタンスの終了時刻。K8s lastState.terminated.finishedAt に対応。
+    var lastFinishedAt: Date?
+
+    init(
+        uid: String,
+        process: Process,
+        socketPath: String,
+        pidFilePath: String,
+        assignedIP: String,
+        bootTime: Date,
+        pod: PodSpec,
+        recoveredPID: Int32?,
+        restartCount: Int = 0,
+        backoffSeconds: Double = 10.0,
+        backoffDeadline: Date? = nil,
+        lastExitCode: Int32? = nil,
+        lastFinishedAt: Date? = nil
+    ) {
+        self.uid = uid
+        self.process = process
+        self.socketPath = socketPath
+        self.pidFilePath = pidFilePath
+        self.assignedIP = assignedIP
+        self.bootTime = bootTime
+        self.pod = pod
+        self.recoveredPID = recoveredPID
+        self.restartCount = restartCount
+        self.backoffSeconds = backoffSeconds
+        self.backoffDeadline = backoffDeadline
+        self.lastExitCode = lastExitCode
+        self.lastFinishedAt = lastFinishedAt
+    }
 
     /// シムが生存しているかを確認する。
     /// 通常起動: process.isRunning、recoverPods 再接続: kill(recoveredPID, 0) == 0 で確認。

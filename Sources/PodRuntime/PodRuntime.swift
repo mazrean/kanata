@@ -12,6 +12,10 @@ public struct ContainerRuntimeStatus: Sendable {
     public let imageID: String
     public let containerID: String
     public let startedAt: Date?
+    /// 前インスタンスの終了 exit code (再起動時のみ non-nil)。K8s lastState.terminated.exitCode に対応。
+    public let lastExitCode: Int32?
+    /// 前インスタンスの終了時刻 (再起動時のみ non-nil)。K8s lastState.terminated.finishedAt に対応。
+    public let lastFinishedAt: Date?
 
     public init(
         name: String,
@@ -20,7 +24,9 @@ public struct ContainerRuntimeStatus: Sendable {
         image: String,
         imageID: String,
         containerID: String,
-        startedAt: Date? = nil
+        startedAt: Date? = nil,
+        lastExitCode: Int32? = nil,
+        lastFinishedAt: Date? = nil
     ) {
         self.name = name
         self.ready = ready
@@ -29,6 +35,8 @@ public struct ContainerRuntimeStatus: Sendable {
         self.imageID = imageID
         self.containerID = containerID
         self.startedAt = startedAt
+        self.lastExitCode = lastExitCode
+        self.lastFinishedAt = lastFinishedAt
     }
 }
 
@@ -171,6 +179,31 @@ public struct ContainerVolumeMount: Sendable {
 @available(*, deprecated, renamed: "VolumeSpec")
 public typealias VolumeMount = VolumeSpec
 
+// MARK: - ContainerRestarter
+
+/// liveness probe 失敗時にコンテナを再起動するコールバックプロトコル。
+/// PodRuntimeImpl が実装する(VM ごと再起動 — ADR-0006 Case A)。
+public protocol ContainerRestarter: Sendable {
+    /// 指定コンテナを再起動する。
+    /// ADR-0006: コンテナ単独再起動は不可のため Pod の VM ごと再起動する。
+    /// restartPolicy が Never の場合は何もしない。
+    /// - podUID: Pod の UID
+    /// - containerName: コンテナ名 (ログ用)
+    func restartContainer(podUID: String, containerName: String) async
+}
+
+// MARK: - RestartPolicy
+
+/// Pod の再起動ポリシー。K8s spec.restartPolicy と対応する。
+public enum RestartPolicy: String, Sendable, Codable {
+    /// 常に再起動する(デフォルト)
+    case always = "Always"
+    /// 失敗時のみ再起動する(exit code 非ゼロ)
+    case onFailure = "OnFailure"
+    /// 再起動しない
+    case never = "Never"
+}
+
 // MARK: - PodSpec
 
 /// PodController → PodRuntime に渡す Pod 仕様。
@@ -193,6 +226,8 @@ public struct PodSpec: Sendable {
     /// PodController 側から Resolver を呼ぶ時点では "" (空文字) でよい。
     /// downwardAPI status.podIP の env 注入は PodRuntime が IP 確定後に行う。
     public let podIP: String
+    /// Pod の再起動ポリシー。デフォルトは .always。
+    public let restartPolicy: RestartPolicy
 
     public init(
         uid: String,
@@ -203,7 +238,8 @@ public struct PodSpec: Sendable {
         volumes: [VolumeSpec] = [],
         cpus: Int = 1,
         memoryBytes: Int64 = 512 * 1024 * 1024,
-        podIP: String = ""
+        podIP: String = "",
+        restartPolicy: RestartPolicy = .always
     ) {
         self.uid = uid
         self.namespace = namespace
@@ -214,6 +250,7 @@ public struct PodSpec: Sendable {
         self.cpus = cpus
         self.memoryBytes = memoryBytes
         self.podIP = podIP
+        self.restartPolicy = restartPolicy
     }
 
     /// IP 確定後に podIP を差し込んだ新しい PodSpec を返す。
@@ -227,7 +264,8 @@ public struct PodSpec: Sendable {
             volumes: volumes,
             cpus: cpus,
             memoryBytes: memoryBytes,
-            podIP: ip
+            podIP: ip,
+            restartPolicy: restartPolicy
         )
     }
 }

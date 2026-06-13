@@ -39,8 +39,20 @@ public actor PodController {
     private let resolver: Resolver
     private let logger: Logger
 
+    /// probe 実行に使う ExecRunner (PodRuntime が実装)。
+    private let execRunner: (any ExecRunner)?
+    /// liveness/startup 失敗時の再起動ドライバ (#33 完成後に注入)。
+    private let restarter: (any ContainerRestarter)?
+
     /// 実行中の TokenManager と対応する Task。uid → (manager, task)
     private var tokenManagerTasks: [String: Task<Void, Never>] = [:]
+
+    /// 各コンテナの readiness 状態。uid → containerName → isReady
+    /// probe がない場合は nil (条件なし=Ready とみなす)。
+    private var containerReadiness: [String: [String: Bool]] = [:]
+
+    /// probe 管理。uid ごとに ProbeRunner を保持する。
+    private var probeController = PodProbeController()
 
     /// informer への参照。start() が呼ばれた後に設定される。
     /// PodLogIndex.podUID が informer キャッシュから (ns, name) → uid を引くために使う。
@@ -53,6 +65,8 @@ public actor PodController {
         rawRestClient: any RawRestClient,
         podRuntime: any PodRuntime,
         resolver: Resolver,
+        execRunner: (any ExecRunner)? = nil,
+        restarter: (any ContainerRestarter)? = nil,
         logger: Logger
     ) {
         self.config = config
@@ -61,6 +75,8 @@ public actor PodController {
         self.rawRestClient = rawRestClient
         self.podRuntime = podRuntime
         self.resolver = resolver
+        self.execRunner = execRunner
+        self.restarter = restarter
         self.logger = logger
     }
 
@@ -94,7 +110,7 @@ public actor PodController {
         }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { [self] in
+            group.addTask {
                 await informer.run()
             }
             group.addTask { [self] in
@@ -210,10 +226,11 @@ public actor PodController {
         if let status = try await podRuntime.getPodStatus(uid: uid) {
             switch status.phase {
             case "Pending":
-                // startPod 進行中 — 何もしない
+                // startPod または restart が進行中 — 何もしない
                 return
             case "Running":
-                // 既に Running — 何もしない
+                // Running — status を PUT して restartCount などを最新化する
+                try await updatePodStatus(pod: pod, runtimeStatus: status)
                 return
             case "Succeeded":
                 // 全コンテナが正常終了 — phase を Succeeded に PUT して終わり
@@ -360,6 +377,98 @@ public actor PodController {
 
         try await emitEvent(pod: pod, reason: "Started", message: "Pod VM started", eventType: "Normal")
         try await updatePodStatus(pod: pod, runtimeStatus: status)
+
+        // probe を開始する。ExecRunner がなければ probe は実行しない。
+        if let runner = execRunner, let usablePodIP = status.podIP {
+            await startProbes(pod: pod, podUID: uid, podIP: usablePodIP, execRunner: runner)
+        }
+    }
+
+    // MARK: - Probe management
+
+    private func startProbes(
+        pod: core.v1.Pod,
+        podUID: String,
+        podIP: String,
+        execRunner: any ExecRunner
+    ) async {
+        // readiness がある場合は「未確認=NotReady」として初期化する
+        let containers = pod.spec?.containers ?? []
+        var readinessInit: [String: Bool] = [:]
+        for c in containers {
+            if c.readinessProbe != nil {
+                readinessInit[c.name] = false
+            }
+        }
+        if !readinessInit.isEmpty {
+            containerReadiness[podUID] = readinessInit
+        }
+
+        let restarter = self.restarter
+        let log = self.logger
+        let podRef = pod
+
+        await probeController.startProbes(
+            for: pod,
+            podUID: podUID,
+            podIP: podIP,
+            execRunner: execRunner,
+            restarter: restarter,
+            readinessCallback: { [weak self] uid, containerName, ready in
+                guard let self else { return }
+                await self.handleReadinessChange(pod: podRef, podUID: uid,
+                                                 containerName: containerName, ready: ready, logger: log)
+            },
+            logger: log
+        )
+    }
+
+    private func handleReadinessChange(
+        pod: core.v1.Pod,
+        podUID: String,
+        containerName: String,
+        ready: Bool,
+        logger: Logger
+    ) async {
+        containerReadiness[podUID, default: [:]][containerName] = ready
+
+        let allReady = containerReadiness[podUID]?.values.allSatisfy { $0 } ?? true
+        logger.info("PodController: readiness changed",
+                    metadata: ["uid": .string(podUID), "container": .string(containerName),
+                               "ready": .stringConvertible(ready), "allReady": .stringConvertible(allReady)])
+
+        // Pod status を更新して Ready condition を反映する
+        guard let namespace = pod.metadata?.namespace,
+              let name = pod.metadata?.name else { return }
+        do {
+            let currentPod = try await podClient.getPod(namespace: namespace, name: name)
+            if let status = try await podRuntime.getPodStatus(uid: podUID) {
+                // readiness を runtimeStatus に反映させた形で PUT する
+                var adjustedStatus = status
+                adjustedStatus = PodRuntimeStatus(
+                    podUID: podUID,
+                    phase: adjustedStatus.phase,
+                    podIP: adjustedStatus.podIP,
+                    containerStatuses: adjustedStatus.containerStatuses.map { cs in
+                        ContainerRuntimeStatus(
+                            name: cs.name,
+                            ready: containerReadiness[podUID]?[cs.name] ?? cs.ready,
+                            restartCount: cs.restartCount,
+                            image: cs.image,
+                            imageID: cs.imageID,
+                            containerID: cs.containerID,
+                            startedAt: cs.startedAt
+                        )
+                    },
+                    initContainerStatuses: adjustedStatus.initContainerStatuses,
+                    startTime: adjustedStatus.startTime
+                )
+                try await updatePodStatus(pod: currentPod, runtimeStatus: adjustedStatus)
+            }
+        } catch {
+            logger.warning("PodController: readiness status update failed",
+                           metadata: ["uid": .string(podUID), "error": .string("\(error)")])
+        }
     }
 
     // MARK: - SA Token helpers
@@ -395,6 +504,10 @@ public actor PodController {
         guard let uid = pod.metadata?.uid,
               let namespace = pod.metadata?.namespace,
               let name = pod.metadata?.name else { return }
+
+        // probe を停止する
+        await probeController.stopProbes(podUID: uid)
+        containerReadiness.removeValue(forKey: uid)
 
         // TokenManager を停止する
         tokenManagerTasks[uid]?.cancel()
@@ -490,15 +603,25 @@ public actor PodController {
 
         func buildContainerStatusEntry(_ cs: ContainerRuntimeStatus) -> [String: Any] {
             var stateDict: [String: Any] = [:]
-            if cs.ready, let startedAt = cs.startedAt {
+            // state(running/waiting/terminated)は readiness とは独立。
+            // readiness probe 失敗中でもコンテナは「走っている」ので state.running のまま、
+            // ready フィールドだけ false にする(K8s と同じ)。terminated を一度 PUT すると
+            // apiserver が non-terminated への遷移を拒否する(HTTP 422)ため特に重要。
+            if runtimeStatus.phase == "Running", let startedAt = cs.startedAt {
                 stateDict["running"] = ["startedAt": iso8601String(startedAt)] as [String: Any]
+            } else if cs.lastExitCode != nil, cs.startedAt == nil {
+                // 再起動の合間(未起動 + 前回終了情報あり)= CrashLoopBackOff 待機中
+                stateDict["waiting"] = [
+                    "reason": "CrashLoopBackOff",
+                    "message": "back-off restarting failed container",
+                ] as [String: Any]
             } else {
                 stateDict["terminated"] = [
                     "exitCode": 0,
                     "reason": "Completed",
                 ] as [String: Any]
             }
-            return [
+            var entry: [String: Any] = [
                 "name": cs.name,
                 "ready": cs.ready,
                 "restartCount": Int(cs.restartCount),
@@ -506,7 +629,16 @@ public actor PodController {
                 "imageID": cs.imageID,
                 "containerID": cs.containerID,
                 "state": stateDict,
-            ] as [String: Any]
+            ]
+            // lastState.terminated: 再起動後のみ前インスタンスの終了情報を付加する
+            if let exitCode = cs.lastExitCode {
+                var lastTerminated: [String: Any] = ["exitCode": Int(exitCode), "reason": "Error"]
+                if let finishedAt = cs.lastFinishedAt {
+                    lastTerminated["finishedAt"] = iso8601String(finishedAt)
+                }
+                entry["lastState"] = ["terminated": lastTerminated] as [String: Any]
+            }
+            return entry
         }
 
         let containerStatuses = runtimeStatus.containerStatuses.map(buildContainerStatusEntry)
@@ -528,11 +660,21 @@ public actor PodController {
         }
 
         // conditions
+        // readiness probe がある場合は containerReadiness で判定する。
+        // probe がない(containerReadiness[uid] == nil)場合は phase だけで判定する。
+        let uid = runtimeStatus.podUID
         let isRunning = runtimeStatus.phase == "Running"
+        let containersReady: Bool
+        if let readiness = containerReadiness[uid] {
+            // readiness probe が設定されているコンテナが全て ready かつ Running
+            containersReady = isRunning && readiness.values.allSatisfy { $0 }
+        } else {
+            containersReady = isRunning
+        }
         statusDict["conditions"] = [
-            ["type": "Ready", "status": isRunning ? "True" : "False",
+            ["type": "Ready", "status": containersReady ? "True" : "False",
              "lastTransitionTime": now] as [String: Any],
-            ["type": "ContainersReady", "status": isRunning ? "True" : "False",
+            ["type": "ContainersReady", "status": containersReady ? "True" : "False",
              "lastTransitionTime": now] as [String: Any],
             ["type": "Initialized", "status": "True", "lastTransitionTime": now] as [String: Any],
             ["type": "PodScheduled", "status": "True", "lastTransitionTime": now] as [String: Any],

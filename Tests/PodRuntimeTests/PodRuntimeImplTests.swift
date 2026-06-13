@@ -16,7 +16,8 @@ private func makeTmpRunDir() -> String {
 
 // PodRuntimeImpl を shim spawn なしでテストするためのヘルパー。
 // meta ファイルを直接書いて recoverPods を呼ぶことで IP 再構築ロジックをテストする。
-private func writeMetaFile(runDir: String, uid: String, ip: String, pid: Int32) {
+private func writeMetaFile(runDir: String, uid: String, ip: String, pid: Int32,
+                           restartPolicy: String = "Always") {
     let metaPath = "\(runDir)/\(uid).meta"
     let pidFilePath = "\(runDir)/\(uid).pid"
     let socketPath = "\(runDir)/\(uid).sock"
@@ -33,6 +34,7 @@ private func writeMetaFile(runDir: String, uid: String, ip: String, pid: Int32) 
         "socketPath": socketPath,
         "pidFilePath": pidFilePath,
         "containers": [] as [[String: Any]],
+        "restartPolicy": restartPolicy,
     ]
     if let data = try? JSONSerialization.data(withJSONObject: dict) {
         try? data.write(to: URL(fileURLWithPath: metaPath))
@@ -81,14 +83,16 @@ struct PodRuntimeImplTests {
         #expect(ips.isEmpty)
     }
 
-    @Test("recoverPods: 死んだ PID のメタはクリーンアップされる")
+    @Test("recoverPods: 死んだ PID + restartPolicy:Never のメタはクリーンアップされる")
     func testRecoverPodsRemovesStaleMeta() async throws {
         let runDir = makeTmpRunDir()
         defer { try? FileManager.default.removeItem(atPath: runDir) }
 
         // 存在しない PID (Int32.max は通常存在しない)
         let deadPid: Int32 = 2_000_000
-        writeMetaFile(runDir: runDir, uid: "stale-pod", ip: "192.168.200.10", pid: deadPid)
+        // restartPolicy:Never = シム死亡 = Pod は終了済み → meta は掃除されるべき
+        writeMetaFile(runDir: runDir, uid: "stale-pod", ip: "192.168.200.10", pid: deadPid,
+                      restartPolicy: "Never")
 
         let metaPath = "\(runDir)/stale-pod.meta"
         #expect(FileManager.default.fileExists(atPath: metaPath))
@@ -104,6 +108,33 @@ struct PodRuntimeImplTests {
 
         // stale meta は削除されている
         #expect(!FileManager.default.fileExists(atPath: metaPath))
+    }
+
+    @Test("recoverPods: 死んだ PID + restartPolicy:Always のメタは保持される (CrashLoopBackOff 復元)")
+    func testRecoverPodsKeepsRestartableStaleMeta() async throws {
+        let runDir = makeTmpRunDir()
+        defer { try? FileManager.default.removeItem(atPath: runDir) }
+
+        // restartPolicy:Always のシムが死んでいる = CrashLoopBackOff の backoff 待機中の可能性。
+        // meta を消すと restartCount が 0 にリセットされるため保持して再起動を再開すべき。
+        let deadPid: Int32 = 2_000_000
+        writeMetaFile(runDir: runDir, uid: "crash-pod", ip: "192.168.200.11", pid: deadPid,
+                      restartPolicy: "Always")
+
+        let metaPath = "\(runDir)/crash-pod.meta"
+        #expect(FileManager.default.fileExists(atPath: metaPath))
+
+        let runtime = PodRuntimeImpl(
+            shimBinary: "/nonexistent/shim",
+            kernelPath: "/nonexistent/kernel",
+            runDir: runDir,
+            logger: Logger(label: "test")
+        )
+
+        _ = try await runtime.recoverPods()
+
+        // restartable な Pod の meta は保持される(新規 startPod 扱いで restartCount=0 に戻さない)
+        #expect(FileManager.default.fileExists(atPath: metaPath))
     }
 
     @Test("allocatedIPs: startPod 失敗時に IP がリリースされる")

@@ -58,7 +58,7 @@ struct KanataPodShim: AsyncParsableCommand {
             logger.debug("pid file written", metadata: ["path": .string(pidFile)])
         }
 
-        let shimService = PodShimService(podUID: podUID, logger: logger)
+        let shimService = PodShimService(podUID: podUID, socketPath: socketPath, logger: logger)
 
         let server = GRPCServer(
             transport: .http2NIOPosix(
@@ -100,6 +100,10 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
     private let podUID: String
     private let logger: Logger
     private let lock = NSLock()
+    /// シム終了直前にコンテナ代表 exit code を書き出すファイル。
+    /// シムプロセスの終了コードは常に 0 なので、PodRuntime がここを読んで
+    /// lastState.terminated.exitCode / restartPolicy 判定に使う。
+    private let exitFilePath: String
 
     // VM lifecycle state (protected by lock)
     private var vmState: VMState = .idle
@@ -127,8 +131,9 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
         case stopped = "stopped"
     }
 
-    init(podUID: String, logger: Logger) {
+    init(podUID: String, socketPath: String, logger: Logger) {
         self.podUID = podUID
+        self.exitFilePath = "\(socketPath).exit"
         self.logger = logger
     }
 
@@ -388,30 +393,109 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
     // MARK: - Internal
 
     func requestStop(gracePeriodSeconds: UInt32) async {
-        let pod = lock.withLock { () -> LinuxPod? in
-            guard vmState == .running || vmState == .starting else { return nil }
+        let (pod, runningIDs) = lock.withLock { () -> (LinuxPod?, [String]) in
+            guard vmState == .running || vmState == .starting else { return (nil, []) }
             vmState = .stopping
-            return vmPod
+            let ids = containerStatuses.compactMap { id, entry in
+                entry.state == "running" ? id : nil
+            }
+            return (vmPod, ids)
         }
         guard let pod else {
-            lock.withLock { vmState = .stopped }
+            // vmState が .stopping/.stopped/.idle のとき: VM は未起動または既に停止処理中。
+            // ここではコンテナ exit code だけ記録してから exit する。
+            let repExitCode: Int32 = lock.withLock {
+                vmState = .stopped
+                return containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
+            }
+            do {
+                try "\(repExitCode)\n".write(toFile: exitFilePath, atomically: true, encoding: .utf8)
+                logger.info("graceful stop: exit file written (early exit)",
+                            metadata: ["path": .string(exitFilePath), "container_exit_code": "\(repExitCode)"])
+            } catch {
+                logger.error("graceful stop: failed to write exit file (early exit)",
+                             metadata: ["path": .string(exitFilePath), "error": "\(error)"])
+            }
             exit(0)
-            return
         }
 
-        logger.info("stopping VM", metadata: ["grace": "\(gracePeriodSeconds)"])
-        try? await withTimeout(nanoseconds: UInt64(gracePeriodSeconds) * 1_000_000_000) {
-            try? await pod.stop()
+        // Step 1: 実行中のコンテナ PID1 に SIGTERM を送る (graceful shutdown 要求)
+        if !runningIDs.isEmpty {
+            logger.info("graceful stop: sending SIGTERM to containers",
+                        metadata: ["grace": "\(gracePeriodSeconds)", "containers": "\(runningIDs)"])
+            for id in runningIDs {
+                do {
+                    try await pod.killContainer(id, signal: .term)
+                } catch {
+                    logger.warning("graceful stop: SIGTERM failed",
+                                   metadata: ["container": .string(id), "error": "\(error)"])
+                }
+            }
         }
-        lock.withLock {
+
+        // Step 2: gracePeriod 待機。全コンテナが先に terminated になれば早期終了。
+        if gracePeriodSeconds > 0 {
+            logger.info("graceful stop: waiting for grace period",
+                        metadata: ["grace": "\(gracePeriodSeconds)"])
+            let deadlineNS = UInt64(gracePeriodSeconds) * 1_000_000_000
+            let startNS = DispatchTime.now().uptimeNanoseconds
+            while true {
+                let stillRunning = lock.withLock {
+                    containerStatuses.values.contains { $0.state == "running" }
+                }
+                if !stillRunning { break }
+                let elapsed = DispatchTime.now().uptimeNanoseconds - startNS
+                if elapsed >= deadlineNS { break }
+                try? await Task.sleep(nanoseconds: min(100_000_000, deadlineNS - elapsed))
+            }
+        }
+
+        // Step 3: grace 期間超過後もまだ running なコンテナに SIGKILL を送る
+        let remainingIDs = lock.withLock {
+            containerStatuses.compactMap { id, entry in
+                entry.state == "running" ? id : nil
+            }
+        }
+        if !remainingIDs.isEmpty {
+            logger.info("graceful stop: sending SIGKILL to remaining containers",
+                        metadata: ["containers": "\(remainingIDs)"])
+            for id in remainingIDs {
+                do {
+                    try await pod.killContainer(id, signal: .kill)
+                } catch {
+                    logger.warning("graceful stop: SIGKILL failed",
+                                   metadata: ["container": .string(id), "error": "\(error)"])
+                }
+            }
+            // SIGKILL の後少し待つ
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+
+        // Step 4: VM を停止する
+        logger.info("graceful stop: stopping VM")
+        try? await pod.stop()
+        let repExitCode: Int32 = lock.withLock {
             vmState = .stopped
             for key in containerStatuses.keys {
                 if containerStatuses[key]?.state == "running" {
                     containerStatuses[key]?.state = "terminated"
                 }
             }
+            // 代表 exit code: 最初の非ゼロ。全て 0 なら 0。
+            // 単一コンテナ Pod ではそのコンテナの exit code そのもの。
+            return containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
         }
-        logger.info("VM stopped — exiting")
+        // シム終了コードは常に 0 のため、コンテナ exit code をファイルに残して
+        // PodRuntime が lastState / restartPolicy 判定に使えるようにする。
+        do {
+            try "\(repExitCode)\n".write(toFile: exitFilePath, atomically: true, encoding: .utf8)
+            logger.info("graceful stop: exit file written",
+                        metadata: ["path": .string(exitFilePath), "container_exit_code": "\(repExitCode)"])
+        } catch {
+            logger.error("graceful stop: failed to write exit file",
+                         metadata: ["path": .string(exitFilePath), "error": "\(error)"])
+        }
+        logger.info("VM stopped — exiting", metadata: ["container_exit_code": "\(repExitCode)"])
         exit(0)
     }
 

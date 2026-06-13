@@ -53,8 +53,12 @@ public final class FakePodRuntime: PodRuntime, @unchecked Sendable {
         return status
     }
 
+    /// stopPod が呼ばれたときの gracePeriod を uid でキーにして記録する。
+    public var stoppedGracePeriods: [String: Duration] = [:]
+
     public func stopPod(uid: String, gracePeriod: Duration) async throws {
         stoppedPods.append(uid)
+        stoppedGracePeriods[uid] = gracePeriod
         statuses.removeValue(forKey: uid)
     }
 

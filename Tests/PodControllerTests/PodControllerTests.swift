@@ -91,7 +91,8 @@ private func makePod(
     namespace: String = "default",
     nodeName: String = "kanata-test",
     resourceVersion: String = "1",
-    deletionTimestamp: Date? = nil
+    deletionTimestamp: Date? = nil,
+    terminationGracePeriodSeconds: Int64? = nil
 ) -> core.v1.Pod {
     core.v1.Pod(
         metadata: meta.v1.ObjectMeta(
@@ -103,7 +104,8 @@ private func makePod(
         ),
         spec: core.v1.PodSpec(
             containers: [core.v1.Container(image: "nginx:alpine", name: "nginx")],
-            nodeName: nodeName
+            nodeName: nodeName,
+            terminationGracePeriodSeconds: terminationGracePeriodSeconds
         )
     )
 }
@@ -697,5 +699,74 @@ struct PodLogIndexTests {
 
         let wrongNS = await controller.podUID(namespace: "kube-system", name: "my-pod")
         #expect(wrongNS == nil)
+    }
+
+    // MARK: graceful termination
+
+    @Test("terminationGracePeriodSeconds が stopPod の gracePeriod に渡される")
+    func testGracePeriodPassedToStopPod() async throws {
+        let podClient = FakePodClient()
+        let eventClient = FakeEventClient()
+        let rawClient = NoopRawRestClient()
+        let runtime = FakePodRuntime()
+
+        // terminationGracePeriodSeconds=45 の Pod を deletionTimestamp 付きで注入
+        let pod = makePod(
+            uid: "grace-uid",
+            deletionTimestamp: Date(),
+            terminationGracePeriodSeconds: Int64(45)
+        )
+        podClient.injectPod(pod)
+        runtime.statuses["grace-uid"] = PodRuntimeStatus(
+            podUID: "grace-uid", phase: "Running", podIP: "10.0.0.1"
+        )
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: eventClient,
+            rawRestClient: rawClient,
+            podRuntime: runtime
+        )
+
+        let t = Task { try await controller.start() }
+        try await Task.sleep(for: .milliseconds(300))
+        t.cancel()
+        _ = try? await t.value
+
+        // stopPod が呼ばれ、gracePeriod=45s が渡されたことを確認
+        #expect(runtime.stoppedPods.contains("grace-uid"))
+        let gracePeriod = runtime.stoppedGracePeriods["grace-uid"]
+        #expect(gracePeriod == .seconds(45))
+    }
+
+    @Test("terminationGracePeriodSeconds 未設定 → デフォルト 30s が stopPod に渡される")
+    func testGracePeriodDefaultsTo30s() async throws {
+        let podClient = FakePodClient()
+        let eventClient = FakeEventClient()
+        let rawClient = NoopRawRestClient()
+        let runtime = FakePodRuntime()
+
+        // terminationGracePeriodSeconds なしの Pod を deletionTimestamp 付きで注入
+        let pod = makePod(uid: "grace-default-uid", deletionTimestamp: Date())
+        podClient.injectPod(pod)
+        runtime.statuses["grace-default-uid"] = PodRuntimeStatus(
+            podUID: "grace-default-uid", phase: "Running", podIP: "10.0.0.1"
+        )
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: eventClient,
+            rawRestClient: rawClient,
+            podRuntime: runtime
+        )
+
+        let t = Task { try await controller.start() }
+        try await Task.sleep(for: .milliseconds(300))
+        t.cancel()
+        _ = try? await t.value
+
+        #expect(runtime.stoppedPods.contains("grace-default-uid"))
+        let gracePeriod = runtime.stoppedGracePeriods["grace-default-uid"]
+        #expect(gracePeriod == .seconds(30))
     }
 }

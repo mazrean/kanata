@@ -112,6 +112,8 @@ struct Kanata: AsyncParsableCommand {
             rawRestClient: rawRestClient,
             podRuntime: podRuntime,
             resolver: resolver,
+            execRunner: podRuntime,
+            restarter: podRuntime,
             logger: Logger(label: "kanata.podcontroller")
         )
 
