@@ -20,6 +20,7 @@ import KanataShimAPI
 import Logging
 import NetdXPC
 import XPC
+import struct ContainerizationOS.Terminal
 import vmnet
 
 @main
@@ -210,6 +211,178 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
         logger.info("StopPod RPC", metadata: ["grace": "\(request.gracePeriodSeconds)"])
         await requestStop(gracePeriodSeconds: request.gracePeriodSeconds)
         return ShimV1_StopPodResponse()
+    }
+
+    // Exec RPC: bidi streaming。最初のメッセージは必ず setup、以降は stdin_chunk/resize/stdin_close。
+    func exec(
+        request: GRPCCore.StreamingServerRequest<ShimV1_ExecClientMessage>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_ExecServerMessage> {
+        // --- setup メッセージを先読み ---
+        var msgIter = request.messages.makeAsyncIterator()
+        guard let firstMsg = try await msgIter.next(),
+              case .setup(let setup) = firstMsg.payload
+        else {
+            throw GRPCCore.RPCError(code: .invalidArgument, message: "first message must be ExecSetup")
+        }
+
+        let pod = lock.withLock { vmPod }
+        guard let pod else {
+            throw GRPCCore.RPCError(code: .failedPrecondition, message: "VM not running")
+        }
+
+        logger.info("Exec RPC", metadata: [
+            "container": .string(setup.containerID),
+            "process_id": .string(setup.processID),
+            "command": "\(setup.command)",
+            "tty": "\(setup.tty)",
+        ])
+
+        // --- stdout/stderr を gRPC stream に繋ぐブリッジ ---
+        // Containerization の Writer は同期、RPCWriter は async のため AsyncStream で仲介する。
+        let outputBridge = ExecOutputBridge()
+
+        // --- stdin ブリッジ: AsyncStream を ReaderStream adapter でラップ ---
+        let (stdinStream, stdinCont) = AsyncStream<Data>.makeStream()
+        let stdinReader = GRPCStdinReader(stream: stdinStream)
+
+        // msgIter は non-Sendable だがここでは Task B のみがアクセスするため安全。
+        // nonisolated(unsafe) でラップして Sendable 境界チェックを回避する。
+        nonisolated(unsafe) var unsafeIter = msgIter
+
+        return GRPCCore.StreamingServerResponse(of: ShimV1_ExecServerMessage.self) { [weak self] writer in
+            guard let self else {
+                return [:]
+            }
+
+            // --- CreateProcess: execInContainer で vminitd にプロセス仕様を送信 ---
+            let processID = setup.processID.isEmpty ? UUID().uuidString : setup.processID
+            self.logger.debug("exec: creating process in vminitd", metadata: [
+                "container": .string(setup.containerID),
+                "process_id": .string(processID),
+                "command": "\(setup.command.isEmpty ? ["sh"] : setup.command)",
+                "tty": "\(setup.tty)",
+                "tty_rows": "\(setup.ttyRows)",
+                "tty_cols": "\(setup.ttyCols)",
+                "working_dir": .string(setup.workingDir.isEmpty ? "(default)" : setup.workingDir),
+                "env_count": "\(setup.env.count)",
+            ])
+            let process = try await pod.execInContainer(
+                setup.containerID,
+                processID: processID
+            ) { config in
+                config.arguments = setup.command.isEmpty ? ["sh"] : setup.command
+                if !setup.env.isEmpty { config.environmentVariables = setup.env }
+                if !setup.workingDir.isEmpty { config.workingDirectory = setup.workingDir }
+                config.stdin = stdinReader
+                if setup.tty {
+                    config.terminal = true
+                    config.stdout = outputBridge.makeWriter(isStdout: true)
+                    // TTY 時: stderr は stdout に統合されるため nil のまま
+                } else {
+                    config.terminal = false
+                    config.stdout = outputBridge.makeWriter(isStdout: true)
+                    config.stderr = outputBridge.makeWriter(isStdout: false)
+                }
+            }
+            self.logger.info("exec: process created (vminitd CreateProcess OK)", metadata: [
+                "container": .string(setup.containerID),
+                "process_id": .string(processID),
+                "tty": "\(setup.tty)",
+            ])
+
+            // --- StartProcess ---
+            try await process.start()
+            self.logger.info("exec: process started (vminitd StartProcess OK)", metadata: [
+                "container": .string(setup.containerID),
+                "process_id": .string(processID),
+            ])
+
+            // --- 初期リサイズ (TTY のみ) ---
+            if setup.tty && (setup.ttyRows > 0 || setup.ttyCols > 0) {
+                let cols = UInt16(clamping: setup.ttyCols)
+                let rows = UInt16(clamping: setup.ttyRows)
+                self.logger.debug("exec: initial resize (ResizeProcess)", metadata: [
+                    "container": .string(setup.containerID),
+                    "process_id": .string(processID),
+                    "cols": "\(cols)",
+                    "rows": "\(rows)",
+                ])
+                try? await process.resize(to: Terminal.Size(width: cols, height: rows))
+            }
+
+            // --- 並行処理 ---
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                // Task A: outputBridge の stream を消費して gRPC writer に書く
+                group.addTask {
+                    for await chunk in outputBridge.stream {
+                        var msg = ShimV1_ExecServerMessage()
+                        switch chunk {
+                        case .stdout(let data): msg.stdoutChunk = data
+                        case .stderr(let data): msg.stderrChunk = data
+                        }
+                        try await writer.write(msg)
+                    }
+                }
+
+                // Task B: クライアントからの stdin_chunk / resize / stdin_close を処理
+                // unsafeIter は nonisolated(unsafe) でラップ済み。この Task のみがアクセスする。
+                group.addTask {
+                    defer { stdinCont.finish() }
+                    while let msg = try await unsafeIter.next() {
+                        switch msg.payload {
+                        case .stdinChunk(let data):
+                            stdinCont.yield(data)
+                        case .resize(let ev):
+                            let cols = UInt16(clamping: ev.cols)
+                            let rows = UInt16(clamping: ev.rows)
+                            guard cols > 0 && rows > 0 else {
+                                self.logger.debug("exec: resize event skipped (cols=0 or rows=0)", metadata: [
+                                    "container": .string(setup.containerID),
+                                    "process_id": .string(processID),
+                                    "cols": "\(cols)", "rows": "\(rows)",
+                                ])
+                                break
+                            }
+                            self.logger.debug("exec: resize event (ResizeProcess)", metadata: [
+                                "container": .string(setup.containerID),
+                                "process_id": .string(processID),
+                                "cols": "\(cols)",
+                                "rows": "\(rows)",
+                            ])
+                            try? await process.resize(to: Terminal.Size(width: cols, height: rows))
+                        case .stdinClose:
+                            return
+                        case .setup, .none:
+                            break
+                        }
+                    }
+                }
+
+                // Task C: プロセス終了待ち → bridge を閉じ → exit_code を送信 (WaitProcess)
+                group.addTask {
+                    let status = try await process.wait()
+                    // wait() は waitIoComplete() も内部で呼ぶ。I/O 完了後に bridge を閉じる。
+                    outputBridge.finish()
+                    self.logger.info("exec: process exited (vminitd WaitProcess OK)", metadata: [
+                        "container": .string(setup.containerID),
+                        "process_id": .string(processID),
+                        "exit_code": "\(status.exitCode)",
+                    ])
+                    var msg = ShimV1_ExecServerMessage()
+                    msg.exitCode = status.exitCode
+                    try await writer.write(msg)
+                }
+
+                // Task A (output drain) と Task C (process wait + exit_code) の両方が終わるのを待つ。
+                // Task B (stdin relay) は Task C キャンセルで止まる。
+                try await group.waitForAll()
+            }
+
+            try? await process.closeStdin()
+            try? await process.delete()
+            return [:]
+        }
     }
 
     // MARK: - Internal
@@ -657,5 +830,76 @@ func normalizeImageReference(_ ref: String) -> String {
     } else {
         // "user/image" → "docker.io/user/image"
         return "docker.io/\(namePart)\(tagPart)\(suffix)"
+    }
+}
+
+// MARK: - Concurrency helpers
+
+// non-Sendable な値を単一 Task から使うときに Sendable 境界を渡すためのラッパー。
+// 複数 Task から同時アクセスしないことを呼び出し側が保証すること。
+final class UncheckedSendableBox<T>: @unchecked Sendable {
+    var value: T
+    init(_ value: T) { self.value = value }
+}
+
+// MARK: - Exec I/O Adapters
+
+// stdout/stderr の Data を gRPC response stream に転送するブリッジ。
+// Containerization の Writer は同期呼び出しで、RPCWriter は async のため AsyncStream を介する。
+enum ExecOutputChunk: Sendable {
+    case stdout(Data)
+    case stderr(Data)
+}
+
+final class ExecOutputBridge: @unchecked Sendable {
+    private let cont: AsyncStream<ExecOutputChunk>.Continuation
+    let stream: AsyncStream<ExecOutputChunk>
+
+    init() {
+        (stream, cont) = AsyncStream<ExecOutputChunk>.makeStream()
+    }
+
+    func makeWriter(isStdout: Bool) -> ExecChunkWriter {
+        ExecChunkWriter(bridge: self, isStdout: isStdout)
+    }
+
+    func yield(_ chunk: ExecOutputChunk) {
+        cont.yield(chunk)
+    }
+
+    func finish() {
+        cont.finish()
+    }
+}
+
+// Containerization.Writer を実装して ExecOutputBridge に書き込む。
+final class ExecChunkWriter: Containerization.Writer, @unchecked Sendable {
+    private let bridge: ExecOutputBridge
+    private let isStdout: Bool
+
+    init(bridge: ExecOutputBridge, isStdout: Bool) {
+        self.bridge = bridge
+        self.isStdout = isStdout
+    }
+
+    func write(_ data: Data) throws {
+        bridge.yield(isStdout ? .stdout(data) : .stderr(data))
+    }
+
+    func close() throws {
+        // bridge.finish() は process.wait() 完了後に呼ぶ。ここでは何もしない。
+    }
+}
+
+// gRPC クライアントからの stdin チャンクを Containerization の ReaderStream に変換する。
+final class GRPCStdinReader: Containerization.ReaderStream, @unchecked Sendable {
+    private let underlying: AsyncStream<Data>
+
+    init(stream: AsyncStream<Data>) {
+        self.underlying = stream
+    }
+
+    func stream() -> AsyncStream<Data> {
+        underlying
     }
 }

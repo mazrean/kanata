@@ -87,7 +87,98 @@ public struct LogReader: Sendable {
         }
     }
 
+    // MARK: - Follow mode (entries)
+
+    /// ログを `CRILogEntry` の AsyncStream として返す。
+    /// attach ブリッジなど、stdout/stderr チャンネルの分離が必要な用途向け。
+    ///
+    /// `follow=true` なら EOF 後も新規行をストリームし続ける。
+    /// キャンセルで終了する。
+    ///
+    /// - Parameters:
+    ///   - query: クエリパラメータ(timestamps フラグは無視)
+    ///   - now:   sinceSeconds 計算の基準時刻
+    /// - Returns: `CRILogEntry` の非同期ストリーム
+    public func streamWithStream(query: ContainerLogsQuery, now: Date = Date()) -> AsyncStream<CRILogEntry> {
+        AsyncStream { continuation in
+            let task = Task {
+                do {
+                    try await self.streamEntries(query: query, now: now, continuation: continuation)
+                } catch is CancellationError {
+                    // 正常終了
+                } catch {
+                    logger.warning("LogReader: streamWithStream error", metadata: ["error": .string("\(error)")])
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
     // MARK: - Private
+
+    private func streamEntries(
+        query: ContainerLogsQuery,
+        now: Date,
+        continuation: AsyncStream<CRILogEntry>.Continuation
+    ) async throws {
+        // --- Phase 1: 既存行を読む ---
+        let content = try String(contentsOfFile: logFilePath, encoding: .utf8)
+        let rawLines = content.components(separatedBy: "\n")
+
+        let sinceDate = query.effectiveSinceDate(relativeTo: now)
+        var entries: [CRILogEntry] = []
+        for raw in rawLines {
+            guard !raw.isEmpty else { continue }
+            guard let entry = CRILogParser.parseLine(raw) else { continue }
+            guard ContainerLogsFilter.passesTimeFilter(entry, sinceDate: sinceDate) else { continue }
+            entries.append(entry)
+        }
+
+        let filtered = ContainerLogsFilter.applyTailLines(entries, tailLines: query.tailLines)
+        for entry in filtered {
+            try Task.checkCancellation()
+            continuation.yield(entry)
+        }
+
+        guard query.follow else { return }
+
+        // --- Phase 2: follow モード ---
+        guard let fh = FileHandle(forReadingAtPath: logFilePath) else {
+            logger.warning("LogReader: streamEntries follow: cannot open file",
+                           metadata: ["path": .string(logFilePath)])
+            return
+        }
+        defer { try? fh.close() }
+
+        let initialSize = (try? FileManager.default.attributesOfItem(atPath: logFilePath)[.size] as? Int) ?? 0
+        try fh.seek(toOffset: UInt64(initialSize))
+
+        var partialLine = ""
+
+        while !Task.isCancelled {
+            try await Task.sleep(for: .milliseconds(100))
+            try Task.checkCancellation()
+
+            let data = fh.availableData
+            guard !data.isEmpty else { continue }
+            guard let chunk = String(data: data, encoding: .utf8) else { continue }
+
+            let combined = partialLine + chunk
+            var lines = combined.components(separatedBy: "\n")
+            partialLine = lines.removeLast()
+
+            for raw in lines {
+                guard !raw.isEmpty else { continue }
+                guard let entry = CRILogParser.parseLine(raw) else { continue }
+                guard ContainerLogsFilter.passesTimeFilter(entry, sinceDate: sinceDate) else { continue }
+                try Task.checkCancellation()
+                continuation.yield(entry)
+            }
+        }
+    }
 
     private func streamLines(
         query: ContainerLogsQuery,

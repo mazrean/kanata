@@ -88,24 +88,28 @@ message StopPodResponse {}
 
 // ---- Exec ----
 
-message ExecRequest {
-    string container_id = 1;
-    string process_id   = 2;
-    repeated string command = 3;
-    bool   tty          = 4;
-    uint32 tty_rows     = 5;
-    uint32 tty_cols     = 6;
-}
-
-// Bidirectional streaming: client sends StdinChunk/ResizeEvent, server sends StdoutChunk/StderrChunk/ExitEvent.
+// 最初のメッセージは必ず setup フィールドを持つ。その後は stdin_chunk / resize / stdin_close のみ。
 message ExecClientMessage {
     oneof payload {
-        bytes  stdin_chunk  = 1;
-        ResizeEvent resize  = 2;
-        bool   stdin_close  = 3;
+        ExecSetup   setup       = 1;  // 最初の 1 回: コマンド・tty・サイズ等
+        bytes       stdin_chunk = 2;
+        ResizeEvent resize      = 3;
+        bool        stdin_close = 4;  // stdin EOF 通知
     }
 }
 
+message ExecSetup {
+    string container_id      = 1;
+    string process_id        = 2;   // 一意 ID (UUIDv4 推奨)
+    repeated string command  = 3;
+    bool   tty               = 4;
+    uint32 tty_rows          = 5;
+    uint32 tty_cols          = 6;
+    repeated string env      = 7;   // 追加 env (空なら継承のみ)
+    string working_dir       = 8;   // 空ならコンテナデフォルト
+}
+
+// server → client: stdout/stderr データ または exit code
 message ExecServerMessage {
     oneof payload {
         bytes stdout_chunk = 1;
@@ -122,8 +126,8 @@ message ResizeEvent {
 // ---- Service ----
 
 service PodShim {
-    rpc CreatePod(CreatePodRequest) returns (CreatePodResponse);
-    rpc Status(StatusRequest)       returns (StatusResponse);
-    rpc StopPod(StopPodRequest)     returns (StopPodResponse);
-    rpc Exec(ExecRequest)           returns (stream ExecServerMessage);
+    rpc CreatePod(CreatePodRequest)                            returns (CreatePodResponse);
+    rpc Status(StatusRequest)                                  returns (StatusResponse);
+    rpc StopPod(StopPodRequest)                                returns (StopPodResponse);
+    rpc Exec(stream ExecClientMessage)                         returns (stream ExecServerMessage);
 }

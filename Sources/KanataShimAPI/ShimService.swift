@@ -39,10 +39,20 @@ public enum PodShim: Sendable {
                 type: .unary
             )
         }
+        public enum Exec: Sendable {
+            public typealias Input = ShimV1_ExecClientMessage
+            public typealias Output = ShimV1_ExecServerMessage
+            public static let descriptor = GRPCCore.MethodDescriptor(
+                service: PodShim.descriptor,
+                method: "Exec",
+                type: .bidirectionalStreaming
+            )
+        }
         public static let descriptors: [GRPCCore.MethodDescriptor] = [
             CreatePod.descriptor,
             Status.descriptor,
             StopPod.descriptor,
+            Exec.descriptor,
         ]
     }
 }
@@ -65,6 +75,11 @@ extension PodShim {
             request: GRPCCore.StreamingServerRequest<ShimV1_StopPodRequest>,
             context: GRPCCore.ServerContext
         ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_StopPodResponse>
+
+        func exec(
+            request: GRPCCore.StreamingServerRequest<ShimV1_ExecClientMessage>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_ExecServerMessage>
     }
 
     public protocol ServiceProtocol: PodShim.StreamingServiceProtocol {
@@ -124,6 +139,12 @@ extension PodShim.StreamingServiceProtocol {
             deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_StopPodRequest>(),
             serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_StopPodResponse>(),
             handler: { req, ctx in try await self.stopPod(request: req, context: ctx) }
+        )
+        router.registerHandler(
+            forMethod: PodShim.Method.Exec.descriptor,
+            deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_ExecClientMessage>(),
+            serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_ExecServerMessage>(),
+            handler: { req, ctx in try await self.exec(request: req, context: ctx) }
         )
     }
 }
@@ -225,6 +246,14 @@ extension PodShim {
             options: GRPCCore.CallOptions,
             onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StopPodResponse>) async throws -> Result
         ) async throws -> Result where Result: Sendable
+
+        func exec<Result>(
+            request: GRPCCore.StreamingClientRequest<ShimV1_ExecClientMessage>,
+            serializer: some GRPCCore.MessageSerializer<ShimV1_ExecClientMessage>,
+            deserializer: some GRPCCore.MessageDeserializer<ShimV1_ExecServerMessage>,
+            options: GRPCCore.CallOptions,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.StreamingClientResponse<ShimV1_ExecServerMessage>) async throws -> Result
+        ) async throws -> Result where Result: Sendable
     }
 
     public struct Client<Transport>: ClientProtocol where Transport: GRPCCore.ClientTransport {
@@ -232,6 +261,23 @@ extension PodShim {
 
         public init(wrapping client: GRPCCore.GRPCClient<Transport>) {
             self.client = client
+        }
+
+        public func exec<Result>(
+            request: GRPCCore.StreamingClientRequest<ShimV1_ExecClientMessage>,
+            serializer: some GRPCCore.MessageSerializer<ShimV1_ExecClientMessage>,
+            deserializer: some GRPCCore.MessageDeserializer<ShimV1_ExecServerMessage>,
+            options: GRPCCore.CallOptions = .defaults,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.StreamingClientResponse<ShimV1_ExecServerMessage>) async throws -> Result
+        ) async throws -> Result where Result: Sendable {
+            try await self.client.bidirectionalStreaming(
+                request: request,
+                descriptor: PodShim.Method.Exec.descriptor,
+                serializer: serializer,
+                deserializer: deserializer,
+                options: options,
+                onResponse: handleResponse
+            )
         }
 
         public func createPod<Result>(
@@ -288,6 +334,22 @@ extension PodShim {
 }
 
 // MARK: - Convenience helpers for ClientProtocol
+
+extension PodShim.ClientProtocol {
+    public func exec<Result>(
+        request: GRPCCore.StreamingClientRequest<ShimV1_ExecClientMessage>,
+        options: GRPCCore.CallOptions = .defaults,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.StreamingClientResponse<ShimV1_ExecServerMessage>) async throws -> Result
+    ) async throws -> Result where Result: Sendable {
+        try await self.exec(
+            request: request,
+            serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_ExecClientMessage>(),
+            deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_ExecServerMessage>(),
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+}
 
 extension PodShim.ClientProtocol {
     public func createPod<Result>(

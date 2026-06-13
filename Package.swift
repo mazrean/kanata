@@ -65,6 +65,10 @@ let package = Package(
             url: "https://github.com/apple/swift-argument-parser.git",
             from: "1.7.0"
         ),
+        .package(
+            url: "https://github.com/apple/swift-nio-extras.git",
+            from: "1.34.1"
+        ),
         // gRPC: used for kanata ↔ kanata-pod-shim IPC (UDS gRPC, added in S4)
         .package(
             url: "https://github.com/grpc/grpc-swift-2.git",
@@ -132,6 +136,7 @@ let package = Package(
                 "KanataShimAPI",
                 .product(name: "GRPCCore", package: "grpc-swift-2"),
                 .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
+                .product(name: "GRPCProtobuf", package: "grpc-swift-protobuf"),
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/PodRuntime"
@@ -143,6 +148,7 @@ let package = Package(
                 .product(name: "Hummingbird", package: "hummingbird"),
                 .product(name: "HummingbirdTLS", package: "hummingbird"),
                 .product(name: "HummingbirdWebSocket", package: "hummingbird-websocket"),
+                .product(name: "NIOExtras", package: "swift-nio-extras"),
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/KubeletServer"

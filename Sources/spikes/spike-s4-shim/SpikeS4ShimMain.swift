@@ -242,6 +242,14 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
         }
         return ShimV1_StopPodResponse()
     }
+
+    // Exec は S4 スパイクでは未実装(M5 で本番実装)
+    func exec(
+        request: GRPCCore.StreamingServerRequest<ShimV1_ExecClientMessage>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_ExecServerMessage> {
+        throw GRPCCore.RPCError(code: .unimplemented, message: "S4 spike does not support Exec")
+    }
 }
 
 // MARK: - helpers

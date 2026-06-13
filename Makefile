@@ -4,7 +4,7 @@
         build-nat-kernel fetch-nat-kernel-source \
         netd-install netd-uninstall xpc-gate two-shim \
         shim-smoke \
-        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 test clean distclean
+        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 test clean distclean
 
 # ---------------------------------------------------------------------------
 # Toolchain
@@ -790,6 +790,25 @@ e2e-m4: build
 	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
 		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
 	@bash e2e/e2e-m4.sh
+
+# ---------------------------------------------------------------------------
+# e2e-m5: M5 受け入れテスト (kubectl exec / exec -it)
+#
+# 前提: make kind-up 済み、make build 済み、kanata-netd 起動中
+# テストシナリオ:
+#   T1: kanata 起動 → Node Ready
+#   T2: sleep Pod apply → Running
+#   T3: kubectl exec echo → 出力確認 (non-TTY, exit 0)
+#   T4: kubectl exec exit 3 → exit code 3 伝播確認
+#   T5: kubectl exec -it sh → TTY モード (PTY 割当て) 出力確認
+#   T6: kubectl exec env → 環境変数 PATH 確認
+#   T7: Pod 削除
+# ---------------------------------------------------------------------------
+e2e-m5: build
+	@echo "==> e2e-m5: ビルド済み kanata で M5 受け入れテストを実行"
+	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
+	@bash e2e/e2e-m5.sh
 
 # ---------------------------------------------------------------------------
 # clean / distclean

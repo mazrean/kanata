@@ -31,10 +31,10 @@ public actor PodRuntimeImpl: PodRuntime {
     private let netdService: String
     private let runDir: String
     private let podSubnet: String   // e.g. "192.168.200.0"
-    private let logger: Logger
+    let logger: Logger
 
     // 生存中の shim 情報
-    private var runningShims: [String: ShimEntry] = [:]  // uid → entry
+    var runningShims: [String: ShimEntry] = [:]  // uid → entry
     // 起動中 (startPod が進行中) の Pod UID セット。
     // getPodStatus が nil を返すとPodController が再起動を試みるのを防ぐため、
     // startPod 実行中は "Pending" を返す。
@@ -770,7 +770,7 @@ public actor PodRuntimeImpl: PodRuntime {
 
 // MARK: - ShimEntry
 
-private struct ShimEntry: Sendable {
+struct ShimEntry: Sendable {
     let uid: String
     let process: Process
     let socketPath: String

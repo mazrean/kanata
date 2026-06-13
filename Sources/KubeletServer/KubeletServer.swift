@@ -2,8 +2,13 @@ import Foundation
 import Hummingbird
 import HummingbirdCore
 import HummingbirdTLS
+import HummingbirdWebSocket
+import HTTPTypes
 import KanataCore
 import Logging
+import NIOCore
+import NIOFoundationCompat
+import NIOPosix
 
 // MARK: - KubeletServerConfig
 
@@ -37,27 +42,38 @@ public struct KubeletServerConfig: Sendable {
 ///
 /// M1: /healthz, /readyz
 /// M4: /containerLogs/{ns}/{pod}/{container}
+/// M5: /exec/{ns}/{pod}/{container}, /attach/{ns}/{pod}/{container} (WebSocket v5.channel.k8s.io)
 public actor KubeletServer {
     private let config: KubeletServerConfig
     private let logger: Logger
 
-    /// Pod (ns, name) → UID 解決。nil なら logs エンドポイントは 404 を返す。
+    /// Pod (ns, name) → UID 解決。nil なら logs / exec エンドポイントは 404 を返す。
     private let podLogIndex: (any PodLogIndex)?
 
     /// shim ログファイルのベースディレクトリ。
     /// ログファイルパス: `<logsBaseDir>/pods/<uid>/logs/<container>.log`
     private let logsBaseDir: String?
 
+    /// exec / attach セッションを shim に委譲するランナー。nil なら /exec, /attach は 503 を返す。
+    private let execRunner: (any ExecRunner)?
+
+    /// portforward で (ns, podName) → podIP を引く。nil なら /portForward は 503 を返す。
+    private let portForwardIndex: (any PortForwardIndex)?
+
     public init(
         config: KubeletServerConfig = KubeletServerConfig(),
         logger: Logger,
         podLogIndex: (any PodLogIndex)? = nil,
-        logsBaseDir: String? = nil
+        logsBaseDir: String? = nil,
+        execRunner: (any ExecRunner)? = nil,
+        portForwardIndex: (any PortForwardIndex)? = nil
     ) {
         self.config = config
         self.logger = logger
         self.podLogIndex = podLogIndex
         self.logsBaseDir = logsBaseDir
+        self.execRunner = execRunner
+        self.portForwardIndex = portForwardIndex
     }
 
     // MARK: - Public API
@@ -74,7 +90,20 @@ public actor KubeletServer {
         )
 
         let router = buildRouter()
-        let serverBuilder = try HTTPServerBuilder.tls(.http1(), tlsConfiguration: tlsConfig)
+
+        // M5: WebSocket (exec/attach) と通常 HTTP (logs/healthz) を同一サーバで処理する。
+        let serverBuilder = try HTTPServerBuilder.tls(
+            .http1WebSocketUpgrade(
+                webSocketRouter: router,
+                configuration: HTTP1WebSocketUpgradeChannel.Configuration(
+                    ws: WebSocketServerConfiguration(
+                        maxFrameSize: 16 * 1024 * 1024,
+                        autoPing: .disabled
+                    )
+                )
+            ),
+            tlsConfiguration: tlsConfig
+        )
 
         let app = Application(
             router: router,
@@ -95,8 +124,8 @@ public actor KubeletServer {
 
     // MARK: - Router
 
-    private func buildRouter() -> Router<BasicRequestContext> {
-        let router = Router(context: BasicRequestContext.self)
+    private func buildRouter() -> Router<BasicWebSocketRequestContext> {
+        let router = Router(context: BasicWebSocketRequestContext.self)
 
         router.get("/healthz") { _, _ -> String in
             "ok"
@@ -217,6 +246,200 @@ public actor KubeletServer {
             )
         }
 
+        // M5: /exec/{namespace}/{pod}/{container} — WebSocket v5.channel.k8s.io
+        // M5: /attach/{namespace}/{pod}/{container} — 同じブリッジを流用
+        let execRunner = self.execRunner
+        let podLogIndexForExec = self.podLogIndex
+
+        // shouldUpgrade クロージャと onUpgrade ロジックを共通ヘルパーに委ねる
+        func shouldUpgradeExec(request: Request, context: some RequestContext) -> RouterShouldUpgrade {
+            let protocols = request.headers[.secWebSocketProtocol]?
+                .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
+            if protocols.contains("v5.channel.k8s.io") {
+                return .upgrade(HTTPFields([
+                    HTTPField(name: .secWebSocketProtocol, value: "v5.channel.k8s.io"),
+                ]))
+            }
+            context.logger.warning(
+                "exec/attach: unsupported subprotocol",
+                metadata: ["protocols": .string(protocols.joined(separator: ","))]
+            )
+            return .dontUpgrade
+        }
+
+        func onUpgradeExec(
+            inbound: WebSocketInboundStream, outbound: WebSocketOutboundWriter,
+            context: WebSocketRouterContext<BasicWebSocketRequestContext>
+        ) async {
+            // path パターン: /{verb}/{namespace}/{pod}/{container}
+            // URI から直接パスコンポーネントを分解する
+            let components = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
+            // components[0]=verb, [1]=ns, [2]=pod, [3]=container
+            let ns = components.count > 1 ? String(components[1]) : ""
+            let podName = components.count > 2 ? String(components[2]) : ""
+            let containerName = components.count > 3 ? String(components[3]) : ""
+
+            context.logger.info(
+                "exec/attach WebSocket",
+                metadata: [
+                    "ns": .string(ns), "pod": .string(podName),
+                    "container": .string(containerName),
+                ]
+            )
+
+            guard let index = podLogIndexForExec else {
+                let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                return
+            }
+            guard let uid = await index.podUID(namespace: ns, name: podName) else {
+                context.logger.warning("exec: pod not found",
+                                       metadata: ["ns": .string(ns), "pod": .string(podName)])
+                let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                return
+            }
+            guard let runner = execRunner else {
+                let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                return
+            }
+
+            let params = parseExecQuery(context.request, containerName: containerName)
+            do {
+                try await runExecBridge(
+                    uid: uid, params: params,
+                    runner: runner,
+                    inbound: inbound, outbound: outbound,
+                    logger: context.logger
+                )
+            } catch {
+                context.logger.error("exec bridge error", metadata: ["error": .string("\(error)")])
+            }
+        }
+
+        router.ws("/exec/{namespace}/{pod}/{container}",
+                  shouldUpgrade: shouldUpgradeExec,
+                  onUpgrade: onUpgradeExec)
+
+        // M5: /attach — stdout/stderr は CRI ログ tail で実装。
+        // stdin は vminitd に PID1 stdin 再接続 API がないため非対応 (ADR-M5-attach)。
+        let podLogIndexForAttach = self.podLogIndex
+        let logsDirForAttach = self.logsBaseDir
+
+        func onUpgradeAttach(
+            inbound: WebSocketInboundStream, outbound: WebSocketOutboundWriter,
+            context: WebSocketRouterContext<BasicWebSocketRequestContext>
+        ) async {
+            let components = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
+            let ns            = components.count > 1 ? String(components[1]) : ""
+            let podName       = components.count > 2 ? String(components[2]) : ""
+            let containerName = components.count > 3 ? String(components[3]) : ""
+
+            context.logger.info(
+                "attach WebSocket",
+                metadata: [
+                    "ns": .string(ns), "pod": .string(podName),
+                    "container": .string(containerName),
+                ]
+            )
+
+            guard let index = podLogIndexForAttach else {
+                let f = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                if let f { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                return
+            }
+            guard let uid = await index.podUID(namespace: ns, name: podName) else {
+                context.logger.warning("attach: pod not found",
+                                       metadata: ["ns": .string(ns), "pod": .string(podName)])
+                let f = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                if let f { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                return
+            }
+            guard let baseDir = logsDirForAttach else {
+                context.logger.warning("attach: logsBaseDir not configured")
+                let f = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                if let f { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                return
+            }
+
+            // クエリパラメータから stdout/stderr を取得
+            let qp = context.request.uri.queryParameters
+            let wantStdout = qp.get("stdout") != "false" && qp.get("stdout") != "0"
+            let wantStderr = qp.get("stderr") != "false" && qp.get("stderr") != "0"
+
+            await runAttachBridge(
+                uid: uid,
+                containerName: containerName,
+                logsBaseDir: baseDir,
+                stdout: wantStdout,
+                stderr: wantStderr,
+                inbound: inbound,
+                outbound: outbound,
+                logger: context.logger
+            )
+        }
+
+        router.ws("/attach/{namespace}/{pod}/{container}",
+                  shouldUpgrade: shouldUpgradeExec,
+                  onUpgrade: onUpgradeAttach)
+
+        // M5: /portForward/{namespace}/{pod} — SPDY/3.1+portforward.k8s.io over WebSocket
+        // kubectl はパスに /{containerPort} を付けないことがある。
+        // 実際には /portForward/{ns}/{pod} または /portForward/{ns}/{pod}/{port} の両形式が来る。
+        let portForwardIdx = self.portForwardIndex
+
+        func shouldUpgradePF(request: Request, context: some RequestContext) -> RouterShouldUpgrade {
+            let protocols = request.headers[.secWebSocketProtocol]?
+                .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
+            // SPDY/3.1+portforward.k8s.io
+            if protocols.contains("SPDY/3.1+portforward.k8s.io") {
+                return .upgrade(HTTPFields([
+                    HTTPField(name: .secWebSocketProtocol, value: "SPDY/3.1+portforward.k8s.io"),
+                ]))
+            }
+            return .dontUpgrade
+        }
+
+        func onUpgradePF(
+            inbound: WebSocketInboundStream, outbound: WebSocketOutboundWriter,
+            context: WebSocketRouterContext<BasicWebSocketRequestContext>
+        ) async {
+            let comps = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
+            // /portForward/{ns}/{pod} → comps[0]=portForward, [1]=ns, [2]=pod
+            let ns      = comps.count > 1 ? String(comps[1]) : ""
+            let podName = comps.count > 2 ? String(comps[2]) : ""
+
+            context.logger.info(
+                "portforward WebSocket",
+                metadata: ["ns": .string(ns), "pod": .string(podName)]
+            )
+
+            guard let pfIndex = portForwardIdx else {
+                context.logger.warning("portforward: no PortForwardIndex configured")
+                return
+            }
+            guard let podIP = await pfIndex.podIP(namespace: ns, name: podName) else {
+                context.logger.warning("portforward: pod not found",
+                                       metadata: ["ns": .string(ns), "pod": .string(podName)])
+                return
+            }
+
+            await runPortForwardBridge(
+                podIP: podIP,
+                inbound: inbound,
+                outbound: outbound,
+                logger: context.logger
+            )
+        }
+
+        router.ws("/portForward/{namespace}/{pod}",
+                  shouldUpgrade: shouldUpgradePF,
+                  onUpgrade: onUpgradePF)
+        router.ws("/portForward/{namespace}/{pod}/{port}",
+                  shouldUpgrade: shouldUpgradePF,
+                  onUpgrade: onUpgradePF)
+
         return router
     }
 }
@@ -248,6 +471,137 @@ private func parseLogsQuery(_ request: Request) -> ContainerLogsQuery {
         limitBytes: limitBytes,
         follow: follow
     )
+}
+
+// MARK: - Exec query parsing
+
+/// HTTP/WebSocket リクエストから `ExecParams` を構築する。
+/// kubectl exec は query string で command を繰り返しキーとして渡す。
+/// S3 と同じ formDecode を使う。
+func formDecode(_ s: Substring) -> String {
+    let plusReplaced = s.replacingOccurrences(of: "+", with: "%20")
+    return plusReplaced.removingPercentEncoding ?? String(s)
+}
+
+func parseExecQuery(_ request: Request, containerName: String) -> ExecParams {
+    let qp = request.uri.queryParameters
+    var commands: [String] = []
+    var tty = false
+    var stdin = true
+    var stdout = true
+    var stderr = true
+
+    for (key, value) in qp {
+        switch key {
+        case "command": commands.append(formDecode(value))
+        case "tty":     tty    = value == "true" || value == "1"
+        case "stdin":   stdin  = value != "false" && value != "0"
+        case "stdout":  stdout = value != "false" && value != "0"
+        case "stderr":  stderr = value != "false" && value != "0"
+        default: break
+        }
+    }
+    if commands.isEmpty { commands = ["/bin/sh"] }
+
+    return ExecParams(
+        containerName: containerName,
+        command: commands,
+        tty: tty,
+        stdin: stdin,
+        stdout: stdout,
+        stderr: stderr
+    )
+}
+
+// MARK: - Exec bridge
+
+/// v5.channel.k8s.io WebSocket ↔ shim Exec ストリーム のブリッジ。
+///
+/// 上り (WebSocket → shim):
+///   ch0(stdin) → ExecClientEvent.stdin
+///   ch4(resize) → ExecClientEvent.resize
+///   ch255(StreamClose stdin) → ExecClientEvent.stdinClose
+///
+/// 下り (shim → WebSocket):
+///   ExecServerEvent.stdout → ch1
+///   ExecServerEvent.stderr → ch2
+///   ExecServerEvent.exitCode → ch3 (metav1.Status)
+///
+/// クライアント切断時は ExecSession.cancel() でプロセスを kill する。
+private func runExecBridge(
+    uid: String,
+    params: ExecParams,
+    runner: any ExecRunner,
+    inbound: WebSocketInboundStream,
+    outbound: WebSocketOutboundWriter,
+    logger: Logger
+) async throws {
+    guard let session = try await runner.startExec(podUID: uid, params: params) else {
+        logger.warning("exec: shim not found", metadata: ["uid": .string(uid)])
+        let errFrame = try WebSocketCodec.statusFrame(.nonZeroExit(1))
+        try? await outbound.write(.binary(ByteBuffer(bytes: Array(errFrame))))
+        return
+    }
+
+    logger.info(
+        "exec bridge started",
+        metadata: [
+            "uid": .string(uid),
+            "cmd": .string(params.command.joined(separator: " ")),
+            "tty": .stringConvertible(params.tty),
+        ]
+    )
+
+    // 上り: WebSocket → shim (別 Task で並行受信)
+    let inboundTask = Task {
+        do {
+            for try await msg in inbound {
+                guard msg.opcode == .binary else { continue }
+                let data = Data(buffer: msg.data)
+                guard let (channel, payload) = WebSocketCodec.decode(frame: data) else { continue }
+                switch channel {
+                case .stdin:
+                    await session.send(.stdin(payload))
+                case .resize:
+                    if let event = try? JSONDecoder().decode(ResizeEvent.self, from: payload) {
+                        await session.send(.resize(rows: UInt32(event.Height), cols: UInt32(event.Width)))
+                    }
+                case .streamClose:
+                    if payload.first == K8sChannel.stdin.rawValue {
+                        await session.send(.stdinClose)
+                    }
+                default: break
+                }
+            }
+        } catch {
+            // クライアント切断
+        }
+        await session.cancel()
+    }
+
+    defer { inboundTask.cancel() }
+
+    // 下り: shim → WebSocket
+    for await event in session.serverEvents {
+        switch event {
+        case .stdout(let data):
+            let frame = WebSocketCodec.encode(channel: .stdout, payload: data)
+            try? await outbound.write(.binary(ByteBuffer(bytes: Array(frame))))
+        case .stderr(let data):
+            let frame = WebSocketCodec.encode(channel: .stderr, payload: data)
+            try? await outbound.write(.binary(ByteBuffer(bytes: Array(frame))))
+        case .exitCode(let code):
+            let statusFrame = try WebSocketCodec.statusFrame(
+                code == 0 ? .success : .nonZeroExit(code)
+            )
+            try? await outbound.write(.binary(ByteBuffer(bytes: Array(statusFrame))))
+            logger.info(
+                "exec bridge done",
+                metadata: ["uid": .string(uid), "exitCode": .stringConvertible(code)]
+            )
+            return
+        }
+    }
 }
 
 // MARK: - Self-signed certificate generation

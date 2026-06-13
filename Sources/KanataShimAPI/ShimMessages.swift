@@ -2,6 +2,7 @@
 // Source of truth: Sources/KanataShimAPI/shim.proto
 // Regenerate with: protoc + protoc-gen-swift (deferred to M3+)
 
+import Foundation
 import GRPCProtobuf
 import SwiftProtobuf
 
@@ -517,6 +518,285 @@ extension ShimV1_StopVMRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
 
     public static func == (lhs: ShimV1_StopVMRequest, rhs: ShimV1_StopVMRequest) -> Bool {
         if lhs.timeoutSeconds != rhs.timeoutSeconds { return false }
+        if lhs.unknownFields != rhs.unknownFields { return false }
+        return true
+    }
+}
+
+// MARK: - ExecSetup
+
+public struct ShimV1_ExecSetup: Sendable {
+    public var containerID: String = ""
+    public var processID: String = ""
+    public var command: [String] = []
+    public var tty: Bool = false
+    public var ttyRows: UInt32 = 0
+    public var ttyCols: UInt32 = 0
+    public var env: [String] = []
+    public var workingDir: String = ""
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+    public init() {}
+}
+
+extension ShimV1_ExecSetup: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
+    SwiftProtobuf._ProtoNameProviding
+{
+    public static let protoMessageName: String = "kanata.shim.v1.ExecSetup"
+    public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
+        bytecode: "\0\u{01}container_id\0\0\u{02}process_id\0\0\u{03}command\0\0\u{04}tty\0\0\u{05}tty_rows\0\0\u{06}tty_cols\0\0\u{07}env\0\0\u{08}working_dir\0"
+    )
+
+    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+        while let fieldNumber = try decoder.nextFieldNumber() {
+            switch fieldNumber {
+            case 1: try { try decoder.decodeSingularStringField(value: &self.containerID) }()
+            case 2: try { try decoder.decodeSingularStringField(value: &self.processID) }()
+            case 3: try { try decoder.decodeRepeatedStringField(value: &self.command) }()
+            case 4: try { try decoder.decodeSingularBoolField(value: &self.tty) }()
+            case 5: try { try decoder.decodeSingularUInt32Field(value: &self.ttyRows) }()
+            case 6: try { try decoder.decodeSingularUInt32Field(value: &self.ttyCols) }()
+            case 7: try { try decoder.decodeRepeatedStringField(value: &self.env) }()
+            case 8: try { try decoder.decodeSingularStringField(value: &self.workingDir) }()
+            default: break
+            }
+        }
+    }
+
+    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+        if !self.containerID.isEmpty { try visitor.visitSingularStringField(value: self.containerID, fieldNumber: 1) }
+        if !self.processID.isEmpty { try visitor.visitSingularStringField(value: self.processID, fieldNumber: 2) }
+        if !self.command.isEmpty { try visitor.visitRepeatedStringField(value: self.command, fieldNumber: 3) }
+        if self.tty { try visitor.visitSingularBoolField(value: self.tty, fieldNumber: 4) }
+        if self.ttyRows != 0 { try visitor.visitSingularUInt32Field(value: self.ttyRows, fieldNumber: 5) }
+        if self.ttyCols != 0 { try visitor.visitSingularUInt32Field(value: self.ttyCols, fieldNumber: 6) }
+        if !self.env.isEmpty { try visitor.visitRepeatedStringField(value: self.env, fieldNumber: 7) }
+        if !self.workingDir.isEmpty { try visitor.visitSingularStringField(value: self.workingDir, fieldNumber: 8) }
+        try unknownFields.traverse(visitor: &visitor)
+    }
+
+    public static func == (lhs: ShimV1_ExecSetup, rhs: ShimV1_ExecSetup) -> Bool {
+        if lhs.containerID != rhs.containerID { return false }
+        if lhs.processID != rhs.processID { return false }
+        if lhs.command != rhs.command { return false }
+        if lhs.tty != rhs.tty { return false }
+        if lhs.ttyRows != rhs.ttyRows { return false }
+        if lhs.ttyCols != rhs.ttyCols { return false }
+        if lhs.env != rhs.env { return false }
+        if lhs.workingDir != rhs.workingDir { return false }
+        if lhs.unknownFields != rhs.unknownFields { return false }
+        return true
+    }
+}
+
+// MARK: - ResizeEvent
+
+public struct ShimV1_ResizeEvent: Sendable {
+    public var rows: UInt32 = 0
+    public var cols: UInt32 = 0
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+    public init() {}
+}
+
+extension ShimV1_ResizeEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
+    SwiftProtobuf._ProtoNameProviding
+{
+    public static let protoMessageName: String = "kanata.shim.v1.ResizeEvent"
+    public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
+        bytecode: "\0\u{01}rows\0\0\u{02}cols\0"
+    )
+
+    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+        while let fieldNumber = try decoder.nextFieldNumber() {
+            switch fieldNumber {
+            case 1: try { try decoder.decodeSingularUInt32Field(value: &self.rows) }()
+            case 2: try { try decoder.decodeSingularUInt32Field(value: &self.cols) }()
+            default: break
+            }
+        }
+    }
+
+    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+        if self.rows != 0 { try visitor.visitSingularUInt32Field(value: self.rows, fieldNumber: 1) }
+        if self.cols != 0 { try visitor.visitSingularUInt32Field(value: self.cols, fieldNumber: 2) }
+        try unknownFields.traverse(visitor: &visitor)
+    }
+
+    public static func == (lhs: ShimV1_ResizeEvent, rhs: ShimV1_ResizeEvent) -> Bool {
+        if lhs.rows != rhs.rows { return false }
+        if lhs.cols != rhs.cols { return false }
+        if lhs.unknownFields != rhs.unknownFields { return false }
+        return true
+    }
+}
+
+// MARK: - ExecClientMessage
+
+public struct ShimV1_ExecClientMessage: Sendable {
+    /// oneof payload
+    public enum OneOf_Payload: Sendable, Equatable {
+        case setup(ShimV1_ExecSetup)
+        case stdinChunk(Data)
+        case resize(ShimV1_ResizeEvent)
+        case stdinClose(Bool)
+    }
+    public var payload: OneOf_Payload? = nil
+
+    // Convenience accessors
+    public var setup: ShimV1_ExecSetup {
+        get { if case .setup(let v) = payload { return v }; return ShimV1_ExecSetup() }
+        set { payload = .setup(newValue) }
+    }
+    public var stdinChunk: Data {
+        get { if case .stdinChunk(let v) = payload { return v }; return Data() }
+        set { payload = .stdinChunk(newValue) }
+    }
+    public var resize: ShimV1_ResizeEvent {
+        get { if case .resize(let v) = payload { return v }; return ShimV1_ResizeEvent() }
+        set { payload = .resize(newValue) }
+    }
+    public var stdinClose: Bool {
+        get { if case .stdinClose(let v) = payload { return v }; return false }
+        set { payload = .stdinClose(newValue) }
+    }
+
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+    public init() {}
+}
+
+extension ShimV1_ExecClientMessage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
+    SwiftProtobuf._ProtoNameProviding
+{
+    public static let protoMessageName: String = "kanata.shim.v1.ExecClientMessage"
+    public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
+        bytecode: "\0\u{01}setup\0\0\u{02}stdin_chunk\0\0\u{03}resize\0\0\u{04}stdin_close\0"
+    )
+
+    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+        while let fieldNumber = try decoder.nextFieldNumber() {
+            switch fieldNumber {
+            case 1:
+                var v: ShimV1_ExecSetup? = nil
+                if case .setup(let existing) = payload { v = existing }
+                try decoder.decodeSingularMessageField(value: &v)
+                if let v { payload = .setup(v) }
+            case 2:
+                var v = Data()
+                if case .stdinChunk(let existing) = payload { v = existing }
+                try decoder.decodeSingularBytesField(value: &v)
+                payload = .stdinChunk(v)
+            case 3:
+                var v: ShimV1_ResizeEvent? = nil
+                if case .resize(let existing) = payload { v = existing }
+                try decoder.decodeSingularMessageField(value: &v)
+                if let v { payload = .resize(v) }
+            case 4:
+                var v = false
+                if case .stdinClose(let existing) = payload { v = existing }
+                try decoder.decodeSingularBoolField(value: &v)
+                payload = .stdinClose(v)
+            default: break
+            }
+        }
+    }
+
+    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+        switch payload {
+        case .setup(let v):
+            try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+        case .stdinChunk(let v):
+            if !v.isEmpty { try visitor.visitSingularBytesField(value: v, fieldNumber: 2) }
+        case .resize(let v):
+            try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+        case .stdinClose(let v):
+            if v { try visitor.visitSingularBoolField(value: v, fieldNumber: 4) }
+        case .none:
+            break
+        }
+        try unknownFields.traverse(visitor: &visitor)
+    }
+
+    public static func == (lhs: ShimV1_ExecClientMessage, rhs: ShimV1_ExecClientMessage) -> Bool {
+        if lhs.payload != rhs.payload { return false }
+        if lhs.unknownFields != rhs.unknownFields { return false }
+        return true
+    }
+}
+
+// MARK: - ExecServerMessage
+
+public struct ShimV1_ExecServerMessage: Sendable {
+    /// oneof payload
+    public enum OneOf_Payload: Sendable, Equatable {
+        case stdoutChunk(Data)
+        case stderrChunk(Data)
+        case exitCode(Int32)
+    }
+    public var payload: OneOf_Payload? = nil
+
+    public var stdoutChunk: Data {
+        get { if case .stdoutChunk(let v) = payload { return v }; return Data() }
+        set { payload = .stdoutChunk(newValue) }
+    }
+    public var stderrChunk: Data {
+        get { if case .stderrChunk(let v) = payload { return v }; return Data() }
+        set { payload = .stderrChunk(newValue) }
+    }
+    public var exitCode: Int32 {
+        get { if case .exitCode(let v) = payload { return v }; return 0 }
+        set { payload = .exitCode(newValue) }
+    }
+
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+    public init() {}
+}
+
+extension ShimV1_ExecServerMessage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
+    SwiftProtobuf._ProtoNameProviding
+{
+    public static let protoMessageName: String = "kanata.shim.v1.ExecServerMessage"
+    public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
+        bytecode: "\0\u{01}stdout_chunk\0\0\u{02}stderr_chunk\0\0\u{03}exit_code\0"
+    )
+
+    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+        while let fieldNumber = try decoder.nextFieldNumber() {
+            switch fieldNumber {
+            case 1:
+                var v = Data()
+                if case .stdoutChunk(let existing) = payload { v = existing }
+                try decoder.decodeSingularBytesField(value: &v)
+                payload = .stdoutChunk(v)
+            case 2:
+                var v = Data()
+                if case .stderrChunk(let existing) = payload { v = existing }
+                try decoder.decodeSingularBytesField(value: &v)
+                payload = .stderrChunk(v)
+            case 3:
+                var v: Int32 = 0
+                if case .exitCode(let existing) = payload { v = existing }
+                try decoder.decodeSingularInt32Field(value: &v)
+                payload = .exitCode(v)
+            default: break
+            }
+        }
+    }
+
+    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+        switch payload {
+        case .stdoutChunk(let v):
+            if !v.isEmpty { try visitor.visitSingularBytesField(value: v, fieldNumber: 1) }
+        case .stderrChunk(let v):
+            if !v.isEmpty { try visitor.visitSingularBytesField(value: v, fieldNumber: 2) }
+        case .exitCode(let v):
+            try visitor.visitSingularInt32Field(value: v, fieldNumber: 3)
+        case .none:
+            break
+        }
+        try unknownFields.traverse(visitor: &visitor)
+    }
+
+    public static func == (lhs: ShimV1_ExecServerMessage, rhs: ShimV1_ExecServerMessage) -> Bool {
+        if lhs.payload != rhs.payload { return false }
         if lhs.unknownFields != rhs.unknownFields { return false }
         return true
     }

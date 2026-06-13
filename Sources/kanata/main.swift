@@ -120,7 +120,9 @@ struct Kanata: AsyncParsableCommand {
             config: serverConfig,
             logger: logger,
             podLogIndex: podController,
-            logsBaseDir: runDir
+            logsBaseDir: runDir,
+            execRunner: podRuntime,
+            portForwardIndex: podRuntime
         )
 
         // NodeController / PodController / KubeletServer を並行起動する
