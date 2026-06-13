@@ -98,12 +98,20 @@ struct Kanata: AsyncParsableCommand {
             logger: Logger(label: "kanata.runtime")
         )
 
+        let resolver = Resolver(
+            configMapClient: kubeClient,
+            secretClient: kubeClient,
+            runDir: runDir,
+            nodeName: nodeName,
+            logger: Logger(label: "kanata.resolver")
+        )
         let podController = PodController(
             config: kanataConfig,
             podClient: kubeClient,
             eventClient: kubeClient,
             rawRestClient: rawRestClient,
             podRuntime: podRuntime,
+            resolver: resolver,
             logger: Logger(label: "kanata.podcontroller")
         )
 

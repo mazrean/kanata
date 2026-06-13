@@ -11,6 +11,11 @@ extension PodController {
     public func validatePodSpecForTest(_ pod: core.v1.Pod) -> String? {
         validatePodSpec(pod)
     }
+
+    /// テスト用: emitEvent を直接呼んでイベントのメタデータを検証できるようにする。
+    public func emitEventForTest(pod: core.v1.Pod, reason: String, message: String, eventType: String) async throws {
+        try await emitEvent(pod: pod, reason: reason, message: message, eventType: eventType)
+    }
 }
 
 // MARK: - FakePodRuntime
@@ -59,5 +64,17 @@ public final class FakePodRuntime: PodRuntime, @unchecked Sendable {
 
     public func recoverPods() async throws -> [PodRuntimeStatus] {
         recoveredPods
+    }
+
+    public func allocatePodIP(uid: String) async throws -> String {
+        "10.100.0.2"
+    }
+
+    public func releasePodIP(ip: String) async {
+        // no-op in fake
+    }
+
+    public func setExitCallback(_ callback: @escaping @Sendable (String) async -> Void) async {
+        // no-op in fake
     }
 }

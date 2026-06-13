@@ -301,7 +301,7 @@ func callCreatePod(
     spec.image = image
     spec.command = command
     spec.args = args
-    req.container = spec
+    req.containers = [spec]
 
     return try await withGRPCClient(
         transport: .http2NIOPosix(

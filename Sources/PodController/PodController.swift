@@ -34,7 +34,11 @@ public actor PodController {
     private let eventClient: any K8sEventClient
     private let rawRestClient: any RawRestClient
     private let podRuntime: any PodRuntime
+    private let resolver: Resolver
     private let logger: Logger
+
+    /// 実行中の TokenManager と対応する Task。uid → (manager, task)
+    private var tokenManagerTasks: [String: Task<Void, Never>] = [:]
 
     public init(
         config: KanataConfig,
@@ -42,6 +46,7 @@ public actor PodController {
         eventClient: any K8sEventClient,
         rawRestClient: any RawRestClient,
         podRuntime: any PodRuntime,
+        resolver: Resolver,
         logger: Logger
     ) {
         self.config = config
@@ -49,6 +54,7 @@ public actor PodController {
         self.eventClient = eventClient
         self.rawRestClient = rawRestClient
         self.podRuntime = podRuntime
+        self.resolver = resolver
         self.logger = logger
     }
 
@@ -73,6 +79,13 @@ public actor PodController {
             eventContinuation: continuation
         )
 
+        // shim が自然終了したとき (restartPolicy: Never で全コンテナ完了) に
+        // reconcilePod を再トリガーして Succeeded/Failed に遷移させる。
+        await podRuntime.setExitCallback { [weak self] uid in
+            guard let self else { return }
+            await self.triggerReconcileForUID(uid)
+        }
+
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { [self] in
                 await informer.run()
@@ -87,6 +100,27 @@ public actor PodController {
                 group.cancelAll()
                 throw error
             }
+        }
+    }
+
+    /// shim exit callback から呼ばれる。uid で Pod を取得して reconcilePod を再実行する。
+    private func triggerReconcileForUID(_ uid: String) async {
+        logger.debug("PodController: shim exited, triggering reconcile",
+                     metadata: ["uid": .string(uid)])
+        // uid で Pod を検索する (namespace は不明なので default から試みる)
+        // PodInformer の cached list から取得するのが理想だが、簡便のため
+        // getAllPods を使って node 上の Pod から uid で検索する。
+        do {
+            let (pods, _) = try await podClient.listPods(nodeName: config.nodeName)
+            guard let pod = pods.first(where: { $0.metadata?.uid == uid }) else {
+                logger.warning("PodController: triggerReconcile: pod not found",
+                               metadata: ["uid": .string(uid)])
+                return
+            }
+            try await reconcilePod(pod)
+        } catch {
+            logger.warning("PodController: triggerReconcile failed",
+                           metadata: ["uid": .string(uid), "error": .string("\(error)")])
         }
     }
 
@@ -158,10 +192,33 @@ public actor PodController {
             return
         }
 
-        // 既に Running なら何もしない(冪等)
-        if let status = try await podRuntime.getPodStatus(uid: uid),
-           status.phase == "Running" {
+        // 既に Running / Succeeded / Failed なら何もしない(冪等)
+        // Succeeded/Failed は restartPolicy: Never の Pod が正常/異常終了した後の終端状態。
+        // shim が停止して getPodStatus が nil を返しても、K8s 側の phase が既に Succeeded/Failed
+        // なら再起動しない。
+        let podPhase = pod.status?.phase ?? ""
+        if podPhase == "Succeeded" || podPhase == "Failed" {
             return
+        }
+        if let status = try await podRuntime.getPodStatus(uid: uid) {
+            switch status.phase {
+            case "Pending":
+                // startPod 進行中 — 何もしない
+                return
+            case "Running":
+                // 既に Running — 何もしない
+                return
+            case "Succeeded":
+                // 全コンテナが正常終了 — phase を Succeeded に PUT して終わり
+                try await updatePodStatus(pod: pod, runtimeStatus: status)
+                return
+            case "Failed":
+                // コンテナが異常終了 — phase を Failed に PUT して終わり
+                try await updatePodStatus(pod: pod, runtimeStatus: status)
+                return
+            default:
+                break
+            }
         }
 
         // Pod を起動する
@@ -185,12 +242,98 @@ public actor PodController {
     // MARK: - Pod lifecycle
 
     private func startPod(_ pod: core.v1.Pod) async throws {
-        guard let namespace = pod.metadata?.namespace,
+        guard let uid = pod.metadata?.uid,
+              let namespace = pod.metadata?.namespace,
               let name = pod.metadata?.name else { return }
 
         try await emitEvent(pod: pod, reason: "Pulling", message: "Pulling images", eventType: "Normal")
 
-        let spec = try buildPodSpec(pod)
+        // Step 1: IP を先に確保する。downwardAPI status.podIP の fieldRef 解決に podIP が必要なため。
+        let podIP: String
+        do {
+            podIP = try await podRuntime.allocatePodIP(uid: uid)
+        } catch {
+            logger.error("PodController: IP allocation failed",
+                         metadata: ["namespace": .string(namespace), "name": .string(name),
+                                    "error": .string("\(error)")])
+            try await failPod(pod: pod, reason: "IPAllocationFailed: \(error)")
+            return
+        }
+
+        // Step 2: projected SA token が必要な場合は TokenManager を起動してトークンを先取得する。
+        // saTokens は audience → JWT トークン のマップ。
+        let saTokens: [String: String]
+        if podNeedsServiceAccountToken(pod) {
+            let saName = pod.spec?.serviceAccountName ?? "default"
+            let audiences = collectSATokenAudiences(pod)
+            let tokenManager = TokenManager(
+                namespace: namespace,
+                serviceAccountName: saName,
+                podName: name,
+                podUID: uid,
+                audiences: audiences,
+                expirationSeconds: 3600,
+                rawRestClient: rawRestClient,
+                logger: logger
+            )
+            // 最初のトークン発行を待つ。
+            // AsyncStream で TokenManager → PodController にトークンを渡す。
+            let (firstTokenStream, firstTokenContinuation) =
+                AsyncStream<[String: String]>.makeStream()
+            let task = Task {
+                await tokenManager.run { tokens in
+                    firstTokenContinuation.yield(tokens)
+                }
+            }
+            tokenManagerTasks[uid] = task
+
+            // 最初のトークンが来るまで待つ
+            var firstTokens: [String: String]? = nil
+            for await t in firstTokenStream {
+                firstTokens = t
+                break
+            }
+            guard let t = firstTokens else {
+                tokenManagerTasks[uid]?.cancel()
+                tokenManagerTasks.removeValue(forKey: uid)
+                await podRuntime.releasePodIP(ip: podIP)
+                logger.error("PodController: TokenRequest returned no token",
+                             metadata: ["namespace": .string(namespace), "name": .string(name)])
+                try await failPod(pod: pod, reason: "TokenRequestFailed: no token received")
+                return
+            }
+            saTokens = t
+        } else {
+            saTokens = [:]
+        }
+
+        // Step 3: Resolver で ConfigMap/Secret/env/downwardAPI/volume を解決する。
+        // 失敗時は確保した IP を解放し Pod を Pending 維持する。
+        let spec: PodSpec
+        do {
+            let resolved = try await resolver.resolve(pod: pod, podIP: podIP, saTokens: saTokens)
+            spec = resolved.withPodIP(podIP)
+        } catch let err as ResolveError {
+            await podRuntime.releasePodIP(ip: podIP)
+            tokenManagerTasks[uid]?.cancel()
+            tokenManagerTasks.removeValue(forKey: uid)
+            logger.warning("PodController: resolve failed, keeping pod Pending",
+                           metadata: ["namespace": .string(namespace), "name": .string(name),
+                                      "error": .string("\(err)")])
+            try await emitEvent(pod: pod, reason: "FailedMount",
+                                message: "\(err)", eventType: "Warning")
+            return
+        } catch {
+            await podRuntime.releasePodIP(ip: podIP)
+            tokenManagerTasks[uid]?.cancel()
+            tokenManagerTasks.removeValue(forKey: uid)
+            logger.error("PodController: resolve error",
+                         metadata: ["namespace": .string(namespace), "name": .string(name),
+                                    "error": .string("\(error)")])
+            try await failPod(pod: pod, reason: "ResolveFailed: \(error)")
+            return
+        }
+
         logger.info("PodController: starting pod",
                     metadata: ["namespace": .string(namespace), "name": .string(name)])
 
@@ -212,10 +355,44 @@ public actor PodController {
         try await updatePodStatus(pod: pod, runtimeStatus: status)
     }
 
+    // MARK: - SA Token helpers
+
+    /// Pod が serviceAccountToken projected volume ソースを持つか判定する。
+    private func podNeedsServiceAccountToken(_ pod: core.v1.Pod) -> Bool {
+        for vol in pod.spec?.volumes ?? [] {
+            if let proj = vol.projected {
+                for src in proj.sources ?? [] {
+                    if src.serviceAccountToken != nil { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Pod の projected volumes から ServiceAccountToken の audience を収集する。
+    private func collectSATokenAudiences(_ pod: core.v1.Pod) -> [String] {
+        var audiences: [String] = []
+        for vol in pod.spec?.volumes ?? [] {
+            if let proj = vol.projected {
+                for src in proj.sources ?? [] {
+                    if let sat = src.serviceAccountToken {
+                        audiences.append(sat.audience ?? "kubernetes.io")
+                    }
+                }
+            }
+        }
+        return audiences.isEmpty ? ["kubernetes.io"] : audiences
+    }
+
     private func stopPodGracefully(pod: core.v1.Pod, gracePeriod: Duration) async throws {
         guard let uid = pod.metadata?.uid,
               let namespace = pod.metadata?.namespace,
               let name = pod.metadata?.name else { return }
+
+        // TokenManager を停止する
+        tokenManagerTasks[uid]?.cancel()
+        tokenManagerTasks.removeValue(forKey: uid)
+
         try await emitEvent(pod: pod, reason: "Killing",
                             message: "Stopping pod with grace period \(gracePeriod)",
                             eventType: "Normal")
@@ -246,48 +423,6 @@ public actor PodController {
                            metadata: ["namespace": .string(namespace), "name": .string(name),
                                       "error": .string("\(error)")])
         }
-    }
-
-    // MARK: - PodSpec builder
-
-    private func buildPodSpec(_ pod: core.v1.Pod) throws -> PodSpec {
-        let uid = pod.metadata?.uid ?? ""
-        let namespace = pod.metadata?.namespace ?? "default"
-        let name = pod.metadata?.name ?? ""
-
-        let containers = (pod.spec?.containers ?? []).map { c in
-            ContainerSpec(
-                name: c.name,
-                image: c.image ?? "",
-                command: c.command ?? [],
-                args: c.args ?? [],
-                env: Dictionary(uniqueKeysWithValues: (c.env ?? []).compactMap { e -> (String, String)? in
-                    guard let v = e.value else { return nil }
-                    return (e.name, v)
-                })
-            )
-        }
-
-        // resources のリクエスト合計からスペックを決める(簡易実装)
-        var cpus = 1
-        var memoryBytes: Int64 = 512 * 1024 * 1024
-        for c in pod.spec?.containers ?? [] {
-            if let cpuStr = c.resources?.requests?["cpu"]?.description {
-                cpus = max(cpus, parseCPU(cpuStr))
-            }
-            if let memStr = c.resources?.requests?["memory"]?.description {
-                memoryBytes = max(memoryBytes, parseMemory(memStr))
-            }
-        }
-
-        return PodSpec(
-            uid: uid,
-            namespace: namespace,
-            name: name,
-            containers: containers,
-            cpus: cpus,
-            memoryBytes: memoryBytes
-        )
     }
 
     // MARK: - Pod status PUT
@@ -346,15 +481,17 @@ public actor PodController {
         let name = pod.metadata?.name ?? ""
         let now = iso8601String(Date())
 
-        var containerStatuses: [[String: Any]] = []
-        for cs in runtimeStatus.containerStatuses {
+        func buildContainerStatusEntry(_ cs: ContainerRuntimeStatus) -> [String: Any] {
             var stateDict: [String: Any] = [:]
             if cs.ready, let startedAt = cs.startedAt {
                 stateDict["running"] = ["startedAt": iso8601String(startedAt)] as [String: Any]
             } else {
-                stateDict["terminated"] = ["exitCode": 0, "reason": "Completed"] as [String: Any]
+                stateDict["terminated"] = [
+                    "exitCode": 0,
+                    "reason": "Completed",
+                ] as [String: Any]
             }
-            containerStatuses.append([
+            return [
                 "name": cs.name,
                 "ready": cs.ready,
                 "restartCount": Int(cs.restartCount),
@@ -362,13 +499,19 @@ public actor PodController {
                 "imageID": cs.imageID,
                 "containerID": cs.containerID,
                 "state": stateDict,
-            ] as [String: Any])
+            ] as [String: Any]
         }
+
+        let containerStatuses = runtimeStatus.containerStatuses.map(buildContainerStatusEntry)
+        let initContainerStatuses = runtimeStatus.initContainerStatuses.map(buildContainerStatusEntry)
 
         var statusDict: [String: Any] = [
             "phase": runtimeStatus.phase,
             "containerStatuses": containerStatuses,
         ]
+        if !initContainerStatuses.isEmpty {
+            statusDict["initContainerStatuses"] = initContainerStatuses
+        }
         if let podIP = runtimeStatus.podIP {
             statusDict["podIP"] = podIP
             statusDict["podIPs"] = [["ip": podIP] as [String: Any]]
@@ -403,19 +546,25 @@ public actor PodController {
 
     // MARK: - Event emit
 
-    private func emitEvent(pod: core.v1.Pod, reason: String, message: String, eventType: String) async throws {
+    func emitEvent(pod: core.v1.Pod, reason: String, message: String, eventType: String) async throws {
         let namespace = pod.metadata?.namespace ?? "default"
         let podName = pod.metadata?.name ?? ""
         let uid = pod.metadata?.uid ?? ""
         let now = Date()
 
+        // K8s 慣例: metadata.name = "<involvedObject.name>.<16進タイムスタンプ>"
+        // SwiftkubeClient は metadata.name が nil だと badRequest を返すため必須。
+        let eventName = "\(podName).\(String(UInt64(now.timeIntervalSince1970 * 1000), radix: 16))"
+
         let event = core.v1.Event(
             metadata: meta.v1.ObjectMeta(
-                generateName: "\(podName).",
+                name: eventName,
                 namespace: namespace
             ),
             action: reason,
+            count: 1,
             eventTime: now,
+            firstTimestamp: now,
             involvedObject: core.v1.ObjectReference(
                 apiVersion: "v1",
                 kind: "Pod",
@@ -423,6 +572,7 @@ public actor PodController {
                 namespace: namespace,
                 uid: uid
             ),
+            lastTimestamp: now,
             message: message,
             reason: reason,
             reportingComponent: "kanata",
@@ -497,28 +647,6 @@ public actor PodController {
         return String(format: "%04d-%02d-%02dT%02d:%02d:%02dZ",
                       c.year ?? 0, c.month ?? 0, c.day ?? 0,
                       c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
-    }
-
-    /// CPU 文字列 ("500m", "2") → コア数(最小 1)
-    private func parseCPU(_ s: String) -> Int {
-        if s.hasSuffix("m"), let m = Int(s.dropLast()) {
-            return max(1, (m + 999) / 1000)
-        }
-        return Int(s) ?? 1
-    }
-
-    /// メモリ文字列 ("512Mi", "1Gi", "1073741824") → バイト数
-    private func parseMemory(_ s: String) -> Int64 {
-        let suffixes: [(String, Int64)] = [
-            ("Ki", 1024), ("Mi", 1024 * 1024), ("Gi", 1024 * 1024 * 1024),
-            ("K", 1000), ("M", 1000 * 1000), ("G", 1000 * 1000 * 1000),
-        ]
-        for (suffix, mult) in suffixes {
-            if s.hasSuffix(suffix), let v = Int64(s.dropLast(suffix.count)) {
-                return v * mult
-            }
-        }
-        return Int64(s) ?? (512 * 1024 * 1024)
     }
 }
 

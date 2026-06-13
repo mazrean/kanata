@@ -41,7 +41,10 @@ public struct PodRuntimeStatus: Sendable {
     public let phase: String
     /// Pod に割り当てられた IP(vmnet サブネット内。Running になるまで nil)
     public let podIP: String?
+    /// 通常コンテナ(spec.containers)のステータス → K8s containerStatuses に対応
     public let containerStatuses: [ContainerRuntimeStatus]
+    /// init コンテナ(spec.initContainers)のステータス → K8s initContainerStatuses に対応
+    public let initContainerStatuses: [ContainerRuntimeStatus]
     public let startTime: Date?
 
     public init(
@@ -49,12 +52,14 @@ public struct PodRuntimeStatus: Sendable {
         phase: String,
         podIP: String? = nil,
         containerStatuses: [ContainerRuntimeStatus] = [],
+        initContainerStatuses: [ContainerRuntimeStatus] = [],
         startTime: Date? = nil
     ) {
         self.podUID = podUID
         self.phase = phase
         self.podIP = podIP
         self.containerStatuses = containerStatuses
+        self.initContainerStatuses = initContainerStatuses
         self.startTime = startTime
     }
 }
@@ -95,6 +100,10 @@ public enum PodRuntimeError: Error, CustomStringConvertible {
 /// テスト用: `FakePodRuntime`(`Sources/PodRuntime/PodRuntime+Testing.swift`)。
 public protocol PodRuntime: Sendable {
     /// Pod を起動する。完了時点で phase が Running かエラー。
+    ///
+    /// `pod.podIP` が空文字の場合はランタイム内部で IP を割り当てる。
+    /// `pod.podIP` が非空の場合はその IP を使う(PodController が Resolver 呼び出し前に
+    /// IP を確保して `PodSpec.withPodIP(_:)` で注入した場合)。
     func startPod(pod: PodSpec) async throws -> PodRuntimeStatus
 
     /// Pod を停止する。`gracePeriod` 経過後に強制終了する。
@@ -105,7 +114,62 @@ public protocol PodRuntime: Sendable {
 
     /// kanata 再起動後に実行中の shim を再接続して状態を復元する。
     func recoverPods() async throws -> [PodRuntimeStatus]
+
+    /// IP プールから Pod IP を事前確保する。
+    /// PodController が Resolver に podIP を渡すために IP 割当を先に実施する。
+    /// 失敗時は `PodRuntimeError.ipAllocationFailed` を throw する。
+    func allocatePodIP(uid: String) async throws -> String
+
+    /// 事前確保した IP を解放する。startPod 失敗時のロールバックに使う。
+    func releasePodIP(ip: String) async
+
+    /// shim が exit (自然終了/Succeeded/Failed) したときに呼ばれる callback を登録する。
+    /// uid のみ渡す。PodController はこれを受けて getPod → reconcilePod を実行し
+    /// phase を Succeeded/Failed に遷移させる。
+    func setExitCallback(_ callback: @escaping @Sendable (String) async -> Void) async
 }
+
+// MARK: - VolumeSpec
+
+/// Pod レベルのボリューム実体定義。
+/// PodController(Resolver) が生成し、PodRuntime が shim の CreatePod RPC に渡す。
+/// shim 側は hostPath + virtiofs share tag として使用する。
+public struct VolumeSpec: Sendable {
+    /// ボリューム名 (K8s volume.name)。ContainerVolumeMount.volumeName と対応。
+    public let name: String
+    /// ホスト側の実体化済みパス (e.g. ~/.kanata/run/pods/<uid>/volumes/<name>)
+    public let hostPath: String
+    /// true のときゲスト側からの書き込みを禁止する (per-share ro)
+    public let readOnly: Bool
+
+    public init(name: String, hostPath: String, readOnly: Bool = false) {
+        self.name = name
+        self.hostPath = hostPath
+        self.readOnly = readOnly
+    }
+}
+
+// MARK: - ContainerVolumeMount
+
+/// コンテナ別のボリュームマウントポイント指定。
+/// ContainerSpec.volumeMounts に含まれ、Pod の VolumeSpec.name を参照する。
+public struct ContainerVolumeMount: Sendable {
+    public let volumeName: String
+    public let mountPath: String
+    public let readOnly: Bool
+
+    public init(volumeName: String, mountPath: String, readOnly: Bool = false) {
+        self.volumeName = volumeName
+        self.mountPath = mountPath
+        self.readOnly = readOnly
+    }
+}
+
+// MARK: - VolumeMount (後方互換エイリアス)
+
+/// 後方互換のため残すエイリアス。新規コードは VolumeSpec + ContainerVolumeMount を使うこと。
+@available(*, deprecated, renamed: "VolumeSpec")
+public typealias VolumeMount = VolumeSpec
 
 // MARK: - PodSpec
 
@@ -115,26 +179,56 @@ public struct PodSpec: Sendable {
     public let uid: String
     public let namespace: String
     public let name: String
+    /// init コンテナ (定義順に実行)
+    public let initContainers: [ContainerSpec]
+    /// 通常コンテナ
     public let containers: [ContainerSpec]
+    /// Pod レベルのボリューム実体定義 (Resolver が hostPath まで実体化済み)
+    public let volumes: [VolumeSpec]
     /// Pod に要求された CPU コア数(millicores → cores に変換済み)
     public let cpus: Int
     /// Pod に要求されたメモリバイト数
     public let memoryBytes: Int64
+    /// 割当済み Pod IP。PodRuntime.startPod で IP 確定後に注入される。
+    /// PodController 側から Resolver を呼ぶ時点では "" (空文字) でよい。
+    /// downwardAPI status.podIP の env 注入は PodRuntime が IP 確定後に行う。
+    public let podIP: String
 
     public init(
         uid: String,
         namespace: String,
         name: String,
+        initContainers: [ContainerSpec] = [],
         containers: [ContainerSpec],
+        volumes: [VolumeSpec] = [],
         cpus: Int = 1,
-        memoryBytes: Int64 = 512 * 1024 * 1024
+        memoryBytes: Int64 = 512 * 1024 * 1024,
+        podIP: String = ""
     ) {
         self.uid = uid
         self.namespace = namespace
         self.name = name
+        self.initContainers = initContainers
         self.containers = containers
+        self.volumes = volumes
         self.cpus = cpus
         self.memoryBytes = memoryBytes
+        self.podIP = podIP
+    }
+
+    /// IP 確定後に podIP を差し込んだ新しい PodSpec を返す。
+    public func withPodIP(_ ip: String) -> PodSpec {
+        PodSpec(
+            uid: uid,
+            namespace: namespace,
+            name: name,
+            initContainers: initContainers,
+            containers: containers,
+            volumes: volumes,
+            cpus: cpus,
+            memoryBytes: memoryBytes,
+            podIP: ip
+        )
     }
 }
 
@@ -145,19 +239,24 @@ public struct ContainerSpec: Sendable {
     public let image: String
     public let command: [String]
     public let args: [String]
+    /// 解決済み環境変数 (plain value / valueFrom / envFrom すべて展開済み)
     public let env: [String: String]
+    /// コンテナ別ボリュームマウント指定
+    public let volumeMounts: [ContainerVolumeMount]
 
     public init(
         name: String,
         image: String,
         command: [String] = [],
         args: [String] = [],
-        env: [String: String] = [:]
+        env: [String: String] = [:],
+        volumeMounts: [ContainerVolumeMount] = []
     ) {
         self.name = name
         self.image = image
         self.command = command
         self.args = args
         self.env = env
+        self.volumeMounts = volumeMounts
     }
 }

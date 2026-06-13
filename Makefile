@@ -4,7 +4,7 @@
         build-nat-kernel fetch-nat-kernel-source \
         netd-install netd-uninstall xpc-gate two-shim \
         shim-smoke \
-        kind-up kind-down e2e-m1 e2e-m2 test clean distclean
+        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 test clean distclean
 
 # ---------------------------------------------------------------------------
 # Toolchain
@@ -754,6 +754,25 @@ e2e-m2: build
 	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
 		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
 	@bash e2e/e2e-m2.sh
+
+# ---------------------------------------------------------------------------
+# e2e-m3: M3 受け入れテスト (init/マルチコンテナ/env/ConfigMap/Secret/emptyDir/downwardAPI/SA token)
+#
+# 前提: make kind-up 済み、make build 済み、kanata-netd 起動中
+# テストシナリオ:
+#   T1: kanata 起動 → Node Ready
+#   T2: ConfigMap / Secret / ServiceAccount apply
+#   T3: init + container-a(emptyDir) + container-b(env/CM/Secret/downwardAPI/SA token) Pod apply
+#   T4: Pod Succeeded (restartPolicy: Never)、initContainerStatuses/containerStatuses 確認
+#   T5: ホスト側 results emptyDir で env値・ファイルマウント・SA token を assert
+#   T6: kanata kill -9 → 再起動 → Succeeded Pod が復元 (再起動なし)
+#   T7: 後片付け
+# ---------------------------------------------------------------------------
+e2e-m3: build
+	@echo "==> e2e-m3: ビルド済み kanata で M3 受け入れテストを実行"
+	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
+	@bash e2e/e2e-m3.sh
 
 # ---------------------------------------------------------------------------
 # clean / distclean

@@ -64,8 +64,16 @@ final class FakePodClient: K8sPodClient, @unchecked Sendable {
 
 final class FakeEventClient: K8sEventClient, @unchecked Sendable {
     var emittedEvents: [core.v1.Event] = []
+    /// true にすると SwiftkubeClient の実バリデーションを模倣して name が nil なら throw する
+    var enforceNameRequired: Bool = false
+    /// enforceNameRequired=true で実際に badRequest が投げられた回数
+    var nameValidationFailureCount: Int = 0
 
     func createEvent(namespace: String, _ event: core.v1.Event) async throws -> core.v1.Event {
+        if enforceNameRequired, event.metadata.name == nil {
+            nameValidationFailureCount += 1
+            throw SwiftkubeClientError.badRequest("Resource `metadata.name` must be set.")
+        }
         emittedEvents.append(event)
         return event
     }
@@ -100,22 +108,58 @@ private func makePod(
     )
 }
 
+// MARK: - FakeConfigMapClient / FakeSecretClient (テスト用)
+
+final class FakeConfigMapClient: K8sConfigMapClient, @unchecked Sendable {
+    var store: [String: core.v1.ConfigMap] = [:]
+    func getConfigMap(namespace: String, name: String) async throws -> core.v1.ConfigMap {
+        guard let cm = store[name] else {
+            throw SwiftkubeClientError.statusError(
+                meta.v1.Status(code: 404, reason: "NotFound", status: "Failure"))
+        }
+        return cm
+    }
+}
+
+final class FakeSecretClient: K8sSecretClient, @unchecked Sendable {
+    var store: [String: core.v1.Secret] = [:]
+    func getSecret(namespace: String, name: String) async throws -> core.v1.Secret {
+        guard let s = store[name] else {
+            throw SwiftkubeClientError.statusError(
+                meta.v1.Status(code: 404, reason: "NotFound", status: "Failure"))
+        }
+        return s
+    }
+}
+
 private func makeController(
     nodeName: String = "kanata-test",
     podClient: FakePodClient,
     eventClient: FakeEventClient,
     rawRestClient: (any RawRestClient)? = nil,
-    podRuntime: FakePodRuntime? = nil
+    podRuntime: FakePodRuntime? = nil,
+    configMapClient: FakeConfigMapClient? = nil,
+    secretClient: FakeSecretClient? = nil
 ) -> PodController {
     let config = KanataConfig(nodeName: nodeName, kubeconfigPath: "/dev/null")
     let rc = rawRestClient ?? NoopRawRestClient()
     let rt = podRuntime ?? FakePodRuntime()
+    let cmClient = configMapClient ?? FakeConfigMapClient()
+    let secClient = secretClient ?? FakeSecretClient()
+    let resolver = Resolver(
+        configMapClient: cmClient,
+        secretClient: secClient,
+        runDir: "/tmp/kanata-test-\(UUID().uuidString)",
+        nodeName: nodeName,
+        logger: Logger(label: "test.resolver")
+    )
     return PodController(
         config: config,
         podClient: podClient,
         eventClient: eventClient,
         rawRestClient: rc,
         podRuntime: rt,
+        resolver: resolver,
         logger: Logger(label: "test")
     )
 }
@@ -434,6 +478,58 @@ struct PodControllerTests {
         // Warning Event が発行される
         let warnEvents = eventClient.emittedEvents.filter { $0.type == "Warning" }
         #expect(!warnEvents.isEmpty)
+    }
+
+    // MARK: v1.Event metadata.name 退行防止
+
+    @Test("emitEvent: metadata.name が設定される(podName. プレフィクス)")
+    func testEmitEventMetadataNameIsSet() async throws {
+        let podClient = FakePodClient()
+        let eventClient = FakeEventClient()
+        let pod = makePod(uid: "event-uid", name: "event-pod")
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: eventClient
+        )
+
+        // emitEventForTest を直接呼んでイベントの metadata.name を検証する
+        try await controller.emitEventForTest(
+            pod: pod, reason: "Pulling", message: "Pulling images", eventType: "Normal"
+        )
+
+        #expect(!eventClient.emittedEvents.isEmpty, "emitEvent が 1 件も呼ばれていない")
+        let event = try #require(eventClient.emittedEvents.first)
+        let name = event.metadata.name
+        #expect(name != nil, "metadata.name が nil — SwiftkubeClient の name 必須バリデーションを通過できない")
+        if let name {
+            #expect(name.hasPrefix("event-pod."), "metadata.name が 'podName.' プレフィクスで始まらない: \(name)")
+            #expect(!name.isEmpty, "metadata.name が空文字")
+        }
+    }
+
+    @Test("emitEvent: name 必須バリデーションを通過する(退行防止)")
+    func testEmitEventPassesNameValidation() async throws {
+        let podClient = FakePodClient()
+        // enforceNameRequired = true で SwiftkubeClient 相当のバリデーションを有効化
+        let eventClient = FakeEventClient()
+        eventClient.enforceNameRequired = true
+        let pod = makePod(uid: "validate-uid", name: "validate-pod")
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: eventClient
+        )
+
+        // emitEvent は内部で catch しているため外には throw しない。
+        // nameValidationFailureCount = 0 であれば name が正しく設定されて
+        // バリデーションを通過した証明になる。
+        try await controller.emitEventForTest(
+            pod: pod, reason: "Pulling", message: "Pulling images", eventType: "Normal"
+        )
+
+        #expect(eventClient.nameValidationFailureCount == 0,
+                "name が nil のまま createEvent が呼ばれた(\(eventClient.nameValidationFailureCount)回)")
+        #expect(!eventClient.emittedEvents.isEmpty,
+                "name バリデーション通過後に emittedEvents が空")
     }
 
     // MARK: 2 Pod 同時稼働 (ADR-0008 ゲート回帰防止)

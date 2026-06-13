@@ -5,6 +5,96 @@
 import GRPCProtobuf
 import SwiftProtobuf
 
+// MARK: - VolumeMount
+
+public struct ShimV1_VolumeMount: Sendable {
+    public var name: String = ""
+    public var mountPath: String = ""
+    public var readOnly: Bool = false
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+    public init() {}
+}
+
+extension ShimV1_VolumeMount: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
+    SwiftProtobuf._ProtoNameProviding
+{
+    public static let protoMessageName: String = "kanata.shim.v1.VolumeMount"
+    public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
+        bytecode: "\0\u{01}name\0\0\u{02}mount_path\0\0\u{03}read_only\0"
+    )
+
+    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+        while let fieldNumber = try decoder.nextFieldNumber() {
+            switch fieldNumber {
+            case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
+            case 2: try { try decoder.decodeSingularStringField(value: &self.mountPath) }()
+            case 3: try { try decoder.decodeSingularBoolField(value: &self.readOnly) }()
+            default: break
+            }
+        }
+    }
+
+    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+        if !self.name.isEmpty { try visitor.visitSingularStringField(value: self.name, fieldNumber: 1) }
+        if !self.mountPath.isEmpty { try visitor.visitSingularStringField(value: self.mountPath, fieldNumber: 2) }
+        if self.readOnly { try visitor.visitSingularBoolField(value: self.readOnly, fieldNumber: 3) }
+        try unknownFields.traverse(visitor: &visitor)
+    }
+
+    public static func == (lhs: ShimV1_VolumeMount, rhs: ShimV1_VolumeMount) -> Bool {
+        if lhs.name != rhs.name { return false }
+        if lhs.mountPath != rhs.mountPath { return false }
+        if lhs.readOnly != rhs.readOnly { return false }
+        if lhs.unknownFields != rhs.unknownFields { return false }
+        return true
+    }
+}
+
+// MARK: - VolumeSpec
+
+public struct ShimV1_VolumeSpec: Sendable {
+    public var name: String = ""
+    public var hostPath: String = ""
+    public var readOnly: Bool = false
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+    public init() {}
+}
+
+extension ShimV1_VolumeSpec: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
+    SwiftProtobuf._ProtoNameProviding
+{
+    public static let protoMessageName: String = "kanata.shim.v1.VolumeSpec"
+    public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
+        bytecode: "\0\u{01}name\0\0\u{02}host_path\0\0\u{03}read_only\0"
+    )
+
+    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+        while let fieldNumber = try decoder.nextFieldNumber() {
+            switch fieldNumber {
+            case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
+            case 2: try { try decoder.decodeSingularStringField(value: &self.hostPath) }()
+            case 3: try { try decoder.decodeSingularBoolField(value: &self.readOnly) }()
+            default: break
+            }
+        }
+    }
+
+    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+        if !self.name.isEmpty { try visitor.visitSingularStringField(value: self.name, fieldNumber: 1) }
+        if !self.hostPath.isEmpty { try visitor.visitSingularStringField(value: self.hostPath, fieldNumber: 2) }
+        if self.readOnly { try visitor.visitSingularBoolField(value: self.readOnly, fieldNumber: 3) }
+        try unknownFields.traverse(visitor: &visitor)
+    }
+
+    public static func == (lhs: ShimV1_VolumeSpec, rhs: ShimV1_VolumeSpec) -> Bool {
+        if lhs.name != rhs.name { return false }
+        if lhs.hostPath != rhs.hostPath { return false }
+        if lhs.readOnly != rhs.readOnly { return false }
+        if lhs.unknownFields != rhs.unknownFields { return false }
+        return true
+    }
+}
+
 // MARK: - ContainerSpec
 
 public struct ShimV1_ContainerSpec: Sendable {
@@ -16,6 +106,7 @@ public struct ShimV1_ContainerSpec: Sendable {
     public var workingDir: String = ""
     public var cpuMilli: Int64 = 0
     public var memoryBytes: Int64 = 0
+    public var volumeMounts: [ShimV1_VolumeMount] = []
     public var unknownFields = SwiftProtobuf.UnknownStorage()
     public init() {}
 }
@@ -25,7 +116,7 @@ extension ShimV1_ContainerSpec: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
 {
     public static let protoMessageName: String = "kanata.shim.v1.ContainerSpec"
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}id\0\0\u{02}image\0\0\u{03}command\0\0\u{04}args\0\0\u{05}env\0\0\u{06}working_dir\0\0\u{07}cpu_milli\0\0\u{08}memory_bytes\0"
+        bytecode: "\0\u{01}id\0\0\u{02}image\0\0\u{03}command\0\0\u{04}args\0\0\u{05}env\0\0\u{06}working_dir\0\0\u{07}cpu_milli\0\0\u{08}memory_bytes\0\0\u{09}volume_mounts\0"
     )
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -39,6 +130,7 @@ extension ShimV1_ContainerSpec: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
             case 6: try { try decoder.decodeSingularStringField(value: &self.workingDir) }()
             case 7: try { try decoder.decodeSingularInt64Field(value: &self.cpuMilli) }()
             case 8: try { try decoder.decodeSingularInt64Field(value: &self.memoryBytes) }()
+            case 9: try { try decoder.decodeRepeatedMessageField(value: &self.volumeMounts) }()
             default: break
             }
         }
@@ -53,6 +145,7 @@ extension ShimV1_ContainerSpec: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
         if !self.workingDir.isEmpty { try visitor.visitSingularStringField(value: self.workingDir, fieldNumber: 6) }
         if self.cpuMilli != 0 { try visitor.visitSingularInt64Field(value: self.cpuMilli, fieldNumber: 7) }
         if self.memoryBytes != 0 { try visitor.visitSingularInt64Field(value: self.memoryBytes, fieldNumber: 8) }
+        if !self.volumeMounts.isEmpty { try visitor.visitRepeatedMessageField(value: self.volumeMounts, fieldNumber: 9) }
         try unknownFields.traverse(visitor: &visitor)
     }
 
@@ -65,6 +158,7 @@ extension ShimV1_ContainerSpec: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
         if lhs.workingDir != rhs.workingDir { return false }
         if lhs.cpuMilli != rhs.cpuMilli { return false }
         if lhs.memoryBytes != rhs.memoryBytes { return false }
+        if lhs.volumeMounts != rhs.volumeMounts { return false }
         if lhs.unknownFields != rhs.unknownFields { return false }
         return true
     }
@@ -78,10 +172,13 @@ public struct ShimV1_CreatePodRequest: Sendable {
     public var namespace: String = ""
     public var assignedIP: String = ""
     public var netdService: String = ""
-    public var rootfsPath: String = ""
+    // field 6: rootfsPath — 未使用(後方互換のため残す)
     public var kernelPath: String = ""
     public var artifactsDir: String = ""
-    public var container: ShimV1_ContainerSpec? = nil
+    // field 9: 旧 ContainerSpec container — 削除済み(後方互換 wire は unknownFields に落ちる)
+    public var initContainers: [ShimV1_ContainerSpec] = []
+    public var containers: [ShimV1_ContainerSpec] = []
+    public var volumes: [ShimV1_VolumeSpec] = []
     public var unknownFields = SwiftProtobuf.UnknownStorage()
     public init() {}
 }
@@ -91,7 +188,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
 {
     public static let protoMessageName: String = "kanata.shim.v1.CreatePodRequest"
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\0\u{04}assigned_ip\0\0\u{05}netd_service\0\0\u{06}rootfs_path\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\0\u{09}container\0"
+        bytecode: "\0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\0\u{04}assigned_ip\0\0\u{05}netd_service\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\0\u{0A}init_containers\0\0\u{0B}containers\0\0\u{0C}volumes\0"
     )
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -102,10 +199,12 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
             case 3: try { try decoder.decodeSingularStringField(value: &self.namespace) }()
             case 4: try { try decoder.decodeSingularStringField(value: &self.assignedIP) }()
             case 5: try { try decoder.decodeSingularStringField(value: &self.netdService) }()
-            case 6: try { try decoder.decodeSingularStringField(value: &self.rootfsPath) }()
+            // field 6 (rootfsPath) と field 9 (旧 container) は無視してスキップ
             case 7: try { try decoder.decodeSingularStringField(value: &self.kernelPath) }()
             case 8: try { try decoder.decodeSingularStringField(value: &self.artifactsDir) }()
-            case 9: try { try decoder.decodeSingularMessageField(value: &self.container) }()
+            case 10: try { try decoder.decodeRepeatedMessageField(value: &self.initContainers) }()
+            case 11: try { try decoder.decodeRepeatedMessageField(value: &self.containers) }()
+            case 12: try { try decoder.decodeRepeatedMessageField(value: &self.volumes) }()
             default: break
             }
         }
@@ -117,12 +216,11 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
         if !self.namespace.isEmpty { try visitor.visitSingularStringField(value: self.namespace, fieldNumber: 3) }
         if !self.assignedIP.isEmpty { try visitor.visitSingularStringField(value: self.assignedIP, fieldNumber: 4) }
         if !self.netdService.isEmpty { try visitor.visitSingularStringField(value: self.netdService, fieldNumber: 5) }
-        if !self.rootfsPath.isEmpty { try visitor.visitSingularStringField(value: self.rootfsPath, fieldNumber: 6) }
         if !self.kernelPath.isEmpty { try visitor.visitSingularStringField(value: self.kernelPath, fieldNumber: 7) }
         if !self.artifactsDir.isEmpty { try visitor.visitSingularStringField(value: self.artifactsDir, fieldNumber: 8) }
-        if let containerVal = self.container {
-            try visitor.visitSingularMessageField(value: containerVal, fieldNumber: 9)
-        }
+        if !self.initContainers.isEmpty { try visitor.visitRepeatedMessageField(value: self.initContainers, fieldNumber: 10) }
+        if !self.containers.isEmpty { try visitor.visitRepeatedMessageField(value: self.containers, fieldNumber: 11) }
+        if !self.volumes.isEmpty { try visitor.visitRepeatedMessageField(value: self.volumes, fieldNumber: 12) }
         try unknownFields.traverse(visitor: &visitor)
     }
 
@@ -132,10 +230,11 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
         if lhs.namespace != rhs.namespace { return false }
         if lhs.assignedIP != rhs.assignedIP { return false }
         if lhs.netdService != rhs.netdService { return false }
-        if lhs.rootfsPath != rhs.rootfsPath { return false }
         if lhs.kernelPath != rhs.kernelPath { return false }
         if lhs.artifactsDir != rhs.artifactsDir { return false }
-        if lhs.container != rhs.container { return false }
+        if lhs.initContainers != rhs.initContainers { return false }
+        if lhs.containers != rhs.containers { return false }
+        if lhs.volumes != rhs.volumes { return false }
         if lhs.unknownFields != rhs.unknownFields { return false }
         return true
     }

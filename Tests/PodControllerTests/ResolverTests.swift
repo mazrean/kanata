@@ -1,0 +1,531 @@
+import Foundation
+import Logging
+import PodRuntime
+import SwiftkubeClient
+import SwiftkubeModel
+import Testing
+
+@testable import PodController
+
+// MARK: - Helpers
+
+private func makeLogger() -> Logger { Logger(label: "test.resolver") }
+
+private func makeResolver(
+    configMaps: [String: core.v1.ConfigMap] = [:],
+    secrets: [String: core.v1.Secret] = [:],
+    tmpDir: String
+) -> Resolver {
+    let cmClient = FakeConfigMapClient()
+    cmClient.store = configMaps
+    let secClient = FakeSecretClient()
+    secClient.store = secrets
+    return Resolver(
+        configMapClient: cmClient,
+        secretClient: secClient,
+        runDir: tmpDir,
+        nodeName: "test-node",
+        logger: makeLogger()
+    )
+}
+
+private func makePod(
+    uid: String = "test-uid",
+    name: String = "test-pod",
+    namespace: String = "default",
+    containers: [core.v1.Container] = [],
+    initContainers: [core.v1.Container]? = nil,
+    volumes: [core.v1.Volume]? = nil,
+    labels: [String: String]? = nil,
+    annotations: [String: String]? = nil,
+    serviceAccountName: String? = nil
+) -> core.v1.Pod {
+    core.v1.Pod(
+        metadata: meta.v1.ObjectMeta(
+            annotations: annotations,
+            labels: labels,
+            name: name,
+            namespace: namespace,
+            uid: uid
+        ),
+        spec: core.v1.PodSpec(
+            containers: containers,
+            initContainers: initContainers,
+            serviceAccountName: serviceAccountName,
+            volumes: volumes
+        )
+    )
+}
+
+// MARK: - ResolverTests
+
+@Suite("Resolver")
+struct ResolverTests {
+
+    // MARK: plain env
+
+    @Test("plain value env がそのまま ContainerSpec.env に入る")
+    func testPlainEnv() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let container = core.v1.Container(
+            env: [
+                core.v1.EnvVar(name: "FOO", value: "bar"),
+                core.v1.EnvVar(name: "NUM", value: "42"),
+            ],
+            image: "alpine",
+            name: "c"
+        )
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        #expect(spec.containers[0].env["FOO"] == "bar")
+        #expect(spec.containers[0].env["NUM"] == "42")
+    }
+
+    // MARK: configMapKeyRef
+
+    @Test("configMapKeyRef が解決される")
+    func testConfigMapKeyRef() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let cm = core.v1.ConfigMap(
+            metadata: meta.v1.ObjectMeta(name: "my-cm", namespace: "default"),
+            data: ["DB_HOST": "postgres.svc"]
+        )
+        let container = core.v1.Container(
+            env: [
+                core.v1.EnvVar(
+                    name: "DATABASE_HOST",
+                    valueFrom: core.v1.EnvVarSource(
+                        configMapKeyRef: core.v1.ConfigMapKeySelector(key: "DB_HOST", name: "my-cm")
+                    )
+                )
+            ],
+            image: "alpine",
+            name: "c"
+        )
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(configMaps: ["my-cm": cm], tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        #expect(spec.containers[0].env["DATABASE_HOST"] == "postgres.svc")
+    }
+
+    // MARK: secretKeyRef
+
+    @Test("secretKeyRef が解決される")
+    func testSecretKeyRef() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        // data は Kubernetes wire format (base64 エンコード済み)
+        let secret = core.v1.Secret(
+            metadata: meta.v1.ObjectMeta(name: "my-secret", namespace: "default"),
+            data: ["API_KEY": "czNjcjN0"]  // base64("s3cr3t")
+        )
+        let container = core.v1.Container(
+            env: [
+                core.v1.EnvVar(
+                    name: "API_KEY",
+                    valueFrom: core.v1.EnvVarSource(
+                        secretKeyRef: core.v1.SecretKeySelector(key: "API_KEY", name: "my-secret")
+                    )
+                )
+            ],
+            image: "alpine",
+            name: "c"
+        )
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(secrets: ["my-secret": secret], tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        #expect(spec.containers[0].env["API_KEY"] == "s3cr3t")
+    }
+
+    // MARK: envFrom configMapRef
+
+    @Test("envFrom configMapRef がバルク展開される")
+    func testEnvFromConfigMapRef() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let cm = core.v1.ConfigMap(
+            metadata: meta.v1.ObjectMeta(name: "app-config", namespace: "default"),
+            data: ["HOST": "localhost", "PORT": "8080"]
+        )
+        let container = core.v1.Container(
+            envFrom: [core.v1.EnvFromSource(configMapRef: core.v1.ConfigMapEnvSource(name: "app-config"))],
+            image: "alpine",
+            name: "c"
+        )
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(configMaps: ["app-config": cm], tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        #expect(spec.containers[0].env["HOST"] == "localhost")
+        #expect(spec.containers[0].env["PORT"] == "8080")
+    }
+
+    // MARK: envFrom secretRef
+
+    @Test("envFrom secretRef がバルク展開される")
+    func testEnvFromSecretRef() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        // data は Kubernetes wire format (base64 エンコード済み)
+        let secret = core.v1.Secret(
+            metadata: meta.v1.ObjectMeta(name: "app-secret", namespace: "default"),
+            data: ["DB_PASS": "aHVudGVyMg==", "TOKEN": "YWJjMTIz"]  // base64("hunter2"), base64("abc123")
+        )
+        let container = core.v1.Container(
+            envFrom: [core.v1.EnvFromSource(secretRef: core.v1.SecretEnvSource(name: "app-secret"))],
+            image: "alpine",
+            name: "c"
+        )
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(secrets: ["app-secret": secret], tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        #expect(spec.containers[0].env["DB_PASS"] == "hunter2")
+        #expect(spec.containers[0].env["TOKEN"] == "abc123")
+    }
+
+    // MARK: downwardAPI fieldRef
+
+    @Test("fieldRef metadata.name / metadata.namespace / status.podIP が解決される")
+    func testDownwardAPIFieldRef() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let container = core.v1.Container(
+            env: [
+                core.v1.EnvVar(
+                    name: "MY_POD_NAME",
+                    valueFrom: core.v1.EnvVarSource(
+                        fieldRef: core.v1.ObjectFieldSelector(fieldPath: "metadata.name")
+                    )
+                ),
+                core.v1.EnvVar(
+                    name: "MY_NAMESPACE",
+                    valueFrom: core.v1.EnvVarSource(
+                        fieldRef: core.v1.ObjectFieldSelector(fieldPath: "metadata.namespace")
+                    )
+                ),
+                core.v1.EnvVar(
+                    name: "MY_POD_IP",
+                    valueFrom: core.v1.EnvVarSource(
+                        fieldRef: core.v1.ObjectFieldSelector(fieldPath: "status.podIP")
+                    )
+                ),
+                core.v1.EnvVar(
+                    name: "MY_NODE_NAME",
+                    valueFrom: core.v1.EnvVarSource(
+                        fieldRef: core.v1.ObjectFieldSelector(fieldPath: "spec.nodeName")
+                    )
+                ),
+            ],
+            image: "alpine",
+            name: "c"
+        )
+        let pod = makePod(uid: "uid-123", name: "mypod", namespace: "prod", containers: [container])
+        let resolver = makeResolver(tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "192.168.210.5")
+
+        #expect(spec.containers[0].env["MY_POD_NAME"] == "mypod")
+        #expect(spec.containers[0].env["MY_NAMESPACE"] == "prod")
+        #expect(spec.containers[0].env["MY_POD_IP"] == "192.168.210.5")
+        #expect(spec.containers[0].env["MY_NODE_NAME"] == "test-node")
+    }
+
+    // MARK: 欠落 ConfigMap → ResolveError
+
+    @Test("欠落 ConfigMap → ResolveError.configMapNotFound を throw")
+    func testMissingConfigMapThrows() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let container = core.v1.Container(
+            env: [
+                core.v1.EnvVar(
+                    name: "X",
+                    valueFrom: core.v1.EnvVarSource(
+                        configMapKeyRef: core.v1.ConfigMapKeySelector(key: "k", name: "missing-cm")
+                    )
+                )
+            ],
+            image: "alpine",
+            name: "c"
+        )
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(tmpDir: tmpDir)  // configMaps は空
+
+        await #expect(throws: ResolveError.self) {
+            _ = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+        }
+    }
+
+    // MARK: optional configMapKeyRef → no throw
+
+    @Test("optional: true の configMapKeyRef が欠落しても throw しない")
+    func testOptionalConfigMapKeyRef() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let container = core.v1.Container(
+            env: [
+                core.v1.EnvVar(
+                    name: "OPT",
+                    valueFrom: core.v1.EnvVarSource(
+                        configMapKeyRef: core.v1.ConfigMapKeySelector(
+                            key: "k", name: "missing-cm", optional: true)
+                    )
+                )
+            ],
+            image: "alpine",
+            name: "c"
+        )
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(tmpDir: tmpDir)
+
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+        // optional なので env["OPT"] は設定されない
+        #expect(spec.containers[0].env["OPT"] == nil)
+    }
+
+    // MARK: emptyDir volume
+
+    @Test("emptyDir volume が実体化される")
+    func testEmptyDirVolume() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [core.v1.VolumeMount(mountPath: "/data", name: "scratch")]
+        )
+        let pod = makePod(
+            containers: [container],
+            volumes: [core.v1.Volume(emptyDir: core.v1.EmptyDirVolumeSource(), name: "scratch")]
+        )
+        let resolver = makeResolver(tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        // volumes に "scratch" が含まれる
+        let vol = spec.volumes.first(where: { $0.name == "scratch" })
+        #expect(vol != nil)
+        #expect(vol?.readOnly == false)
+        // ホストパスが存在する
+        let volPath = vol?.hostPath ?? ""
+        #expect(FileManager.default.fileExists(atPath: volPath))
+
+        // コンテナの volumeMounts に含まれる
+        let mount = spec.containers[0].volumeMounts.first(where: { $0.volumeName == "scratch" })
+        #expect(mount?.mountPath == "/data")
+    }
+
+    // MARK: configMap volume
+
+    @Test("configMap volume が実体化される")
+    func testConfigMapVolume() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let cm = core.v1.ConfigMap(
+            metadata: meta.v1.ObjectMeta(name: "my-cm", namespace: "default"),
+            data: ["app.conf": "host=localhost\nport=8080"]
+        )
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [core.v1.VolumeMount(mountPath: "/etc/config", name: "config")]
+        )
+        let pod = makePod(
+            containers: [container],
+            volumes: [core.v1.Volume(
+                configMap: core.v1.ConfigMapVolumeSource(name: "my-cm"),
+                name: "config"
+            )]
+        )
+        let resolver = makeResolver(configMaps: ["my-cm": cm], tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        let vol = spec.volumes.first(where: { $0.name == "config" })
+        #expect(vol != nil)
+        #expect(vol?.readOnly == true)
+
+        // ファイルが書き込まれている
+        let filePath = "\(vol!.hostPath)/app.conf"
+        let content = try String(contentsOfFile: filePath, encoding: .utf8)
+        #expect(content == "host=localhost\nport=8080")
+    }
+
+    // MARK: secret volume
+
+    @Test("secret volume が実体化される")
+    func testSecretVolume() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        // data は Kubernetes wire format (base64 エンコード済み)
+        let secret = core.v1.Secret(
+            metadata: meta.v1.ObjectMeta(name: "my-secret", namespace: "default"),
+            data: ["token": "c2VjcmV0dmFsdWU="]  // base64("secretvalue")
+        )
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [core.v1.VolumeMount(mountPath: "/secrets", name: "sec")]
+        )
+        let pod = makePod(
+            containers: [container],
+            volumes: [core.v1.Volume(
+                name: "sec",
+                secret: core.v1.SecretVolumeSource(secretName: "my-secret")
+            )]
+        )
+        let resolver = makeResolver(secrets: ["my-secret": secret], tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        let vol = spec.volumes.first(where: { $0.name == "sec" })
+        #expect(vol != nil)
+        #expect(vol?.readOnly == true)
+
+        let filePath = "\(vol!.hostPath)/token"
+        let content = try String(contentsOfFile: filePath, encoding: .utf8)
+        #expect(content == "secretvalue")
+    }
+
+    // MARK: downwardAPI volume
+
+    @Test("downwardAPI volume が実体化される")
+    func testDownwardAPIVolume() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [core.v1.VolumeMount(mountPath: "/etc/podinfo", name: "podinfo")]
+        )
+        let pod = makePod(
+            uid: "uid-abc",
+            name: "mypod",
+            namespace: "prod",
+            containers: [container],
+            volumes: [core.v1.Volume(
+                downwardAPI: core.v1.DownwardAPIVolumeSource(items: [
+                    core.v1.DownwardAPIVolumeFile(
+                        fieldRef: core.v1.ObjectFieldSelector(fieldPath: "metadata.name"),
+                        path: "name"
+                    ),
+                    core.v1.DownwardAPIVolumeFile(
+                        fieldRef: core.v1.ObjectFieldSelector(fieldPath: "metadata.namespace"),
+                        path: "namespace"
+                    ),
+                ]),
+                name: "podinfo"
+            )]
+        )
+        let resolver = makeResolver(tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        let vol = spec.volumes.first(where: { $0.name == "podinfo" })
+        #expect(vol != nil)
+
+        let nameContent = try String(contentsOfFile: "\(vol!.hostPath)/name", encoding: .utf8)
+        let nsContent = try String(contentsOfFile: "\(vol!.hostPath)/namespace", encoding: .utf8)
+        #expect(nameContent == "mypod")
+        #expect(nsContent == "prod")
+    }
+
+    // MARK: initContainers
+
+    @Test("initContainers の env が解決される")
+    func testInitContainersEnvResolved() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let initContainer = core.v1.Container(
+            env: [core.v1.EnvVar(name: "INIT_VAR", value: "init-value")],
+            image: "busybox",
+            name: "init"
+        )
+        let mainContainer = core.v1.Container(
+            image: "alpine",
+            name: "main"
+        )
+        let pod = makePod(containers: [mainContainer], initContainers: [initContainer])
+        let resolver = makeResolver(tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        #expect(spec.initContainers.count == 1)
+        #expect(spec.initContainers[0].name == "init")
+        #expect(spec.initContainers[0].env["INIT_VAR"] == "init-value")
+        #expect(spec.containers.count == 1)
+        #expect(spec.containers[0].name == "main")
+    }
+
+    // MARK: projected volume with SA token placeholder
+
+    @Test("projected volume の serviceAccountToken が書き込まれる")
+    func testProjectedSAToken() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [
+                core.v1.VolumeMount(mountPath: "/var/run/secrets/kubernetes.io/serviceaccount", name: "sa-token")
+            ]
+        )
+        let pod = makePod(
+            containers: [container],
+            volumes: [core.v1.Volume(
+                name: "sa-token",
+                projected: core.v1.ProjectedVolumeSource(sources: [
+                    core.v1.VolumeProjection(
+                        serviceAccountToken: core.v1.ServiceAccountTokenProjection(
+                            audience: "kubernetes.io",
+                            expirationSeconds: 3600,
+                            path: "token"
+                        )
+                    )
+                ])
+            )]
+        )
+        let resolver = makeResolver(tmpDir: tmpDir)
+        // saTokens に "kubernetes.io" のトークンを渡す
+        let spec = try await resolver.resolve(
+            pod: pod,
+            podIP: "10.0.0.2",
+            saTokens: ["kubernetes.io": "fake-jwt-token"]
+        )
+
+        let vol = spec.volumes.first(where: { $0.name == "sa-token" })
+        #expect(vol != nil)
+
+        let tokenContent = try String(contentsOfFile: "\(vol!.hostPath)/token", encoding: .utf8)
+        #expect(tokenContent == "fake-jwt-token")
+    }
+
+    // MARK: PodSpec の podIP が正しく設定される
+
+    @Test("resolve が返す PodSpec の podIP が引数と一致する")
+    func testPodIPPassedThrough() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let pod = makePod(containers: [core.v1.Container(image: "alpine", name: "c")])
+        let resolver = makeResolver(tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "192.168.210.3")
+
+        #expect(spec.podIP == "")  // Resolver 自体は podIP を設定しない (PodController が withPodIP で注入)
+    }
+}

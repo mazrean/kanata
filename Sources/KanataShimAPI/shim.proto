@@ -19,6 +19,21 @@ message ContainerSpec {
     string working_dir = 6;
     int64  cpu_milli   = 7;   // millicores
     int64  memory_bytes = 8;
+    repeated VolumeMount volume_mounts = 9;  // ボリュームマウント
+}
+
+// ボリュームマウント — コンテナ内のマウントポイント指定
+message VolumeMount {
+    string name       = 1;  // VolumeSpec.name への参照
+    string mount_path = 2;  // コンテナ内マウントパス
+    bool   read_only  = 3;
+}
+
+// Pod レベルのボリューム定義
+message VolumeSpec {
+    string name      = 1;  // ボリューム名 (VolumeMount.name と対応)
+    string host_path = 2;  // ホスト側ディレクトリパス (emptyDir の場合は kanata が生成)
+    bool   read_only = 3;  // このボリューム自体の ro フラグ(per-share ro)
 }
 
 message CreatePodRequest {
@@ -27,10 +42,14 @@ message CreatePodRequest {
     string namespace      = 3;
     string assigned_ip    = 4;   // 192.168.x.y — kanata が割り当てた IP
     string netd_service   = 5;   // io.kanata.netd (XPC Mach service 名)
-    string rootfs_path    = 6;   // ext4 イメージのホスト側パス
+    string rootfs_path    = 6;   // 未使用(後方互換のため残す)
     string kernel_path    = 7;   // vmlinux のパス
     string artifacts_dir  = 8;   // .artifacts ディレクトリ
-    ContainerSpec container = 9;
+    // field 9: 旧 ContainerSpec container (削除済み — 後方互換 wire は unknownFields に落ちる)
+    reserved 9;
+    repeated ContainerSpec init_containers = 10;  // initContainers (順序実行・完了待ち)
+    repeated ContainerSpec containers      = 11;  // 本体コンテナ (全コンテナ create 後に start)
+    repeated VolumeSpec    volumes         = 12;  // Pod レベルのボリューム定義
 }
 
 message CreatePodResponse {

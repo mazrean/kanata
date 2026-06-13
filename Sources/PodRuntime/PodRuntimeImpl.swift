@@ -35,8 +35,14 @@ public actor PodRuntimeImpl: PodRuntime {
 
     // 生存中の shim 情報
     private var runningShims: [String: ShimEntry] = [:]  // uid → entry
+    // 起動中 (startPod が進行中) の Pod UID セット。
+    // getPodStatus が nil を返すとPodController が再起動を試みるのを防ぐため、
+    // startPod 実行中は "Pending" を返す。
+    private var startingPods: Set<String> = []
     // 割り当て済み IP セット
     private var allocatedIPs: Set<String> = []
+    // shim exit 時に PodController へ通知するコールバック
+    private var exitCallback: (@Sendable (String) async -> Void)?
 
     public init(
         shimBinary: String,
@@ -57,13 +63,42 @@ public actor PodRuntimeImpl: PodRuntime {
         self.logger = logger
     }
 
+    // MARK: - setExitCallback
+
+    public func setExitCallback(_ callback: @escaping @Sendable (String) async -> Void) async {
+        exitCallback = callback
+    }
+
+    // MARK: - allocatePodIP / releasePodIP
+
+    public func allocatePodIP(uid: String) async throws -> String {
+        try FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
+        return try allocateIP(uid: uid)
+    }
+
+    public func releasePodIP(ip: String) async {
+        releaseIP(ip)
+    }
+
     // MARK: - startPod
 
     public func startPod(pod: PodSpec) async throws -> PodRuntimeStatus {
         try FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
 
-        // IP 割り当て
-        let ip = try allocateIP(uid: pod.uid)
+        // 起動中フラグをセット。getPodStatus が "Pending" を返すことで
+        // 同一 Pod の二重起動を防ぐ。
+        startingPods.insert(pod.uid)
+
+        // pod.podIP が事前確保済みの場合はそれを使い、空の場合は新たに割り当てる。
+        // PodController が Resolver に podIP を渡すため allocatePodIP を先に呼ぶ場合は
+        // pod.podIP が非空で来る。
+        let ip: String
+        if pod.podIP.isEmpty {
+            ip = try allocateIP(uid: pod.uid)
+        } else {
+            // allocatePodIP 呼び出し済みのため allocatedIPs に既に登録されている。
+            ip = pod.podIP
+        }
         let socketPath = "\(runDir)/\(pod.uid).sock"
         let pidFilePath = "\(runDir)/\(pod.uid).pid"
 
@@ -73,11 +108,12 @@ public actor PodRuntimeImpl: PodRuntime {
             "socket": .string(socketPath),
         ])
 
-        // shim spawn — 失敗時は必ず IP を解放する
+        // shim spawn — 失敗時は必ず IP と startingPods を解放する
         let proc: Process
         do {
             proc = try spawnShim(uid: pod.uid, socketPath: socketPath, pidFilePath: pidFilePath)
         } catch {
+            startingPods.remove(pod.uid)
             releaseIP(ip)
             throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "spawn failed: \(error)")
         }
@@ -85,6 +121,7 @@ public actor PodRuntimeImpl: PodRuntime {
         // READY 待ち (30s)
         guard await waitForReady(process: proc, timeout: 30) else {
             proc.terminate()
+            startingPods.remove(pod.uid)
             releaseIP(ip)
             throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "READY timeout")
         }
@@ -100,6 +137,7 @@ public actor PodRuntimeImpl: PodRuntime {
             )
         } catch {
             proc.terminate()
+            startingPods.remove(pod.uid)
             releaseIP(ip)
             throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "CreatePod RPC: \(error)")
         }
@@ -120,6 +158,7 @@ public actor PodRuntimeImpl: PodRuntime {
             recoveredPID: nil
         )
         runningShims[pod.uid] = entry
+        startingPods.remove(pod.uid)
 
         logger.info("PodRuntime: pod running", metadata: [
             "uid": .string(pod.uid),
@@ -167,15 +206,37 @@ public actor PodRuntimeImpl: PodRuntime {
     // MARK: - getPodStatus
 
     public func getPodStatus(uid: String) async throws -> PodRuntimeStatus? {
+        // startPod が進行中の場合は "Pending" を返して PodController の二重起動を防ぐ
+        if startingPods.contains(uid) {
+            return PodRuntimeStatus(podUID: uid, phase: "Pending", containerStatuses: [])
+        }
+
         guard let entry = runningShims[uid] else {
             // run-dir からメタデータを読んで再接続を試みる
             return try await tryRecover(uid: uid)
         }
 
         guard entry.isAlive else {
-            logger.warning("PodRuntime: shim process died", metadata: ["uid": .string(uid)])
+            // shim プロセスが終了した。exit code 0 なら全コンテナが正常終了 (Succeeded)、
+            // それ以外なら異常終了 (Failed) として最終状態を返す。
+            // この値を返した後 cleanup して runningShims から除去する。
+            let exitCode: Int32
+            if let pid = entry.recoveredPID {
+                // recoverPods 由来: プロセスが消えているだけなので waitpid できない
+                // exit code 不明 → 正常終了扱い (restartPolicy: Never の正常停止想定)
+                exitCode = 0
+                _ = pid
+            } else {
+                exitCode = entry.process.terminationStatus
+            }
+            logger.info("PodRuntime: shim process exited",
+                        metadata: ["uid": .string(uid), "exit_code": "\(exitCode)"])
+            let finalPhase = exitCode == 0 ? "Succeeded" : "Failed"
+            let finalStatus = makeFinalStatus(pod: entry.pod, ip: entry.assignedIP,
+                                              bootTime: entry.bootTime, phase: finalPhase,
+                                              exitCode: exitCode)
             cleanup(entry: entry)
-            return nil
+            return finalStatus
         }
 
         guard let statusResp = await callStatus(socketPath: entry.socketPath) else {
@@ -264,6 +325,16 @@ public actor PodRuntimeImpl: PodRuntime {
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.standardError
+
+        // shim が自然終了 (restartPolicy: Never で全コンテナ完了) したとき
+        // PodController に通知して Succeeded/Failed へ遷移させる。
+        // terminationHandler は任意スレッドから呼ばれるが Swift actor が serialization する。
+        let capturedCallback = exitCallback
+        proc.terminationHandler = { [capturedCallback] _ in
+            guard let cb = capturedCallback else { return }
+            Task { await cb(uid) }
+        }
+
         try proc.run()
         // pipe を proc に関連付けて lifetime を保持
         objc_setAssociatedObject(proc, &AssocKey.pipe, pipe, .OBJC_ASSOCIATION_RETAIN)
@@ -338,7 +409,7 @@ public actor PodRuntimeImpl: PodRuntime {
         req.kernelPath = kernelPath
         req.artifactsDir = artifactsDir
 
-        if let c = pod.containers.first {
+        func toShimSpec(_ c: ContainerSpec) -> ShimV1_ContainerSpec {
             var spec = ShimV1_ContainerSpec()
             spec.id = c.name
             spec.image = c.image
@@ -347,7 +418,24 @@ public actor PodRuntimeImpl: PodRuntime {
             spec.env = c.env.map { "\($0.key)=\($0.value)" }
             spec.cpuMilli = Int64(pod.cpus) * 1000
             spec.memoryBytes = pod.memoryBytes
-            req.container = spec
+            spec.volumeMounts = c.volumeMounts.map { vm in
+                var m = ShimV1_VolumeMount()
+                m.name = vm.volumeName
+                m.mountPath = vm.mountPath
+                m.readOnly = vm.readOnly
+                return m
+            }
+            return spec
+        }
+
+        req.initContainers = pod.initContainers.map(toShimSpec)
+        req.containers = pod.containers.map(toShimSpec)
+        req.volumes = pod.volumes.map { v in
+            var vs = ShimV1_VolumeSpec()
+            vs.name = v.name
+            vs.hostPath = v.hostPath
+            vs.readOnly = v.readOnly
+            return vs
         }
 
         return try await withGRPCClient(
@@ -427,15 +515,23 @@ public actor PodRuntimeImpl: PodRuntime {
 
     private func persistMeta(uid: String, ip: String, socketPath: String, pidFilePath: String, pod: PodSpec) {
         let metaPath = "\(runDir)/\(uid).meta"
-        // containers は name/image/command/args/env を保存する
-        let containersJSON: [[String: Any]] = pod.containers.map { c in
-            [
+
+        func toContainerJSON(_ c: ContainerSpec) -> [String: Any] {
+            let vmJSON: [[String: Any]] = c.volumeMounts.map { vm in
+                ["volumeName": vm.volumeName, "mountPath": vm.mountPath, "readOnly": vm.readOnly]
+            }
+            return [
                 "name": c.name,
                 "image": c.image,
                 "command": c.command,
                 "args": c.args,
                 "env": c.env.map { "\($0.key)=\($0.value)" },
+                "volumeMounts": vmJSON,
             ] as [String: Any]
+        }
+
+        let volumesJSON: [[String: Any]] = pod.volumes.map { v in
+            ["name": v.name, "hostPath": v.hostPath, "readOnly": v.readOnly]
         }
         let dict: [String: Any] = [
             "uid": uid,
@@ -444,7 +540,9 @@ public actor PodRuntimeImpl: PodRuntime {
             "ip": ip,
             "socketPath": socketPath,
             "pidFilePath": pidFilePath,
-            "containers": containersJSON,
+            "initContainers": pod.initContainers.map(toContainerJSON),
+            "containers": pod.containers.map(toContainerJSON),
+            "volumes": volumesJSON,
         ]
         if let data = try? JSONSerialization.data(withJSONObject: dict) {
             try? data.write(to: URL(fileURLWithPath: metaPath))
@@ -471,9 +569,8 @@ public actor PodRuntimeImpl: PodRuntime {
         let namespace = dict["namespace"] as? String ?? "default"
         let name = dict["name"] as? String ?? uid
 
-        var containers: [ContainerSpec] = []
-        if let raw = dict["containers"] as? [[String: Any]] {
-            containers = raw.compactMap { c -> ContainerSpec? in
+        func parseContainerSpec(_ raw: [[String: Any]]) -> [ContainerSpec] {
+            raw.compactMap { c -> ContainerSpec? in
                 guard let cname = c["name"] as? String,
                       let image = c["image"] as? String
                 else { return nil }
@@ -485,15 +582,65 @@ public actor PodRuntimeImpl: PodRuntime {
                     guard parts.count == 2 else { return nil }
                     return (String(parts[0]), String(parts[1]))
                 })
-                return ContainerSpec(name: cname, image: image, command: command, args: args, env: env)
+                let vmRaw = c["volumeMounts"] as? [[String: Any]] ?? []
+                let volumeMounts = vmRaw.compactMap { vm -> ContainerVolumeMount? in
+                    guard let vn = vm["volumeName"] as? String,
+                          let mp = vm["mountPath"] as? String
+                    else { return nil }
+                    return ContainerVolumeMount(
+                        volumeName: vn,
+                        mountPath: mp,
+                        readOnly: vm["readOnly"] as? Bool ?? false
+                    )
+                }
+                return ContainerSpec(
+                    name: cname, image: image, command: command, args: args,
+                    env: env, volumeMounts: volumeMounts
+                )
             }
         }
 
-        let pod = PodSpec(uid: uid, namespace: namespace, name: name, containers: containers)
+        let initContainers = parseContainerSpec(dict["initContainers"] as? [[String: Any]] ?? [])
+        let containers = parseContainerSpec(dict["containers"] as? [[String: Any]] ?? [])
+
+        let volumes: [VolumeSpec] = (dict["volumes"] as? [[String: Any]] ?? []).compactMap { v in
+            guard let vname = v["name"] as? String,
+                  let hp = v["hostPath"] as? String
+            else { return nil }
+            return VolumeSpec(name: vname, hostPath: hp, readOnly: v["readOnly"] as? Bool ?? false)
+        }
+
+        let pod = PodSpec(
+            uid: uid, namespace: namespace, name: name,
+            initContainers: initContainers, containers: containers, volumes: volumes
+        )
         return ShimMeta(uid: uid, ip: ip, socketPath: socketPath, pidFilePath: pidFilePath, pod: pod)
     }
 
     // MARK: - Private: status helpers
+
+    private func makeFinalStatus(
+        pod: PodSpec, ip: String, bootTime: Date, phase: String, exitCode: Int32
+    ) -> PodRuntimeStatus {
+        func makeTerminated(_ c: ContainerSpec) -> ContainerRuntimeStatus {
+            ContainerRuntimeStatus(
+                name: c.name,
+                ready: false,
+                image: c.image,
+                imageID: "\(c.image)@sha256:kanata",
+                containerID: "kanata://\(pod.uid)/\(c.name)",
+                startedAt: bootTime
+            )
+        }
+        return PodRuntimeStatus(
+            podUID: pod.uid,
+            phase: phase,
+            podIP: ip,
+            containerStatuses: pod.containers.map(makeTerminated),
+            initContainerStatuses: pod.initContainers.map(makeTerminated),
+            startTime: bootTime
+        )
+    }
 
     private func makeRunningStatus(pod: PodSpec, ip: String, bootTime: Date) -> PodRuntimeStatus {
         PodRuntimeStatus(
@@ -504,6 +651,17 @@ public actor PodRuntimeImpl: PodRuntime {
                 ContainerRuntimeStatus(
                     name: c.name,
                     ready: true,
+                    image: c.image,
+                    imageID: "\(c.image)@sha256:kanata",
+                    containerID: "kanata://\(pod.uid)/\(c.name)",
+                    startedAt: bootTime
+                )
+            },
+            // init コンテナは Running 時点で全て terminated 済み
+            initContainerStatuses: pod.initContainers.map { c in
+                ContainerRuntimeStatus(
+                    name: c.name,
+                    ready: false,
                     image: c.image,
                     imageID: "\(c.image)@sha256:kanata",
                     containerID: "kanata://\(pod.uid)/\(c.name)",
@@ -527,26 +685,37 @@ public actor PodRuntimeImpl: PodRuntime {
         default: phase = "Pending"
         }
 
-        let containerStatuses = resp.containers.map { cs in
+        // shim の ContainerStatus を init / app に振り分ける
+        let initNames = Set(pod.initContainers.map(\.name))
+        let appNames = Set(pod.containers.map(\.name))
+
+        func toRuntimeStatus(_ cs: ShimV1_ContainerStatus) -> ContainerRuntimeStatus {
             let ready = cs.state == "running"
+            let allSpecs = pod.initContainers + pod.containers
+            let image = allSpecs.first(where: { $0.name == cs.id })?.image ?? ""
             return ContainerRuntimeStatus(
                 name: cs.id,
                 ready: ready,
                 restartCount: 0,
-                image: pod.containers.first(where: { $0.name == cs.id })?.image ?? "",
-                imageID: "",
+                image: image,
+                imageID: image.isEmpty ? "" : "\(image)@sha256:kanata",
                 containerID: "kanata://\(pod.uid)/\(cs.id)",
                 startedAt: ready ? bootTime : nil
             )
         }
 
+        let respInitStatuses = resp.containers.filter { initNames.contains($0.id) }.map(toRuntimeStatus)
+        let respAppStatuses  = resp.containers.filter { appNames.contains($0.id)  }.map(toRuntimeStatus)
+
+        // shim から情報が来ていない場合はフォールバック
+        let fallback = makeRunningStatus(pod: pod, ip: ip, bootTime: bootTime)
+
         return PodRuntimeStatus(
             podUID: pod.uid,
             phase: phase,
             podIP: ip,
-            containerStatuses: containerStatuses.isEmpty
-                ? makeRunningStatus(pod: pod, ip: ip, bootTime: bootTime).containerStatuses
-                : containerStatuses,
+            containerStatuses: respAppStatuses.isEmpty ? fallback.containerStatuses : respAppStatuses,
+            initContainerStatuses: respInitStatuses.isEmpty ? fallback.initContainerStatuses : respInitStatuses,
             startTime: bootTime
         )
     }
