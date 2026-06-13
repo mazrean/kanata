@@ -14,7 +14,6 @@ let package = Package(
 
         // Spike executables (ADR-0007: removed after spike evaluation)
         .executable(name: "spike-s1-pod", targets: ["spike-s1-pod"]),
-        .executable(name: "spike-s2-gateway", targets: ["spike-s2-gateway"]),
         .executable(name: "spike-s3-exec-server", targets: ["spike-s3-exec-server"]),
         .executable(name: "spike-s4-parent", targets: ["spike-s4-parent"]),
         .executable(name: "spike-s4-shim", targets: ["spike-s4-shim"]),
@@ -23,6 +22,7 @@ let package = Package(
         .executable(name: "spike-s5-proc-net", targets: ["spike-s5-proc-net"]),
         .executable(name: "spike-xpc-gate", targets: ["spike-xpc-gate"]),
         .executable(name: "spike-two-shim", targets: ["spike-two-shim"]),
+        .executable(name: "spike-gw-diag", targets: ["spike-gw-diag"]),
 
         // Libraries
         .library(name: "KanataCore", targets: ["KanataCore"]),
@@ -157,7 +157,13 @@ let package = Package(
             name: "GatewayVM",
             dependencies: [
                 "KanataCore",
+                "KanataShimAPI",
+                "PodRuntime",
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "SwiftkubeModel", package: "model"),
                 .product(name: "Logging", package: "swift-log"),
+                .product(name: "GRPCCore", package: "grpc-swift-2"),
+                .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
             ],
             path: "Sources/GatewayVM"
         ),
@@ -241,19 +247,6 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/spikes/spike-s1-pod"
-        ),
-        .executableTarget(
-            name: "spike-s2-gateway",
-            dependencies: [
-                "KanataCore",
-                "SpikeSupport",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationExtras", package: "containerization"),
-                .product(name: "ContainerizationOCI", package: "containerization"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-s2-gateway"
         ),
         .executableTarget(
             name: "spike-s3-exec-server",
@@ -369,6 +362,18 @@ let package = Package(
             path: "Sources/spikes/spike-two-shim"
         ),
 
+        // spike-gw-diag: GW shim gw コンテナへの Exec RPC 診断ツール (numgen/conntrack 切り分け)
+        .executableTarget(
+            name: "spike-gw-diag",
+            dependencies: [
+                "KanataShimAPI",
+                .product(name: "GRPCCore", package: "grpc-swift-2"),
+                .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "Sources/spikes/spike-gw-diag"
+        ),
+
         // MARK: - Tests
 
         .testTarget(
@@ -415,6 +420,15 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Tests/PodRuntimeTests"
+        ),
+        .testTarget(
+            name: "GatewayVMTests",
+            dependencies: [
+                "GatewayVM",
+                "PodRuntime",
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Tests/GatewayVMTests"
         ),
     ]
 )

@@ -165,6 +165,70 @@ extension ShimV1_ContainerSpec: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
     }
 }
 
+// MARK: - DNSConfig
+
+/// Pod の DNS 設定。CreatePodRequest に含め shim が resolv.conf 生成に使う。
+public struct ShimV1_DNSConfig: Sendable {
+    /// DNS ポリシー文字列: "ClusterFirst" / "ClusterFirstWithHostNet" / "Default" / "None"
+    public var policy: String = "ClusterFirst"
+    /// 上書きするネームサーバー IP リスト
+    public var nameservers: [String] = []
+    /// 上書きする search ドメインリスト
+    public var searches: [String] = []
+    /// resolv.conf options に追記するエントリ (e.g. "ndots:5")
+    public var options: [String] = []
+    /// クラスタ DNS サーバー IP (ClusterFirst 時に使う; 空なら 10.96.0.10)
+    public var clusterDNS: String = ""
+    /// クラスタドメイン (e.g. "cluster.local")
+    public var clusterDomain: String = ""
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+    public init() {}
+}
+
+extension ShimV1_DNSConfig: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
+    SwiftProtobuf._ProtoNameProviding
+{
+    public static let protoMessageName: String = "kanata.shim.v1.DNSConfig"
+    public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
+        bytecode: "\0\u{01}policy\0\0\u{02}nameservers\0\0\u{03}searches\0\0\u{04}options\0\0\u{05}cluster_dns\0\0\u{06}cluster_domain\0"
+    )
+
+    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+        while let fieldNumber = try decoder.nextFieldNumber() {
+            switch fieldNumber {
+            case 1: try { try decoder.decodeSingularStringField(value: &self.policy) }()
+            case 2: try { try decoder.decodeRepeatedStringField(value: &self.nameservers) }()
+            case 3: try { try decoder.decodeRepeatedStringField(value: &self.searches) }()
+            case 4: try { try decoder.decodeRepeatedStringField(value: &self.options) }()
+            case 5: try { try decoder.decodeSingularStringField(value: &self.clusterDNS) }()
+            case 6: try { try decoder.decodeSingularStringField(value: &self.clusterDomain) }()
+            default: break
+            }
+        }
+    }
+
+    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+        if !self.policy.isEmpty { try visitor.visitSingularStringField(value: self.policy, fieldNumber: 1) }
+        if !self.nameservers.isEmpty { try visitor.visitRepeatedStringField(value: self.nameservers, fieldNumber: 2) }
+        if !self.searches.isEmpty { try visitor.visitRepeatedStringField(value: self.searches, fieldNumber: 3) }
+        if !self.options.isEmpty { try visitor.visitRepeatedStringField(value: self.options, fieldNumber: 4) }
+        if !self.clusterDNS.isEmpty { try visitor.visitSingularStringField(value: self.clusterDNS, fieldNumber: 5) }
+        if !self.clusterDomain.isEmpty { try visitor.visitSingularStringField(value: self.clusterDomain, fieldNumber: 6) }
+        try unknownFields.traverse(visitor: &visitor)
+    }
+
+    public static func == (lhs: ShimV1_DNSConfig, rhs: ShimV1_DNSConfig) -> Bool {
+        if lhs.policy != rhs.policy { return false }
+        if lhs.nameservers != rhs.nameservers { return false }
+        if lhs.searches != rhs.searches { return false }
+        if lhs.options != rhs.options { return false }
+        if lhs.clusterDNS != rhs.clusterDNS { return false }
+        if lhs.clusterDomain != rhs.clusterDomain { return false }
+        if lhs.unknownFields != rhs.unknownFields { return false }
+        return true
+    }
+}
+
 // MARK: - CreatePodRequest
 
 public struct ShimV1_CreatePodRequest: Sendable {
@@ -182,6 +246,8 @@ public struct ShimV1_CreatePodRequest: Sendable {
     public var volumes: [ShimV1_VolumeSpec] = []
     /// run-dir — shim がログを書く場所の親。logs は <runDir>/pods/<uid>/logs/<container>.log
     public var runDir: String = ""
+    /// DNS 設定 (resolv.conf 生成に使う)
+    public var dnsConfig: ShimV1_DNSConfig = ShimV1_DNSConfig()
     public var unknownFields = SwiftProtobuf.UnknownStorage()
     public init() {}
 }
@@ -191,7 +257,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
 {
     public static let protoMessageName: String = "kanata.shim.v1.CreatePodRequest"
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\0\u{04}assigned_ip\0\0\u{05}netd_service\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\0\u{0A}init_containers\0\0\u{0B}containers\0\0\u{0C}volumes\0\0\u{0D}run_dir\0"
+        bytecode: "\0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\0\u{04}assigned_ip\0\0\u{05}netd_service\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\0\u{0A}init_containers\0\0\u{0B}containers\0\0\u{0C}volumes\0\0\u{0D}run_dir\0\0\u{0E}dns_config\0"
     )
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -209,6 +275,11 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
             case 11: try { try decoder.decodeRepeatedMessageField(value: &self.containers) }()
             case 12: try { try decoder.decodeRepeatedMessageField(value: &self.volumes) }()
             case 13: try { try decoder.decodeSingularStringField(value: &self.runDir) }()
+            case 14: try {
+                var v: ShimV1_DNSConfig? = self.dnsConfig
+                try decoder.decodeSingularMessageField(value: &v)
+                if let v { self.dnsConfig = v }
+            }()
             default: break
             }
         }
@@ -226,6 +297,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
         if !self.containers.isEmpty { try visitor.visitRepeatedMessageField(value: self.containers, fieldNumber: 11) }
         if !self.volumes.isEmpty { try visitor.visitRepeatedMessageField(value: self.volumes, fieldNumber: 12) }
         if !self.runDir.isEmpty { try visitor.visitSingularStringField(value: self.runDir, fieldNumber: 13) }
+        try visitor.visitSingularMessageField(value: self.dnsConfig, fieldNumber: 14)
         try unknownFields.traverse(visitor: &visitor)
     }
 
@@ -241,6 +313,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
         if lhs.containers != rhs.containers { return false }
         if lhs.volumes != rhs.volumes { return false }
         if lhs.runDir != rhs.runDir { return false }
+        if lhs.dnsConfig != rhs.dnsConfig { return false }
         if lhs.unknownFields != rhs.unknownFields { return false }
         return true
     }

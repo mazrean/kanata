@@ -204,6 +204,40 @@ public enum RestartPolicy: String, Sendable, Codable {
     case never = "Never"
 }
 
+// MARK: - DNSPolicy
+
+/// Pod の DNS ポリシー。K8s spec.dnsPolicy と対応する。
+public enum DNSPolicy: String, Sendable, Codable {
+    /// クラスタ DNS (10.96.0.10) を使う。search ドメインも注入する。デフォルト。
+    case clusterFirst = "ClusterFirst"
+    /// ホスト (Mac) の /etc/resolv.conf をそのままコピーし、クラスタ DNS も追記する。
+    case clusterFirstWithHostNet = "ClusterFirstWithHostNet"
+    /// ホスト (Mac) の /etc/resolv.conf をそのままコピーする。
+    case `default` = "Default"
+    /// dnsConfig のみ使用する。
+    case none = "None"
+}
+
+// MARK: - PodDNSConfig
+
+/// Pod レベルの DNS 設定。K8s spec.dnsConfig と対応する。
+public struct PodDNSConfig: Sendable, Codable {
+    /// 上書きするネームサーバー IP リスト (dnsPolicy=None 等で使用)
+    public let nameservers: [String]
+    /// 上書きする search ドメインリスト
+    public let searches: [String]
+    /// resolv.conf の options 行に追記するエントリ (e.g. "ndots:5")
+    public let options: [String]
+
+    public init(nameservers: [String] = [], searches: [String] = [], options: [String] = []) {
+        self.nameservers = nameservers
+        self.searches = searches
+        self.options = options
+    }
+
+    public static let empty = PodDNSConfig()
+}
+
 // MARK: - PodSpec
 
 /// PodController → PodRuntime に渡す Pod 仕様。
@@ -228,6 +262,13 @@ public struct PodSpec: Sendable {
     public let podIP: String
     /// Pod の再起動ポリシー。デフォルトは .always。
     public let restartPolicy: RestartPolicy
+    /// DNS ポリシー。デフォルトは .clusterFirst。
+    public let dnsPolicy: DNSPolicy
+    /// DNS 追加設定 (nameservers / searches / options の上書き)。
+    public let dnsConfig: PodDNSConfig
+    /// カーネルパスの上書き。nil の場合は PodRuntimeImpl のデフォルトカーネルを使う。
+    /// ゲートウェイ VM など特定の Pod に別カーネルが必要な場合のみ設定する。
+    public let kernelPathOverride: String?
 
     public init(
         uid: String,
@@ -239,7 +280,10 @@ public struct PodSpec: Sendable {
         cpus: Int = 1,
         memoryBytes: Int64 = 512 * 1024 * 1024,
         podIP: String = "",
-        restartPolicy: RestartPolicy = .always
+        restartPolicy: RestartPolicy = .always,
+        dnsPolicy: DNSPolicy = .clusterFirst,
+        dnsConfig: PodDNSConfig = .empty,
+        kernelPathOverride: String? = nil
     ) {
         self.uid = uid
         self.namespace = namespace
@@ -251,6 +295,9 @@ public struct PodSpec: Sendable {
         self.memoryBytes = memoryBytes
         self.podIP = podIP
         self.restartPolicy = restartPolicy
+        self.dnsPolicy = dnsPolicy
+        self.dnsConfig = dnsConfig
+        self.kernelPathOverride = kernelPathOverride
     }
 
     /// IP 確定後に podIP を差し込んだ新しい PodSpec を返す。
@@ -265,7 +312,10 @@ public struct PodSpec: Sendable {
             cpus: cpus,
             memoryBytes: memoryBytes,
             podIP: ip,
-            restartPolicy: restartPolicy
+            restartPolicy: restartPolicy,
+            dnsPolicy: dnsPolicy,
+            dnsConfig: dnsConfig,
+            kernelPathOverride: kernelPathOverride
         )
     }
 }

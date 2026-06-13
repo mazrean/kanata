@@ -256,11 +256,43 @@ public actor NodeController {
             core.v1.NodeCondition(
                 lastHeartbeatTime: now,
                 lastTransitionTime: now,
+                message: "kanata has sufficient memory",
+                reason: "KubeletHasSufficientMemory",
+                status: "False",
+                type: "MemoryPressure"
+            ),
+            core.v1.NodeCondition(
+                lastHeartbeatTime: now,
+                lastTransitionTime: now,
+                message: "kanata has no disk pressure",
+                reason: "KubeletHasNoDiskPressure",
+                status: "False",
+                type: "DiskPressure"
+            ),
+            core.v1.NodeCondition(
+                lastHeartbeatTime: now,
+                lastTransitionTime: now,
+                message: "kanata has sufficient PID available",
+                reason: "KubeletHasSufficientPID",
+                status: "False",
+                type: "PIDPressure"
+            ),
+            core.v1.NodeCondition(
+                lastHeartbeatTime: now,
+                lastTransitionTime: now,
+                message: "kanata node network is ready",
+                reason: "RouteCreated",
+                status: "False",
+                type: "NetworkUnavailable"
+            ),
+            core.v1.NodeCondition(
+                lastHeartbeatTime: now,
+                lastTransitionTime: now,
                 message: readyMessage,
                 reason: readyReason,
                 status: readyStatus,
                 type: "Ready"
-            )
+            ),
         ]
         return core.v1.NodeStatus(
             addresses: addresses,

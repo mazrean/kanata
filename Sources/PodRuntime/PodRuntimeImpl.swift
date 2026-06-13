@@ -25,12 +25,20 @@ import Logging
 // MARK: - PodRuntimeImpl
 
 public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
+    /// ゲートウェイ擬似 Pod の固定 UID。
+    /// recoverPods / getPodStatus の status 報告から除外するために使う。
+    public static let gatewayUID = "kanata-gateway"
+
     private let shimBinary: String
     private let kernelPath: String
     private let artifactsDir: String
     private let netdService: String
     private let runDir: String
     private let podSubnet: String   // e.g. "192.168.200.0"
+    /// ClusterFirst 時に使用するクラスタ DNS サーバー IP (デフォルト: 10.96.0.10)
+    private let clusterDNS: String
+    /// クラスタドメイン (デフォルト: cluster.local)
+    private let clusterDomain: String
     let logger: Logger
 
     // 生存中の shim 情報
@@ -54,6 +62,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         // デフォルトは ~/.kanata/run (非 root で書ける)。M8 launchd 化後は /var/run/kanata に変更。
         runDir: String = "\(NSHomeDirectory())/.kanata/run",
         podSubnet: String = "192.168.200.0",
+        clusterDNS: String = "10.96.0.10",
+        clusterDomain: String = "cluster.local",
         logger: Logger
     ) {
         self.shimBinary = shimBinary
@@ -62,6 +72,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         self.netdService = netdService
         self.runDir = runDir
         self.podSubnet = podSubnet
+        self.clusterDNS = clusterDNS
+        self.clusterDomain = clusterDomain
         self.logger = logger
     }
 
@@ -69,6 +81,74 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     public func setExitCallback(_ callback: @escaping @Sendable (String) async -> Void) async {
         exitCallback = callback
+    }
+
+    // MARK: - gatewaySocketPath
+
+    /// ゲートウェイ擬似 Pod の shim socket パスを返す。
+    /// GatewayVM が Exec RPC を直接 UDS に送るために使う。
+    /// ゲートウェイ shim が起動済みの場合のみ非 nil。
+    public func gatewaySocketPath() -> String? {
+        guard let entry = runningShims[Self.gatewayUID] else { return nil }
+        return entry.socketPath
+    }
+
+    /// ゲートウェイ擬似 Pod の IP (.1) が既に割り当て済みかどうかを確認し、
+    /// 未登録なら allocatedIPs に追加して二重払い出しを防ぐ。
+    /// GatewayVM が ensureRunning で startPod を呼ぶ前に呼ぶ。
+    public func reserveGatewayIP(_ ip: String) {
+        allocatedIPs.insert(ip)
+    }
+
+    /// recoverPods より先に GatewayVM.ensureRunning が呼ばれた場合に、
+    /// 生存中のゲートウェイ shim を runningShims に手動登録する。
+    /// IP 予約 + shim 再接続を行い、以後 gatewaySocketPath() が値を返す。
+    public func reattachGateway(socketPath: String, pidFilePath: String, gatewayIP: String) async {
+        guard let pidStr = try? String(contentsOfFile: pidFilePath, encoding: .utf8),
+              let pid = Int32(pidStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+              kill(pid, 0) == 0
+        else {
+            logger.warning("PodRuntime: reattachGateway: pid file not found or shim dead")
+            return
+        }
+
+        allocatedIPs.insert(gatewayIP)
+
+        // Status RPC でブート時刻を取得
+        let bootTime: Date
+        if let statusResp = await callStatus(socketPath: socketPath) {
+            bootTime = Date(timeIntervalSince1970: TimeInterval(statusResp.bootTime))
+        } else {
+            bootTime = Date()
+        }
+
+        let gwPod = PodSpec(
+            uid: Self.gatewayUID,
+            namespace: "kube-system",
+            name: "kanata-gateway",
+            containers: [
+                ContainerSpec(name: "gw", image: "docker.io/nicolaka/netshoot:latest",
+                              command: ["sleep", "infinity"]),
+                ContainerSpec(name: "coredns", image: "docker.io/coredns/coredns:1.12.1",
+                              command: ["/coredns", "-conf", "/etc/coredns/Corefile"]),
+            ],
+            podIP: gatewayIP,
+            restartPolicy: .always
+        )
+
+        let entry = ShimEntry(
+            uid: Self.gatewayUID,
+            process: Process(),
+            socketPath: socketPath,
+            pidFilePath: pidFilePath,
+            assignedIP: gatewayIP,
+            bootTime: bootTime,
+            pod: gwPod,
+            recoveredPID: pid
+        )
+        runningShims[Self.gatewayUID] = entry
+        logger.info("PodRuntime: gateway shim reattached",
+                    metadata: ["pid": "\(pid)", "ip": .string(gatewayIP)])
     }
 
     // MARK: - allocatePodIP / releasePodIP
@@ -338,7 +418,10 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                                            "restart_count": .stringConvertible(meta.restartCount)])
                     // restartCount を保ったまま再起動をスケジュールする。
                     await triggerRestart(uid: uid)
-                    recovered.append(makeBackoffStatus(entry: runningShims[uid] ?? entry))
+                    // ゲートウェイ擬似 Pod は apiserver に status を報告しない。
+                    if uid != Self.gatewayUID {
+                        recovered.append(makeBackoffStatus(entry: runningShims[uid] ?? entry))
+                    }
                     continue
                 }
                 logger.info("PodRuntime: stale shim (pid dead)", metadata: ["uid": .string(uid)])
@@ -375,6 +458,13 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 lastFinishedAt: meta.lastFinishedAt
             )
             runningShims[uid] = entry
+
+            // ゲートウェイ擬似 Pod は apiserver に status を報告しない。
+            // runningShims への登録は行い、GatewayVM が socketPath 経由で Exec RPC を使えるようにする。
+            guard uid != Self.gatewayUID else {
+                logger.info("PodRuntime: recovered gateway shim", metadata: ["ip": .string(meta.ip)])
+                continue
+            }
 
             let status = statusFromResponse(
                 statusResp, pod: meta.pod, ip: meta.ip, bootTime: bootTime,
@@ -495,7 +585,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         req.namespace = pod.namespace
         req.assignedIP = assignedIP
         req.netdService = netdService
-        req.kernelPath = kernelPath
+        req.kernelPath = pod.kernelPathOverride ?? kernelPath
         req.artifactsDir = artifactsDir
 
         func toShimSpec(_ c: ContainerSpec) -> ShimV1_ContainerSpec {
@@ -527,6 +617,15 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             return vs
         }
         req.runDir = runDir
+
+        var shimDNS = ShimV1_DNSConfig()
+        shimDNS.policy = pod.dnsPolicy.rawValue
+        shimDNS.nameservers = pod.dnsConfig.nameservers
+        shimDNS.searches = pod.dnsConfig.searches
+        shimDNS.options = pod.dnsConfig.options
+        shimDNS.clusterDNS = clusterDNS
+        shimDNS.clusterDomain = clusterDomain
+        req.dnsConfig = shimDNS
 
         return try await withGRPCClient(
             transport: .http2NIOPosix(
@@ -642,6 +741,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         ]
         if let lastExitCode { dict["lastExitCode"] = Int(lastExitCode) }
         if let lastFinishedAt { dict["lastFinishedAt"] = lastFinishedAt.timeIntervalSince1970 }
+        if let kpo = pod.kernelPathOverride { dict["kernelPathOverride"] = kpo }
         if let data = try? JSONSerialization.data(withJSONObject: dict) {
             try? data.write(to: URL(fileURLWithPath: metaPath))
         }
@@ -719,10 +819,13 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         default:          restartPolicy = .always
         }
 
+        let kernelPathOverride = dict["kernelPathOverride"] as? String
+
         let pod = PodSpec(
             uid: uid, namespace: namespace, name: name,
             initContainers: initContainers, containers: containers, volumes: volumes,
-            restartPolicy: restartPolicy
+            restartPolicy: restartPolicy,
+            kernelPathOverride: kernelPathOverride
         )
         let restartCount = dict["restartCount"] as? Int ?? 0
         let backoffSeconds = dict["backoffSeconds"] as? Double ?? 10.0

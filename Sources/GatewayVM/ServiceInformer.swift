@@ -1,0 +1,225 @@
+import Foundation
+import Logging
+import SwiftkubeClient
+import SwiftkubeModel
+
+// MARK: - ServiceWatchEvent
+
+enum ServiceWatchEvent: Sendable {
+    case added(core.v1.Service)
+    case modified(core.v1.Service)
+    case deleted(core.v1.Service)
+}
+
+// MARK: - K8sServiceClient
+
+/// SwiftkubeClient の Service 操作を抽象化するプロトコル。
+/// テスト用の FakeServiceClient と実 KubernetesClient の両方に適用。
+public protocol K8sServiceClient: Sendable {
+    func listServices() async throws -> (services: [core.v1.Service], resourceVersion: String)
+    func watchServices(resourceVersion: String) async throws -> AsyncThrowingStream<ServiceClientWatchEvent, Error>
+}
+
+/// informer が watch ストリームから受け取るイベント。
+public enum ServiceClientWatchEvent: Sendable {
+    case added(core.v1.Service)
+    case modified(core.v1.Service)
+    case deleted(core.v1.Service)
+    case error(Int32)
+}
+
+// MARK: - KubernetesClient adapter
+
+extension KubernetesClient: K8sServiceClient {
+    public func listServices() async throws -> (services: [core.v1.Service], resourceVersion: String) {
+        let list = try await services.list(in: .allNamespaces)
+        let rv = list.metadata?.resourceVersion ?? ""
+        return (list.items, rv)
+    }
+
+    public func watchServices(resourceVersion: String) async throws -> AsyncThrowingStream<ServiceClientWatchEvent, Error> {
+        let task = try await services.watch(
+            in: .allNamespaces,
+            options: [.resourceVersion(resourceVersion)],
+            retryStrategy: .never
+        )
+        let rawStream = await task.start()
+        return AsyncThrowingStream { continuation in
+            Task {
+                do {
+                    for try await event in rawStream {
+                        switch event.type {
+                        case .added:
+                            continuation.yield(.added(event.resource))
+                        case .modified:
+                            continuation.yield(.modified(event.resource))
+                        case .deleted:
+                            continuation.yield(.deleted(event.resource))
+                        case .error:
+                            continuation.yield(.error(410))
+                            continuation.finish()
+                            return
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+                await task.cancel()
+            }
+        }
+    }
+}
+
+// MARK: - ServiceInformer
+
+/// クラスタ全体の Service を list+watch する informer。
+///
+/// - ローカルキャッシュ(UID → Service)と resourceVersion を管理する
+/// - watch が切れたら自動的に relist → watch を再開する
+/// - `ERROR` イベント(410 Gone を含む)は relist でリセットする
+/// - 5 分間隔の full resync でキャッシュと API サーバを突合し、差分イベントを生成する
+actor ServiceInformer {
+    private let serviceClient: any K8sServiceClient
+    private let logger: Logger
+
+    private var cache: [String: core.v1.Service] = [:]
+    private var resourceVersion: String = ""
+
+    private let resyncInterval: Duration = .seconds(300)
+    private let eventContinuation: AsyncStream<ServiceWatchEvent>.Continuation
+
+    init(
+        serviceClient: any K8sServiceClient,
+        logger: Logger,
+        eventContinuation: AsyncStream<ServiceWatchEvent>.Continuation
+    ) {
+        self.serviceClient = serviceClient
+        self.logger = logger
+        self.eventContinuation = eventContinuation
+    }
+
+    // MARK: - Public API
+
+    func run() async {
+        while !Task.isCancelled {
+            do {
+                try await runOnce()
+            } catch {
+                if Task.isCancelled { break }
+                logger.warning("ServiceInformer error; restarting in 5s",
+                               metadata: ["error": .string("\(error)")])
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+        logger.debug("ServiceInformer stopped")
+    }
+
+    func snapshot() -> [String: core.v1.Service] {
+        cache
+    }
+
+    // MARK: - Private
+
+    private func runOnce() async throws {
+        try await relist()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { [self] in try await self.runWatchLoop() }
+            group.addTask { [self] in try await self.runResyncLoop() }
+            do {
+                try await group.next()
+                group.cancelAll()
+            } catch {
+                group.cancelAll()
+                throw error
+            }
+        }
+    }
+
+    private func relist() async throws {
+        logger.debug("ServiceInformer: relist")
+        let (svcs, rv) = try await serviceClient.listServices()
+
+        let newCache = Dictionary(uniqueKeysWithValues: svcs.compactMap { svc -> (String, core.v1.Service)? in
+            guard let uid = svc.metadata?.uid else { return nil }
+            return (uid, svc)
+        })
+
+        for (uid, old) in cache where newCache[uid] == nil {
+            logger.debug("ServiceInformer: deleted(relist)", metadata: ["uid": .string(uid)])
+            eventContinuation.yield(.deleted(old))
+        }
+        for (uid, new) in newCache {
+            if let old = cache[uid] {
+                if (old.metadata?.resourceVersion ?? "") != (new.metadata?.resourceVersion ?? "") {
+                    eventContinuation.yield(.modified(new))
+                }
+            } else {
+                eventContinuation.yield(.added(new))
+            }
+        }
+
+        cache = newCache
+        resourceVersion = rv
+        logger.debug("ServiceInformer: relist done",
+                     metadata: ["count": .stringConvertible(cache.count), "rv": .string(rv)])
+    }
+
+    private func runWatchLoop() async throws {
+        logger.debug("ServiceInformer: starting watch", metadata: ["rv": .string(resourceVersion)])
+        let stream = try await serviceClient.watchServices(resourceVersion: resourceVersion)
+        for try await event in stream {
+            try Task.checkCancellation()
+            switch event {
+            case .added(let svc):
+                handleAdded(svc)
+            case .modified(let svc):
+                handleModified(svc)
+            case .deleted(let svc):
+                handleDeleted(svc)
+            case .error(let code):
+                logger.info("ServiceInformer: watch ERROR event, forcing relist",
+                            metadata: ["code": .stringConvertible(code)])
+                throw ServiceInformerError.watchError
+            }
+        }
+        throw ServiceInformerError.watchEnded
+    }
+
+    private func runResyncLoop() async throws {
+        while !Task.isCancelled {
+            try await Task.sleep(for: resyncInterval)
+            try Task.checkCancellation()
+            logger.debug("ServiceInformer: resync")
+            try await relist()
+        }
+    }
+
+    private func handleAdded(_ svc: core.v1.Service) {
+        guard let uid = svc.metadata?.uid else { return }
+        cache[uid] = svc
+        if let rv = svc.metadata?.resourceVersion { resourceVersion = rv }
+        eventContinuation.yield(.added(svc))
+    }
+
+    private func handleModified(_ svc: core.v1.Service) {
+        guard let uid = svc.metadata?.uid else { return }
+        cache[uid] = svc
+        if let rv = svc.metadata?.resourceVersion { resourceVersion = rv }
+        eventContinuation.yield(.modified(svc))
+    }
+
+    private func handleDeleted(_ svc: core.v1.Service) {
+        guard let uid = svc.metadata?.uid else { return }
+        cache.removeValue(forKey: uid)
+        if let rv = svc.metadata?.resourceVersion { resourceVersion = rv }
+        eventContinuation.yield(.deleted(svc))
+    }
+}
+
+// MARK: - ServiceInformerError
+
+enum ServiceInformerError: Error {
+    case watchError
+    case watchEnded
+}

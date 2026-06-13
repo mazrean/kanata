@@ -259,6 +259,26 @@
       "target": "spike-two-shim",
       "configuration": "release",
       "preLaunchTask": "swift: Build Release spike-two-shim"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Debug spike-gw-diag",
+      "target": "spike-gw-diag",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug spike-gw-diag"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:kubeapplet}",
+      "name": "Release spike-gw-diag",
+      "target": "spike-gw-diag",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release spike-gw-diag"
     }
   ]
 }

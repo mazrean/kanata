@@ -770,3 +770,130 @@ struct PodLogIndexTests {
         #expect(gracePeriod == .seconds(30))
     }
 }
+
+// MARK: - Pod status PUT labels/annotations 退行防止 (Task G7)
+//
+// K8s の /status サブリソース PUT は metadata.labels を body の値で上書きする。
+// buildPodStatusBody が labels を省略すると Service selector がマッチせず
+// endpoint に追加されない(T2 の真因)。
+
+@Suite("PodController+StatusPutLabels")
+struct PodStatusPutLabelsTests {
+
+    @Test("status PUT body に Pod の labels が含まれる")
+    func testStatusPutPreservesLabels() async throws {
+        let podClient = FakePodClient()
+        let rawClient = FakeRawRestClient()
+        let runtime = FakePodRuntime()
+
+        // labels 付き Pod を作成
+        let pod = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(
+                labels: ["app": "nginx", "version": "v1"],
+                name: "labeled-pod",
+                namespace: "default",
+                resourceVersion: "1",
+                uid: "labeled-uid"
+            ),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(image: "nginx:alpine", name: "nginx")],
+                nodeName: "kanata-test"
+            )
+        )
+        podClient.injectPod(pod)
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: rawClient,
+            podRuntime: runtime
+        )
+
+        let t = Task { try await controller.start() }
+        try await Task.sleep(for: .milliseconds(300))
+        t.cancel()
+        _ = try? await t.value
+
+        // status PUT が発行されたはず
+        let body = try #require(rawClient.lastPodStatusPutBody, "status PUT が発行されていない")
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let metadata = try #require(json["metadata"] as? [String: Any])
+        let labels = try #require(metadata["labels"] as? [String: String],
+                                  "metadata.labels が status PUT body に含まれていない")
+
+        #expect(labels["app"] == "nginx", "labels[app] が保存されていない")
+        #expect(labels["version"] == "v1", "labels[version] が保存されていない")
+    }
+
+    @Test("status PUT body に Pod の annotations が含まれる")
+    func testStatusPutPreservesAnnotations() async throws {
+        let podClient = FakePodClient()
+        let rawClient = FakeRawRestClient()
+        let runtime = FakePodRuntime()
+
+        let pod = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(
+                annotations: ["custom/note": "hello"],
+                name: "annotated-pod",
+                namespace: "default",
+                resourceVersion: "1",
+                uid: "annotated-uid"
+            ),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(image: "nginx:alpine", name: "nginx")],
+                nodeName: "kanata-test"
+            )
+        )
+        podClient.injectPod(pod)
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: rawClient,
+            podRuntime: runtime
+        )
+
+        let t = Task { try await controller.start() }
+        try await Task.sleep(for: .milliseconds(300))
+        t.cancel()
+        _ = try? await t.value
+
+        let body = try #require(rawClient.lastPodStatusPutBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let metadata = try #require(json["metadata"] as? [String: Any])
+        let annotations = try #require(metadata["annotations"] as? [String: String],
+                                       "metadata.annotations が status PUT body に含まれていない")
+        #expect(annotations["custom/note"] == "hello")
+    }
+
+    @Test("labels なし Pod の status PUT body は metadata.labels を含まない")
+    func testStatusPutNoLabelsWhenAbsent() async throws {
+        let podClient = FakePodClient()
+        let rawClient = FakeRawRestClient()
+        let runtime = FakePodRuntime()
+
+        // labels なし Pod(makePod のデフォルト)
+        let pod = makePod(uid: "no-label-uid", name: "no-label-pod")
+        podClient.injectPod(pod)
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: rawClient,
+            podRuntime: runtime
+        )
+
+        let t = Task { try await controller.start() }
+        try await Task.sleep(for: .milliseconds(300))
+        t.cancel()
+        _ = try? await t.value
+
+        let body = try #require(rawClient.lastPodStatusPutBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let metadata = try #require(json["metadata"] as? [String: Any])
+        // labels がないときは metadata["labels"] キー自体が absent でもよい(JSON に空 dict を入れない)
+        let labels = metadata["labels"] as? [String: String]
+        #expect(labels == nil || labels!.isEmpty,
+                "labels なし Pod で metadata.labels が出力されるべきではない")
+    }
+}

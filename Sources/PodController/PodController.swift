@@ -680,14 +680,26 @@ public actor PodController {
             ["type": "PodScheduled", "status": "True", "lastTransitionTime": now] as [String: Any],
         ]
 
+        // /status サブリソースへの PUT でも metadata の labels/annotations は body の値で
+        // 上書きされる(K8s PrepareForUpdate の挙動)。
+        // labels が欠落すると Service selector がマッチせず endpoint に追加されない。
+        // real kubelet と同様に既存 labels/annotations を metadata に含める。
+        var metadata: [String: Any] = [
+            "name": name,
+            "namespace": namespace,
+            "resourceVersion": resourceVersion,
+        ]
+        if let labels = pod.metadata?.labels, !labels.isEmpty {
+            metadata["labels"] = labels as [String: String]
+        }
+        if let annotations = pod.metadata?.annotations, !annotations.isEmpty {
+            metadata["annotations"] = annotations as [String: String]
+        }
+
         let body: [String: Any] = [
             "apiVersion": "v1",
             "kind": "Pod",
-            "metadata": [
-                "name": name,
-                "namespace": namespace,
-                "resourceVersion": resourceVersion,
-            ] as [String: Any],
+            "metadata": metadata,
             "status": statusDict,
         ]
         return try JSONSerialization.data(withJSONObject: body)

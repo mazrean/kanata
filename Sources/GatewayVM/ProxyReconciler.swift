@@ -1,0 +1,298 @@
+import Foundation
+import Logging
+import SwiftkubeModel  // core.v1.Service / IntOrString は SwiftkubeModel 依存が残る
+
+// MARK: - ProxyReconciler
+
+/// Service + EndpointSlice キャッシュから nft ルールセットを計算し GatewayControl に push する actor。
+///
+/// 対象: type=ClusterIP の Service × Ready な endpoint のみ。
+/// スコープ外(繰り延べ): NodePort / LoadBalancer / ExternalName / sessionAffinity / headless / topology。
+///
+/// DNS 特別扱い: clusterDNS(通常 10.96.0.10)の clusterIP を持つ Service は endpoint ベースの
+/// DNAT を生成せず、代わりに gatewayIP:53 への固定 DNAT を生成する。
+/// これにより kind 側 CoreDNS(vmnet 非到達)へのクエリ飛びを防ぎ、ゲートウェイ VM 内の
+/// 自前 CoreDNS にクエリを届ける。
+///
+/// nft ルールセット形式(アトミック自己完結な差し替えイディオム):
+/// ```
+/// table ip kanata_proxy
+/// delete table ip kanata_proxy
+/// table ip kanata_proxy {
+///     chain prerouting {
+///         type nat hook prerouting priority -100; policy accept;
+///         # <VIP> <proto> dport <port> → ct state new でゲートし numgen inc で endpoint に DNAT (round-robin)
+///         ip daddr <VIP> tcp dport <svcPort> ct state new dnat to numgen inc mod 1 map { 0 : <ep>:<targetPort> }
+///     }
+///     chain postrouting {
+///         type nat hook postrouting priority 100; policy accept;
+///         masquerade
+///     }
+/// }
+/// ```
+/// 先頭 2 行(create→delete)により `nft -f` の単一トランザクション内で旧ルールがクリアされる。
+/// Service が 0 件でも完全な table/chain 骨格を生成する。
+public actor ProxyReconciler {
+
+    // MARK: Dependencies
+
+    private let gatewayControl: any GatewayControl
+    private let clusterDNS: String   // e.g. "10.96.0.10"
+    private let gatewayIP: String    // e.g. "192.168.210.1"
+    private let logger: Logger
+
+    // MARK: - init
+
+    /// - Parameters:
+    ///   - gatewayControl: nft ルールセットの送信先
+    ///   - clusterDNS: クラスタ DNS の ClusterIP (デフォルト: `10.96.0.10`)。
+    ///     この IP を clusterIP とする Service には endpoint ベース DNAT を生成せず、
+    ///     `gatewayIP:53` への固定 DNAT を生成する。
+    ///   - gatewayIP: ゲートウェイ VM の IP (podSubnet の .1、例: `192.168.210.1`)。
+    ///     clusterDNS 向けの DNAT 先として使う。
+    ///   - logger: ロガー
+    public init(
+        gatewayControl: any GatewayControl,
+        clusterDNS: String = "10.96.0.10",
+        gatewayIP: String,
+        logger: Logger
+    ) {
+        self.gatewayControl = gatewayControl
+        self.clusterDNS = clusterDNS
+        self.gatewayIP = gatewayIP
+        self.logger = logger
+    }
+
+    // MARK: - Reconcile
+
+    /// Service + EndpointSlice の全スナップショットを受け取り、nft ルールセットを計算して push する。
+    ///
+    /// reconcile は毎回フルセットを受け取って全文を再計算するアトミック差し替え方式。
+    /// 差分計算はせず、常に `nft -f` で全ルールを上書きする。
+    public func reconcile(
+        services: [String: core.v1.Service],
+        endpointSlices: [String: RawEndpointSlice]
+    ) async {
+        let ruleset = buildNftRuleset(services: services, endpointSlices: endpointSlices)
+        do {
+            try await gatewayControl.applyNftRuleset(ruleset)
+            logger.info("ProxyReconciler: nft ruleset applied",
+                        metadata: ["rules": .stringConvertible(ruleset.components(separatedBy: "\n").count)])
+        } catch {
+            logger.error("ProxyReconciler: failed to apply nft ruleset",
+                         metadata: ["error": .string("\(error)")])
+        }
+    }
+
+    // MARK: - nft ルールセット生成
+
+    /// Service × EndpointSlice から nft ルールセット文字列を生成する。
+    ///
+    /// - Parameter services: UID → Service のキャッシュスナップショット
+    /// - Parameter endpointSlices: UID → EndpointSlice のキャッシュスナップショット
+    /// - Returns: `nft -f -` に渡せるルールセット全文
+    public func buildNftRuleset(
+        services: [String: core.v1.Service],
+        endpointSlices: [String: RawEndpointSlice]
+    ) -> String {
+        var preroutingRules: [String] = []
+
+        // EndpointSlice を kubernetes.io/service-name ラベルでグループ化
+        // キー: "<namespace>/<service-name>"
+        var slicesByService: [String: [RawEndpointSlice]] = [:]
+        for slice in endpointSlices.values {
+            guard
+                let ns = slice.metadata.namespace,
+                let svcName = slice.metadata.labels?["kubernetes.io/service-name"]
+            else { continue }
+            let key = "\(ns)/\(svcName)"
+            slicesByService[key, default: []].append(slice)
+        }
+
+        for svc in services.values {
+            guard
+                let ns = svc.metadata?.namespace,
+                let name = svc.metadata?.name,
+                let spec = svc.spec,
+                spec.type == "ClusterIP" || spec.type == nil,   // nil は ClusterIP 扱い
+                let clusterIP = spec.clusterIP,
+                !clusterIP.isEmpty,
+                clusterIP != "None"                              // headless は除外
+            else { continue }
+
+            // clusterDNS は endpoint ベース DNAT を生成せず、gatewayIP:53 への固定 DNAT を使う。
+            // kind 側 CoreDNS Pod は vmnet 非到達のため、ゲートウェイ VM 内の自前 CoreDNS に向ける。
+            // ct state new で新規コネクションのみゲート。established/related は conntrack が処理する。
+            if clusterIP == clusterDNS {
+                preroutingRules.append(
+                    "        ip daddr \(clusterDNS) udp dport 53 ct state new dnat to \(gatewayIP):53"
+                )
+                preroutingRules.append(
+                    "        ip daddr \(clusterDNS) tcp dport 53 ct state new dnat to \(gatewayIP):53"
+                )
+                continue
+            }
+
+            let svcKey = "\(ns)/\(name)"
+            let slices = slicesByService[svcKey] ?? []
+
+            // Ready な IPv4 endpoint アドレスを収集
+            let readyAddresses: [String] = slices.flatMap { (slice: RawEndpointSlice) -> [String] in
+                guard slice.addressType == "IPv4" else { return [] }
+                return slice.endpoints.flatMap { ep -> [String] in
+                    // conditions.ready が nil の場合は "true" と解釈 (K8s 仕様)
+                    guard ep.conditions?.ready != false else { return [] }
+                    return ep.addresses
+                }
+            }
+
+            guard !readyAddresses.isEmpty else { continue }
+
+            // Service の各ポートに対してルールを生成
+            let ports = spec.ports ?? []
+            for svcPort in ports {
+                let port = svcPort.port
+                let protoStr = (svcPort.protocol ?? "TCP").lowercased()
+                guard protoStr == "tcp" || protoStr == "udp" else { continue }
+
+                // targetPort: EndpointSlice の port リストから name で照合する
+                // EndpointSlice の ports[].name は Service.ports[].name と対応する
+                let targetPort = resolveTargetPort(
+                    svcPortName: svcPort.name,
+                    svcTargetPort: svcPort.targetPort,
+                    slices: slices,
+                    proto: protoStr
+                )
+
+                guard let targetPort else { continue }
+
+                // DNAT ルール生成(複数 endpoint 時は mark ベース N+1 ルール)
+                let rules = buildDNATRule(
+                    clusterIP: clusterIP,
+                    proto: protoStr,
+                    svcPort: port,
+                    endpoints: readyAddresses,
+                    targetPort: targetPort
+                )
+                preroutingRules.append(contentsOf: rules)
+            }
+        }
+
+        return formatRuleset(preroutingRules: preroutingRules)
+    }
+
+    // MARK: - Private helpers
+
+    /// EndpointSlice の ports から targetPort (Int) を解決する。
+    ///
+    /// EndpointSlice の port エントリは Service の ports[].name と対応する。
+    /// targetPort は EndpointSlice の port.port が実際のコンテナポート。
+    private func resolveTargetPort(
+        svcPortName: String?,
+        svcTargetPort: IntOrString?,
+        slices: [RawEndpointSlice],
+        proto: String
+    ) -> Int32? {
+        // EndpointSlice の ports リストから name が一致するものを探す
+        for slice in slices {
+            guard let slicePorts = slice.ports else { continue }
+            for ep in slicePorts {
+                let epProto = (ep.protocol ?? "TCP").lowercased()
+                guard epProto == proto else { continue }
+
+                // name が一致、または両方 nil/空 のとき採用
+                let nameMatch: Bool
+                if let svcName = svcPortName, let epName = ep.name, !svcName.isEmpty, !epName.isEmpty {
+                    nameMatch = svcName == epName
+                } else {
+                    nameMatch = true
+                }
+
+                if nameMatch, let p = ep.port {
+                    return p
+                }
+            }
+        }
+
+        // EndpointSlice に port 情報がない場合、Service の targetPort をフォールバックとして使う
+        // IntOrString は Codable struct。JSON 経由で数値を取り出す。
+        if let targetPort = svcTargetPort,
+           let data = try? JSONEncoder().encode(targetPort),
+           let intVal = try? JSONDecoder().decode(Int32.self, from: data) {
+            return intVal
+        }
+
+        return nil
+    }
+
+    /// 1 つのポートマッピングに対する DNAT ルール文字列群を生成する。
+    ///
+    /// endpoint が 1 つの場合: `ct state new dnat to <ep>:<port>` を 1 要素で返す。
+    ///
+    /// endpoint が複数の場合: mark ベース round-robin を N+1 要素で返す。
+    ///   [0] `ct state new meta mark set numgen inc mod N`
+    ///       — 新規コネクションのみ mark を 0..N-1 に設定(接続ごとに 1 回)
+    ///   [1..N] `ct state new meta mark <i> dnat to <ep_i>:<port>`
+    ///       — mark 値ごとに対応 backend へ DNAT
+    ///
+    /// `dnat to numgen map {...}` 形式はゲートウェイ VM で per-connection 分散しない
+    /// (ct state new 付きでも spike-gw-diag で実測確認)。
+    /// numgen → mark → mark 別 dnat の 2 段方式が test1 実測で 5/5 分散した
+    /// 勝ちパターン(ADR-0011 follow-up 参照)。
+    private func buildDNATRule(
+        clusterIP: String,
+        proto: String,
+        svcPort: Int32,
+        endpoints: [String],
+        targetPort: Int32
+    ) -> [String] {
+        let prefix = "        ip daddr \(clusterIP) \(proto) dport \(svcPort) ct state new"
+
+        if endpoints.count == 1 {
+            return ["\(prefix) dnat to \(endpoints[0]):\(targetPort)"]
+        }
+
+        // mark ベース round-robin: N+1 ルール
+        // 1. mark set: numgen inc で mark を 0..N-1 に設定(ct state new = 新規接続のみ)
+        // 2. mark 別 dnat: mark 値に対応した backend へ転送
+        let n = endpoints.count
+        var rules: [String] = []
+        rules.append("\(prefix) meta mark set numgen inc mod \(n)")
+        for (i, ep) in endpoints.enumerated() {
+            rules.append("\(prefix) meta mark \(i) dnat to \(ep):\(targetPort)")
+        }
+        return rules
+    }
+
+    /// prerouting ルール群を受け取り、完全な nft ルールセット文字列にフォーマットする。
+    ///
+    /// アトミック自己完結な差し替えイディオムを使う:
+    ///   1. `table ip kanata_proxy`           — テーブルが無ければ no-op で作成
+    ///   2. `delete table ip kanata_proxy`    — 確実に削除して旧ルールをクリア
+    ///   3. `table ip kanata_proxy { ... }`   — 新ルールセットで再定義
+    ///
+    /// `nft -f` は単一トランザクションで処理するため全体がアトミック。
+    /// 初回適用(テーブル未存在)でも落ちない。
+    /// Service が 0 件でも prerouting/postrouting chain を含む完全な table を必ず生成する。
+    private func formatRuleset(preroutingRules: [String]) -> String {
+        var lines: [String] = []
+        // フェーズ 1: テーブルを確実に存在させる (未存在時の delete エラーを防ぐ)
+        lines.append("table ip kanata_proxy")
+        // フェーズ 2: 旧ルールを削除してクリーンな状態にする
+        lines.append("delete table ip kanata_proxy")
+        // フェーズ 3: 新ルールセットで再定義
+        lines.append("table ip kanata_proxy {")
+        lines.append("    chain prerouting {")
+        lines.append("        type nat hook prerouting priority -100; policy accept;")
+        for rule in preroutingRules {
+            lines.append(rule)
+        }
+        lines.append("    }")
+        lines.append("    chain postrouting {")
+        lines.append("        type nat hook postrouting priority 100; policy accept;")
+        lines.append("        masquerade")
+        lines.append("    }")
+        lines.append("}")
+        return lines.joined(separator: "\n")
+    }
+}

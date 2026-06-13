@@ -2,9 +2,10 @@
         spike-s1 spike-s2 spike-s2-testd spike-s2-testa spike-s3 spike-s4 spike-s3-test \
         spike-s5 \
         build-nat-kernel fetch-nat-kernel-source \
+        build-gw-image \
         netd-install netd-uninstall xpc-gate two-shim \
         shim-smoke \
-        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 test clean distclean
+        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 test clean distclean
 
 # ---------------------------------------------------------------------------
 # Toolchain
@@ -36,6 +37,12 @@ NAT_KERNEL_DEST     := $(NAT_KERNEL_DIR)/vmlinux
 CTRZ_KERNEL_DIR     := .build/checkouts/containerization/kernel
 # Docker イメージ名 (build-nat-kernel が使用)
 NAT_BUILD_IMAGE     := kanata-kernel-build:$(NAT_KERNEL_VERSION)
+
+# gw コンテナイメージ (G8: alpine:3.21 + nftables/iproute2/netcat-openbsd 焼込み)
+GW_IMAGE_DIR        := $(ARTIFACTS_DIR)/gw-image
+GW_DOCKERFILE       := images/gateway/Dockerfile
+# store.load() が期待する OCI Layout の tag annotation に合わせる
+GW_IMAGE_REF        := docker.io/kanata/gateway:latest
 
 # CLT(非 Xcode)での swift build は .build/arch-apple-macosx/{debug,release} に出力する
 BUILD_DIR        := .build/$(shell uname -m)-apple-macosx/debug
@@ -511,6 +518,36 @@ $(NAT_KERNEL_DEST): $(NAT_KERNEL_ARCHIVE)
 	@echo "==> NAT kernel built: $(NAT_KERNEL_DEST)"
 
 # ---------------------------------------------------------------------------
+# build-gw-image: gw コンテナイメージをビルドして OCI Layout として .artifacts/gw-image/ に出力
+#
+# 要件: Docker デーモン起動済み。
+# 出力: $(GW_IMAGE_DIR)/ (OCI Layout — store.load(from:) が直接読み込める形式)
+# 参照イメージ名: docker.io/kanata/gateway:latest (GatewayVM.gwImage と一致)
+#
+# docker buildx build --output type=oci は OCI Image Layout を直接ディレクトリに出力する。
+# AnnotationKeys.openContainersImageName が --tag の値で埋まるため store.load() で参照名が復元される。
+# ---------------------------------------------------------------------------
+build-gw-image:
+	@echo "==> Building gw container image ($(GW_IMAGE_REF))"
+	@docker info >/dev/null 2>&1 || (echo "ERROR: Docker デーモンが起動していません"; exit 1)
+	@# docker の標準 driver は OCI exporter 非対応のため docker-container ビルダーを使う
+	@docker buildx inspect oci-builder >/dev/null 2>&1 || \
+		docker buildx create --name oci-builder --driver docker-container
+	@# OCI Layout tar に出力してから展開する
+	@rm -rf $(GW_IMAGE_DIR) $(GW_IMAGE_DIR).tar
+	@mkdir -p $(GW_IMAGE_DIR)
+	docker buildx build \
+		--builder oci-builder \
+		--platform linux/arm64 \
+		--tag $(GW_IMAGE_REF) \
+		--output type=oci,dest=$(GW_IMAGE_DIR).tar \
+		-f $(GW_DOCKERFILE) \
+		images/gateway
+	@tar -xf $(GW_IMAGE_DIR).tar -C $(GW_IMAGE_DIR)
+	@rm -f $(GW_IMAGE_DIR).tar
+	@echo "==> gw image built: $(GW_IMAGE_DIR)"
+
+# ---------------------------------------------------------------------------
 # spike-s2-testa: Test A (masquerade あり) + Test B を NAT カーネルで実行
 # D2 の知見: クライアントのルート設定を先に (gateway セットアップ前に client route add)
 #            Pod VM のデフォルトルートを gateway に向ける必要がある
@@ -828,6 +865,29 @@ e2e-m6: build
 	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
 		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
 	@bash e2e/e2e-m6.sh
+
+# ---------------------------------------------------------------------------
+# e2e-m7: M7 受け入れテスト (ClusterIP Service + CoreDNS + ゲートウェイ VM)
+#
+# 前提: make kind-up 済み、make build 済み、kanata-netd 起動中、
+#       NAT カーネル (.artifacts/nat-kernel/vmlinux) ビルド済み
+# テストシナリオ:
+#   T1: kanata 起動 → Node Ready → ゲートウェイ VM 起動確認 (ip_forward + nft ベーステーブル)
+#   T2: backend 2 Pod + ClusterIP Service → curl ClusterIP 200 + 2 endpoint 分散
+#   T3: DNS 名解決 → curl http://<svc>.<ns>.svc.cluster.local 200
+#   T4: endpoint 削除 → nft 更新 → 生存 endpoint のみ
+#   T5: kanata kill -9 → ゲートウェイ VM 生存 → ClusterIP/DNS 継続 → 復帰後再同期
+#   T6: Service 削除 → ClusterIP 到達不可
+# ---------------------------------------------------------------------------
+e2e-m7: build
+	@echo "==> e2e-m7: ビルド済み kanata で M7 受け入れテストを実行"
+	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
+	@[ -f .artifacts/nat-kernel/vmlinux ] || \
+		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1)
+	@[ -d .artifacts/gw-image ] || \
+		(echo "ERROR: gw コンテナイメージが見つかりません (.artifacts/gw-image/)。make build-gw-image を実行してください"; exit 1)
+	@bash e2e/e2e-m7.sh
 
 # ---------------------------------------------------------------------------
 # clean / distclean

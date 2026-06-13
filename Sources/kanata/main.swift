@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import GatewayVM
 import KanataCore
 import KubeletServer
 import Logging
@@ -45,6 +46,9 @@ struct Kanata: AsyncParsableCommand {
 
     @Option(help: "Launchd Mach service name for kanata-netd.")
     var netdService: String = "io.kanata.netd"
+
+    @Option(help: "Path to the NAT-enabled kernel image for the gateway VM (default: .artifacts/nat-kernel/vmlinux).")
+    var natKernelPath: String = ".artifacts/nat-kernel/vmlinux"
 
     mutating func run() async throws {
         bootstrapLogging()
@@ -127,7 +131,47 @@ struct Kanata: AsyncParsableCommand {
             portForwardIndex: podRuntime
         )
 
-        // NodeController / PodController / KubeletServer を並行起動する
+        // ゲートウェイ VM を起動する。NAT カーネルが存在する場合のみ起動し、
+        // 存在しない場合は警告を出してスキップする (ClusterIP/DNS は未対応になるが
+        // Pod の起動自体は継続できる)。
+        let gatewayVM = GatewayVM(
+            natKernelPath: natKernelPath,
+            podSubnet: podSubnet,
+            podRuntime: podRuntime,
+            runDir: runDir,
+            imagesDir: "\(artifactsDir)/images",
+            logger: Logger(label: "kanata.gateway")
+        )
+        // ゲートウェイ VM + 制御ループはバックグラウンドで起動する。
+        // Node 登録/Ready をブロックしないこと(gateway boot は image pull + VM boot で時間がかかる)。
+        // Task クロージャが mutating self をキャプチャできないため、使う値をローカルにコピーする。
+        let capturedPodSubnet = podSubnet
+        Task {
+            do {
+                try await gatewayVM.ensureRunning()
+                logger.info("kanata: gateway VM ready")
+            } catch {
+                logger.error("kanata: gateway VM boot failed — ClusterIP routing unavailable",
+                             metadata: ["error": .string("\(error)")])
+                return  // gateway 不在なら制御ループは起動しない
+            }
+            let subnetParts = capturedPodSubnet.components(separatedBy: ".")
+            let gatewayIP = subnetParts.count == 4
+                ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2]).1"
+                : "192.168.210.1"
+            let serviceProxyController = ServiceProxyController(
+                serviceClient: kubeClient,
+                endpointSliceClient: RawEndpointSliceClient(rawRestClient: rawRestClient),
+                gatewayControl: gatewayVM,
+                clusterDNS: "10.96.0.10",
+                gatewayIP: gatewayIP,
+                logger: Logger(label: "kanata.proxy")
+            )
+            logger.info("kanata: ServiceProxyController started", metadata: ["gatewayIP": .string(gatewayIP)])
+            await serviceProxyController.run()
+        }
+
+        // NodeController / PodController / KubeletServer を即座に並行起動(gateway boot を待たない)
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 try await nodeController.start()

@@ -478,6 +478,30 @@ public struct Resolver: Sendable {
         default:          restartPolicy = .always
         }
 
+        // dnsPolicy
+        let dnsPolicy: DNSPolicy
+        switch pod.spec?.dnsPolicy ?? "ClusterFirst" {
+        case "ClusterFirstWithHostNet": dnsPolicy = .clusterFirstWithHostNet
+        case "Default":                 dnsPolicy = .default
+        case "None":                    dnsPolicy = .none
+        default:                        dnsPolicy = .clusterFirst
+        }
+
+        // dnsConfig (spec.dnsConfig は任意)
+        let dnsConfigSpec = pod.spec?.dnsConfig
+        let dnsOptions: [String] = (dnsConfigSpec?.options ?? []).compactMap { opt in
+            guard let name = opt.name, !name.isEmpty else { return nil }
+            if let value = opt.value, !value.isEmpty {
+                return "\(name) \(value)"
+            }
+            return name
+        }
+        let dnsConfig = PodDNSConfig(
+            nameservers: dnsConfigSpec?.nameservers ?? [],
+            searches: dnsConfigSpec?.searches ?? [],
+            options: dnsOptions
+        )
+
         return PodSpec(
             uid: uid,
             namespace: namespace,
@@ -487,7 +511,9 @@ public struct Resolver: Sendable {
             volumes: podVolumeSpecs,
             cpus: cpus,
             memoryBytes: memoryBytes,
-            restartPolicy: restartPolicy
+            restartPolicy: restartPolicy,
+            dnsPolicy: dnsPolicy,
+            dnsConfig: dnsConfig
         )
     }
 

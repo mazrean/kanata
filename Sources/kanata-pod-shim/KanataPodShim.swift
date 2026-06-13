@@ -16,6 +16,7 @@ import Darwin
 import Foundation
 import GRPCCore
 import GRPCNIOTransportHTTP2
+import KanataCore
 import KanataShimAPI
 import Logging
 import NetdXPC
@@ -557,8 +558,17 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
             for spec in specs {
                 let rawRef = spec.image.isEmpty ? "docker.io/library/alpine:3.21" : spec.image
                 let imageRef = normalizeImageReference(rawRef)
-                logger.info("pulling image", metadata: ["ref": .string(imageRef), "container": .string(spec.id)])
-                let image = try await store.pull(reference: imageRef, platform: armPlatform)
+                logger.info("resolving image", metadata: ["ref": .string(imageRef), "container": .string(spec.id)])
+                // ローカル ImageStore に既にあれば network pull をスキップする。
+                // store.load() でローカル import されたイメージ(例: gw コンテナ)はここでヒットする。
+                let image: Containerization.Image
+                if let cached = try? await store.get(reference: imageRef) {
+                    logger.info("image found in local store", metadata: ["ref": .string(imageRef)])
+                    image = cached
+                } else {
+                    logger.info("image not in local store, pulling", metadata: ["ref": .string(imageRef)])
+                    image = try await store.pull(reference: imageRef, platform: armPlatform)
+                }
                 let rootfsPath = rootfsDir.appendingPathComponent("shim-rootfs-\(safeUID)-\(spec.id).img")
                 try? FileManager.default.removeItem(at: rootfsPath)
                 let rootfsMount = try await EXT4Unpacker(blockSizeInBytes: 512).unpack(
@@ -663,12 +673,20 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
 
         try await pod.create()
 
+        // resolv.conf の内容を生成する
+        let resolvConfContent = buildResolvConf(dns: request.dnsConfig, namespace: request.namespace)
+        logger.info("resolv.conf generated",
+                    metadata: ["policy": .string(request.dnsConfig.policy), "len": "\(resolvConfContent.count)"])
+
         // initContainers を順序実行: 各 init が exit 0 で完了するまで次に進まない
         for asset in assets where asset.isInit {
             let cid = asset.spec.id
             lock.withLock { containerStatuses[cid]?.state = "running" }
             logger.info("starting initContainer", metadata: ["id": .string(cid)])
             try await pod.startContainer(cid)
+
+            // resolv.conf を注入 (best-effort: 失敗してもコンテナ起動は継続する)
+            await injectResolvConf(pod: pod, containerID: cid, content: resolvConfContent)
 
             // waitContainer で PID 1 の終了を待つ
             let status = try await pod.waitContainer(cid)
@@ -694,6 +712,9 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
             lock.withLock { containerStatuses[cid]?.state = "running" }
             logger.info("starting container", metadata: ["id": .string(cid)])
             try await pod.startContainer(cid)
+
+            // resolv.conf を注入 (best-effort)
+            await injectResolvConf(pod: pod, containerID: cid, content: resolvConfContent)
         }
 
         let now = Int64(Date().timeIntervalSince1970)
@@ -821,6 +842,120 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
             )
         }
     }
+
+    // MARK: - resolv.conf 注入
+
+    /// コンテナ内の /etc/resolv.conf に resolv.conf の内容を書き込む。
+    /// exec で `sh -c 'cat > /etc/resolv.conf'` 相当を実行する。
+    /// 書き込みに失敗してもコンテナ起動は継続する (best-effort)。
+    @available(macOS 26.0, *)
+    private func injectResolvConf(pod: LinuxPod, containerID: String, content: String) async {
+        guard !content.isEmpty else { return }
+        do {
+            let escaped = content.replacingOccurrences(of: "'", with: "'\\''")
+            let script = "printf '%s' '\(escaped)' > /etc/resolv.conf"
+            let stdoutAcc = DataAccumulator()
+            let stderrAcc = DataAccumulator()
+            let process = try await pod.execInContainer(
+                containerID,
+                processID: "resolv-conf-\(UUID().uuidString)"
+            ) { config in
+                config.arguments = ["sh", "-c", script]
+                config.environmentVariables = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+                config.stdout = ClosureWriter { data in stdoutAcc.append(data) }
+                config.stderr = ClosureWriter { data in stderrAcc.append(data) }
+            }
+            try await process.start()
+            let status = try await process.wait()
+            try await process.delete()
+            if status.exitCode != 0 {
+                let stderr = String(data: stderrAcc.data, encoding: .utf8) ?? ""
+                logger.warning("injectResolvConf: exec failed",
+                               metadata: ["container": .string(containerID), "exit": "\(status.exitCode)",
+                                          "stderr": .string(stderr.prefix(200).description)])
+            } else {
+                logger.debug("injectResolvConf: /etc/resolv.conf written",
+                             metadata: ["container": .string(containerID)])
+            }
+        } catch {
+            logger.warning("injectResolvConf: exception",
+                           metadata: ["container": .string(containerID), "error": "\(error)"])
+        }
+    }
+
+    /// DNS ポリシーと設定から resolv.conf の内容を生成する。
+    ///
+    /// dnsPolicy:
+    ///   - ClusterFirst / ClusterFirstWithHostNet: clusterDNS (10.96.0.10) を nameserver に追加
+    ///   - Default: ホスト resolv.conf を使う (shim 側ではホスト resolv.conf が取得できないため空を返す)
+    ///   - None: dnsConfig のみ使用
+    ///
+    /// dnsConfig による上書き:
+    ///   - nameservers が非空なら ClusterFirst であっても追加 nameserver として末尾に追記
+    ///   - searches が非空なら生成した search ドメインを上書き
+    ///   - options が非空なら options 行に追記
+    private func buildResolvConf(dns: ShimV1_DNSConfig, namespace: String) -> String {
+        let clusterDNS = dns.clusterDNS.isEmpty ? "10.96.0.10" : dns.clusterDNS
+        let clusterDomain = dns.clusterDomain.isEmpty ? "cluster.local" : dns.clusterDomain
+
+        var nameservers: [String] = []
+        var searches: [String] = []
+        var options: [String] = []
+
+        switch dns.policy {
+        case "None":
+            nameservers = dns.nameservers
+            searches = dns.searches
+            options = dns.options
+        case "Default":
+            // ホスト resolv.conf を使うべきだが shim 側では取得困難なため
+            // ClusterFirst と同様にクラスタ DNS を使う (best-effort)
+            nameservers = [clusterDNS] + dns.nameservers
+            if dns.searches.isEmpty {
+                searches = defaultSearchDomains(namespace: namespace, clusterDomain: clusterDomain)
+            } else {
+                searches = dns.searches
+            }
+            options = defaultOptions(overrides: dns.options)
+        default:  // ClusterFirst / ClusterFirstWithHostNet
+            nameservers = [clusterDNS] + dns.nameservers
+            if dns.searches.isEmpty {
+                searches = defaultSearchDomains(namespace: namespace, clusterDomain: clusterDomain)
+            } else {
+                searches = dns.searches
+            }
+            options = defaultOptions(overrides: dns.options)
+        }
+
+        var lines: [String] = []
+        for ns in nameservers {
+            lines.append("nameserver \(ns)")
+        }
+        if !searches.isEmpty {
+            lines.append("search \(searches.joined(separator: " "))")
+        }
+        if !options.isEmpty {
+            lines.append("options \(options.joined(separator: " "))")
+        }
+        if lines.isEmpty { return "" }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func defaultSearchDomains(namespace: String, clusterDomain: String) -> [String] {
+        [
+            "\(namespace).svc.\(clusterDomain)",
+            "svc.\(clusterDomain)",
+            clusterDomain,
+        ]
+    }
+
+    private func defaultOptions(overrides: [String]) -> [String] {
+        var opts = overrides
+        if !opts.contains(where: { $0.hasPrefix("ndots:") }) {
+            opts.insert("ndots:5", at: 0)
+        }
+        return opts
+    }
 }
 
 // MARK: - Helpers
@@ -828,6 +963,34 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
 struct ShimError: Error, CustomStringConvertible {
     let description: String
     init(_ desc: String) { self.description = desc }
+}
+
+// MARK: - DataAccumulator / ClosureWriter (exec 出力バッファ)
+
+final class DataAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _data = Data()
+    func append(_ d: Data) { lock.lock(); defer { lock.unlock() }; _data.append(d) }
+    var data: Data { lock.lock(); defer { lock.unlock() }; return _data }
+}
+
+final class ClosureWriter: Containerization.Writer, @unchecked Sendable {
+    private let handler: @Sendable (Data) -> Void
+    private let lock = NSLock()
+    private var closed = false
+
+    init(_ handler: @Sendable @escaping (Data) -> Void) { self.handler = handler }
+
+    func write(_ data: Data) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed else { return }
+        handler(data)
+    }
+
+    func close() throws {
+        lock.lock(); defer { lock.unlock() }
+        closed = true
+    }
 }
 
 final class VmnetRefBox: @unchecked Sendable {
@@ -848,72 +1011,6 @@ func withTimeout<T: Sendable>(
         let result = try await group.next()!
         group.cancelAll()
         return result
-    }
-}
-
-/// Kubernetes の image 参照を containerization の ImageStore が受け入れる
-/// 完全修飾 OCI 参照(registry/name:tag)に正規化する。
-///
-/// ルール(OCI Distribution Spec に準拠):
-///   "nginx:1.27-alpine"           → "docker.io/library/nginx:1.27-alpine"
-///   "myuser/myapp:latest"         → "docker.io/myuser/myapp:latest"
-///   "ghcr.io/foo/bar:v1"          → そのまま(domain あり)
-///   "localhost:5000/foo:latest"   → そのまま
-func normalizeImageReference(_ ref: String) -> String {
-    // タグ/ダイジェスト部分を除いた名前部分を取得
-    let nameAndTag: String
-    let suffix: String
-    if let atIdx = ref.firstIndex(of: "@") {
-        nameAndTag = String(ref[ref.startIndex..<atIdx])
-        suffix = String(ref[atIdx...])
-    } else {
-        nameAndTag = ref
-        suffix = ""
-    }
-
-    // ":" より前の部分でドメインを判断
-    let namePart: String
-    let tagPart: String
-    if let colonIdx = nameAndTag.lastIndex(of: ":") {
-        // 最後の ":" の前にスラッシュがあれば、コロンはタグではなくポート番号かもしれないが
-        // 通常の OCI 参照では "name:tag" の形式を優先する。
-        let beforeColon = String(nameAndTag[nameAndTag.startIndex..<colonIdx])
-        let afterColon = String(nameAndTag[nameAndTag.index(after: colonIdx)...])
-        // afterColon がポート番号(数字のみ)かどうかを判断
-        // "localhost:5000/foo" の "5000" はポート番号なのでスキップ
-        if afterColon.allSatisfy({ $0.isNumber }) && !beforeColon.contains("/") {
-            // "host:port" 形式(ドメイン+ポートでタグなし) → suffix 追加なし
-            namePart = nameAndTag
-            tagPart = ""
-        } else {
-            namePart = beforeColon
-            tagPart = ":\(afterColon)"
-        }
-    } else {
-        namePart = nameAndTag
-        tagPart = ":latest"
-    }
-
-    // ドメインを含むか判断: 最初のコンポーネントに "." か ":" があるか、または "localhost"
-    let firstComponent = namePart.split(separator: "/", maxSplits: 1).first.map(String.init) ?? namePart
-    let hasDomain = firstComponent.contains(".") ||
-                    firstComponent.contains(":") ||
-                    firstComponent == "localhost"
-
-    if hasDomain {
-        // すでに domain を含む → タグだけ補完
-        let base = namePart + (nameAndTag.contains(":") ? "" : tagPart)
-        return base + suffix
-    }
-
-    // docker Hub の shorthand
-    let slashCount = namePart.filter { $0 == "/" }.count
-    if slashCount == 0 {
-        // "nginx" → "docker.io/library/nginx"
-        return "docker.io/library/\(namePart)\(tagPart)\(suffix)"
-    } else {
-        // "user/image" → "docker.io/user/image"
-        return "docker.io/\(namePart)\(tagPart)\(suffix)"
     }
 }
 

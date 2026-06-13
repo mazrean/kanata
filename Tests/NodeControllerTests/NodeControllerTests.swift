@@ -256,6 +256,94 @@ struct NodeControllerTests {
         }
     }
 
+    // MARK: Node status conditions 完全化 (Task #43)
+
+    @Test("NodeStatus PUT body に全 conditions が含まれる(MemoryPressure/DiskPressure/PIDPressure/NetworkUnavailable/Ready)")
+    func testNodeStatusConditionsComplete() async throws {
+        let nodeClient = FakeNodeClient()
+        _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
+
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
+
+        try await controller.updateNodeStatus()
+        let body = try #require(rawRestClient.lastNodeStatusPutBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let status = try #require(json["status"] as? [String: Any])
+        let conditions = try #require(status["conditions"] as? [[String: Any]])
+
+        // 必須条件タイプと期待ステータスの対応
+        let required: [(type: String, status: String)] = [
+            ("MemoryPressure", "False"),
+            ("DiskPressure", "False"),
+            ("PIDPressure", "False"),
+            ("NetworkUnavailable", "False"),
+            ("Ready", "True"),
+        ]
+
+        for req in required {
+            let found = conditions.first { ($0["type"] as? String) == req.type }
+            #expect(found != nil, "conditions に \(req.type) が存在すること")
+            if let c = found {
+                #expect((c["status"] as? String) == req.status,
+                        "\(req.type).status == \(req.status)")
+                #expect(c["reason"] != nil, "\(req.type).reason が存在すること")
+                #expect(c["message"] != nil, "\(req.type).message が存在すること")
+            }
+        }
+
+        // shutdown(ready=false)では Ready.status が False
+        try await controller.updateNodeStatus(ready: false)
+        let body2 = try #require(rawRestClient.lastNodeStatusPutBody)
+        let json2 = try #require(JSONSerialization.jsonObject(with: body2) as? [String: Any])
+        let status2 = try #require(json2["status"] as? [String: Any])
+        let conditions2 = try #require(status2["conditions"] as? [[String: Any]])
+        let readyCond = conditions2.first { ($0["type"] as? String) == "Ready" }
+        #expect((readyCond?["status"] as? String) == "False",
+                "shutdown 時は Ready.status == False")
+    }
+
+    @Test("NodeStatus PUT body に capacity/allocatable/addresses/nodeInfo が含まれる")
+    func testNodeStatusFieldsComplete() async throws {
+        let nodeClient = FakeNodeClient()
+        _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
+
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
+
+        try await controller.updateNodeStatus()
+        let body = try #require(rawRestClient.lastNodeStatusPutBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let status = try #require(json["status"] as? [String: Any])
+
+        // capacity
+        let capacity = try #require(status["capacity"] as? [String: Any])
+        #expect(capacity["cpu"] != nil, "capacity.cpu が存在すること")
+        #expect(capacity["memory"] != nil, "capacity.memory が存在すること")
+        #expect(capacity["pods"] != nil, "capacity.pods が存在すること")
+
+        // allocatable
+        let allocatable = try #require(status["allocatable"] as? [String: Any])
+        #expect(allocatable["cpu"] != nil, "allocatable.cpu が存在すること")
+        #expect(allocatable["memory"] != nil, "allocatable.memory が存在すること")
+        #expect((allocatable["pods"] as? String) == "110", "allocatable.pods == 110")
+
+        // addresses
+        let addresses = try #require(status["addresses"] as? [[String: Any]])
+        let hasInternalIP = addresses.contains { ($0["type"] as? String) == "InternalIP" }
+        let hasHostname  = addresses.contains { ($0["type"] as? String) == "Hostname" }
+        #expect(hasInternalIP, "addresses に InternalIP が存在すること")
+        #expect(hasHostname,   "addresses に Hostname が存在すること")
+
+        // nodeInfo
+        let nodeInfo = try #require(status["nodeInfo"] as? [String: Any])
+        #expect((nodeInfo["architecture"] as? String) == "arm64", "nodeInfo.architecture == arm64")
+        #expect((nodeInfo["operatingSystem"] as? String) == "linux", "nodeInfo.operatingSystem == linux")
+        #expect(nodeInfo["kubeletVersion"] != nil, "nodeInfo.kubeletVersion が存在すること")
+    }
+
     // MARK: declaredFeatures 退行防止
 
     @Test("NodeStatus PUT のボディに常に declaredFeatures が含まれる")
