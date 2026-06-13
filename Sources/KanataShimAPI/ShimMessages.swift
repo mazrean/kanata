@@ -179,6 +179,8 @@ public struct ShimV1_CreatePodRequest: Sendable {
     public var initContainers: [ShimV1_ContainerSpec] = []
     public var containers: [ShimV1_ContainerSpec] = []
     public var volumes: [ShimV1_VolumeSpec] = []
+    /// run-dir — shim がログを書く場所の親。logs は <runDir>/pods/<uid>/logs/<container>.log
+    public var runDir: String = ""
     public var unknownFields = SwiftProtobuf.UnknownStorage()
     public init() {}
 }
@@ -188,7 +190,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
 {
     public static let protoMessageName: String = "kanata.shim.v1.CreatePodRequest"
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\0\u{04}assigned_ip\0\0\u{05}netd_service\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\0\u{0A}init_containers\0\0\u{0B}containers\0\0\u{0C}volumes\0"
+        bytecode: "\0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\0\u{04}assigned_ip\0\0\u{05}netd_service\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\0\u{0A}init_containers\0\0\u{0B}containers\0\0\u{0C}volumes\0\0\u{0D}run_dir\0"
     )
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -205,6 +207,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
             case 10: try { try decoder.decodeRepeatedMessageField(value: &self.initContainers) }()
             case 11: try { try decoder.decodeRepeatedMessageField(value: &self.containers) }()
             case 12: try { try decoder.decodeRepeatedMessageField(value: &self.volumes) }()
+            case 13: try { try decoder.decodeSingularStringField(value: &self.runDir) }()
             default: break
             }
         }
@@ -221,6 +224,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
         if !self.initContainers.isEmpty { try visitor.visitRepeatedMessageField(value: self.initContainers, fieldNumber: 10) }
         if !self.containers.isEmpty { try visitor.visitRepeatedMessageField(value: self.containers, fieldNumber: 11) }
         if !self.volumes.isEmpty { try visitor.visitRepeatedMessageField(value: self.volumes, fieldNumber: 12) }
+        if !self.runDir.isEmpty { try visitor.visitSingularStringField(value: self.runDir, fieldNumber: 13) }
         try unknownFields.traverse(visitor: &visitor)
     }
 
@@ -235,6 +239,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
         if lhs.initContainers != rhs.initContainers { return false }
         if lhs.containers != rhs.containers { return false }
         if lhs.volumes != rhs.volumes { return false }
+        if lhs.runDir != rhs.runDir { return false }
         if lhs.unknownFields != rhs.unknownFields { return false }
         return true
     }

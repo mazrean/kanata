@@ -5,6 +5,8 @@ import PodRuntime
 import SwiftkubeClient
 import SwiftkubeModel
 
+// NOTE: PodLogIndex は KanataCore で定義されている。PodController はそこに適合する。
+
 // MARK: - K8sEventClient
 
 /// SwiftkubeClient の Event 作成を抽象化するプロトコル。
@@ -39,6 +41,10 @@ public actor PodController {
 
     /// 実行中の TokenManager と対応する Task。uid → (manager, task)
     private var tokenManagerTasks: [String: Task<Void, Never>] = [:]
+
+    /// informer への参照。start() が呼ばれた後に設定される。
+    /// PodLogIndex.podUID が informer キャッシュから (ns, name) → uid を引くために使う。
+    var informer: PodInformer?
 
     public init(
         config: KanataConfig,
@@ -78,6 +84,7 @@ public actor PodController {
             logger: logger,
             eventContinuation: continuation
         )
+        self.informer = informer
 
         // shim が自然終了したとき (restartPolicy: Never で全コンテナ完了) に
         // reconcilePod を再トリガーして Succeeded/Failed に遷移させる。

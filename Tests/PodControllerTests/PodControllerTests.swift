@@ -574,3 +574,86 @@ struct PodControllerTests {
         #expect(rawClient.putCount >= 2)
     }
 }
+
+// MARK: - PodLogIndex 適合テスト
+
+@Suite("PodController+PodLogIndex")
+struct PodLogIndexTests {
+
+    @Test("start() 前は podUID が nil を返す")
+    func podUIDBeforeStart() async {
+        let controller = makeController(
+            podClient: FakePodClient(),
+            eventClient: FakeEventClient()
+        )
+        let uid = await controller.podUID(namespace: "default", name: "my-pod")
+        #expect(uid == nil)
+    }
+
+    @Test("start() 後にキャッシュから (ns, name) → uid を解決できる")
+    func podUIDAfterStart() async throws {
+        let pod = makePod(uid: "uid-xyz", name: "my-pod", namespace: "default")
+        let podClient = FakePodClient()
+        podClient.injectPod(pod)
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: NoopRawRestClient()
+        )
+
+        // start() をバックグラウンドで動かす(informer の relist が完了するまで待つ)
+        let task = Task {
+            try? await controller.start()
+        }
+        defer { task.cancel() }
+
+        // relist が完了してキャッシュが埋まるまで少し待つ(最大 2 秒)
+        let deadline = ContinuousClock().now + .seconds(2)
+        var resolved: String? = nil
+        while ContinuousClock().now < deadline {
+            resolved = await controller.podUID(namespace: "default", name: "my-pod")
+            if resolved != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        #expect(resolved == "uid-xyz")
+    }
+
+    @Test("存在しない (ns, name) は nil を返す")
+    func podUIDNotFound() async throws {
+        let pod = makePod(uid: "uid-xyz", name: "my-pod", namespace: "default")
+        let podClient = FakePodClient()
+        podClient.injectPod(pod)
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: NoopRawRestClient()
+        )
+
+        let task = Task {
+            try? await controller.start()
+        }
+        defer { task.cancel() }
+
+        // relist 完了待ち
+        let deadline = ContinuousClock().now + .seconds(2)
+        var knownUID: String? = nil
+        while ContinuousClock().now < deadline {
+            knownUID = await controller.podUID(namespace: "default", name: "my-pod")
+            if knownUID != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        // 存在する pod の UID は取れる
+        #expect(knownUID == "uid-xyz")
+
+        // 存在しない pod は nil
+        let notFound = await controller.podUID(namespace: "default", name: "no-such-pod")
+        #expect(notFound == nil)
+
+        let wrongNS = await controller.podUID(namespace: "kube-system", name: "my-pod")
+        #expect(wrongNS == nil)
+    }
+}

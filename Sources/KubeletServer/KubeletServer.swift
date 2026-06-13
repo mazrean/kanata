@@ -35,14 +35,29 @@ public struct KubeletServerConfig: Sendable {
 
 /// `/healthz` エンドポイントと自己署名 TLS を持つ最小限の HTTPS サーバ。
 ///
-/// M1 では exec/attach は未実装。WebSocket exec は M2 以降で KubeletServer に追加する。
+/// M1: /healthz, /readyz
+/// M4: /containerLogs/{ns}/{pod}/{container}
 public actor KubeletServer {
     private let config: KubeletServerConfig
     private let logger: Logger
 
-    public init(config: KubeletServerConfig = KubeletServerConfig(), logger: Logger) {
+    /// Pod (ns, name) → UID 解決。nil なら logs エンドポイントは 404 を返す。
+    private let podLogIndex: (any PodLogIndex)?
+
+    /// shim ログファイルのベースディレクトリ。
+    /// ログファイルパス: `<logsBaseDir>/pods/<uid>/logs/<container>.log`
+    private let logsBaseDir: String?
+
+    public init(
+        config: KubeletServerConfig = KubeletServerConfig(),
+        logger: Logger,
+        podLogIndex: (any PodLogIndex)? = nil,
+        logsBaseDir: String? = nil
+    ) {
         self.config = config
         self.logger = logger
+        self.podLogIndex = podLogIndex
+        self.logsBaseDir = logsBaseDir
     }
 
     // MARK: - Public API
@@ -91,8 +106,148 @@ public actor KubeletServer {
             "ok"
         }
 
+        // M4: /containerLogs/{namespace}/{pod}/{container}
+        // kubectl は GET /containerLogs/{ns}/{pod}/{container}?follow=&tailLines=&... を送る
+        let podLogIndex = self.podLogIndex
+        let logsBaseDir = self.logsBaseDir
+        let logger = self.logger
+
+        router.get("/containerLogs/{namespace}/{pod}/{container}") { request, context -> Response in
+            let ns = context.parameters.get("namespace") ?? ""
+            let podName = context.parameters.get("pod") ?? ""
+            let containerName = context.parameters.get("container") ?? ""
+
+            // クエリパラメータ解析
+            let query = parseLogsQuery(request)
+
+            logger.debug(
+                "containerLogs request",
+                metadata: [
+                    "ns": .string(ns), "pod": .string(podName),
+                    "container": .string(containerName),
+                    "follow": .stringConvertible(query.follow),
+                    "tailLines": .string(query.tailLines.map { "\($0)" } ?? "nil"),
+                ]
+            )
+
+            // パス解決: (ns, podName) → UID
+            guard let index = podLogIndex else {
+                return Response(status: .serviceUnavailable, body: .init(byteBuffer: .init(string: "log index not available\n")))
+            }
+            guard let uid = await index.podUID(namespace: ns, name: podName) else {
+                return Response(status: .notFound, body: .init(byteBuffer: .init(string: "pod not found: \(ns)/\(podName)\n")))
+            }
+            guard let baseDir = logsBaseDir else {
+                return Response(status: .serviceUnavailable, body: .init(byteBuffer: .init(string: "logs base dir not configured\n")))
+            }
+
+            let logFilePath = "\(baseDir)/pods/\(uid)/logs/\(containerName).log"
+
+            // previous フラグ: M4 では未実装(ローテート旧世代があれば返す、なければ 404)
+            if query.previous {
+                let prevPath = "\(logFilePath).1"
+                if !FileManager.default.fileExists(atPath: prevPath) {
+                    return Response(status: .notFound, body: .init(byteBuffer: .init(string: "previous log not found\n")))
+                }
+                // 旧世代がある場合は通常読み込みで返す(follow 不可)
+                let prevQuery = ContainerLogsQuery(
+                    tailLines: query.tailLines,
+                    sinceSeconds: query.sinceSeconds,
+                    sinceTime: query.sinceTime,
+                    timestamps: query.timestamps,
+                    previous: false,
+                    limitBytes: query.limitBytes,
+                    follow: false
+                )
+                let reader = LogReader(logFilePath: prevPath, logger: logger)
+                let lines: [String]
+                do {
+                    lines = try reader.readAll(query: prevQuery)
+                } catch {
+                    logger.warning("containerLogs: read previous failed", metadata: ["error": .string("\(error)")])
+                    return Response(status: .internalServerError, body: .init(byteBuffer: .init(string: "read error\n")))
+                }
+                let body = lines.joined()
+                return Response(
+                    status: .ok,
+                    headers: [.contentType: "text/plain; charset=utf-8"],
+                    body: .init(byteBuffer: .init(string: body))
+                )
+            }
+
+            // ログファイルの存在確認
+            guard FileManager.default.fileExists(atPath: logFilePath) else {
+                return Response(status: .notFound, body: .init(byteBuffer: .init(string: "log file not found: \(containerName)\n")))
+            }
+
+            let reader = LogReader(logFilePath: logFilePath, logger: logger)
+
+            // non-follow: 全行を一括返却
+            if !query.follow {
+                let lines: [String]
+                do {
+                    lines = try reader.readAll(query: query)
+                } catch {
+                    logger.warning("containerLogs: read failed", metadata: ["error": .string("\(error)")])
+                    return Response(status: .internalServerError, body: .init(byteBuffer: .init(string: "read error\n")))
+                }
+                let body = lines.joined()
+                return Response(
+                    status: .ok,
+                    headers: [.contentType: "text/plain; charset=utf-8"],
+                    body: .init(byteBuffer: .init(string: body))
+                )
+            }
+
+            // follow: chunked streaming
+            // Hummingbird の AsyncSequence body を使ってストリーミングする
+            let logStream = reader.stream(query: query)
+            let responseBody = ResponseBody { writer in
+                for await line in logStream {
+                    try await writer.write(ByteBuffer(string: line))
+                }
+            }
+            return Response(
+                status: .ok,
+                headers: [
+                    .contentType: "text/plain; charset=utf-8",
+                    .transferEncoding: "chunked",
+                ],
+                body: responseBody
+            )
+        }
+
         return router
     }
+}
+
+// MARK: - Query parsing
+
+/// HTTP リクエストから `ContainerLogsQuery` を構築する。
+private func parseLogsQuery(_ request: Request) -> ContainerLogsQuery {
+    let qp = request.uri.queryParameters
+
+    let tailLines: Int? = qp.get("tailLines").flatMap { Int($0) }
+    let sinceSeconds: Double? = qp.get("sinceSeconds").flatMap { Double($0) }
+    let sinceTime: Date? = qp.get("sinceTime").flatMap { s in
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.date(from: s) ?? ISO8601DateFormatter().date(from: s)
+    }
+    let timestamps = qp.get("timestamps") == "true" || qp.get("timestamps") == "1"
+    let previous = qp.get("previous") == "true" || qp.get("previous") == "1"
+    let limitBytes: Int? = qp.get("limitBytes").flatMap { Int($0) }
+    let follow = qp.get("follow") == "true" || qp.get("follow") == "1"
+
+    return ContainerLogsQuery(
+        tailLines: tailLines,
+        sinceSeconds: sinceSeconds,
+        sinceTime: sinceTime,
+        timestamps: timestamps,
+        previous: previous,
+        limitBytes: limitBytes,
+        follow: follow
+    )
 }
 
 // MARK: - Self-signed certificate generation

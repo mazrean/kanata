@@ -50,6 +50,7 @@ message CreatePodRequest {
     repeated ContainerSpec init_containers = 10;  // initContainers (順序実行・完了待ち)
     repeated ContainerSpec containers      = 11;  // 本体コンテナ (全コンテナ create 後に start)
     repeated VolumeSpec    volumes         = 12;  // Pod レベルのボリューム定義
+    string run_dir         = 13;  // <run-dir> — shim がログを書く場所の親 (logs は run_dir/pods/<uid>/logs/)
 }
 
 message CreatePodResponse {

@@ -22,20 +22,6 @@ import NetdXPC
 import XPC
 import vmnet
 
-// LoggingSystem.bootstrap は一度だけ呼べる — ファイルスコープで初期化
-private let _bootstrapOnce: Void = {
-    LoggingSystem.bootstrap { label in
-        var h = StreamLogHandler.standardError(label: label)
-        h.logLevel = .debug
-        return h
-    }
-}()
-
-private func makeLogger(label: String) -> Logger {
-    _ = _bootstrapOnce
-    return Logger(label: label)
-}
-
 @main
 @available(macOS 26.0, *)
 struct KanataPodShim: AsyncParsableCommand {
@@ -382,6 +368,16 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
         let allSpecs = assets.map(\.spec)
         let effectiveRO = computeEffectiveRO(allSpecs: allSpecs, volumes: request.volumes)
 
+        // ログディレクトリのベースパス (<run-dir>/pods/<uid>/logs/)
+        // run_dir が空の場合はログキャプチャを無効にする(後方互換)
+        let logBase: String? = request.runDir.isEmpty
+            ? nil
+            : "\(request.runDir)/pods/\(request.podUID)/logs"
+
+        if let logBase {
+            try FileManager.default.createDirectory(atPath: logBase, withIntermediateDirectories: true)
+        }
+
         for asset in assets {
             let spec = asset.spec
             let volumeMounts = buildVolumeMounts(
@@ -389,6 +385,11 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
                 volumes: request.volumes,
                 effectiveRO: effectiveRO
             )
+            // stdout と stderr を同一 CRI ログファイルに多重化する
+            // logBase が nil(run_dir 未設定)のときはキャプチャ無効
+            let criLog: CRILogFile? = logBase.map {
+                CRILogFile(path: "\($0)/\(spec.id).log")
+            }
             try await pod.addContainer(spec.id, rootfs: asset.rootfsMount) { config in
                 config.process.arguments = spec.command
                 config.process.environmentVariables = spec.env
@@ -396,6 +397,10 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
                     config.process.workingDirectory = spec.workingDir
                 }
                 config.mounts += volumeMounts
+                if let criLog {
+                    config.process.stdout = criLog.stdoutWriter
+                    config.process.stderr = criLog.stderrWriter
+                }
             }
         }
 

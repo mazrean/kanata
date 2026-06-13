@@ -315,6 +315,18 @@ public actor PodRuntimeImpl: PodRuntime {
 
     private func spawnShim(uid: String, socketPath: String, pidFilePath: String) throws -> Process {
         try? FileManager.default.removeItem(atPath: socketPath)
+
+        // shim の stdout を Pipe でなくファイルに向ける。
+        // Pipe だと kanata kill -9 時に reader(kanata)が消えて Pipe 読み口が閉じ、
+        // shim が stdout に書くと SIGPIPE でプロセスが死ぬ。
+        // ファイルならその経路が断たれる。kanata 再起動後も同ファイルを読み直せる。
+        let readyFilePath = "\(runDir)/\(uid).ready"
+        try? FileManager.default.removeItem(atPath: readyFilePath)
+        FileManager.default.createFile(atPath: readyFilePath, contents: nil)
+        guard let readyFH = FileHandle(forWritingAtPath: readyFilePath) else {
+            throw PodRuntimeError.shimLaunchFailed(uid: uid, reason: "cannot open ready-file: \(readyFilePath)")
+        }
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: shimBinary)
         proc.arguments = [
@@ -322,8 +334,7 @@ public actor PodRuntimeImpl: PodRuntime {
             "--pod-uid", uid,
             "--pid-file", pidFilePath,
         ]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
+        proc.standardOutput = readyFH
         proc.standardError = FileHandle.standardError
 
         // shim が自然終了 (restartPolicy: Never で全コンテナ完了) したとき
@@ -336,53 +347,51 @@ public actor PodRuntimeImpl: PodRuntime {
         }
 
         try proc.run()
-        // pipe を proc に関連付けて lifetime を保持
-        objc_setAssociatedObject(proc, &AssocKey.pipe, pipe, .OBJC_ASSOCIATION_RETAIN)
+        // readyFH を proc に関連付けて lifetime を保持(子が書き込み中に GC されないよう)
+        objc_setAssociatedObject(proc, &AssocKey.readyFile, readyFH, .OBJC_ASSOCIATION_RETAIN)
+        // パス文字列も保持して waitForReady がポーリングで参照できるようにする
+        objc_setAssociatedObject(proc, &AssocKey.readyFilePath, readyFilePath as NSString, .OBJC_ASSOCIATION_RETAIN)
         logger.debug("shim spawned", metadata: [
             "pid": "\(proc.processIdentifier)",
             "uid": .string(uid),
+            "ready_file": .string(readyFilePath),
         ])
         return proc
     }
 
     private func waitForReady(process: Process, timeout: TimeInterval) async -> Bool {
-        guard let pipe = objc_getAssociatedObject(process, &AssocKey.pipe) as? Pipe else {
+        // ready-file のパスを AssocKey から取得してポーリングする。
+        // Pipe と異なりファイルは kanata kill -9 後も kanata が死んでも読み続けられる。
+        guard let readyFilePath = objc_getAssociatedObject(process, &AssocKey.readyFilePath) as? NSString else {
             return false
         }
-        let fh = pipe.fileHandleForReading
+        let path = readyFilePath as String
         let deadline = Date().addingTimeInterval(timeout)
-
-        // ブロッキング read を detached Task で隔離し、タイムアウトは Task.sleep で管理する。
-        // readabilityHandler と別 Task の両方から var を参照するとSwift 6 strict concurrency エラーになるため、
-        // 単純な timeout race パターンに変更。
         return await withTaskGroup(of: Bool.self) { group in
             group.addTask {
-                // EOF またはプロセス終了まで行を読み続ける
+                guard let readFH = FileHandle(forReadingAtPath: path) else { return false }
+                defer { try? readFH.close() }
                 var buf = ""
                 while true {
-                    let data = fh.availableData
-                    if data.isEmpty {
-                        // availableData が空 == EOF or pipe closed
-                        return false
-                    }
-                    buf += String(data: data, encoding: .utf8) ?? ""
-                    for line in buf.components(separatedBy: "\n") {
-                        if line.hasPrefix("READY:") { return true }
+                    let data = readFH.availableData
+                    if !data.isEmpty {
+                        buf += String(data: data, encoding: .utf8) ?? ""
+                        for line in buf.components(separatedBy: "\n") {
+                            if line.hasPrefix("READY:") { return true }
+                        }
                     }
                     try? await Task.sleep(nanoseconds: 50_000_000)
                     if Task.isCancelled { return false }
+                    if !process.isRunning { return false }
                 }
             }
             group.addTask {
-                // タイムアウト番兵
                 let remaining = deadline.timeIntervalSinceNow
                 if remaining > 0 {
                     try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
                 }
                 return false
             }
-
-            // いずれかが最初に返した値を採用して残りをキャンセル
             var result = false
             for await value in group {
                 result = value
@@ -437,6 +446,7 @@ public actor PodRuntimeImpl: PodRuntime {
             vs.readOnly = v.readOnly
             return vs
         }
+        req.runDir = runDir
 
         return try await withGRPCClient(
             transport: .http2NIOPosix(
@@ -785,7 +795,8 @@ private struct ShimEntry: Sendable {
 // MARK: - AssocKey
 
 private enum AssocKey {
-    nonisolated(unsafe) static var pipe = 0
+    nonisolated(unsafe) static var readyFile = 0
+    nonisolated(unsafe) static var readyFilePath = 0
 }
 
 // MARK: - Comparable extension for clamped

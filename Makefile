@@ -775,6 +775,23 @@ e2e-m3: build
 	@bash e2e/e2e-m3.sh
 
 # ---------------------------------------------------------------------------
+# e2e-m4: M4 受け入れテスト (kubectl logs / --tail / --timestamps / --since / -f)
+#
+# 前提: make kind-up 済み、make build 済み、kanata-netd 起動中
+# テストシナリオ:
+#   T1: kanata 起動 → Node Ready
+#   T2: ログ出力 Pod apply → Running
+#   T3: kubectl logs → 全行 / T4: --tail=3 / T5: --timestamps / T6: --since=5s
+#   T7: kubectl logs -f follow / T7.5: kanata kill -9 → 再起動 → logs 復元
+#   T8: Pod 削除
+# ---------------------------------------------------------------------------
+e2e-m4: build
+	@echo "==> e2e-m4: ビルド済み kanata で M4 受け入れテストを実行"
+	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
+	@bash e2e/e2e-m4.sh
+
+# ---------------------------------------------------------------------------
 # clean / distclean
 # ---------------------------------------------------------------------------
 clean:

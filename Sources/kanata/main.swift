@@ -116,7 +116,12 @@ struct Kanata: AsyncParsableCommand {
         )
 
         let serverConfig = KubeletServerConfig(port: kubeletPort)
-        let kubeletServer = KubeletServer(config: serverConfig, logger: logger)
+        let kubeletServer = KubeletServer(
+            config: serverConfig,
+            logger: logger,
+            podLogIndex: podController,
+            logsBaseDir: runDir
+        )
 
         // NodeController / PodController / KubeletServer を並行起動する
         try await withThrowingTaskGroup(of: Void.self) { group in
