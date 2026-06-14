@@ -60,13 +60,17 @@ public actor KubeletServer {
     /// portforward で (ns, podName) → podIP を引く。nil なら /portForward は 503 を返す。
     private let portForwardIndex: (any PortForwardIndex)?
 
+    /// ノード+コンテナメトリクスを収集する。nil なら /metrics/resource は 503 を返す。
+    private let metricsProvider: (any MetricsProvider)?
+
     public init(
         config: KubeletServerConfig = KubeletServerConfig(),
         logger: Logger,
         podLogIndex: (any PodLogIndex)? = nil,
         logsBaseDir: String? = nil,
         execRunner: (any ExecRunner)? = nil,
-        portForwardIndex: (any PortForwardIndex)? = nil
+        portForwardIndex: (any PortForwardIndex)? = nil,
+        metricsProvider: (any MetricsProvider)? = nil
     ) {
         self.config = config
         self.logger = logger
@@ -74,6 +78,7 @@ public actor KubeletServer {
         self.logsBaseDir = logsBaseDir
         self.execRunner = execRunner
         self.portForwardIndex = portForwardIndex
+        self.metricsProvider = metricsProvider
     }
 
     // MARK: - Public API
@@ -383,6 +388,25 @@ public actor KubeletServer {
         router.ws("/attach/{namespace}/{pod}/{container}",
                   shouldUpgrade: shouldUpgradeExec,
                   onUpgrade: onUpgradeAttach)
+
+        // F3: /metrics/resource — Prometheus テキスト形式でノード+コンテナメトリクスを返す
+        // metrics-server は --kubelet-insecure-tls + SA token で読む。M8 は無認証。
+        let metricsProvider = self.metricsProvider
+        router.get("/metrics/resource") { _, _ -> Response in
+            guard let provider = metricsProvider else {
+                return Response(
+                    status: .serviceUnavailable,
+                    body: .init(byteBuffer: .init(string: "metrics provider not available\n"))
+                )
+            }
+            let snapshot = await provider.collectMetrics()
+            let body = ResourceMetrics.render(snapshot: snapshot)
+            return Response(
+                status: .ok,
+                headers: [.contentType: "text/plain; version=0.0.4"],
+                body: .init(byteBuffer: .init(string: body))
+            )
+        }
 
         // M5: /portForward/{namespace}/{pod} — SPDY/3.1+portforward.k8s.io over WebSocket
         // kubectl はパスに /{containerPort} を付けないことがある。

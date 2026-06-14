@@ -16,9 +16,11 @@
 //   4. CreatePod RPC を送信 → 応答で Running とみなす
 //   5. run-dir にメタデータを永続化
 
+import Containerization
 import Foundation
 import GRPCCore
 import GRPCNIOTransportHTTP2
+import KanataCore
 import KanataShimAPI
 import Logging
 
@@ -283,6 +285,13 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         }
 
         cleanup(entry: entry)
+
+        // blob GC: 起動中 Pod がない場合に best-effort で孤立 blob を一掃する。
+        // 失敗は warning のみ — Pod 削除自体は成功扱い。
+        // M9 候補: imageGCHigh/Low 相当の閾値方式への移行。
+        if startingPods.isEmpty {
+            await performBlobGC()
+        }
     }
 
     // MARK: - getPodStatus
@@ -677,6 +686,22 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     /// recoverPods 後に allocatedIPs が正しく再構築されているかテストで確認するためのアクセサ。
     internal var allocatedIPsForTesting: Set<String> { allocatedIPs }
 
+    /// cleanup() の rootfs 削除スコープを検証するテスト用フック。
+    /// 本番コードでは cleanup(entry:) を経由するため、このメソッドは直接呼ばない。
+    internal func cleanupForTesting(uid: String, pod: PodSpec, socketPath: String, pidFilePath: String) {
+        let dummyEntry = ShimEntry(
+            uid: uid,
+            process: Process(),
+            socketPath: socketPath,
+            pidFilePath: pidFilePath,
+            assignedIP: "",
+            bootTime: Date(),
+            pod: pod,
+            recoveredPID: nil
+        )
+        cleanup(entry: dummyEntry)
+    }
+
     // MARK: - Private: IP management
 
     private func allocateIP(uid: String) throws -> String {
@@ -1026,6 +1051,81 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         try? FileManager.default.removeItem(atPath: "\(entry.socketPath).exit")
         try? FileManager.default.removeItem(atPath: entry.pidFilePath)
         try? FileManager.default.removeItem(atPath: "\(runDir)/\(entry.uid).meta")
+
+        // rootfs .img を削除する。
+        // パスは KanataPodShim.swift の命名規則と一致させる:
+        //   shim-initfs-{safeUID}.img
+        //   shim-rootfs-{safeUID}-{containerName}.img
+        // performRestart では呼ばない (shim 自身が removeItem→再生成するため競合する)。
+        let safeUID = entry.uid.replacingOccurrences(of: "/", with: "_")
+        let rootfsDir = "\(artifactsDir)/rootfs"
+        let initfsPath = "\(rootfsDir)/shim-initfs-\(safeUID).img"
+        if FileManager.default.fileExists(atPath: initfsPath) {
+            do {
+                try FileManager.default.removeItem(atPath: initfsPath)
+                logger.info("PodRuntime: removed initfs", metadata: ["path": .string(initfsPath)])
+            } catch {
+                logger.warning("PodRuntime: failed to remove initfs",
+                               metadata: ["path": .string(initfsPath), "error": .string("\(error)")])
+            }
+        }
+        let allContainers = entry.pod.initContainers + entry.pod.containers
+        for container in allContainers {
+            let rootfsPath = "\(rootfsDir)/shim-rootfs-\(safeUID)-\(container.name).img"
+            if FileManager.default.fileExists(atPath: rootfsPath) {
+                do {
+                    try FileManager.default.removeItem(atPath: rootfsPath)
+                    logger.info("PodRuntime: removed rootfs",
+                                metadata: ["container": .string(container.name), "path": .string(rootfsPath)])
+                } catch {
+                    logger.warning("PodRuntime: failed to remove rootfs",
+                                   metadata: ["container": .string(container.name),
+                                              "path": .string(rootfsPath), "error": .string("\(error)")])
+                }
+            }
+        }
+        // e2e-m8 T5 マーカー: grep "PodRuntime: cleanup rootfs" で rootfs GC 完了を確認する。
+        logger.info("PodRuntime: cleanup rootfs",
+                    metadata: ["uid": .string(entry.uid), "safe_uid": .string(safeUID)])
+    }
+
+    /// 孤立 blob を ImageStore から一掃する (best-effort)。
+    private func performBlobGC() async {
+        let imagesDir = "\(artifactsDir)/images"
+        do {
+            let store = try ImageStore(path: URL(fileURLWithPath: imagesDir))
+            let (deleted, freed) = try await store.cleanUpOrphanedBlobs()
+            if !deleted.isEmpty || freed > 0 {
+                logger.info("PodRuntime: blob GC completed", metadata: [
+                    "deleted_count": .string("\(deleted.count)"),
+                    "freed_bytes": .string("\(freed)"),
+                ])
+            }
+        } catch {
+            logger.warning("PodRuntime: blob GC failed (non-fatal)", metadata: ["error": "\(error)"])
+        }
+    }
+
+    // MARK: - Statistics RPC helper
+
+    private func callStatistics(socketPath: String) async -> ShimV1_StatisticsResponse? {
+        do {
+            return try await withGRPCClient(
+                transport: .http2NIOPosix(
+                    target: .unixDomainSocket(path: socketPath),
+                    transportSecurity: .plaintext
+                )
+            ) { grpcClient in
+                let client = PodShim.Client(wrapping: grpcClient)
+                var opts = GRPCCore.CallOptions.defaults
+                opts.timeout = .seconds(5)
+                return try await client.statistics(options: opts)
+            }
+        } catch {
+            logger.debug("PodRuntime: statistics RPC failed",
+                         metadata: ["socket": .string(socketPath), "error": .string("\(error)")])
+            return nil
+        }
     }
 
     /// シムが終了直前に書き出したコンテナ代表 exit code を読む。
@@ -1314,6 +1414,57 @@ struct ShimEntry: Sendable {
             return kill(pid, 0) == 0
         }
         return process.isRunning
+    }
+}
+
+// MARK: - MetricsProvider
+
+extension PodRuntimeImpl: MetricsProvider {
+    /// 全 shim に Statistics RPC を並行発行し、ノード+コンテナメトリクスを集約する。
+    /// gateway UID と停止済み shim は対象外。
+    public func collectMetrics() async -> NodeMetricsSnapshot {
+        let entries = runningShims.values.filter { entry in
+            entry.uid != Self.gatewayUID && entry.isAlive
+        }
+        let timestamp = Date()
+
+        var allContainers: [PodContainerMetrics] = []
+        var nodeCPUUsec: UInt64 = 0
+        var nodeMemWSBytes: UInt64 = 0
+
+        await withTaskGroup(of: (ShimEntry, ShimV1_StatisticsResponse?).self) { group in
+            for entry in entries {
+                group.addTask {
+                    let resp = await self.callStatistics(socketPath: entry.socketPath)
+                    return (entry, resp)
+                }
+            }
+            for await (entry, resp) in group {
+                guard let resp else { continue }
+                let startTime = entry.bootTime
+                for cstat in resp.containers {
+                    let cpuSec = Double(cstat.cpuUsageUsec) / 1_000_000.0
+                    allContainers.append(PodContainerMetrics(
+                        namespace: entry.pod.namespace,
+                        podName: entry.pod.name,
+                        podUID: entry.pod.uid,
+                        containerName: cstat.id,
+                        cpuUsageSeconds: cpuSec,
+                        memoryWorkingSetBytes: cstat.memoryWorkingSetBytes,
+                        startTime: startTime
+                    ))
+                    nodeCPUUsec += cstat.cpuUsageUsec
+                    nodeMemWSBytes += cstat.memoryWorkingSetBytes
+                }
+            }
+        }
+
+        return NodeMetricsSnapshot(
+            nodeCPUUsageSeconds: Double(nodeCPUUsec) / 1_000_000.0,
+            nodeMemoryWorkingSetBytes: nodeMemWSBytes,
+            timestamp: timestamp,
+            containers: allContainers
+        )
     }
 }
 

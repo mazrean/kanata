@@ -900,3 +900,131 @@ extension ShimV1_StopVMResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageIm
         lhs.unknownFields == rhs.unknownFields
     }
 }
+
+// MARK: - StatisticsRequest
+
+public struct ShimV1_StatisticsRequest: Sendable {
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+    public init() {}
+}
+
+extension ShimV1_StatisticsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
+    SwiftProtobuf._ProtoNameProviding
+{
+    public static let protoMessageName: String = "kanata.shim.v1.StatisticsRequest"
+    public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+        while let _ = try decoder.nextFieldNumber() {}
+    }
+
+    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+        try unknownFields.traverse(visitor: &visitor)
+    }
+
+    public static func == (lhs: ShimV1_StatisticsRequest, rhs: ShimV1_StatisticsRequest) -> Bool {
+        lhs.unknownFields == rhs.unknownFields
+    }
+}
+
+// MARK: - ContainerStats
+
+/// 単一コンテナの CPU/メモリ統計。StatisticsResponse.containers の要素。
+public struct ShimV1_ContainerStats: Sendable {
+    /// コンテナ ID (KanataPodShim 内の containerStatuses キーと一致)。
+    public var id: String = ""
+    /// CPU 累積使用量 (マイクロ秒)。cAdvisor 規約: usageUsec / 1e6 で秒換算する。
+    public var cpuUsageUsec: UInt64 = 0
+    /// メモリ使用量 (バイト、cgroup memory.current 相当)。
+    public var memoryUsageBytes: UInt64 = 0
+    /// メモリ Working Set (バイト)。cAdvisor 規約: usageBytes - inactiveFile (0 クランプ)。
+    public var memoryWorkingSetBytes: UInt64 = 0
+    /// メモリ上限 (バイト、cgroup memory.max)。
+    public var memoryLimitBytes: UInt64 = 0
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+    public init() {}
+}
+
+extension ShimV1_ContainerStats: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
+    SwiftProtobuf._ProtoNameProviding
+{
+    public static let protoMessageName: String = "kanata.shim.v1.ContainerStats"
+    public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
+        bytecode: "\0\u{01}id\0\0\u{02}cpu_usage_usec\0\0\u{03}memory_usage_bytes\0\0\u{04}memory_working_set_bytes\0\0\u{05}memory_limit_bytes\0"
+    )
+
+    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+        while let fieldNumber = try decoder.nextFieldNumber() {
+            switch fieldNumber {
+            case 1: try { try decoder.decodeSingularStringField(value: &self.id) }()
+            case 2: try { try decoder.decodeSingularUInt64Field(value: &self.cpuUsageUsec) }()
+            case 3: try { try decoder.decodeSingularUInt64Field(value: &self.memoryUsageBytes) }()
+            case 4: try { try decoder.decodeSingularUInt64Field(value: &self.memoryWorkingSetBytes) }()
+            case 5: try { try decoder.decodeSingularUInt64Field(value: &self.memoryLimitBytes) }()
+            default: break
+            }
+        }
+    }
+
+    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+        if !self.id.isEmpty { try visitor.visitSingularStringField(value: self.id, fieldNumber: 1) }
+        if self.cpuUsageUsec != 0 { try visitor.visitSingularUInt64Field(value: self.cpuUsageUsec, fieldNumber: 2) }
+        if self.memoryUsageBytes != 0 { try visitor.visitSingularUInt64Field(value: self.memoryUsageBytes, fieldNumber: 3) }
+        if self.memoryWorkingSetBytes != 0 { try visitor.visitSingularUInt64Field(value: self.memoryWorkingSetBytes, fieldNumber: 4) }
+        if self.memoryLimitBytes != 0 { try visitor.visitSingularUInt64Field(value: self.memoryLimitBytes, fieldNumber: 5) }
+        try unknownFields.traverse(visitor: &visitor)
+    }
+
+    public static func == (lhs: ShimV1_ContainerStats, rhs: ShimV1_ContainerStats) -> Bool {
+        if lhs.id != rhs.id { return false }
+        if lhs.cpuUsageUsec != rhs.cpuUsageUsec { return false }
+        if lhs.memoryUsageBytes != rhs.memoryUsageBytes { return false }
+        if lhs.memoryWorkingSetBytes != rhs.memoryWorkingSetBytes { return false }
+        if lhs.memoryLimitBytes != rhs.memoryLimitBytes { return false }
+        if lhs.unknownFields != rhs.unknownFields { return false }
+        return true
+    }
+}
+
+// MARK: - StatisticsResponse
+
+/// Statistics RPC のレスポンス。全コンテナの統計と VM ブート時刻を含む。
+public struct ShimV1_StatisticsResponse: Sendable {
+    public var containers: [ShimV1_ContainerStats] = []
+    /// VM ブート時刻 (Unix タイムスタンプ秒)。container_start_time_seconds ラベルに使う。
+    public var bootTime: Int64 = 0
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+    public init() {}
+}
+
+extension ShimV1_StatisticsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
+    SwiftProtobuf._ProtoNameProviding
+{
+    public static let protoMessageName: String = "kanata.shim.v1.StatisticsResponse"
+    public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
+        bytecode: "\0\u{01}containers\0\0\u{02}boot_time\0"
+    )
+
+    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+        while let fieldNumber = try decoder.nextFieldNumber() {
+            switch fieldNumber {
+            case 1: try { try decoder.decodeRepeatedMessageField(value: &self.containers) }()
+            case 2: try { try decoder.decodeSingularInt64Field(value: &self.bootTime) }()
+            default: break
+            }
+        }
+    }
+
+    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+        if !self.containers.isEmpty { try visitor.visitRepeatedMessageField(value: self.containers, fieldNumber: 1) }
+        if self.bootTime != 0 { try visitor.visitSingularInt64Field(value: self.bootTime, fieldNumber: 2) }
+        try unknownFields.traverse(visitor: &visitor)
+    }
+
+    public static func == (lhs: ShimV1_StatisticsResponse, rhs: ShimV1_StatisticsResponse) -> Bool {
+        if lhs.containers != rhs.containers { return false }
+        if lhs.bootTime != rhs.bootTime { return false }
+        if lhs.unknownFields != rhs.unknownFields { return false }
+        return true
+    }
+}

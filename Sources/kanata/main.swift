@@ -128,7 +128,8 @@ struct Kanata: AsyncParsableCommand {
             podLogIndex: podController,
             logsBaseDir: runDir,
             execRunner: podRuntime,
-            portForwardIndex: podRuntime
+            portForwardIndex: podRuntime,
+            metricsProvider: podRuntime
         )
 
         // ゲートウェイ VM を起動する。NAT カーネルが存在する場合のみ起動し、

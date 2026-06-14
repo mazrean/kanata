@@ -22,7 +22,6 @@ let package = Package(
         .executable(name: "spike-s5-proc-net", targets: ["spike-s5-proc-net"]),
         .executable(name: "spike-xpc-gate", targets: ["spike-xpc-gate"]),
         .executable(name: "spike-two-shim", targets: ["spike-two-shim"]),
-        .executable(name: "spike-gw-diag", targets: ["spike-gw-diag"]),
 
         // Libraries
         .library(name: "KanataCore", targets: ["KanataCore"]),
@@ -134,6 +133,7 @@ let package = Package(
             dependencies: [
                 "KanataCore",
                 "KanataShimAPI",
+                .product(name: "Containerization", package: "containerization"),
                 .product(name: "GRPCCore", package: "grpc-swift-2"),
                 .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
                 .product(name: "GRPCProtobuf", package: "grpc-swift-protobuf"),
@@ -362,17 +362,6 @@ let package = Package(
             path: "Sources/spikes/spike-two-shim"
         ),
 
-        // spike-gw-diag: GW shim gw コンテナへの Exec RPC 診断ツール (numgen/conntrack 切り分け)
-        .executableTarget(
-            name: "spike-gw-diag",
-            dependencies: [
-                "KanataShimAPI",
-                .product(name: "GRPCCore", package: "grpc-swift-2"),
-                .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-            ],
-            path: "Sources/spikes/spike-gw-diag"
-        ),
 
         // MARK: - Tests
 

@@ -48,11 +48,21 @@ public enum PodShim: Sendable {
                 type: .bidirectionalStreaming
             )
         }
+        public enum Statistics: Sendable {
+            public typealias Input = ShimV1_StatisticsRequest
+            public typealias Output = ShimV1_StatisticsResponse
+            public static let descriptor = GRPCCore.MethodDescriptor(
+                service: PodShim.descriptor,
+                method: "Statistics",
+                type: .unary
+            )
+        }
         public static let descriptors: [GRPCCore.MethodDescriptor] = [
             CreatePod.descriptor,
             Status.descriptor,
             StopPod.descriptor,
             Exec.descriptor,
+            Statistics.descriptor,
         ]
     }
 }
@@ -80,6 +90,11 @@ extension PodShim {
             request: GRPCCore.StreamingServerRequest<ShimV1_ExecClientMessage>,
             context: GRPCCore.ServerContext
         ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_ExecServerMessage>
+
+        func statistics(
+            request: GRPCCore.StreamingServerRequest<ShimV1_StatisticsRequest>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_StatisticsResponse>
     }
 
     public protocol ServiceProtocol: PodShim.StreamingServiceProtocol {
@@ -97,6 +112,11 @@ extension PodShim {
             request: GRPCCore.ServerRequest<ShimV1_StopPodRequest>,
             context: GRPCCore.ServerContext
         ) async throws -> GRPCCore.ServerResponse<ShimV1_StopPodResponse>
+
+        func statistics(
+            request: GRPCCore.ServerRequest<ShimV1_StatisticsRequest>,
+            context: GRPCCore.ServerContext
+        ) async throws -> GRPCCore.ServerResponse<ShimV1_StatisticsResponse>
     }
 
     public protocol SimpleServiceProtocol: PodShim.ServiceProtocol {
@@ -114,6 +134,11 @@ extension PodShim {
             request: ShimV1_StopPodRequest,
             context: GRPCCore.ServerContext
         ) async throws -> ShimV1_StopPodResponse
+
+        func statistics(
+            request: ShimV1_StatisticsRequest,
+            context: GRPCCore.ServerContext
+        ) async throws -> ShimV1_StatisticsResponse
     }
 }
 
@@ -145,6 +170,12 @@ extension PodShim.StreamingServiceProtocol {
             deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_ExecClientMessage>(),
             serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_ExecServerMessage>(),
             handler: { req, ctx in try await self.exec(request: req, context: ctx) }
+        )
+        router.registerHandler(
+            forMethod: PodShim.Method.Statistics.descriptor,
+            deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_StatisticsRequest>(),
+            serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_StatisticsResponse>(),
+            handler: { req, ctx in try await self.statistics(request: req, context: ctx) }
         )
     }
 }
@@ -185,6 +216,18 @@ extension PodShim.ServiceProtocol {
             )
         )
     }
+
+    public func statistics(
+        request: GRPCCore.StreamingServerRequest<ShimV1_StatisticsRequest>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_StatisticsResponse> {
+        GRPCCore.StreamingServerResponse(
+            single: try await self.statistics(
+                request: GRPCCore.ServerRequest(stream: request),
+                context: context
+            )
+        )
+    }
 }
 
 extension PodShim.SimpleServiceProtocol {
@@ -214,6 +257,16 @@ extension PodShim.SimpleServiceProtocol {
     ) async throws -> GRPCCore.ServerResponse<ShimV1_StopPodResponse> {
         GRPCCore.ServerResponse(
             message: try await self.stopPod(request: request.message, context: context),
+            metadata: [:]
+        )
+    }
+
+    public func statistics(
+        request: GRPCCore.ServerRequest<ShimV1_StatisticsRequest>,
+        context: GRPCCore.ServerContext
+    ) async throws -> GRPCCore.ServerResponse<ShimV1_StatisticsResponse> {
+        GRPCCore.ServerResponse(
+            message: try await self.statistics(request: request.message, context: context),
             metadata: [:]
         )
     }
@@ -253,6 +306,14 @@ extension PodShim {
             deserializer: some GRPCCore.MessageDeserializer<ShimV1_ExecServerMessage>,
             options: GRPCCore.CallOptions,
             onResponse handleResponse: @Sendable @escaping (GRPCCore.StreamingClientResponse<ShimV1_ExecServerMessage>) async throws -> Result
+        ) async throws -> Result where Result: Sendable
+
+        func statistics<Result>(
+            request: GRPCCore.ClientRequest<ShimV1_StatisticsRequest>,
+            serializer: some GRPCCore.MessageSerializer<ShimV1_StatisticsRequest>,
+            deserializer: some GRPCCore.MessageDeserializer<ShimV1_StatisticsResponse>,
+            options: GRPCCore.CallOptions,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StatisticsResponse>) async throws -> Result
         ) async throws -> Result where Result: Sendable
     }
 
@@ -324,6 +385,23 @@ extension PodShim {
             try await self.client.unary(
                 request: request,
                 descriptor: PodShim.Method.StopPod.descriptor,
+                serializer: serializer,
+                deserializer: deserializer,
+                options: options,
+                onResponse: handleResponse
+            )
+        }
+
+        public func statistics<Result>(
+            request: GRPCCore.ClientRequest<ShimV1_StatisticsRequest>,
+            serializer: some GRPCCore.MessageSerializer<ShimV1_StatisticsRequest>,
+            deserializer: some GRPCCore.MessageDeserializer<ShimV1_StatisticsResponse>,
+            options: GRPCCore.CallOptions = .defaults,
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StatisticsResponse>) async throws -> Result = { try $0.message }
+        ) async throws -> Result where Result: Sendable {
+            try await self.client.unary(
+                request: request,
+                descriptor: PodShim.Method.Statistics.descriptor,
                 serializer: serializer,
                 deserializer: deserializer,
                 options: options,
@@ -422,6 +500,31 @@ extension PodShim.ClientProtocol {
         options: GRPCCore.CallOptions = .defaults
     ) async throws -> ShimV1_StopPodResponse {
         try await self.stopPod(
+            request: GRPCCore.ClientRequest(message: message, metadata: metadata),
+            options: options
+        )
+    }
+
+    public func statistics<Result>(
+        request: GRPCCore.ClientRequest<ShimV1_StatisticsRequest>,
+        options: GRPCCore.CallOptions = .defaults,
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StatisticsResponse>) async throws -> Result = { try $0.message }
+    ) async throws -> Result where Result: Sendable {
+        try await self.statistics(
+            request: request,
+            serializer: GRPCProtobuf.ProtobufSerializer<ShimV1_StatisticsRequest>(),
+            deserializer: GRPCProtobuf.ProtobufDeserializer<ShimV1_StatisticsResponse>(),
+            options: options,
+            onResponse: handleResponse
+        )
+    }
+
+    public func statistics(
+        _ message: ShimV1_StatisticsRequest = .init(),
+        metadata: GRPCCore.Metadata = [:],
+        options: GRPCCore.CallOptions = .defaults
+    ) async throws -> ShimV1_StatisticsResponse {
+        try await self.statistics(
             request: GRPCCore.ClientRequest(message: message, metadata: metadata),
             options: options
         )

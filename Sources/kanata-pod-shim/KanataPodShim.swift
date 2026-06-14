@@ -208,6 +208,44 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
         return resp
     }
 
+    // MARK: - Statistics
+
+    func statistics(
+        request: ShimV1_StatisticsRequest,
+        context: GRPCCore.ServerContext
+    ) async throws -> ShimV1_StatisticsResponse {
+        let (pod, bt) = lock.withLock { (vmPod, bootTime) }
+
+        var resp = ShimV1_StatisticsResponse()
+        resp.bootTime = bt
+
+        guard let pod else {
+            // VM 停止後 — 空コンテナ配列で返す (metrics-server は欠損許容)
+            return resp
+        }
+
+        let stats = (try? await pod.statistics(categories: [.cpu, .memory])) ?? []
+        for containerStat in stats {
+            var cs = ShimV1_ContainerStats()
+            cs.id = containerStat.id
+            if let cpu = containerStat.cpu {
+                cs.cpuUsageUsec = cpu.usageUsec
+            }
+            if let mem = containerStat.memory {
+                cs.memoryUsageBytes = mem.usageBytes
+                cs.memoryLimitBytes = mem.limitBytes
+                // working_set = usageBytes - inactiveFile (0 クランプ、cAdvisor 規約)
+                let workingSet = mem.usageBytes > mem.inactiveFile
+                    ? mem.usageBytes - mem.inactiveFile
+                    : 0
+                cs.memoryWorkingSetBytes = workingSet
+            }
+            resp.containers.append(cs)
+        }
+
+        return resp
+    }
+
     // MARK: - StopPod
 
     func stopPod(

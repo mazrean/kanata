@@ -123,6 +123,23 @@ message ResizeEvent {
     uint32 cols = 2;
 }
 
+// ---- Statistics ----
+
+message StatisticsRequest {}
+
+message ContainerStats {
+    string id                       = 1;  // コンテナ ID (containerStatuses キーと一致)
+    uint64 cpu_usage_usec           = 2;  // CPU 累積使用量 (マイクロ秒)
+    uint64 memory_usage_bytes       = 3;  // メモリ使用量 (cgroup memory.current 相当)
+    uint64 memory_working_set_bytes = 4;  // Working Set = usageBytes - inactiveFile (0 クランプ)
+    uint64 memory_limit_bytes       = 5;  // メモリ上限 (cgroup memory.max)
+}
+
+message StatisticsResponse {
+    repeated ContainerStats containers = 1;
+    int64 boot_time                    = 2;  // VM ブート時刻 (Unix 秒)
+}
+
 // ---- Service ----
 
 service PodShim {
@@ -130,4 +147,5 @@ service PodShim {
     rpc Status(StatusRequest)                                  returns (StatusResponse);
     rpc StopPod(StopPodRequest)                                returns (StopPodResponse);
     rpc Exec(stream ExecClientMessage)                         returns (stream ExecServerMessage);
+    rpc Statistics(StatisticsRequest)                          returns (StatisticsResponse);
 }

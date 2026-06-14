@@ -243,6 +243,14 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
         return ShimV1_StopPodResponse()
     }
 
+    func statistics(
+        request: ShimV1_StatisticsRequest,
+        context: GRPCCore.ServerContext
+    ) async throws -> ShimV1_StatisticsResponse {
+        // S4 spike: statistics は未対応。
+        throw GRPCCore.RPCError(code: .unimplemented, message: "S4 spike does not support Statistics")
+    }
+
     // Exec は S4 スパイクでは未実装(M5 で本番実装)
     func exec(
         request: GRPCCore.StreamingServerRequest<ShimV1_ExecClientMessage>,

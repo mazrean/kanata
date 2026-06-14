@@ -5,7 +5,8 @@
         build-gw-image \
         netd-install netd-uninstall xpc-gate two-shim \
         shim-smoke \
-        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 test clean distclean
+        gc-artifacts \
+        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 e2e-m8 test clean distclean
 
 # ---------------------------------------------------------------------------
 # Toolchain
@@ -888,6 +889,42 @@ e2e-m7: build
 	@[ -d .artifacts/gw-image ] || \
 		(echo "ERROR: gw コンテナイメージが見つかりません (.artifacts/gw-image/)。make build-gw-image を実行してください"; exit 1)
 	@bash e2e/e2e-m7.sh
+
+# ---------------------------------------------------------------------------
+# e2e-m8: M8 受け入れテスト (image/rootfs GC + /metrics/resource)
+#
+# 前提: make kind-up 済み、make build 済み、kanata-netd 起動中、
+#       NAT カーネル (.artifacts/nat-kernel/vmlinux) ビルド済み
+# テストシナリオ:
+#   T0: クリーンアップ + GC baseline 記録
+#   T1: metrics-server デプロイ → Deployment Available
+#   T2: kanata 起動 → Node Ready + テスト Pod Running
+#   T3: kubectl top node 非ゼロ CPU/MEM
+#   T4: kubectl top pod + /metrics/resource スモーク
+#   T5: Pod 削除 → rootfs GC (shim-initfs-*/shim-rootfs-*-* 消滅)
+#   T6: blob GC ログマーカー + blobs サイズ非増加
+# ---------------------------------------------------------------------------
+e2e-m8: build
+	@echo "==> e2e-m8: ビルド済み kanata で M8 受け入れテストを実行"
+	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
+	@[ -f .artifacts/nat-kernel/vmlinux ] || \
+		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1)
+	@bash e2e/e2e-m8.sh
+
+# ---------------------------------------------------------------------------
+# gc-artifacts — オフライン rootfs .img 一掃 (clean/distclean の中間)
+# ---------------------------------------------------------------------------
+# 生存 shim がいる場合は安全のためスキップする。
+# e2e-m8 の T0 前処理や手動クリーンアップに使う。
+gc-artifacts:
+	@if pgrep -f kanata-pod-shim >/dev/null 2>&1; then \
+		echo "ERROR: kanata-pod-shim が起動中です。shim を停止してから実行してください。"; \
+		exit 1; \
+	fi
+	@echo "==> gc-artifacts: .artifacts/rootfs/*.img を削除"
+	@find $(ARTIFACTS_DIR)/rootfs -maxdepth 1 -name '*.img' -print -delete 2>/dev/null || true
+	@echo "==> gc-artifacts: 完了"
 
 # ---------------------------------------------------------------------------
 # clean / distclean
