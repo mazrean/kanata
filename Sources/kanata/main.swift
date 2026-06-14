@@ -50,7 +50,15 @@ struct Kanata: AsyncParsableCommand {
     @Option(help: "Path to the NAT-enabled kernel image for the gateway VM (default: .artifacts/nat-kernel/vmlinux).")
     var natKernelPath: String = ".artifacts/nat-kernel/vmlinux"
 
+    /// 認可モード。none = 全エンドポイント無認証(デフォルト・回帰防止)。
+    /// enforce = Bearer token を Kubernetes TokenReview API で検証する。
+    @Option(help: "Authentication mode: none (default, no auth) or enforce (Bearer token via TokenReview API).")
+    var authMode: String = "none"
+
     mutating func run() async throws {
+        // launchd / 手動 / e2e 全経路で run-dir を保証する(e2e スクリプトの mkdir に頼らない)。
+        try? FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
+
         bootstrapLogging()
         let logger = Logger(label: "kanata")
         logger.info("kanata \(kanataVersion) starting", metadata: ["node": .string(nodeName)])
@@ -121,6 +129,20 @@ struct Kanata: AsyncParsableCommand {
             logger: Logger(label: "kanata.podcontroller")
         )
 
+        // F2: auth-mode enforce のときのみ KubeTokenReviewer を生成して注入する。
+        // none(デフォルト)は reviewer = nil → 全エンドポイント無認証(e2e-m7/m8 無改変通過)。
+        let tokenReviewer: (any TokenReviewer)?
+        if authMode == "enforce" {
+            tokenReviewer = KubeTokenReviewer(
+                rawRestClient: rawRestClient,
+                logger: Logger(label: "kanata.tokenreviewer")
+            )
+            logger.info("kanata: auth-mode=enforce, TokenReview API enabled")
+        } else {
+            tokenReviewer = nil
+            logger.info("kanata: auth-mode=none, authentication disabled")
+        }
+
         let serverConfig = KubeletServerConfig(port: kubeletPort)
         let kubeletServer = KubeletServer(
             config: serverConfig,
@@ -129,7 +151,8 @@ struct Kanata: AsyncParsableCommand {
             logsBaseDir: runDir,
             execRunner: podRuntime,
             portForwardIndex: podRuntime,
-            metricsProvider: podRuntime
+            metricsProvider: podRuntime,
+            tokenReviewer: tokenReviewer
         )
 
         // ゲートウェイ VM を起動する。NAT カーネルが存在する場合のみ起動し、

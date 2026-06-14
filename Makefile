@@ -3,10 +3,11 @@
         spike-s5 \
         build-nat-kernel fetch-nat-kernel-source \
         build-gw-image \
+        kanata-install kanata-uninstall \
         netd-install netd-uninstall xpc-gate two-shim \
         shim-smoke \
         gc-artifacts \
-        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 e2e-m8 test clean distclean
+        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 e2e-m8 e2e-m9 test clean distclean
 
 # ---------------------------------------------------------------------------
 # Toolchain
@@ -52,6 +53,10 @@ ENTITLEMENTS     := signing/vm.entitlements
 
 # Binaries that need VM entitlements (add to this list as spike targets are added)
 VM_BINARIES      := kanata kanata-pod-shim kanata-netd spike-s1-pod spike-s2-gateway spike-s4-parent spike-s4-shim spike-s5-proc-a spike-s5-proc-b spike-s5-proc-net spike-xpc-gate
+
+# kanata launchd plist
+KANATA_SERVICE   := io.kanata.kanata
+KANATA_PLIST     := $(HOME)/Library/LaunchAgents/$(KANATA_SERVICE).plist
 
 # kanata-netd launchd plist
 NETD_SERVICE     := io.kanata.netd
@@ -605,6 +610,40 @@ test:
 	swift test $(SWIFT_TESTING_FLAGS)
 
 # ---------------------------------------------------------------------------
+# kanata launchd 登録 / 削除
+# ---------------------------------------------------------------------------
+
+# kanata-install: kanata を launchd ユーザーエージェント(gui domain)として登録し起動する。
+# user agent を選択した理由: netd と同一 launchd domain(gui)でないと io.kanata.netd Mach service
+# 接続が壊れる。また kubeconfig は $HOME 依存で root daemon にすると壊れる。
+kanata-install: build
+	@echo "==> kanata launchd 登録: $(KANATA_SERVICE)"
+	@echo "==> Generating plist: $(KANATA_PLIST)"
+	@python3 -c " \
+import os; \
+kanata_bin = os.path.abspath('$(BUILD_DIR)/kanata'); \
+kernel_path = os.path.abspath('$(KERNEL_DEST)'); \
+nat_kernel_path = os.path.abspath('$(NAT_KERNEL_DEST)'); \
+shim_bin = os.path.abspath('$(BUILD_DIR)/kanata-pod-shim'); \
+artifacts_dir = os.path.abspath('$(ARTIFACTS_DIR)'); \
+run_dir = os.path.expanduser('~/.kanata/run'); \
+work_dir = os.path.abspath('.'); \
+home_dir = os.path.expanduser('~'); \
+plist = '''<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>io.kanata.kanata</string>\n    <key>ProgramArguments</key>\n    <array>\n        <string>''' + kanata_bin + '''</string>\n        <string>--kernel-path</string>\n        <string>''' + kernel_path + '''</string>\n        <string>--nat-kernel-path</string>\n        <string>''' + nat_kernel_path + '''</string>\n        <string>--shim-binary</string>\n        <string>''' + shim_bin + '''</string>\n        <string>--artifacts-dir</string>\n        <string>''' + artifacts_dir + '''</string>\n        <string>--run-dir</string>\n        <string>''' + run_dir + '''</string>\n        <string>--pod-subnet</string>\n        <string>$(NETD_SUBNET)</string>\n        <string>--netd-service</string>\n        <string>io.kanata.netd</string>\n        <string>--kubelet-port</string>\n        <string>10250</string>\n    </array>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n    <key>StandardOutPath</key>\n    <string>/tmp/kanata.log</string>\n    <key>StandardErrorPath</key>\n    <string>/tmp/kanata.log</string>\n    <key>WorkingDirectory</key>\n    <string>''' + work_dir + '''</string>\n    <key>EnvironmentVariables</key>\n    <dict>\n        <key>HOME</key>\n        <string>''' + home_dir + '''</string>\n    </dict>\n</dict>\n</plist>\n'''; \
+open('$(KANATA_PLIST)', 'w').write(plist) \
+"
+	@launchctl bootout gui/$$(id -u) $(KANATA_PLIST) 2>/dev/null || true
+	@launchctl bootstrap gui/$$(id -u) $(KANATA_PLIST)
+	@echo "==> kanata 起動完了 (ログ: /tmp/kanata.log)"
+	@echo "    launchctl print gui/$$(id -u)/$(KANATA_SERVICE) で状態確認"
+
+kanata-uninstall:
+	@echo "==> kanata launchd 削除: $(KANATA_SERVICE)"
+	@launchctl bootout gui/$$(id -u) $(KANATA_PLIST) 2>/dev/null || true
+	@rm -f "$(KANATA_PLIST)"
+	@echo "==> 完了"
+
+# ---------------------------------------------------------------------------
 # kanata-netd launchd 登録 / 削除
 # ---------------------------------------------------------------------------
 
@@ -911,6 +950,26 @@ e2e-m8: build
 	@[ -f .artifacts/nat-kernel/vmlinux ] || \
 		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1)
 	@bash e2e/e2e-m8.sh
+
+# ---------------------------------------------------------------------------
+# e2e-m9: M9 受け入れテスト (launchd 常駐化 + token 認可)
+#
+# 前提: make kind-up 済み、make build 済み、kanata-netd 起動中、
+#       NAT カーネル (.artifacts/nat-kernel/vmlinux) ビルド済み、
+#       make kanata-install が利用可能 (vm-track F1 成果物)
+# テストシナリオ:
+#   T0: クリーンアップ + make kanata-install (launchd 登録)
+#   T1: launchd 起動 + Node Ready + /tmp/kanata.log 出力確認
+#   T2: token 認可 (healthz=200/notoken=401/badtoken=401/validtoken=200)
+#   T3: enforce モード metrics-server 回帰 (top node 非ゼロ)
+# ---------------------------------------------------------------------------
+e2e-m9: build
+	@echo "==> e2e-m9: ビルド済み kanata で M9 受け入れテストを実行"
+	@kubectl --context kind-kanata-dev cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタが起動していません。make kind-up を先に実行してください"; exit 1)
+	@[ -f .artifacts/nat-kernel/vmlinux ] || \
+		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1)
+	@bash e2e/e2e-m9.sh
 
 # ---------------------------------------------------------------------------
 # gc-artifacts — オフライン rootfs .img 一掃 (clean/distclean の中間)

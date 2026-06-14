@@ -63,6 +63,10 @@ public actor KubeletServer {
     /// ノード+コンテナメトリクスを収集する。nil なら /metrics/resource は 503 を返す。
     private let metricsProvider: (any MetricsProvider)?
 
+    /// Bearer token を Kubernetes TokenReview API で検証する。
+    /// nil の場合は認証を行わない(--auth-mode none / デフォルト。回帰防止)。
+    private let tokenReviewer: (any TokenReviewer)?
+
     public init(
         config: KubeletServerConfig = KubeletServerConfig(),
         logger: Logger,
@@ -70,7 +74,8 @@ public actor KubeletServer {
         logsBaseDir: String? = nil,
         execRunner: (any ExecRunner)? = nil,
         portForwardIndex: (any PortForwardIndex)? = nil,
-        metricsProvider: (any MetricsProvider)? = nil
+        metricsProvider: (any MetricsProvider)? = nil,
+        tokenReviewer: (any TokenReviewer)? = nil
     ) {
         self.config = config
         self.logger = logger
@@ -79,6 +84,7 @@ public actor KubeletServer {
         self.execRunner = execRunner
         self.portForwardIndex = portForwardIndex
         self.metricsProvider = metricsProvider
+        self.tokenReviewer = tokenReviewer
     }
 
     // MARK: - Public API
@@ -145,8 +151,23 @@ public actor KubeletServer {
         let podLogIndex = self.podLogIndex
         let logsBaseDir = self.logsBaseDir
         let logger = self.logger
+        let tokenReviewer = self.tokenReviewer
 
         router.get("/containerLogs/{namespace}/{pod}/{container}") { request, context -> Response in
+            // F2: Bearer token 認可(reviewer nil = auth-mode none で通過)
+            let authDecision = await authorize(
+                headers: request.headers,
+                policy: .authenticated,
+                reviewer: tokenReviewer
+            )
+            guard authDecision == .allow else {
+                return Response(
+                    status: .unauthorized,
+                    headers: [.wwwAuthenticate: "Bearer realm=\"kubelet\""],
+                    body: .init(byteBuffer: .init(string: "Unauthorized\n"))
+                )
+            }
+
             let ns = context.parameters.get("namespace") ?? ""
             let podName = context.parameters.get("pod") ?? ""
             let containerName = context.parameters.get("container") ?? ""
@@ -390,9 +411,23 @@ public actor KubeletServer {
                   onUpgrade: onUpgradeAttach)
 
         // F3: /metrics/resource — Prometheus テキスト形式でノード+コンテナメトリクスを返す
-        // metrics-server は --kubelet-insecure-tls + SA token で読む。M8 は無認証。
+        // metrics-server は --kubelet-insecure-tls + SA token で読む。
+        // F2: Bearer token 認可(reviewer nil = auth-mode none で通過)。
         let metricsProvider = self.metricsProvider
-        router.get("/metrics/resource") { _, _ -> Response in
+        router.get("/metrics/resource") { request, _ -> Response in
+            let authDecision = await authorize(
+                headers: request.headers,
+                policy: .authenticated,
+                reviewer: tokenReviewer
+            )
+            guard authDecision == .allow else {
+                return Response(
+                    status: .unauthorized,
+                    headers: [.wwwAuthenticate: "Bearer realm=\"kubelet\""],
+                    body: .init(byteBuffer: .init(string: "Unauthorized\n"))
+                )
+            }
+
             guard let provider = metricsProvider else {
                 return Response(
                     status: .serviceUnavailable,
