@@ -67,6 +67,17 @@ public actor KubeletServer {
     /// nil の場合は認証を行わない(--auth-mode none / デフォルト。回帰防止)。
     private let tokenReviewer: (any TokenReviewer)?
 
+    /// SubjectAccessReview API でリソース操作の認可を判定する。
+    /// nil の場合は authenticated のみ確認(--auth-mode enforce = m9 互換)。
+    private let accessReviewer: (any AccessReviewer)?
+
+    /// Node 名。/metrics/resource の SAR で `name=<nodeName>` に使用。
+    private let nodeName: String
+
+    /// TLS serving cert ホルダー。
+    /// nil の場合は generateSelfSignedCert を使う(--csr-mode off / デフォルト、回帰防止)。
+    private let servingCertHolder: ServingCertHolder?
+
     public init(
         config: KubeletServerConfig = KubeletServerConfig(),
         logger: Logger,
@@ -75,7 +86,10 @@ public actor KubeletServer {
         execRunner: (any ExecRunner)? = nil,
         portForwardIndex: (any PortForwardIndex)? = nil,
         metricsProvider: (any MetricsProvider)? = nil,
-        tokenReviewer: (any TokenReviewer)? = nil
+        tokenReviewer: (any TokenReviewer)? = nil,
+        accessReviewer: (any AccessReviewer)? = nil,
+        nodeName: String = "",
+        servingCertHolder: ServingCertHolder? = nil
     ) {
         self.config = config
         self.logger = logger
@@ -85,6 +99,9 @@ public actor KubeletServer {
         self.portForwardIndex = portForwardIndex
         self.metricsProvider = metricsProvider
         self.tokenReviewer = tokenReviewer
+        self.accessReviewer = accessReviewer
+        self.nodeName = nodeName
+        self.servingCertHolder = servingCertHolder
     }
 
     // MARK: - Public API
@@ -92,13 +109,32 @@ public actor KubeletServer {
     /// サーバを起動する。ServiceLifecycle 管理下で runService() を呼ぶ。
     public func start() async throws {
         let ip = config.certIP ?? primaryIPv4Address() ?? "127.0.0.1"
-        let (cert, key) = try generateSelfSignedCert(ip: ip, validDays: config.certValidDays)
-        logger.info("KubeletServer TLS cert generated", metadata: ["ip": .string(ip)])
 
-        let tlsConfig = TLSConfiguration.makeServerConfiguration(
-            certificateChain: [.certificate(cert)],
-            privateKey: .privateKey(key)
-        )
+        var tlsConfig: TLSConfiguration
+        if let holder = servingCertHolder {
+            // F3(CSR モード): ServingCertHolder から初期 cert を取り出し、
+            // sslContextCallback で handshake ごとに最新 cert を供給する。
+            // 自己署名生成をスキップ(renewal による TLS hot-swap が有効)。
+            logger.info("KubeletServer TLS via ServingCertHolder (CSR mode)", metadata: ["ip": .string(ip)])
+            // 初期 TLS 設定: ダミーの空設定 + sslContextCallback で上書き。
+            // sslContextCallback が certificateChain/privateKey を毎回供給するので
+            // makeServerConfiguration の初期値は使われないが、NIO の型要件を満たすため
+            // holder の現在値で初期化する。
+            let (initCert, initKey) = holder.currentCertAndKey()
+            tlsConfig = TLSConfiguration.makeServerConfiguration(
+                certificateChain: [.certificate(initCert)],
+                privateKey: .privateKey(initKey)
+            )
+            tlsConfig.sslContextCallback = holder.sslContextCallback
+        } else {
+            // デフォルト(自己署名): --csr-mode off で回帰防止。
+            let (cert, key) = try generateSelfSignedCert(ip: ip, validDays: config.certValidDays)
+            logger.info("KubeletServer TLS cert generated (self-signed)", metadata: ["ip": .string(ip)])
+            tlsConfig = TLSConfiguration.makeServerConfiguration(
+                certificateChain: [.certificate(cert)],
+                privateKey: .privateKey(key)
+            )
+        }
 
         let router = buildRouter()
 
@@ -152,24 +188,42 @@ public actor KubeletServer {
         let logsBaseDir = self.logsBaseDir
         let logger = self.logger
         let tokenReviewer = self.tokenReviewer
+        let accessReviewer = self.accessReviewer
 
         router.get("/containerLogs/{namespace}/{pod}/{container}") { request, context -> Response in
-            // F2: Bearer token 認可(reviewer nil = auth-mode none で通過)
+            // F5: Bearer token 認証 + SAR(pods/log get)認可
+            // accessReviewer nil(enforce モード) → authenticated のみで通過(m9 互換)
+            let ns = context.parameters.get("namespace") ?? ""
+            let podName = context.parameters.get("pod") ?? ""
+            let logsAttrs = ResourceAttributesQuery(
+                verb: "get",
+                resource: "pods",
+                subresource: "log",
+                namespace: ns,
+                name: podName
+            )
             let authDecision = await authorize(
                 headers: request.headers,
-                policy: .authenticated,
-                reviewer: tokenReviewer
+                policy: .authorized(logsAttrs),
+                reviewer: tokenReviewer,
+                accessReviewer: accessReviewer
             )
-            guard authDecision == .allow else {
+            switch authDecision {
+            case .allow:
+                break
+            case .unauthorized:
                 return Response(
                     status: .unauthorized,
                     headers: [.wwwAuthenticate: "Bearer realm=\"kubelet\""],
                     body: .init(byteBuffer: .init(string: "Unauthorized\n"))
                 )
+            case .forbidden:
+                return Response(
+                    status: .forbidden,
+                    body: .init(byteBuffer: .init(string: "Forbidden\n"))
+                )
             }
 
-            let ns = context.parameters.get("namespace") ?? ""
-            let podName = context.parameters.get("pod") ?? ""
             let containerName = context.parameters.get("container") ?? ""
 
             // クエリパラメータ解析
@@ -412,19 +466,36 @@ public actor KubeletServer {
 
         // F3: /metrics/resource — Prometheus テキスト形式でノード+コンテナメトリクスを返す
         // metrics-server は --kubelet-insecure-tls + SA token で読む。
-        // F2: Bearer token 認可(reviewer nil = auth-mode none で通過)。
+        // F5: Bearer token 認証 + SAR(nodes/metrics get name=<nodeName>)認可。
+        // accessReviewer nil(enforce モード) → authenticated のみで通過(m9 互換)。
         let metricsProvider = self.metricsProvider
+        let capturedNodeName = self.nodeName
         router.get("/metrics/resource") { request, _ -> Response in
+            let metricsAttrs = ResourceAttributesQuery(
+                verb: "get",
+                resource: "nodes",
+                subresource: "metrics",
+                name: capturedNodeName
+            )
             let authDecision = await authorize(
                 headers: request.headers,
-                policy: .authenticated,
-                reviewer: tokenReviewer
+                policy: .authorized(metricsAttrs),
+                reviewer: tokenReviewer,
+                accessReviewer: accessReviewer
             )
-            guard authDecision == .allow else {
+            switch authDecision {
+            case .allow:
+                break
+            case .unauthorized:
                 return Response(
                     status: .unauthorized,
                     headers: [.wwwAuthenticate: "Bearer realm=\"kubelet\""],
                     body: .init(byteBuffer: .init(string: "Unauthorized\n"))
+                )
+            case .forbidden:
+                return Response(
+                    status: .forbidden,
+                    body: .init(byteBuffer: .init(string: "Forbidden\n"))
                 )
             }
 
@@ -670,9 +741,19 @@ func generateSelfSignedCert(
     ip: String,
     validDays: Int = 3650
 ) throws -> (cert: NIOSSLCertificate, key: NIOSSLPrivateKey) {
+    // UUID を使ってユニークな一時ファイル名を生成する。
+    // swift-testing は並行実行するため固定名だと複数テストが同じファイルに
+    // 書き込んで cert/key が不整合になる(flaky 原因)。
     let tmpDir = FileManager.default.temporaryDirectory
-    let keyPath = tmpDir.appendingPathComponent("kanata-kubelet-key.pem").path
-    let certPath = tmpDir.appendingPathComponent("kanata-kubelet-cert.pem").path
+    let unique = UUID().uuidString
+    let keyPath  = tmpDir.appendingPathComponent("kanata-kubelet-key-\(unique).pem").path
+    let certPath = tmpDir.appendingPathComponent("kanata-kubelet-cert-\(unique).pem").path
+
+    // cert/key を読み込んだ後に一時ファイルを削除する。
+    defer {
+        try? FileManager.default.removeItem(atPath: keyPath)
+        try? FileManager.default.removeItem(atPath: certPath)
+    }
 
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")

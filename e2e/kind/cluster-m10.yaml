@@ -1,0 +1,19 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+# M10 専用クラスタ: kubelet-certificate-authority を有効化。
+# apiserver が kubelet:10250 の証明書を kind CA で検証するようになる。
+# 壊れるのは kubectl logs/exec 経由の m4/m5 のみ(apiserver proxy 経由)。
+# metrics-server は --kubelet-insecure-tls で直接接続するため m8/m9 は無傷。
+# 既存 cluster.yaml / kind-up / e2e-m1〜m9 は無改変(戦略 B)。
+featureGates:
+  ExtendWebSocketsToKubelet: true
+  NodeDeclaredFeatures: true
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5
+    kubeadmConfigPatches:
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          extraArgs:
+            kubelet-certificate-authority: /etc/kubernetes/pki/ca.crt

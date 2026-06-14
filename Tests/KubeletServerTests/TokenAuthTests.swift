@@ -10,14 +10,38 @@ import Testing
 private actor FakeTokenReviewer: TokenReviewer {
     private let authenticated: Bool
     private let username: String?
+    private let groups: [String]
 
-    init(authenticated: Bool, username: String? = nil) {
+    init(authenticated: Bool, username: String? = nil, groups: [String] = []) {
         self.authenticated = authenticated
         self.username = username
+        self.groups = groups
     }
 
     func review(token: String) async -> TokenReviewResult {
-        TokenReviewResult(authenticated: authenticated, username: username)
+        TokenReviewResult(authenticated: authenticated, username: username, groups: groups)
+    }
+}
+
+// MARK: - FakeAccessReviewer
+
+/// テスト用スタブ。allowed フラグを外部からセットして isAllowed() の返値を制御する。
+private actor FakeAccessReviewer: AccessReviewer {
+    private let allowed: Bool
+    /// 呼び出し回数を記録するためのカウンタ。
+    private(set) var callCount: Int = 0
+
+    init(allowed: Bool) {
+        self.allowed = allowed
+    }
+
+    func isAllowed(
+        username: String,
+        groups: [String],
+        attributes: ResourceAttributesQuery
+    ) async -> Bool {
+        callCount += 1
+        return allowed
     }
 }
 
@@ -137,5 +161,112 @@ struct TokenAuthTests {
         let reviewer = FakeTokenReviewer(authenticated: true)
         let decision = await authorize(headers: fields, policy: .authenticated, reviewer: reviewer)
         #expect(decision == .unauthorized)
+    }
+
+    // MARK: - authorize (authorized policy)
+
+    private var sampleAttrs: ResourceAttributesQuery {
+        ResourceAttributesQuery(verb: "get", resource: "nodes", subresource: "metrics", name: "mynode")
+    }
+
+    @Test("authorize: authorized policy, reviewer nil → allow (auth-mode none 回帰防止)")
+    func authorizeAuthorizedNoReviewer() async {
+        let fields = HTTPFields()
+        let decision = await authorize(
+            headers: fields,
+            policy: .authorized(sampleAttrs),
+            reviewer: nil,
+            accessReviewer: nil
+        )
+        #expect(decision == .allow)
+    }
+
+    @Test("authorize: authorized policy, no token → unauthorized")
+    func authorizeAuthorizedNoToken() async {
+        let fields = HTTPFields()
+        let reviewer = FakeTokenReviewer(authenticated: true, username: "alice")
+        let accessReviewer = FakeAccessReviewer(allowed: true)
+        let decision = await authorize(
+            headers: fields,
+            policy: .authorized(sampleAttrs),
+            reviewer: reviewer,
+            accessReviewer: accessReviewer
+        )
+        #expect(decision == .unauthorized)
+    }
+
+    @Test("authorize: authorized policy, invalid token → unauthorized")
+    func authorizeAuthorizedInvalidToken() async {
+        var fields = HTTPFields()
+        fields[.authorization] = "Bearer badtoken"
+        let reviewer = FakeTokenReviewer(authenticated: false)
+        let accessReviewer = FakeAccessReviewer(allowed: true)
+        let decision = await authorize(
+            headers: fields,
+            policy: .authorized(sampleAttrs),
+            reviewer: reviewer,
+            accessReviewer: accessReviewer
+        )
+        #expect(decision == .unauthorized)
+    }
+
+    @Test("authorize: authorized policy, valid token, accessReviewer nil → allow (enforce=m9 互換)")
+    func authorizeAuthorizedNoAccessReviewer() async {
+        var fields = HTTPFields()
+        fields[.authorization] = "Bearer validtoken"
+        let reviewer = FakeTokenReviewer(authenticated: true, username: "alice")
+        let decision = await authorize(
+            headers: fields,
+            policy: .authorized(sampleAttrs),
+            reviewer: reviewer,
+            accessReviewer: nil
+        )
+        #expect(decision == .allow)
+    }
+
+    @Test("authorize: authorized policy, valid token, SAR allowed → allow")
+    func authorizeAuthorizedSARAllowed() async {
+        var fields = HTTPFields()
+        fields[.authorization] = "Bearer validtoken"
+        let reviewer = FakeTokenReviewer(authenticated: true, username: "alice", groups: ["system:serviceaccounts"])
+        let accessReviewer = FakeAccessReviewer(allowed: true)
+        let decision = await authorize(
+            headers: fields,
+            policy: .authorized(sampleAttrs),
+            reviewer: reviewer,
+            accessReviewer: accessReviewer
+        )
+        #expect(decision == .allow)
+    }
+
+    @Test("authorize: authorized policy, valid token, SAR not allowed → forbidden")
+    func authorizeAuthorizedSARForbidden() async {
+        var fields = HTTPFields()
+        fields[.authorization] = "Bearer validtoken"
+        let reviewer = FakeTokenReviewer(authenticated: true, username: "alice")
+        let accessReviewer = FakeAccessReviewer(allowed: false)
+        let decision = await authorize(
+            headers: fields,
+            policy: .authorized(sampleAttrs),
+            reviewer: reviewer,
+            accessReviewer: accessReviewer
+        )
+        #expect(decision == .forbidden)
+    }
+
+    @Test("authorize: authorized policy, authenticated but username nil → forbidden")
+    func authorizeAuthorizedNoUsername() async {
+        var fields = HTTPFields()
+        fields[.authorization] = "Bearer validtoken"
+        // username nil でも authenticated true は可能(想定外状態だが防御)
+        let reviewer = FakeTokenReviewer(authenticated: true, username: nil)
+        let accessReviewer = FakeAccessReviewer(allowed: true)
+        let decision = await authorize(
+            headers: fields,
+            policy: .authorized(sampleAttrs),
+            reviewer: reviewer,
+            accessReviewer: accessReviewer
+        )
+        #expect(decision == .forbidden)
     }
 }

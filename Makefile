@@ -7,7 +7,8 @@
         netd-install netd-uninstall xpc-gate two-shim \
         shim-smoke \
         gc-artifacts \
-        kind-up kind-down e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 e2e-m8 e2e-m9 test clean distclean
+        kind-up kind-down kind-up-m10 kind-down-m10 \
+        e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 e2e-m8 e2e-m9 e2e-m10 test clean distclean
 
 # ---------------------------------------------------------------------------
 # Toolchain
@@ -71,6 +72,11 @@ XPC_GATE_RESULT  := /tmp/xpc-gate-result.txt
 
 KIND_CLUSTER     := kanata-dev
 KIND_CONFIG      := e2e/kind/cluster.yaml
+
+# M10 専用クラスタ(kubelet-certificate-authority 有効化、既存クラスタと隔離)
+KIND_CLUSTER_M10   := kanata-m10
+KIND_CONFIG_M10    := e2e/kind/cluster-m10.yaml
+KUBE_CONTEXT_M10   := kind-kanata-m10
 
 # ---------------------------------------------------------------------------
 # check-toolchain: require macOS 26+, Swift 6.2+, arm64, mise
@@ -590,6 +596,22 @@ kind-down:
 	@echo "==> Deleting kind cluster $(KIND_CLUSTER)"
 	kind delete cluster --name $(KIND_CLUSTER)
 
+# M10 専用クラスタ: kubelet-certificate-authority 有効化(既存 kind-up/cluster.yaml は無改変)
+# kind create は current-context を kind-kanata-m10 に書き換えるため、作成後に元の context に戻す。
+# これにより e2e-m10 → e2e-m9 と連続実行しても current-context が汚染されない。
+kind-up-m10:
+	@echo "==> Creating kind cluster $(KIND_CLUSTER_M10) (kubelet-certificate-authority enabled)"
+	@ORIG_CTX=$$(kubectl config current-context 2>/dev/null || echo ""); \
+	kind create cluster --name $(KIND_CLUSTER_M10) --config $(KIND_CONFIG_M10); \
+	if [ -n "$$ORIG_CTX" ] && [ "$$ORIG_CTX" != "kind-$(KIND_CLUSTER_M10)" ]; then \
+		echo "==> context を $$ORIG_CTX に復元"; \
+		kubectl config use-context "$$ORIG_CTX"; \
+	fi
+
+kind-down-m10:
+	@echo "==> Deleting kind cluster $(KIND_CLUSTER_M10)"
+	kind delete cluster --name $(KIND_CLUSTER_M10)
+
 # ---------------------------------------------------------------------------
 # test
 # ---------------------------------------------------------------------------
@@ -970,6 +992,21 @@ e2e-m9: build
 	@[ -f .artifacts/nat-kernel/vmlinux ] || \
 		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1)
 	@bash e2e/e2e-m9.sh
+
+# ---------------------------------------------------------------------------
+# e2e-m10: M10 受け入れテスト (CSR TLS + SubjectAccessReview 401/403)
+#
+# 前提: make kind-up-m10 + make build + kanata-netd 起動済み。
+# kanata-m10 クラスタ (kubelet-certificate-authority 有効) を使用。
+# approve-csr.sh の承認ループが control-plane + kanata 両方の CSR を処理する。
+# ---------------------------------------------------------------------------
+e2e-m10: build
+	@echo "==> e2e-m10: ビルド済み kanata で M10 受け入れテストを実行"
+	@kubectl --context $(KUBE_CONTEXT_M10) cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタ $(KUBE_CONTEXT_M10) が起動していません。make kind-up-m10 を先に実行してください"; exit 1)
+	@[ -f .artifacts/nat-kernel/vmlinux ] || \
+		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1)
+	@KUBE_CONTEXT=$(KUBE_CONTEXT_M10) bash e2e/e2e-m10.sh
 
 # ---------------------------------------------------------------------------
 # gc-artifacts — オフライン rootfs .img 一掃 (clean/distclean の中間)

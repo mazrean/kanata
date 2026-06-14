@@ -11,10 +11,14 @@ public struct TokenReviewResult: Sendable {
     /// 認証されたユーザー名("system:serviceaccount:kube-system:metrics-server" 等)。
     /// `authenticated` が false のとき nil。
     public let username: String?
+    /// 認証されたユーザーが属するグループ("system:serviceaccounts" 等)。
+    /// `authenticated` が false のとき空配列。
+    public let groups: [String]
 
-    public init(authenticated: Bool, username: String?) {
+    public init(authenticated: Bool, username: String?, groups: [String] = []) {
         self.authenticated = authenticated
         self.username = username
+        self.groups = groups
     }
 }
 
@@ -158,10 +162,13 @@ public actor KubeTokenReviewer: TokenReviewer {
         let authenticated = status["authenticated"] as? Bool ?? false
 
         let username: String?
+        let groups: [String]
         if authenticated, let user = status["user"] as? [String: Any] {
             username = user["username"] as? String
+            groups = user["groups"] as? [String] ?? []
         } else {
             username = nil
+            groups = []
         }
 
         logger.debug(
@@ -169,9 +176,10 @@ public actor KubeTokenReviewer: TokenReviewer {
             metadata: [
                 "authenticated": .stringConvertible(authenticated),
                 "username": .string(username ?? "(none)"),
+                "groups": .string(groups.joined(separator: ",")),
             ]
         )
 
-        return TokenReviewResult(authenticated: authenticated, username: username)
+        return TokenReviewResult(authenticated: authenticated, username: username, groups: groups)
     }
 }

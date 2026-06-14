@@ -50,10 +50,18 @@ struct Kanata: AsyncParsableCommand {
     @Option(help: "Path to the NAT-enabled kernel image for the gateway VM (default: .artifacts/nat-kernel/vmlinux).")
     var natKernelPath: String = ".artifacts/nat-kernel/vmlinux"
 
-    /// 認可モード。none = 全エンドポイント無認証(デフォルト・回帰防止)。
-    /// enforce = Bearer token を Kubernetes TokenReview API で検証する。
-    @Option(help: "Authentication mode: none (default, no auth) or enforce (Bearer token via TokenReview API).")
+    /// 認可モード。
+    ///   none    = 全エンドポイント無認証(デフォルト・回帰防止)
+    ///   enforce = Bearer token を Kubernetes TokenReview API で検証する(m9 互換)
+    ///   rbac    = enforce + SubjectAccessReview で 403 も返す
+    @Option(help: "Authentication mode: none (default), enforce (TokenReview), or rbac (TokenReview + SubjectAccessReview).")
     var authMode: String = "none"
+
+    /// CSR モード。
+    ///   off = 自己署名証明書を使う(デフォルト・回帰防止)
+    ///   on  = Kubernetes kubelet-serving CSR を使って CA 署名証明書を取得する
+    @Option(help: "CSR mode: off (default, self-signed) or on (kubelet-serving CSR).")
+    var csrMode: String = "off"
 
     mutating func run() async throws {
         // launchd / 手動 / e2e 全経路で run-dir を保証する(e2e スクリプトの mkdir に頼らない)。
@@ -129,18 +137,62 @@ struct Kanata: AsyncParsableCommand {
             logger: Logger(label: "kanata.podcontroller")
         )
 
-        // F2: auth-mode enforce のときのみ KubeTokenReviewer を生成して注入する。
-        // none(デフォルト)は reviewer = nil → 全エンドポイント無認証(e2e-m7/m8 無改変通過)。
+        // F2/F5: auth-mode による認証・認可レビュアーの生成。
+        //   none    → reviewer/accessReviewer ともに nil(全無認証、回帰防止)
+        //   enforce → TokenReviewer のみ(authenticated 確認)
+        //   rbac    → TokenReviewer + SubjectAccessReviewer(401 + 403)
         let tokenReviewer: (any TokenReviewer)?
-        if authMode == "enforce" {
+        let accessReviewer: (any AccessReviewer)?
+        switch authMode {
+        case "enforce":
             tokenReviewer = KubeTokenReviewer(
                 rawRestClient: rawRestClient,
                 logger: Logger(label: "kanata.tokenreviewer")
             )
+            accessReviewer = nil
             logger.info("kanata: auth-mode=enforce, TokenReview API enabled")
-        } else {
+        case "rbac":
+            tokenReviewer = KubeTokenReviewer(
+                rawRestClient: rawRestClient,
+                logger: Logger(label: "kanata.tokenreviewer")
+            )
+            accessReviewer = KubeSubjectAccessReviewer(
+                rawRestClient: rawRestClient,
+                logger: Logger(label: "kanata.accessreviewer")
+            )
+            logger.info("kanata: auth-mode=rbac, TokenReview + SubjectAccessReview enabled")
+        default:
             tokenReviewer = nil
+            accessReviewer = nil
             logger.info("kanata: auth-mode=none, authentication disabled")
+        }
+
+        // F3/F4: csr-mode on のとき CSRManager.bootstrap() で最初の cert を取得し、
+        // ServingCertHolder を生成して KubeletServer に渡す。
+        // off(デフォルト)は servingCertHolder = nil → 自己署名経路を維持(回帰防止)。
+        let servingCertHolder: ServingCertHolder?
+        let csrManager: CSRManager?
+        if csrMode == "on" {
+            logger.info("kanata: csr-mode=on, bootstrapping CSR...")
+            // 一時的な自己署名 cert で holder を初期化し bootstrap 後に CSR cert に差し替える
+            let ip = primaryIPv4Address() ?? "127.0.0.1"
+            let holder = try CSRManager.makeHolder(ip: ip)
+            let mgr = CSRManager(
+                nodeName: nodeName,
+                rawRestClient: rawRestClient,
+                holder: holder,
+                runDir: runDir,
+                logger: Logger(label: "kanata.csrmanager")
+            )
+            // bootstrap は同期(承認待ち最大 60s)。失敗したら kanata 起動を fail させる。
+            try await mgr.bootstrap()
+            logger.info("kanata: csr-mode=on, CSR bootstrap complete")
+            servingCertHolder = holder
+            csrManager = mgr
+        } else {
+            servingCertHolder = nil
+            csrManager = nil
+            logger.info("kanata: csr-mode=off, self-signed TLS")
         }
 
         let serverConfig = KubeletServerConfig(port: kubeletPort)
@@ -152,7 +204,10 @@ struct Kanata: AsyncParsableCommand {
             execRunner: podRuntime,
             portForwardIndex: podRuntime,
             metricsProvider: podRuntime,
-            tokenReviewer: tokenReviewer
+            tokenReviewer: tokenReviewer,
+            accessReviewer: accessReviewer,
+            nodeName: nodeName,
+            servingCertHolder: servingCertHolder
         )
 
         // ゲートウェイ VM を起動する。NAT カーネルが存在する場合のみ起動し、
@@ -195,7 +250,9 @@ struct Kanata: AsyncParsableCommand {
             await serviceProxyController.run()
         }
 
-        // NodeController / PodController / KubeletServer を即座に並行起動(gateway boot を待たない)
+        // NodeController / PodController / KubeletServer / CSRManager を即座に並行起動
+        // (gateway boot を待たない)
+        let capturedCsrManager = csrManager
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 try await nodeController.start()
@@ -205,6 +262,11 @@ struct Kanata: AsyncParsableCommand {
             }
             group.addTask {
                 try await kubeletServer.start()
+            }
+            if let mgr = capturedCsrManager {
+                group.addTask {
+                    await mgr.run()
+                }
             }
             do {
                 try await group.next()
