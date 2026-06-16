@@ -9,6 +9,7 @@ import Logging
 import NIOCore
 import NIOFoundationCompat
 import NIOPosix
+import NIOSSL
 
 // MARK: - KubeletServerConfig
 
@@ -78,6 +79,12 @@ public actor KubeletServer {
     /// nil の場合は generateSelfSignedCert を使う(--csr-mode off / デフォルト、回帰防止)。
     private let servingCertHolder: ServingCertHolder?
 
+    /// mTLS client cert 検証に使う cluster CA 証明書(PEM バイト列)。
+    /// nil の場合は client cert 検証を行わない(デフォルト、回帰防止)。
+    /// M11: apiserver の client cert(CN=kube-apiserver-kubelet-client)を SAR に渡すために使用。
+    /// kubeconfig の certificate-authority-data(base64 デコード後の PEM バイト列)を渡す。
+    private let clusterCAPEMBytes: [UInt8]?
+
     public init(
         config: KubeletServerConfig = KubeletServerConfig(),
         logger: Logger,
@@ -89,7 +96,8 @@ public actor KubeletServer {
         tokenReviewer: (any TokenReviewer)? = nil,
         accessReviewer: (any AccessReviewer)? = nil,
         nodeName: String = "",
-        servingCertHolder: ServingCertHolder? = nil
+        servingCertHolder: ServingCertHolder? = nil,
+        clusterCAPEMBytes: [UInt8]? = nil
     ) {
         self.config = config
         self.logger = logger
@@ -102,6 +110,7 @@ public actor KubeletServer {
         self.accessReviewer = accessReviewer
         self.nodeName = nodeName
         self.servingCertHolder = servingCertHolder
+        self.clusterCAPEMBytes = clusterCAPEMBytes
     }
 
     // MARK: - Public API
@@ -116,10 +125,7 @@ public actor KubeletServer {
             // sslContextCallback で handshake ごとに最新 cert を供給する。
             // 自己署名生成をスキップ(renewal による TLS hot-swap が有効)。
             logger.info("KubeletServer TLS via ServingCertHolder (CSR mode)", metadata: ["ip": .string(ip)])
-            // 初期 TLS 設定: ダミーの空設定 + sslContextCallback で上書き。
-            // sslContextCallback が certificateChain/privateKey を毎回供給するので
-            // makeServerConfiguration の初期値は使われないが、NIO の型要件を満たすため
-            // holder の現在値で初期化する。
+            // 初期 TLS 設定: holder の現在値で初期化し sslContextCallback で毎回上書き。
             let (initCert, initKey) = holder.currentCertAndKey()
             tlsConfig = TLSConfiguration.makeServerConfiguration(
                 certificateChain: [.certificate(initCert)],
@@ -136,21 +142,66 @@ public actor KubeletServer {
             )
         }
 
+        // M11 mTLS: cluster CA が注入されている場合は client cert を任意検証する。
+        // optionalVerification = cert があれば検証、なければ素通し(後段で nil チェック)。
+        // 回帰防止: clusterCAPEMBytes == nil のときは何も変えない。
+        // clusterCAPEMBytes は kubeconfig の certificate-authority-data(PEM)を main.swift が渡す。
+        var mtlsEnabled = false
+        if let pemBytes = clusterCAPEMBytes {
+            do {
+                let caCerts = try NIOSSLCertificate.fromPEMBytes(pemBytes)
+                if !caCerts.isEmpty {
+                    tlsConfig.certificateVerification = .optionalVerification
+                    tlsConfig.trustRoots = .certificates(caCerts)
+                    mtlsEnabled = true
+                    logger.info(
+                        "KubeletServer mTLS enabled",
+                        metadata: ["caCertCount": .string("\(caCerts.count)")]
+                    )
+                } else {
+                    logger.warning("KubeletServer mTLS: CA PEM parsed but no certs found, mTLS disabled")
+                }
+            } catch {
+                logger.warning(
+                    "KubeletServer mTLS: CA PEM parse failed, mTLS disabled",
+                    metadata: ["error": .string("\(error)")]
+                )
+            }
+        } else {
+            logger.info("KubeletServer mTLS: no cluster CA provided (clusterCAPEMBytes=nil), mTLS disabled")
+        }
+
         let router = buildRouter()
+        // M12 instrumentation: actor isolation 回避のため logger をローカルにキャプチャ。
+        let captureLogger = logger
 
         // M5: WebSocket (exec/attach) と通常 HTTP (logs/healthz) を同一サーバで処理する。
-        let serverBuilder = try HTTPServerBuilder.tls(
-            .http1WebSocketUpgrade(
-                webSocketRouter: router,
-                configuration: HTTP1WebSocketUpgradeChannel.Configuration(
-                    ws: WebSocketServerConfiguration(
-                        maxFrameSize: 16 * 1024 * 1024,
-                        autoPing: .disabled
-                    )
-                )
-            ),
-            tlsConfiguration: tlsConfig
+        // M12 WS peer cert 修正: kubectl exec は HTTP とは別の TCP 接続で WS を張るため、
+        // additionalChannelHandlers は WS 接続に適用されない。
+        // → PeerCertCaptureTLSChannel を使い、TLS handshake 中に
+        //   additionalPeerCertificateVerificationCallback で Channel ごとに peer cert を捕捉する。
+        //   これは HTTP/WS 分岐より前(TLS レイヤー)で発火するため両接続をカバーできる。
+        let wsChannelConfig = HTTP1WebSocketUpgradeChannel.Configuration(
+            http1: HTTP1Channel.Configuration(additionalChannelHandlers: []),
+            ws: WebSocketServerConfiguration(
+                maxFrameSize: 16 * 1024 * 1024,
+                autoPing: .disabled
+            )
         )
+        let wsResponder = router.buildResponder()
+        let capturedTlsConfig = tlsConfig
+        let serverBuilder = try HTTPServerBuilder { responder in
+            let wsChannel = HTTP1WebSocketUpgradeChannel(
+                responder: responder,
+                webSocketResponder: wsResponder,
+                configuration: wsChannelConfig
+            )
+            return try PeerCertCaptureTLSChannel(
+                wsChannel,
+                tlsConfiguration: capturedTlsConfig,
+                logger: captureLogger
+            )
+        }
 
         let app = Application(
             router: router,
@@ -171,8 +222,8 @@ public actor KubeletServer {
 
     // MARK: - Router
 
-    private func buildRouter() -> Router<BasicWebSocketRequestContext> {
-        let router = Router(context: BasicWebSocketRequestContext.self)
+    private func buildRouter() -> Router<KubeletRequestContext> {
+        let router = Router(context: KubeletRequestContext.self)
 
         router.get("/healthz") { _, _ -> String in
             "ok"
@@ -189,24 +240,30 @@ public actor KubeletServer {
         let logger = self.logger
         let tokenReviewer = self.tokenReviewer
         let accessReviewer = self.accessReviewer
+        // 認可 SAR の node name(nodes/proxy SAR で使用)
+        let capturedNodeName = self.nodeName
 
         router.get("/containerLogs/{namespace}/{pod}/{container}") { request, context -> Response in
-            // F5: Bearer token 認証 + SAR(pods/log get)認可
+            // F5: Bearer token 認証 + SAR 認可
             // accessReviewer nil(enforce モード) → authenticated のみで通過(m9 互換)
+            // 本物の kubelet と同じ認可モデル: kubectl logs → apiserver proxy → nodes/proxy get。
+            // CN=kube-apiserver-kubelet-client の ClusterRole system:kubelet-api-admin は
+            // nodes/proxy を許可するが pods/log は不可。M11 の pods/log 設計を訂正(M12)。
             let ns = context.parameters.get("namespace") ?? ""
             let podName = context.parameters.get("pod") ?? ""
             let logsAttrs = ResourceAttributesQuery(
                 verb: "get",
-                resource: "pods",
-                subresource: "log",
-                namespace: ns,
-                name: podName
+                resource: "nodes",
+                subresource: "proxy",
+                name: capturedNodeName
             )
             let authDecision = await authorize(
                 headers: request.headers,
                 policy: .authorized(logsAttrs),
                 reviewer: tokenReviewer,
-                accessReviewer: accessReviewer
+                accessReviewer: accessReviewer,
+                peerCertificate: context.peerCertificate,
+                logger: context.logger
             )
             switch authDecision {
             case .allow:
@@ -330,8 +387,15 @@ public actor KubeletServer {
         // M5: /attach/{namespace}/{pod}/{container} — 同じブリッジを流用
         let execRunner = self.execRunner
         let podLogIndexForExec = self.podLogIndex
+        // M11-A: exec/attach/portforward 認可に使う reviewer を capture する。
+        // reviewer==nil(auth-mode none)では authorize が .allow を返すため素通し(回帰防止)。
+        let wsTokenReviewer = self.tokenReviewer
+        let wsAccessReviewer = self.accessReviewer
 
-        // shouldUpgrade クロージャと onUpgrade ロジックを共通ヘルパーに委ねる
+        // shouldUpgrade クロージャ: subprotocol 判定のみ(M5 元形式に戻す)。
+        // M11-A 認可は onUpgrade 冒頭で行う。
+        // Hummingbird の WebSocket upgrade パスでは throw が 400 に潰されるため
+        // shouldUpgrade では throw しない(F1 実機検証で確認)。
         func shouldUpgradeExec(request: Request, context: some RequestContext) -> RouterShouldUpgrade {
             let protocols = request.headers[.secWebSocketProtocol]?
                 .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
@@ -349,7 +413,7 @@ public actor KubeletServer {
 
         func onUpgradeExec(
             inbound: WebSocketInboundStream, outbound: WebSocketOutboundWriter,
-            context: WebSocketRouterContext<BasicWebSocketRequestContext>
+            context: WebSocketRouterContext<KubeletRequestContext>
         ) async {
             // path パターン: /{verb}/{namespace}/{pod}/{container}
             // URI から直接パスコンポーネントを分解する
@@ -366,6 +430,34 @@ public actor KubeletServer {
                     "container": .string(containerName),
                 ]
             )
+
+            // M11-A: onUpgrade 冒頭で認可チェック。
+            // 認可エラー → ch3(metav1.Status)に Failure を書いて Close → return。
+            // reviewer==nil(auth-mode none)では .allow が返るため素通し(回帰防止)。
+            // M11 mTLS: peer cert(apiserver client cert)が提示された場合は CN/O を SAR に渡す。
+            let execAttrs = websocketAttrs(nodeName: capturedNodeName)
+            let execDecision = await authorize(
+                headers: context.request.headers,
+                policy: .authorized(execAttrs),
+                reviewer: wsTokenReviewer,
+                accessReviewer: wsAccessReviewer,
+                peerCertificate: context.requestContext.peerCertificate,
+                logger: context.logger
+            )
+            switch execDecision {
+            case .unauthorized:
+                if let f = try? WebSocketCodec.statusFrame(.unauthorized) {
+                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
+                }
+                return
+            case .forbidden:
+                if let f = try? WebSocketCodec.statusFrame(.forbidden) {
+                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
+                }
+                return
+            case .allow:
+                break
+            }
 
             guard let index = podLogIndexForExec else {
                 let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
@@ -409,7 +501,7 @@ public actor KubeletServer {
 
         func onUpgradeAttach(
             inbound: WebSocketInboundStream, outbound: WebSocketOutboundWriter,
-            context: WebSocketRouterContext<BasicWebSocketRequestContext>
+            context: WebSocketRouterContext<KubeletRequestContext>
         ) async {
             let components = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
             let ns            = components.count > 1 ? String(components[1]) : ""
@@ -423,6 +515,32 @@ public actor KubeletServer {
                     "container": .string(containerName),
                 ]
             )
+
+            // M11-A: onUpgrade 冒頭で認可チェック。
+            // M11 mTLS: peer cert(apiserver client cert)が提示された場合は CN/O を SAR に渡す。
+            let attachAttrs = websocketAttrs(nodeName: capturedNodeName)
+            let attachDecision = await authorize(
+                headers: context.request.headers,
+                policy: .authorized(attachAttrs),
+                reviewer: wsTokenReviewer,
+                accessReviewer: wsAccessReviewer,
+                peerCertificate: context.requestContext.peerCertificate,
+                logger: context.logger
+            )
+            switch attachDecision {
+            case .unauthorized:
+                if let f = try? WebSocketCodec.statusFrame(.unauthorized) {
+                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
+                }
+                return
+            case .forbidden:
+                if let f = try? WebSocketCodec.statusFrame(.forbidden) {
+                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
+                }
+                return
+            case .allow:
+                break
+            }
 
             guard let index = podLogIndexForAttach else {
                 let f = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
@@ -469,8 +587,7 @@ public actor KubeletServer {
         // F5: Bearer token 認証 + SAR(nodes/metrics get name=<nodeName>)認可。
         // accessReviewer nil(enforce モード) → authenticated のみで通過(m9 互換)。
         let metricsProvider = self.metricsProvider
-        let capturedNodeName = self.nodeName
-        router.get("/metrics/resource") { request, _ -> Response in
+        router.get("/metrics/resource") { request, context -> Response in
             let metricsAttrs = ResourceAttributesQuery(
                 verb: "get",
                 resource: "nodes",
@@ -481,7 +598,9 @@ public actor KubeletServer {
                 headers: request.headers,
                 policy: .authorized(metricsAttrs),
                 reviewer: tokenReviewer,
-                accessReviewer: accessReviewer
+                accessReviewer: accessReviewer,
+                peerCertificate: context.peerCertificate,
+                logger: context.logger
             )
             switch authDecision {
             case .allow:
@@ -519,6 +638,7 @@ public actor KubeletServer {
         // 実際には /portForward/{ns}/{pod} または /portForward/{ns}/{pod}/{port} の両形式が来る。
         let portForwardIdx = self.portForwardIndex
 
+        // shouldUpgradePF: subprotocol 判定のみ(M5 元形式)。認可は onUpgradePF 冒頭で行う。
         func shouldUpgradePF(request: Request, context: some RequestContext) -> RouterShouldUpgrade {
             let protocols = request.headers[.secWebSocketProtocol]?
                 .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
@@ -533,7 +653,7 @@ public actor KubeletServer {
 
         func onUpgradePF(
             inbound: WebSocketInboundStream, outbound: WebSocketOutboundWriter,
-            context: WebSocketRouterContext<BasicWebSocketRequestContext>
+            context: WebSocketRouterContext<KubeletRequestContext>
         ) async {
             let comps = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
             // /portForward/{ns}/{pod} → comps[0]=portForward, [1]=ns, [2]=pod
@@ -544,6 +664,27 @@ public actor KubeletServer {
                 "portforward WebSocket",
                 metadata: ["ns": .string(ns), "pod": .string(podName)]
             )
+
+            // M11-A: onUpgrade 冒頭で認可チェック。
+            // portforward は ch3(metav1.Status)ではなく WebSocket close で通知する
+            // (SPDY/3.1+portforward.k8s.io は ch3 status フォーマットを使わない)。
+            // 認可エラー時は即 return(upgrade 済みなので接続は切れる)。
+            let pfAttrs = websocketAttrs(nodeName: capturedNodeName)
+            let pfDecision = await authorize(
+                headers: context.request.headers,
+                policy: .authorized(pfAttrs),
+                reviewer: wsTokenReviewer,
+                accessReviewer: wsAccessReviewer,
+                peerCertificate: context.requestContext.peerCertificate,
+                logger: context.logger
+            )
+            guard pfDecision == .allow else {
+                context.logger.warning(
+                    "portforward: authorization denied",
+                    metadata: ["ns": .string(ns), "pod": .string(podName), "decision": .string("\(pfDecision)")]
+                )
+                return
+            }
 
             guard let pfIndex = portForwardIdx else {
                 context.logger.warning("portforward: no PortForwardIndex configured")
@@ -600,6 +741,26 @@ private func parseLogsQuery(_ request: Request) -> ContainerLogsQuery {
         previous: previous,
         limitBytes: limitBytes,
         follow: follow
+    )
+}
+
+// MARK: - WebSocket 認可ヘルパー (M11-A, M12 修正)
+
+/// exec/attach/portforward の WebSocket upgrade で使う `ResourceAttributesQuery` を組み立てる。
+///
+/// 本物の kubelet と同じ認可モデル:
+///   kubectl exec/attach/pf → apiserver → nodes/proxy get(kubelet endpoint)
+/// CN=kube-apiserver-kubelet-client の ClusterRole system:kubelet-api-admin は
+/// nodes/proxy を許可しているが pods/exec・pods/attach 等は不可。
+/// M11 の pods/<sub> create 設計を nodes/proxy get に訂正(M12)。
+///
+/// テスト可能な純粋関数として切り出す。
+func websocketAttrs(nodeName: String) -> ResourceAttributesQuery {
+    ResourceAttributesQuery(
+        verb: "get",
+        resource: "nodes",
+        subresource: "proxy",
+        name: nodeName
     )
 }
 

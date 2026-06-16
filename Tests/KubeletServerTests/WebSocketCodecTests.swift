@@ -99,6 +99,34 @@ struct WebSocketCodecTests {
         #expect(causes.first?["message"] as? String == "3")
     }
 
+    // M11-A: ch3 metav1.Status 認可エラーフレーム
+
+    @Test("status frame: unauthorized — code=401 reason=Unauthorized")
+    func statusFrameUnauthorized() throws {
+        let frame = try WebSocketCodec.statusFrame(.unauthorized)
+        let result = try #require(WebSocketCodec.decode(frame: frame))
+        #expect(result.channel == .error)
+        let json = try #require(try? JSONSerialization.jsonObject(with: result.payload) as? [String: Any])
+        #expect(json["kind"] as? String == "Status")
+        #expect(json["apiVersion"] as? String == "v1")
+        #expect(json["status"] as? String == "Failure")
+        #expect(json["reason"] as? String == "Unauthorized")
+        #expect(json["code"] as? Int == 401)
+    }
+
+    @Test("status frame: forbidden — code=403 reason=Forbidden")
+    func statusFrameForbidden() throws {
+        let frame = try WebSocketCodec.statusFrame(.forbidden)
+        let result = try #require(WebSocketCodec.decode(frame: frame))
+        #expect(result.channel == .error)
+        let json = try #require(try? JSONSerialization.jsonObject(with: result.payload) as? [String: Any])
+        #expect(json["kind"] as? String == "Status")
+        #expect(json["apiVersion"] as? String == "v1")
+        #expect(json["status"] as? String == "Failure")
+        #expect(json["reason"] as? String == "Forbidden")
+        #expect(json["code"] as? Int == 403)
+    }
+
     // MARK: ch4 リサイズフレーム
 
     @Test("resize frame encode/decode")

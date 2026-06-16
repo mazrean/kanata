@@ -8,7 +8,9 @@
         shim-smoke \
         gc-artifacts \
         kind-up kind-down kind-up-m10 kind-down-m10 \
-        e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 e2e-m8 e2e-m9 e2e-m10 test clean distclean
+        kind-up-overlay kind-down-overlay \
+        e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 e2e-m8 e2e-m9 e2e-m10 e2e-m11 e2e-m12 \
+        e2e-regression-m12 e2e-overlay test clean distclean
 
 # ---------------------------------------------------------------------------
 # Toolchain
@@ -77,6 +79,11 @@ KIND_CONFIG      := e2e/kind/cluster.yaml
 KIND_CLUSTER_M10   := kanata-m10
 KIND_CONFIG_M10    := e2e/kind/cluster-m10.yaml
 KUBE_CONTEXT_M10   := kind-kanata-m10
+
+# overlay e2e 専用クラスタ(2-node: cp + 1 worker, extraPortMappings UDP 51820/51821)
+KIND_CLUSTER_OVERLAY  := kanata-overlay
+KIND_CONFIG_OVERLAY   := e2e/kind/cluster-overlay.yaml
+KUBE_CONTEXT_OVERLAY  := kind-kanata-overlay
 
 # ---------------------------------------------------------------------------
 # check-toolchain: require macOS 26+, Swift 6.2+, arm64, mise
@@ -612,6 +619,27 @@ kind-down-m10:
 	@echo "==> Deleting kind cluster $(KIND_CLUSTER_M10)"
 	kind delete cluster --name $(KIND_CLUSTER_M10)
 
+# overlay e2e 専用クラスタ(2-node: control-plane + 1 worker)
+# hub-0 (wg0, port 51820) と hub-1 (wg1, port 51821) を同一 worker に配置する。
+kind-up-overlay:
+	@echo "==> Creating kind cluster $(KIND_CLUSTER_OVERLAY)"
+	@ORIG_CTX=$$(kubectl config current-context 2>/dev/null || echo ""); \
+	kind create cluster --name $(KIND_CLUSTER_OVERLAY) --config $(KIND_CONFIG_OVERLAY); \
+	if [ -n "$$ORIG_CTX" ] && [ "$$ORIG_CTX" != "kind-$(KIND_CLUSTER_OVERLAY)" ]; then \
+		echo "==> context を $$ORIG_CTX に復元"; \
+		kubectl config use-context "$$ORIG_CTX"; \
+	fi
+
+kind-down-overlay:
+	@echo "==> Deleting kind cluster $(KIND_CLUSTER_OVERLAY)"
+	kind delete cluster --name $(KIND_CLUSTER_OVERLAY)
+
+# overlay e2e テスト実行
+# 前提: make kind-up-overlay, make build, make build-gw-image, kanata-netd 起動中
+e2e-overlay:
+	@echo "==> Running overlay e2e tests"
+	@KUBE_CONTEXT=$(KUBE_CONTEXT_OVERLAY) bash e2e/e2e-overlay.sh
+
 # ---------------------------------------------------------------------------
 # test
 # ---------------------------------------------------------------------------
@@ -1007,6 +1035,63 @@ e2e-m10: build
 	@[ -f .artifacts/nat-kernel/vmlinux ] || \
 		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1)
 	@KUBE_CONTEXT=$(KUBE_CONTEXT_M10) bash e2e/e2e-m10.sh
+
+# ---------------------------------------------------------------------------
+# e2e-m11: M11 受け入れテスト (kubelet-csr-approver 本番化 Part D)
+#
+# 前提: make kind-up-m10 + make build + kanata-netd 起動済み。
+# kanata-m10 クラスタ (kubelet-certificate-authority 有効) を使用。
+# approve-csr.sh は使用しない(kubelet-csr-approver が自動承認する)。
+# ---------------------------------------------------------------------------
+e2e-m11: build
+	@echo "==> e2e-m11: kubelet-csr-approver 自動承認 + CSR TLS 実証"
+	@kubectl --context $(KUBE_CONTEXT_M10) cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタ $(KUBE_CONTEXT_M10) が起動していません。make kind-up-m10 を先に実行してください"; exit 1)
+	@[ -f .artifacts/nat-kernel/vmlinux ] || \
+		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1)
+	@KUBE_CONTEXT=$(KUBE_CONTEXT_M10) bash e2e/e2e-m11.sh
+
+# ---------------------------------------------------------------------------
+# e2e-m12: M12 受け入れテスト (node identity 化: client CSR bootstrap + node client cert + serving CSR)
+#
+# 前提: make kind-up-m10 + make build + kanata-netd 起動済み。
+# kanata-m10 クラスタ (kubelet-certificate-authority 有効) を使用。
+# auth-core が --bootstrap-token フラグ / node client cert 機能を実装済みであること。
+# ---------------------------------------------------------------------------
+e2e-m12: build
+	@echo "==> e2e-m12: node identity 化 受け入れテストを実行"
+	@ORIG_CTX=$$(kubectl config current-context 2>/dev/null || echo ""); \
+	kubectl --context $(KUBE_CONTEXT_M10) cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタ $(KUBE_CONTEXT_M10) が起動していません。make kind-up-m10 を先に実行してください"; exit 1); \
+	[ -f .artifacts/nat-kernel/vmlinux ] || \
+		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1); \
+	KUBE_CONTEXT=$(KUBE_CONTEXT_M10) bash e2e/e2e-m12.sh; \
+	if [ -n "$$ORIG_CTX" ] && [ "$$ORIG_CTX" != "$(KUBE_CONTEXT_M10)" ]; then \
+		echo "==> context を $$ORIG_CTX に復元"; \
+		kubectl config use-context "$$ORIG_CTX"; \
+	fi
+
+# ---------------------------------------------------------------------------
+# e2e-regression-m12: M1〜M11 全 e2e を node identity 構成(kanata-m10)で流す回帰ハーネス
+#
+# 前提: make kind-up-m10 + make build + kanata-netd + NAT カーネル + GW イメージ 済み。
+# M7/M8 は GW イメージが必要。それ以外は GW イメージ不要。
+# 個別実行: make e2e-regression-m12 REGRESSION_TARGETS="m5 m9 m10 m11"
+# ---------------------------------------------------------------------------
+REGRESSION_TARGETS ?= m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11
+
+e2e-regression-m12: build
+	@echo "==> e2e-regression-m12: M1〜M11 回帰テスト (node identity 構成)"
+	@ORIG_CTX=$$(kubectl config current-context 2>/dev/null || echo ""); \
+	kubectl --context $(KUBE_CONTEXT_M10) cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタ $(KUBE_CONTEXT_M10) が起動していません。make kind-up-m10 を先に実行してください"; exit 1); \
+	[ -f .artifacts/nat-kernel/vmlinux ] || \
+		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1); \
+	KUBE_CONTEXT=$(KUBE_CONTEXT_M10) bash e2e/e2e-regression-m12.sh $(REGRESSION_TARGETS); \
+	if [ -n "$$ORIG_CTX" ] && [ "$$ORIG_CTX" != "$(KUBE_CONTEXT_M10)" ]; then \
+		echo "==> context を $$ORIG_CTX に復元"; \
+		kubectl config use-context "$$ORIG_CTX"; \
+	fi
 
 # ---------------------------------------------------------------------------
 # gc-artifacts — オフライン rootfs .img 一掃 (clean/distclean の中間)

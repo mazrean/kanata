@@ -486,18 +486,27 @@ public actor PodController {
     }
 
     /// Pod の projected volumes から ServiceAccountToken の audience を収集する。
+    ///
+    /// audience が明示されていない場合は空文字 `""` を sentinel として使い、
+    /// TokenManager に「apiserver のデフォルト audience を使う」ことを伝える。
+    /// "kubernetes.io" を代入しないのは NodeRestriction が
+    /// 「要求 audience ⊆ Pod volume 宣言 audience」を強制するため(M12 修正)。
     private func collectSATokenAudiences(_ pod: core.v1.Pod) -> [String] {
         var audiences: [String] = []
         for vol in pod.spec?.volumes ?? [] {
             if let proj = vol.projected {
                 for src in proj.sources ?? [] {
                     if let sat = src.serviceAccountToken {
-                        audiences.append(sat.audience ?? "kubernetes.io")
+                        // audience 未指定のとき "kubernetes.io" を代入しない。
+                        // 空文字 "" を sentinel にして TokenRequest の audiences フィールドを省略させる。
+                        audiences.append(sat.audience ?? "")
                     }
                 }
             }
         }
-        return audiences.isEmpty ? ["kubernetes.io"] : audiences
+        // volumes が空 / projected がない場合でもデフォルト SA token を発行するため
+        // sentinel "" を返す(TokenRequest は audiences 省略 → apiserver デフォルト適用)。
+        return audiences.isEmpty ? [""] : audiences
     }
 
     private func stopPodGracefully(pod: core.v1.Pod, gracePeriod: Duration) async throws {

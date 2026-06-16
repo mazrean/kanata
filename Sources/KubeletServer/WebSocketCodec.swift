@@ -40,6 +40,9 @@ public struct ResizeEvent: Codable, Sendable {
 public enum ExecStatus: Sendable {
     case success
     case nonZeroExit(Int32)
+    /// M11-A: 認可エラー。WebSocket upgrade 後に ch3 で Failure を通知して Close する。
+    case unauthorized
+    case forbidden
 
     var jsonData: Data {
         get throws {
@@ -56,6 +59,26 @@ public enum ExecStatus: Sendable {
                             ["reason": "ExitCode", "message": "\(code)"]
                         ]
                     ] as [String: Any],
+                ]
+                return try JSONSerialization.data(withJSONObject: obj)
+            case .unauthorized:
+                let obj: [String: Any] = [
+                    "kind": "Status",
+                    "apiVersion": "v1",
+                    "status": "Failure",
+                    "message": "Unauthorized",
+                    "reason": "Unauthorized",
+                    "code": 401,
+                ]
+                return try JSONSerialization.data(withJSONObject: obj)
+            case .forbidden:
+                let obj: [String: Any] = [
+                    "kind": "Status",
+                    "apiVersion": "v1",
+                    "status": "Failure",
+                    "message": "Forbidden",
+                    "reason": "Forbidden",
+                    "code": 403,
                 ]
                 return try JSONSerialization.data(withJSONObject: obj)
             }

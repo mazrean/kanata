@@ -207,4 +207,88 @@ struct TokenManagerTests {
         #expect(receivedTokens["kubernetes.io"] != nil)
         #expect(receivedTokens["vault.cluster"] != nil)
     }
+
+    // MARK: NodeRestriction 対応(M12): audience 空文字 sentinel
+
+    @Test("audience が空文字(sentinel)のとき TokenRequest body に audiences フィールドを含まない")
+    func testEmptyAudienceOmitsAudiencesField() async throws {
+        let rc = FakeRawRestClientForToken()
+        let manager = TokenManager(
+            namespace: "default",
+            serviceAccountName: "sa",
+            podName: "pod",
+            podUID: "uid-xyz",
+            audiences: [""],  // sentinel: NodeRestriction 回避のためデフォルト audience を使う
+            expirationSeconds: 3600,
+            rawRestClient: rc,
+            logger: Logger(label: "test")
+        )
+
+        var receivedTokens: [String: String] = [:]
+        let stream = AsyncStream<[String: String]> { cont in
+            Task {
+                await manager.run { tokens in
+                    cont.yield(tokens)
+                }
+                cont.finish()
+            }
+        }
+        let task = Task { for await _ in stream {} }
+        for await t in stream {
+            receivedTokens = t
+            break
+        }
+        task.cancel()
+
+        // POST が 1 回呼ばれること
+        #expect(rc.tokenRequestBodies.count == 1)
+        let body = try #require(rc.tokenRequestBodies.first)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let spec = try #require(json["spec"] as? [String: Any])
+
+        // audiences フィールドが省略されていること(NodeRestriction 回避)
+        #expect(spec["audiences"] == nil, "audience 空文字のとき audiences フィールドは省略される")
+
+        // expirationSeconds と boundObjectRef は含まれること
+        #expect(spec["expirationSeconds"] != nil, "expirationSeconds は含まれること")
+        #expect(spec["boundObjectRef"] != nil, "boundObjectRef は含まれること")
+
+        // sentinel "" キーでトークンが格納されること(Resolver とのキー一致)
+        #expect(receivedTokens[""] != nil, "空文字キーでトークンが格納されること")
+    }
+
+    @Test("audience が明示されているとき TokenRequest body に audiences フィールドを含む")
+    func testExplicitAudienceIncludesAudiencesField() async throws {
+        let rc = FakeRawRestClientForToken()
+        let manager = TokenManager(
+            namespace: "default",
+            serviceAccountName: "sa",
+            podName: "pod",
+            podUID: "uid-xyz",
+            audiences: ["vault"],
+            expirationSeconds: 3600,
+            rawRestClient: rc,
+            logger: Logger(label: "test")
+        )
+
+        let stream = AsyncStream<[String: String]> { cont in
+            Task {
+                await manager.run { tokens in
+                    cont.yield(tokens)
+                }
+                cont.finish()
+            }
+        }
+        let task = Task { for await _ in stream {} }
+        for await _ in stream { break }
+        task.cancel()
+
+        let body = try #require(rc.tokenRequestBodies.first)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let spec = try #require(json["spec"] as? [String: Any])
+
+        // 明示 audience のとき audiences フィールドが含まれること
+        let audiences = spec["audiences"] as? [String]
+        #expect(audiences == ["vault"], "明示 audience のとき audiences フィールドが含まれること")
+    }
 }

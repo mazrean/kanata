@@ -63,6 +63,18 @@ struct Kanata: AsyncParsableCommand {
     @Option(help: "CSR mode: off (default, self-signed) or on (kubelet-serving CSR).")
     var csrMode: String = "off"
 
+    /// Bootstrap モード。
+    ///   off = admin kubeconfig を使う(デフォルト・回帰防止)
+    ///   on  = bootstrap token で client CSR を提出し node client cert を取得して
+    ///         以降の全 apiserver アクセスを system:node:<nodeName> identity で行う
+    @Option(help: "Bootstrap mode: off (default, admin kubeconfig) or on (client CSR bootstrap for node identity).")
+    var bootstrapMode: String = "off"
+
+    /// Bootstrap token(bootstrap-mode=on のとき必須)。
+    /// `kubeadm token create --ttl=0` で発行した <id>.<secret> 形式の文字列。
+    @Option(help: "Bootstrap token for client CSR (required when bootstrap-mode=on).")
+    var bootstrapToken: String = ""
+
     mutating func run() async throws {
         // launchd / 手動 / e2e 全経路で run-dir を保証する(e2e スクリプトの mkdir に頼らない)。
         try? FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
@@ -71,8 +83,10 @@ struct Kanata: AsyncParsableCommand {
         let logger = Logger(label: "kanata")
         logger.info("kanata \(kanataVersion) starting", metadata: ["node": .string(nodeName)])
 
+        // kubeConfig を変数に保持して cluster CA bytes を取り出す(M11 mTLS DI 用)。
+        let kubeConfig = try KubeConfig.from(url: URL(fileURLWithPath: kubeconfig))
         guard let kubeClient = KubernetesClient(
-            kubeConfig: try KubeConfig.from(url: URL(fileURLWithPath: kubeconfig)),
+            kubeConfig: kubeConfig,
             contextName: kubeContext.isEmpty ? nil : kubeContext
         ) else {
             logger.error("KubernetesClient init failed")
@@ -80,15 +94,76 @@ struct Kanata: AsyncParsableCommand {
         }
         defer { try? kubeClient.syncShutdown() }
 
+        // M11 mTLS: kubeconfig の cluster CA を取り出す。
+        // kubeClient.config.trustRoots(NIOSSLTrustRoots)は SwiftkubeClient 内部で
+        // パースされるが、KubeletServer に NIOSSLTrustRoots 型を渡すには NIOSSL が
+        // 直接 import 必要。そのため PEM バイト列として渡し KubeletServer 内でパースする。
+        // context → cluster → certificate-authority-data の順に取り出す。
+        let clusterCAPEMBytes: [UInt8]? = {
+            let targetContext = kubeContext.isEmpty ? kubeConfig.currentContext : kubeContext
+            guard let ctx = kubeConfig.contexts?.first(where: { $0.name == targetContext })?.context,
+                  let cluster = kubeConfig.clusters?.first(where: { $0.name == ctx.cluster })?.cluster
+            else {
+                logger.warning("M11 mTLS: could not resolve cluster from kubeconfig context")
+                return nil
+            }
+            if let caData = cluster.certificateAuthorityData {
+                logger.info("M11 mTLS: cluster CA from certificate-authority-data (\(caData.count) bytes)")
+                return [UInt8](caData)
+            }
+            logger.warning("M11 mTLS: cluster has no certificate-authority-data, mTLS peer cert will be nil")
+            return nil
+        }()
+
         let kanataConfig = KanataConfig(
             nodeName: nodeName,
             kubeconfigPath: kubeconfig,
             kubeletPort: kubeletPort
         )
-        let rawRestClient = try KubernetesRawRestClient(
-            config: kubeClient.config,
-            logger: logger
-        )
+
+        // M12 node identity: bootstrap-mode=on のとき、bootstrap token で client CSR を提出し
+        // csrapprover による自動承認を待って node client cert を取得する。
+        // 取得した x509 cert で RawRestClient を再生成し、以降の全コンポーネントに渡す。
+        // bootstrap-mode=off(デフォルト)は admin kubeconfig を据え置き(回帰防止)。
+        let rawRestClient: any RawRestClient
+        if bootstrapMode == "on" {
+            guard !bootstrapToken.isEmpty else {
+                logger.error("kanata: bootstrap-mode=on requires --bootstrap-token")
+                throw ExitCode(1)
+            }
+            logger.info("kanata: bootstrap-mode=on, starting client CSR bootstrap...")
+            let (nodeCert, nodeKey) = try await clientCSRBootstrap(
+                bootstrapToken: bootstrapToken,
+                nodeName: nodeName,
+                baseConfig: kubeClient.config,
+                runDir: runDir,
+                logger: Logger(label: "kanata.bootstrap")
+            )
+            // node client cert で x509 RawRestClient を生成(MTELG 強制済み)
+            // admin kubeconfig の authentication を x509 に差し替えた新 config を作る
+            let nodeConfig = KubernetesClientConfig(
+                masterURL: kubeClient.config.masterURL,
+                namespace: kubeClient.config.namespace,
+                authentication: .x509(clientCertificate: nodeCert, clientKey: nodeKey),
+                trustRoots: kubeClient.config.trustRoots,
+                insecureSkipTLSVerify: kubeClient.config.insecureSkipTLSVerify,
+                timeout: kubeClient.config.timeout,
+                redirectConfiguration: kubeClient.config.redirectConfiguration
+            )
+            rawRestClient = try KubernetesRawRestClient(config: nodeConfig, logger: logger)
+            logger.info(
+                "kanata: bootstrap-mode=on, node client cert acquired",
+                metadata: ["node": .string(nodeName)]
+            )
+        } else {
+            // off = admin kubeconfig をそのまま使う(M1〜M11 互換、回帰防止)
+            rawRestClient = try KubernetesRawRestClient(
+                config: kubeClient.config,
+                logger: logger
+            )
+            logger.info("kanata: bootstrap-mode=off, using admin kubeconfig")
+        }
+
         let nodeController = NodeController(
             config: kanataConfig,
             nodeClient: kubeClient,
@@ -207,7 +282,11 @@ struct Kanata: AsyncParsableCommand {
             tokenReviewer: tokenReviewer,
             accessReviewer: accessReviewer,
             nodeName: nodeName,
-            servingCertHolder: servingCertHolder
+            servingCertHolder: servingCertHolder,
+            // M11 mTLS: kubeconfig の cluster CA(PEM バイト列)を KubeletServer に DI する。
+            // KubeletServer.start() 内で NIOSSLCertificate にパースして optionalVerification を設定。
+            // nil の場合は client cert 検証を行わない(回帰防止)。
+            clusterCAPEMBytes: clusterCAPEMBytes
         )
 
         // ゲートウェイ VM を起動する。NAT カーネルが存在する場合のみ起動し、

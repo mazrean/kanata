@@ -344,6 +344,64 @@ struct NodeControllerTests {
         #expect(nodeInfo["kubeletVersion"] != nil, "nodeInfo.kubeletVersion が存在すること")
     }
 
+    // MARK: spec.taints 保持 (M12 NodeRestriction 対応)
+
+    @Test("NodeStatus PUT body に spec.taints が含まれる(NodeRestriction 403 回避)")
+    func testNodeStatusBodyIncludesTaints() async throws {
+        let nodeClient = FakeNodeClient()
+        // taint を持つ Node を投入
+        var node = core.v1.Node(metadata: .init(name: "kanata-test", resourceVersion: "42"))
+        node.spec = core.v1.NodeSpec(
+            taints: [
+                core.v1.Taint(effect: "NoSchedule", key: "virtual-kubelet.io/provider", value: "kanata"),
+                core.v1.Taint(effect: "NoExecute", key: "node.kubernetes.io/not-ready"),
+            ]
+        )
+        _ = try await nodeClient.createNode(node)
+
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
+
+        try await controller.updateNodeStatus()
+        let body = try #require(rawRestClient.lastNodeStatusPutBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+
+        // spec.taints が body に含まれること
+        let spec = try #require(json["spec"] as? [String: Any], "spec が body に含まれること")
+        let taints = try #require(spec["taints"] as? [[String: Any]], "spec.taints が含まれること")
+
+        // 2 本の taint が両方含まれること
+        #expect(taints.count == 2, "taints の数が一致すること")
+
+        let keys = Set(taints.compactMap { $0["key"] as? String })
+        #expect(keys.contains("virtual-kubelet.io/provider"), "provider taint が保持されること")
+        #expect(keys.contains("node.kubernetes.io/not-ready"), "not-ready taint が保持されること")
+
+        // effect も一致すること
+        let provider = taints.first { ($0["key"] as? String) == "virtual-kubelet.io/provider" }
+        #expect((provider?["effect"] as? String) == "NoSchedule", "provider taint の effect が一致すること")
+    }
+
+    @Test("NodeStatus PUT body: taints が nil の場合 spec を含めない")
+    func testNodeStatusBodyNoSpecWhenTaintsNil() async throws {
+        let nodeClient = FakeNodeClient()
+        // taints を持たない Node
+        let node = core.v1.Node(metadata: .init(name: "kanata-test", resourceVersion: "1"))
+        _ = try await nodeClient.createNode(node)
+
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
+
+        try await controller.updateNodeStatus()
+        let body = try #require(rawRestClient.lastNodeStatusPutBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+
+        // taints がない場合 spec キーは body に不在
+        #expect(json["spec"] == nil, "taints がない場合 spec は body に含まれないこと")
+    }
+
     // MARK: declaredFeatures 退行防止
 
     @Test("NodeStatus PUT のボディに常に declaredFeatures が含まれる")

@@ -677,8 +677,9 @@ public struct Resolver: Sendable {
 
             } else if let saToken = source.serviceAccountToken {
                 // ServiceAccount トークンは TokenRequest (#20) が生成する。
-                // キーは audience 文字列(空の場合は "kubernetes.io" を使う)。
-                let audience = saToken.audience ?? "kubernetes.io"
+                // キーは audience 文字列。audience 未指定(nil)のとき空文字 "" を sentinel として使う。
+                // TokenManager.issueTokens が saTokens を "" キーで格納するため一致させる(M12 修正)。
+                let audience = saToken.audience ?? ""
                 let tokenPath = saToken.path
                 let dest = "\(dir)/\(tokenPath)"
                 let destDir = (dest as NSString).deletingLastPathComponent

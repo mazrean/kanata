@@ -320,7 +320,7 @@ public actor NodeController {
     /// NodeStatus の raw JSON ボディを組み立てる。
     /// `declaredFeatures: ["ExtendWebSocketsToKubelet"]` を常にマージする。
     /// SwiftkubeModel がエンコードした既存フィールド(addresses/capacity 等)も保持する。
-    private func buildNodeStatusBody(ready: Bool, node: core.v1.Node, resourceVersion: String) throws -> Data {
+    func buildNodeStatusBody(ready: Bool, node: core.v1.Node, resourceVersion: String) throws -> Data {
         // SwiftkubeModel でビルドした NodeStatus をベースにする。
         // これにより capacity / allocatable / addresses / nodeInfo 等が含まれる。
         let newStatus = buildNodeStatus(ready: ready)
@@ -363,12 +363,27 @@ public actor NodeController {
             ] as [String: String]
         }
 
-        let body: [String: Any] = [
+        // NodeRestriction 有効時、spec.taints を body に含めないと
+        // NodeRestriction が「taint 削除」と解釈して 403 を返す。
+        // fetch した node の taints を verbatim で含める(auto 管理の
+        // node.kubernetes.io/not-ready 等も含めて全部を写す)。
+        var spec: [String: Any] = [:]
+        if let taints = node.spec?.taints, !taints.isEmpty {
+            let taintsData = try encoder.encode(taints)
+            if let taintsArray = try JSONSerialization.jsonObject(with: taintsData) as? [[String: Any]] {
+                spec["taints"] = taintsArray
+            }
+        }
+
+        var body: [String: Any] = [
             "apiVersion": "v1",
             "kind": "Node",
             "metadata": metadata,
             "status": statusDict,
         ]
+        if !spec.isEmpty {
+            body["spec"] = spec
+        }
         return try JSONSerialization.data(withJSONObject: body)
     }
 

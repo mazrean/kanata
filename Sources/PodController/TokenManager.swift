@@ -57,7 +57,7 @@ public actor TokenManager {
         serviceAccountName: String,
         podName: String,
         podUID: String,
-        audiences: [String] = ["kubernetes.io"],
+        audiences: [String] = [""],
         expirationSeconds: Int64 = 3600,
         rawRestClient: any RawRestClient,
         logger: Logger
@@ -131,22 +131,34 @@ public actor TokenManager {
     }
 
     /// POST /api/v1/namespaces/{ns}/serviceaccounts/{name}/token
+    ///
+    /// audience が空文字 `""` のとき、TokenRequest body の `audiences` フィールドを省略する。
+    /// apiserver は `audiences` を省略した場合 --api-audiences(デフォルトは issuer URL)を適用し、
+    /// NodeRestriction の「要求 audience ⊆ Pod volume 宣言 audience」制約を回避できる。
+    /// volume の serviceAccountToken.audience が未指定(None)の Pod に対応(M12 修正)。
     private func issueToken(audience: String) async throws -> String {
         let path = "/api/v1/namespaces/\(namespace)/serviceaccounts/\(serviceAccountName)/token"
+
+        // audience が空文字(sentinel)のとき audiences フィールド自体を省略する。
+        // apiserver がデフォルト api-audiences を適用するため、
+        // volume 宣言と不一致にならない。
+        var spec: [String: Any] = [
+            "expirationSeconds": expirationSeconds,
+            "boundObjectRef": [
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "name": podName,
+                "uid": podUID,
+            ] as [String: Any],
+        ]
+        if !audience.isEmpty {
+            spec["audiences"] = [audience]
+        }
 
         let body: [String: Any] = [
             "apiVersion": "authentication.k8s.io/v1",
             "kind": "TokenRequest",
-            "spec": [
-                "audiences": [audience],
-                "expirationSeconds": expirationSeconds,
-                "boundObjectRef": [
-                    "apiVersion": "v1",
-                    "kind": "Pod",
-                    "name": podName,
-                    "uid": podUID,
-                ] as [String: Any],
-            ] as [String: Any],
+            "spec": spec,
         ]
 
         let bodyData = try JSONSerialization.data(withJSONObject: body)
@@ -166,7 +178,7 @@ public actor TokenManager {
                     metadata: [
                      "ns": .string(namespace),
                      "sa": .string(serviceAccountName),
-                     "audience": .string(audience),
+                     "audience": .string(audience.isEmpty ? "(default)" : audience),
                      "expires": .string(decoded.status.expirationTimestamp),
                     ])
         return decoded.status.token

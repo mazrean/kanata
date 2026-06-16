@@ -1,5 +1,7 @@
 import Foundation
 import HTTPTypes
+import Logging
+import NIOSSL
 
 // MARK: - AuthPolicy
 
@@ -50,35 +52,69 @@ func extractBearerToken(from headers: HTTPFields) -> String? {
 /// ## ポリシー別ルール
 ///
 /// - `anonymous`: 常に `.allow`
-/// - `authenticated`: token 抽出 → `reviewer.review()` → authenticated なら `.allow`
-///   - reviewer nil(= `--auth-mode none`)→ `.allow`(回帰防止)
-/// - `authorized(attrs)`: authenticated 確認 → SAR → allowed なら `.allow`、not allowed → `.forbidden`
+/// - `authenticated`: peer cert → token の順に試みる。どちらもなければ `.unauthorized`
+///   - reviewer nil(= `--auth-mode none`)→ `.allow`(回帰防止、peer cert/token に関わらず)
+/// - `authorized(attrs)`: peer cert → token の順に試みて SAR → allow/forbidden
 ///   - reviewer nil → `.allow`(回帰防止)
-///   - accessReviewer nil(= `--auth-mode enforce`) → authenticated のみ確認で `.allow`(m9 互換)
+///   - accessReviewer nil(= `--auth-mode enforce`) → authenticated のみで allow(m9 互換)
+///
+/// ## peer cert 認証(M11 mTLS)
+/// - `peerCertificate` が非 nil かつ reviewer が非 nil の場合: CN をユーザ、O[] をグループとして SAR に渡す。
+///   - CN が空文字の場合は peer cert 認証を使わず token にフォールバック。
+/// - peer cert が nil の場合: 既存の token ロジック(Bearer token → TokenReview → SAR)。
 ///
 /// ## 回帰防止デフォルト
 /// - `reviewer` nil: 全ポリシーで `.allow`(m9 以前との互換)
 /// - `accessReviewer` nil + `.authorized`: authenticated のみ確認(m9 モード = `enforce`)
+/// - peer cert なし + token なし: `.unauthorized`(401)
 func authorize(
     headers: HTTPFields,
     policy: AuthPolicy,
     reviewer: (any TokenReviewer)?,
-    accessReviewer: (any AccessReviewer)? = nil
+    accessReviewer: (any AccessReviewer)? = nil,
+    peerCertificate: NIOSSLCertificate? = nil,
+    logger: Logger? = nil
 ) async -> AuthDecision {
+    // M11 mTLS 診断ログ: peer cert の存在・CN・O を debug 出力する。
+    // 本実装安定後に削除する。
+    if let logger {
+        let present = peerCertificate != nil
+        let cn = peerCertificate?.subjectCN ?? ""
+        let orgs = peerCertificate?.subjectOrganizations ?? []
+        logger.debug(
+            "[mTLS-diag] authorize entry",
+            metadata: [
+                "present": .string("\(present)"),
+                "cn": .string(cn),
+                "orgs": .string(orgs.joined(separator: ",")),
+                "hasToken": .string("\(extractBearerToken(from: headers) != nil)"),
+            ]
+        )
+    }
+
     switch policy {
     case .anonymous:
         return .allow
 
     case .authenticated:
-        // reviewer nil = auth-mode none → 無認証通過(回帰防止)
+        // reviewer nil = auth-mode none → 無認証通過(回帰防止、peer cert/token に関わらず)
         guard let reviewer else {
             return .allow
         }
 
+        // peer cert 認証: CN を user として使う(O は authenticated のみでは不要)。
+        // CN が空文字でなければ peer cert 認証が成立 → .allow。
+        if let cert = peerCertificate,
+           let cn = cert.subjectCN,
+           !cn.isEmpty
+        {
+            return .allow
+        }
+
+        // token フォールバック
         guard let token = extractBearerToken(from: headers) else {
             return .unauthorized
         }
-
         let result = await reviewer.review(token: token)
         return result.authenticated ? .allow : .unauthorized
 
@@ -88,7 +124,26 @@ func authorize(
             return .allow
         }
 
-        // Step 1: token 認証
+        // peer cert 認証: CN/O を user/groups として SAR に渡す。
+        // CN が空文字でなければ peer cert パスを使う。
+        if let cert = peerCertificate,
+           let cn = cert.subjectCN,
+           !cn.isEmpty
+        {
+            // accessReviewer nil = enforce モード → authenticated のみで allow(m9 互換)
+            guard let accessReviewer else {
+                return .allow
+            }
+            let orgs = cert.subjectOrganizations
+            let allowed = await accessReviewer.isAllowed(
+                username: cn,
+                groups: orgs,
+                attributes: attrs
+            )
+            return allowed ? .allow : .forbidden
+        }
+
+        // token フォールバック: Bearer token → TokenReview → SAR
         guard let token = extractBearerToken(from: headers) else {
             return .unauthorized
         }
@@ -98,7 +153,7 @@ func authorize(
             return .unauthorized
         }
 
-        // Step 2: SubjectAccessReview(accessReviewer nil = enforce モード → authenticated のみで allow、m9 互換)
+        // accessReviewer nil = enforce モード → authenticated のみで allow(m9 互換)
         guard let accessReviewer else {
             return .allow
         }
