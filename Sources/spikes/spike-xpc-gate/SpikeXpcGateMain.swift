@@ -217,7 +217,7 @@ struct BootVM: AsyncParsableCommand {
         // netd XPC (launchd Mach service) から blob を取得
         log.info("NetdClient (launchd) 接続中: \(netdServiceName)")
         let client = NetdClient()
-        let blobObj = try await client.getNetworkBlob()
+        let blobObj = try await client.getNetworkBlob().blob.value
         log.info("blob 取得成功 (type: \(xpc_type_get_name(xpc_get_type(blobObj))))")
 
         // vmnet_network_ref 復元

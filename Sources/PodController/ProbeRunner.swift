@@ -2,8 +2,15 @@
 //
 // K8s probe の種類:
 //   - exec:      コンテナ内でコマンドを実行し exit code 0 で成功
-//   - httpGet:   ホストから podIP:port に HTTP GET し 200-399 で成功
-//   - tcpSocket: ホストから podIP:port に TCP 接続し、接続確立で成功
+//   - httpGet:   Pod の netns 内から host:port に HTTP GET し 200-399 で成功
+//   - tcpSocket: Pod の netns 内から host:port に TCP 接続し、接続確立で成功
+//
+// M14: in-VM-netns probe
+//   Pod は vmnet 上の独立 VM 内で動くため、macOS host から podIP へは直接到達できない
+//   (ADR-0005: 非対称ルーティングで reply が戻らない)。したがって httpGet / tcpSocket は
+//   host 側の URLSession / NWConnection ではなく、対象コンテナ内 (= VM root netns を共有)
+//   で exec したシェルコマンドとして実行する。これにより exec probe と同じ in-VM 経路に統一する。
+//   httpGet の https は kubelet と同様に TLS 検証をスキップする (--no-check-certificate / -k)。
 //
 // probe の種類:
 //   - startup:   成功するまで liveness/readiness を抑止する
@@ -20,7 +27,6 @@
 import Foundation
 import KanataCore
 import Logging
-import Network
 import PodRuntime
 import SwiftkubeModel
 
@@ -286,16 +292,20 @@ actor ProbeRunner {
     // MARK: - Probe execution
 
     private func executeProbe(spec: ProbeSpec, timeoutSeconds: Int) async -> Bool {
+        // M14: httpGet / tcpSocket は対象コンテナ内 (VM netns) で exec する。
+        let command: [String]
         switch spec {
-        case .exec(let command):
-            return await executeExecProbe(command: command, timeoutSeconds: timeoutSeconds)
+        case .exec(let cmd):
+            command = cmd
         case .httpGet(let host, let port, let path, let scheme, let headers):
-            return await executeHTTPGetProbe(host: host, port: port, path: path,
-                                             scheme: scheme, headers: headers,
-                                             timeoutSeconds: timeoutSeconds)
+            command = ProbeRunner.httpGetProbeCommand(host: host, port: port, path: path,
+                                                      scheme: scheme, headers: headers,
+                                                      timeoutSeconds: timeoutSeconds)
         case .tcpSocket(let host, let port):
-            return await executeTCPSocketProbe(host: host, port: port, timeoutSeconds: timeoutSeconds)
+            command = ProbeRunner.tcpSocketProbeCommand(host: host, port: port,
+                                                        timeoutSeconds: timeoutSeconds)
         }
+        return await executeExecProbe(command: command, timeoutSeconds: timeoutSeconds)
     }
 
     // MARK: - exec probe
@@ -346,81 +356,61 @@ actor ProbeRunner {
         return result
     }
 
-    // MARK: - httpGet probe
+    // MARK: - httpGet / tcpSocket probe コマンド生成 (M14: in-VM-netns)
 
-    private func executeHTTPGetProbe(
-        host: String, port: Int, path: String, scheme: String,
-        headers: [(String, String)], timeoutSeconds: Int
-    ) async -> Bool {
-        let urlStr = "\(scheme)://\(host):\(port)\(path)"
-        guard let url = URL(string: urlStr) else {
-            logger.debug("probe httpGet: invalid URL",
-                         metadata: ["url": .string(urlStr)])
-            return false
-        }
-
-        var request = URLRequest(url: url, timeoutInterval: TimeInterval(timeoutSeconds))
-        request.httpMethod = "GET"
-        for (name, value) in headers {
-            request.setValue(value, forHTTPHeaderField: name)
-        }
-
-        do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            guard let httpResponse = response as? HTTPURLResponse else { return false }
-            let statusCode = httpResponse.statusCode
-            let success = (200..<400).contains(statusCode)
-            logger.debug("probe httpGet: response",
-                         metadata: ["pod": .string(podUID), "container": .string(containerName),
-                                    "url": .string(urlStr), "status": .stringConvertible(statusCode)])
-            return success
-        } catch {
-            logger.debug("probe httpGet: error",
-                         metadata: ["pod": .string(podUID), "container": .string(containerName),
-                                    "url": .string(urlStr), "error": .string("\(error)")])
-            return false
-        }
+    /// シェル単一引用符内に安全に埋め込めるようエスケープする ('→'\'')。
+    static func shSingleQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    // MARK: - tcpSocket probe
+    /// httpGet probe を Pod netns 内で実行するシェルコマンドを生成する。
+    ///
+    /// curl を優先し、無ければ wget にフォールバックする。HTTP ステータス 200-399 を成功とする。
+    /// https の場合は kubelet と同様に TLS 検証をスキップする (curl -k / wget --no-check-certificate)。
+    static func httpGetProbeCommand(
+        host: String, port: Int, path: String, scheme: String,
+        headers: [(String, String)], timeoutSeconds: Int
+    ) -> [String] {
+        let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
+        let lscheme = scheme.lowercased()
+        let url = "\(lscheme)://\(host):\(port)\(normalizedPath)"
+        let qurl = shSingleQuote(url)
+        let isTLS = lscheme == "https"
 
-    private func executeTCPSocketProbe(host: String, port: Int, timeoutSeconds: Int) async -> Bool {
-        // NWConnection を AsyncStream でラップして Swift 6 の Sendable 要件を満たす。
-        let (stream, cont) = AsyncStream<Bool>.makeStream()
-
-        let connection = NWConnection(
-            host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(integerLiteral: UInt16(port)),
-            using: .tcp
-        )
-
-        connection.stateUpdateHandler = { [cont] state in
-            switch state {
-            case .ready:
-                cont.yield(true)
-                cont.finish()
-            case .failed, .cancelled:
-                cont.yield(false)
-                cont.finish()
-            default:
-                break
-            }
+        // curl 経路: ステータスコードを取得して 200-399 を判定する。
+        var curlParts = ["curl", "-s", "-o", "/dev/null", "-m", "\(timeoutSeconds)"]
+        if isTLS { curlParts.append("-k") }
+        for (name, value) in headers {
+            curlParts.append("-H")
+            curlParts.append(shSingleQuote("\(name): \(value)"))
         }
+        curlParts.append(contentsOf: ["-w", "'%{http_code}'", qurl, "2>/dev/null"])
+        let curl = "code=$(\(curlParts.joined(separator: " ")))"
+        let curlCheck = "\(curl) && [ \"$code\" -ge 200 ] && [ \"$code\" -lt 400 ]"
 
-        connection.start(queue: .global())
-
-        // タイムアウト Task
-        let timeoutTask = Task {
-            try? await Task.sleep(for: .seconds(timeoutSeconds))
-            cont.yield(false)
-            cont.finish()
-            connection.cancel()
+        // wget フォールバック: busybox wget は 2xx 成功時のみ exit 0。
+        var wgetParts = ["wget", "-q", "-O", "/dev/null", "-T", "\(timeoutSeconds)"]
+        if isTLS { wgetParts.append("--no-check-certificate") }
+        for (name, value) in headers {
+            wgetParts.append("--header")
+            wgetParts.append(shSingleQuote("\(name): \(value)"))
         }
+        wgetParts.append(qurl)
+        let wget = wgetParts.joined(separator: " ")
 
-        let result = await stream.first(where: { _ in true }) ?? false
-        timeoutTask.cancel()
-        connection.cancel()
-        return result
+        let script = "if command -v curl >/dev/null 2>&1; then \(curlCheck); else \(wget); fi"
+        return ["sh", "-c", script]
+    }
+
+    /// tcpSocket probe を Pod netns 内で実行するシェルコマンドを生成する。
+    ///
+    /// nc -z を優先し、無ければ curl の telnet スキームで接続確立を確認する。
+    static func tcpSocketProbeCommand(host: String, port: Int, timeoutSeconds: Int) -> [String] {
+        let qhost = shSingleQuote(host)
+        let nc = "nc -z -w \(timeoutSeconds) \(qhost) \(port) 2>/dev/null"
+        let curl = "curl -s -m \(timeoutSeconds) \(shSingleQuote("telnet://\(host):\(port)")) </dev/null >/dev/null 2>&1"
+        let script = "if command -v nc >/dev/null 2>&1; then \(nc); else \(curl); fi"
+        return ["sh", "-c", script]
     }
 }
 

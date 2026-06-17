@@ -32,6 +32,12 @@ public let netdBlobKey = "com.kanata.netd.networkBlob"
 /// エラーを埋め込むキー。
 public let netdErrorKey = "com.kanata.netd.error"
 
+/// レスポンスに vmnet が実際に割り当てた subnet (x.x.x.0) を埋め込むキー (M14: subnet 自動整合)。
+public let netdSubnetKey = "com.kanata.netd.subnet"
+
+/// レスポンスに subnet マスク (x.x.x.x) を埋め込むキー (M14: subnet 自動整合)。
+public let netdMaskKey = "com.kanata.netd.mask"
+
 /// テスト用: kanata-netd が ready を通知するファイルパス。
 public let netdReadyFilePath = "/tmp/kanata-netd-ready"
 
@@ -72,7 +78,8 @@ public final class NetdServer: Sendable {
 
     /// サーバーを起動してメッセージを処理する (blocking)。
     /// `blobBox` は vmnet_network_copy_serialization の結果を XpcObjectBox でラップしたもの。
-    public func listen(blobBox: XpcObjectBox) async {
+    /// `subnet`/`mask` は vmnet が実際に割り当てた値 (M14: subnet 自動整合)。nil なら付与しない。
+    public func listen(blobBox: XpcObjectBox, subnet: String? = nil, mask: String? = nil) async {
         let connections = AsyncStream<xpc_connection_t> { cont in
             xpc_connection_set_event_handler(serverConn) { obj in
                 switch xpc_get_type(obj) {
@@ -92,13 +99,14 @@ public final class NetdServer: Sendable {
             for await conn in connections {
                 nonisolated(unsafe) let clientConn = conn
                 group.addTask {
-                    await Self.handleClient(conn: clientConn, blobBox: blobBox)
+                    await Self.handleClient(conn: clientConn, blobBox: blobBox, subnet: subnet, mask: mask)
                 }
             }
         }
     }
 
-    private static func handleClient(conn: xpc_connection_t, blobBox: XpcObjectBox) async {
+    private static func handleClient(conn: xpc_connection_t, blobBox: XpcObjectBox,
+                                     subnet: String?, mask: String?) async {
         let messages = AsyncStream<xpc_object_t> { cont in
             xpc_connection_set_event_handler(conn) { obj in
                 switch xpc_get_type(obj) {
@@ -128,6 +136,8 @@ public final class NetdServer: Sendable {
             let reply = xpc_dictionary_create_reply(msg)!
             // apple/container の流儀: raw xpc_object_t のまま set_value で埋め込む
             xpc_dictionary_set_value(reply, netdBlobKey, blobBox.value)
+            if let subnet { xpc_dictionary_set_string(reply, netdSubnetKey, subnet) }
+            if let mask { xpc_dictionary_set_string(reply, netdMaskKey, mask) }
             xpc_connection_send_message(conn, reply)
         }
     }
@@ -164,13 +174,15 @@ public final class NetdClient: Sendable {
         xpc_connection_cancel(connection)
     }
 
-    /// netd から raw xpc_object_t (vmnet blob) を受け取る。
-    /// 受け取った xpc_object_t は vmnet_network_create_with_serialization に直接渡すこと。
-    public func getNetworkBlob() async throws -> xpc_object_t {
+    /// netd から vmnet blob と実 subnet 情報を受け取る。
+    /// `blob.value` (xpc_object_t) は vmnet_network_create_with_serialization に直接渡すこと。
+    /// `subnet`/`mask` は vmnet が実際に割り当てた値 (M14: subnet 自動整合)。
+    /// 旧 netd と通信する場合は subnet/mask が nil になる(後方互換)。
+    public func getNetworkBlob() async throws -> NetdNetworkInfo {
         let request = xpc_dictionary_create_empty()
         xpc_dictionary_set_string(request, netdRouteKey, netdRouteGetBlob)
 
-        let box: XpcObjectBox = try await withCheckedThrowingContinuation { cont in
+        let info: NetdNetworkInfo = try await withCheckedThrowingContinuation { cont in
             nonisolated(unsafe) let conn = connection
             xpc_connection_send_message_with_reply(conn, request, nil) { reply in
                 switch xpc_get_type(reply) {
@@ -187,14 +199,34 @@ public final class NetdClient: Sendable {
                         cont.resume(throwing: NetdXPCError.missingBlob)
                         return
                     }
+                    let subnet = xpc_dictionary_get_string(reply, netdSubnetKey).map { String(cString: $0) }
+                    let mask = xpc_dictionary_get_string(reply, netdMaskKey).map { String(cString: $0) }
                     // blob (xpc_object_t) を XpcObjectBox で wrap して Sendable 境界を越える
-                    cont.resume(returning: XpcObjectBox(blob))
+                    cont.resume(returning: NetdNetworkInfo(blob: XpcObjectBox(blob), subnet: subnet, mask: mask))
                 default:
                     cont.resume(throwing: NetdXPCError.unexpectedReply)
                 }
             }
         }
-        return box.value
+        return info
+    }
+}
+
+// MARK: - NetdNetworkInfo
+
+/// netd から受け取った vmnet ネットワーク情報。
+public struct NetdNetworkInfo: Sendable {
+    /// vmnet シリアライズ blob (xpc_object_t)。
+    public let blob: XpcObjectBox
+    /// vmnet が実際に割り当てた subnet (x.x.x.0)。旧 netd では nil。
+    public let subnet: String?
+    /// subnet マスク (x.x.x.x)。旧 netd では nil。
+    public let mask: String?
+
+    public init(blob: XpcObjectBox, subnet: String?, mask: String?) {
+        self.blob = blob
+        self.subnet = subnet
+        self.mask = mask
     }
 }
 

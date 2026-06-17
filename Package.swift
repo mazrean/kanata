@@ -201,6 +201,7 @@ let package = Package(
             name: "kanata",
             dependencies: [
                 "KanataCore",
+                "NetdXPC",
                 "NodeController",
                 "PodController",
                 "PodRuntime",

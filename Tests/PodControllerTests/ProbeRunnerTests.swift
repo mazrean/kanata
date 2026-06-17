@@ -255,4 +255,78 @@ struct ProbeRunnerTests {
         #expect(config.successThreshold == 1)
         #expect(config.failureThreshold == 3)
     }
+
+    // MARK: - M14: in-VM-netns probe コマンド生成
+
+    @Test("httpGet probe コマンド: sh -c で curl/wget を実行し URL と timeout を含む")
+    func httpGetCommandBasic() {
+        let cmd = ProbeRunner.httpGetProbeCommand(
+            host: "192.168.200.5", port: 8080, path: "/healthz",
+            scheme: "http", headers: [], timeoutSeconds: 3
+        )
+        #expect(cmd.count == 3)
+        #expect(cmd[0] == "sh")
+        #expect(cmd[1] == "-c")
+        let script = cmd[2]
+        #expect(script.contains("http://192.168.200.5:8080/healthz"))
+        #expect(script.contains("curl"))
+        #expect(script.contains("wget"))
+        // ステータス 200-399 判定
+        #expect(script.contains("-ge 200"))
+        #expect(script.contains("-lt 400"))
+        // timeout が curl(-m) / wget(-T) に渡る
+        #expect(script.contains("-m 3"))
+        #expect(script.contains("-T 3"))
+        // http では TLS スキップフラグは付かない
+        #expect(!script.contains("-k "))
+        #expect(!script.contains("--no-check-certificate"))
+    }
+
+    @Test("httpGet probe コマンド: https では TLS 検証をスキップする")
+    func httpGetCommandTLSSkip() {
+        let cmd = ProbeRunner.httpGetProbeCommand(
+            host: "10.0.0.1", port: 443, path: "/", scheme: "HTTPS",
+            headers: [], timeoutSeconds: 1
+        )
+        let script = cmd[2]
+        #expect(script.contains("https://10.0.0.1:443/"))
+        // curl -k / wget --no-check-certificate の両方が含まれる
+        #expect(script.contains("-k"))
+        #expect(script.contains("--no-check-certificate"))
+    }
+
+    @Test("httpGet probe コマンド: httpHeaders が curl/wget 双方に渡る")
+    func httpGetCommandHeaders() {
+        let cmd = ProbeRunner.httpGetProbeCommand(
+            host: "h", port: 80, path: "/", scheme: "http",
+            headers: [("X-Probe", "yes"), ("Host", "example.com")], timeoutSeconds: 1
+        )
+        let script = cmd[2]
+        #expect(script.contains("-H 'X-Probe: yes'"))
+        #expect(script.contains("--header 'Host: example.com'"))
+    }
+
+    @Test("httpGet probe コマンド: path に先頭スラッシュが無くても補完する")
+    func httpGetCommandPathNormalization() {
+        let cmd = ProbeRunner.httpGetProbeCommand(
+            host: "h", port: 80, path: "healthz", scheme: "http",
+            headers: [], timeoutSeconds: 1
+        )
+        #expect(cmd[2].contains("http://h:80/healthz"))
+    }
+
+    @Test("tcpSocket probe コマンド: nc -z 優先・curl telnet フォールバック")
+    func tcpSocketCommand() {
+        let cmd = ProbeRunner.tcpSocketProbeCommand(host: "192.168.200.9", port: 6379, timeoutSeconds: 2)
+        #expect(cmd[0] == "sh")
+        let script = cmd[2]
+        #expect(script.contains("nc -z -w 2 '192.168.200.9' 6379"))
+        #expect(script.contains("telnet://192.168.200.9:6379"))
+    }
+
+    @Test("shSingleQuote: 単一引用符を安全にエスケープする")
+    func shSingleQuoteEscaping() {
+        #expect(ProbeRunner.shSingleQuote("abc") == "'abc'")
+        #expect(ProbeRunner.shSingleQuote("a'b") == "'a'\\''b'")
+    }
 }

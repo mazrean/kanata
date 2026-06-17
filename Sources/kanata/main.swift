@@ -4,6 +4,7 @@ import GatewayVM
 import KanataCore
 import KubeletServer
 import Logging
+import NetdXPC
 import NodeController
 import PodController
 import PodRuntime
@@ -215,6 +216,23 @@ struct Kanata: AsyncParsableCommand {
         }
         logger.info("PodRuntime: shim binary", metadata: ["path": .string(resolvedShimBinary)])
 
+        // M14: subnet 自動整合 — netd が vmnet から実際に割り当てた subnet を取得し、
+        // kanata の podSubnet (IP 割り当て・gateway 導出に使う) をそれに整合させる。
+        // netd 未起動/応答遅延/旧 netd では CLI 値 (podSubnet) を維持する (起動を止めない)。
+        if let actualSubnet = await queryNetdSubnet(timeoutSeconds: 5, logger: logger) {
+            if actualSubnet != podSubnet {
+                logger.warning("kanata: podSubnet を netd の実 subnet に整合する", metadata: [
+                    "requested": .string(podSubnet),
+                    "actual": .string(actualSubnet),
+                ])
+                podSubnet = actualSubnet
+            } else {
+                logger.info("kanata: podSubnet は netd 実 subnet と一致", metadata: ["subnet": .string(actualSubnet)])
+            }
+        } else {
+            logger.info("kanata: netd subnet 未取得 — CLI podSubnet を使用", metadata: ["podSubnet": .string(podSubnet)])
+        }
+
         let podRuntime = PodRuntimeImpl(
             shimBinary: resolvedShimBinary,
             kernelPath: kernelPath,
@@ -419,5 +437,31 @@ struct Kanata: AsyncParsableCommand {
 
         await nodeController.shutdown()
         logger.info("kanata stopped")
+    }
+}
+
+// MARK: - netd subnet 問い合わせ (M14: subnet 自動整合)
+
+/// netd (launchd Mach service) に問い合わせて vmnet が実際に割り当てた subnet を取得する。
+/// `timeoutSeconds` 以内に応答がない、netd 未起動、旧 netd (subnet 未返却) の場合は nil を返す。
+/// best-effort: 失敗しても起動を止めないこと。
+@available(macOS 26.0, *)
+private func queryNetdSubnet(timeoutSeconds: Int, logger: Logger) async -> String? {
+    await withTaskGroup(of: String?.self) { group in
+        group.addTask {
+            do {
+                return try await NetdClient().getNetworkBlob().subnet
+            } catch {
+                logger.warning("kanata: netd subnet 問い合わせ失敗", metadata: ["error": .string("\(error)")])
+                return nil
+            }
+        }
+        group.addTask {
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            return nil
+        }
+        let first = await group.next() ?? nil
+        group.cancelAll()
+        return first.flatMap { $0.isEmpty ? nil : $0 }
     }
 }

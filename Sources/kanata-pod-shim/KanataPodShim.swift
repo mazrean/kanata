@@ -545,8 +545,12 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
         // --- netd XPC: blob 取得 ---
         logger.info("connecting to netd", metadata: ["service": .string(request.netdService)])
         let client = NetdClient()
-        let blobObj = try await client.getNetworkBlob()
-        logger.info("netd blob received")
+        let netInfo = try await client.getNetworkBlob()
+        let blobObj = netInfo.blob.value
+        logger.info("netd blob received", metadata: [
+            "netd_subnet": .string(netInfo.subnet ?? "(legacy/none)"),
+            "netd_mask": .string(netInfo.mask ?? "(legacy/none)"),
+        ])
 
         // --- vmnet 復元 ---
         var deserStatus: vmnet_return_t = .VMNET_FAILURE
@@ -643,9 +647,25 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
         }
 
         // --- NATNetworkInterface ---
+        // M14: subnet 自動整合 — gateway は netd が報告した実 subnet を優先して導出する。
+        // netd が subnet を返さない(旧 netd)場合のみ assignedIP からの導出にフォールバックする。
         let ipStr = request.assignedIP  // "192.168.x.y"
         let parts = ipStr.components(separatedBy: ".")
-        let subnetBase = parts.prefix(3).joined(separator: ".")
+        let ipBase = parts.prefix(3).joined(separator: ".")
+        let subnetBase: String
+        if let netdSubnet = netInfo.subnet {
+            // "x.x.x.0" → "x.x.x"
+            let sp = netdSubnet.components(separatedBy: ".")
+            subnetBase = sp.count == 4 ? sp.prefix(3).joined(separator: ".") : ipBase
+            if subnetBase != ipBase {
+                logger.warning("assignedIP が netd subnet と不一致 — kanata 側の subnet 整合を確認せよ", metadata: [
+                    "assigned_ip": .string(ipStr),
+                    "netd_subnet": .string(netdSubnet),
+                ])
+            }
+        } else {
+            subnetBase = ipBase
+        }
         let gatewayIP = "\(subnetBase).1"
 
         let iface = NATNetworkInterface(
