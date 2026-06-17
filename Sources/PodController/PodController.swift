@@ -2,6 +2,7 @@ import Foundation
 import KanataCore
 import Logging
 import PodRuntime
+import StaticPodSource
 import SwiftkubeClient
 import SwiftkubeModel
 
@@ -43,6 +44,10 @@ public actor PodController {
     private let execRunner: (any ExecRunner)?
     /// liveness/startup 失敗時の再起動ドライバ (#33 完成後に注入)。
     private let restarter: (any ContainerRestarter)?
+    /// static pod manifest ディレクトリからイベントを受け取るソース。nil のとき static pod 機能は無効。
+    private let staticPodSource: (any StaticPodEventSource)?
+    /// mirror pod を apiserver に POST/DELETE するクライアント。nil のとき mirror pod 生成は行わない。
+    private let mirrorPodClient: (any MirrorPodClient)?
 
     /// 実行中の TokenManager と対応する Task。uid → (manager, task)
     private var tokenManagerTasks: [String: Task<Void, Never>] = [:]
@@ -67,6 +72,8 @@ public actor PodController {
         resolver: Resolver,
         execRunner: (any ExecRunner)? = nil,
         restarter: (any ContainerRestarter)? = nil,
+        staticPodSource: (any StaticPodEventSource)? = nil,
+        mirrorPodClient: (any MirrorPodClient)? = nil,
         logger: Logger
     ) {
         self.config = config
@@ -77,6 +84,8 @@ public actor PodController {
         self.resolver = resolver
         self.execRunner = execRunner
         self.restarter = restarter
+        self.staticPodSource = staticPodSource
+        self.mirrorPodClient = mirrorPodClient
         self.logger = logger
     }
 
@@ -116,6 +125,16 @@ public actor PodController {
             group.addTask { [self] in
                 try await self.runReconcileLoop(events: eventStream)
             }
+            // static pod イベントループ。
+            // informer/apiserver の接続状態から完全に独立して動く必要がある(bootstrap
+            // chicken-and-egg: apiserver が static pod として起動する間も reconcile が必要)。
+            // runStaticPodLoop は非 throws でエラーを吸収するため、このタスクは
+            // キャンセルされるまで終了しない = informer/reconcile を殺さない。
+            if let source = staticPodSource {
+                group.addTask { [self] in
+                    await self.runStaticPodLoop(source: source)
+                }
+            }
             do {
                 try await group.next()
                 group.cancelAll()
@@ -144,6 +163,94 @@ public actor PodController {
         } catch {
             logger.warning("PodController: triggerReconcile failed",
                            metadata: ["uid": .string(uid), "error": .string("\(error)")])
+        }
+    }
+
+    // MARK: - Static pod loop
+
+    /// static pod イベントストリームを消費する。
+    /// apiserver への接続に依存せず、エラーは握りつぶしてキャンセルまで継続する。
+    /// reconcile は informer ループと同じ `reconcilePod` / `reconcileDeletedPod` 経路を使う。
+    private func runStaticPodLoop(source: any StaticPodEventSource) async {
+        logger.info("PodController: static pod loop started")
+        for await event in source.events {
+            guard !Task.isCancelled else { break }
+            do {
+                try await reconcileStaticPodEvent(event)
+            } catch {
+                logger.warning("PodController: static pod reconcile error",
+                               metadata: ["error": .string("\(error)")])
+                // エラーを吸収してループを継続する(apiserver 不在でも static pod は動く)
+            }
+        }
+        logger.info("PodController: static pod loop stopped")
+    }
+
+    /// static pod イベントを reconcile 経路に流す。
+    private func reconcileStaticPodEvent(_ event: StaticPodEvent) async throws {
+        switch event {
+        case .upserted(let pod):
+            try await reconcilePod(pod)
+            // mirror pod を best-effort で生成する。
+            // apiserver 不在・エラーは握りつぶし、static pod の実行をブロックしない。
+            if let client = mirrorPodClient {
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.ensureMirrorPod(pod: pod, client: client)
+                }
+            }
+        case .removed(let uid):
+            // uid のみ。manifest ファイルから Pod オブジェクトが消えた後なので
+            // stopPod で VM を停止する。IP 解放は PodRuntime 側が uid で管理している。
+            do {
+                try await podRuntime.stopPod(uid: uid, gracePeriod: .seconds(30))
+            } catch PodRuntimeError.podNotFound {
+                // 既に停止済み — 無視
+            }
+            logger.info("PodController: static pod removed", metadata: ["uid": .string(uid)])
+        }
+    }
+
+    /// mirror pod を apiserver に best-effort POST する。
+    /// 失敗しても static pod の動作には影響しない(完全にデカップルした背景処理)。
+    private func ensureMirrorPod(pod: core.v1.Pod, client: any MirrorPodClient) async {
+        guard let name = pod.metadata?.name else { return }
+        let namespace = pod.metadata?.namespace ?? "kube-system"
+
+        var annotations = pod.metadata?.annotations ?? [:]
+        let stableUID = annotations[StaticPodSource.MirrorAnnotation.mirror]
+            ?? pod.metadata?.uid
+            ?? UUID().uuidString
+
+        // architect が付与済みのアノテーションは二重付与しない
+        if annotations[StaticPodSource.MirrorAnnotation.mirror] == nil {
+            annotations[StaticPodSource.MirrorAnnotation.mirror] = stableUID
+        }
+        if annotations[StaticPodSource.MirrorAnnotation.source] == nil {
+            annotations[StaticPodSource.MirrorAnnotation.source] = "file"
+        }
+        // hash はソースが付与済みでなければスキップ(バイト列が不明なため)
+
+        let mirrorName = StaticPodSource.mirrorPodName(
+            staticPodName: name, nodeName: config.nodeName)
+
+        var mirrorMeta = pod.metadata ?? meta.v1.ObjectMeta()
+        mirrorMeta.name = mirrorName
+        mirrorMeta.namespace = namespace
+        mirrorMeta.uid = nil            // apiserver が採番する
+        mirrorMeta.resourceVersion = nil
+        mirrorMeta.annotations = annotations
+
+        var mirrorPod = pod
+        mirrorPod.metadata = mirrorMeta
+
+        do {
+            _ = try await client.createPod(namespace: namespace, mirrorPod)
+            logger.info("PodController: mirror pod created",
+                        metadata: ["name": .string(mirrorName), "namespace": .string(namespace)])
+        } catch {
+            logger.debug("PodController: mirror pod create skipped (apiserver unavailable or already exists)",
+                         metadata: ["name": .string(mirrorName), "error": .string("\(error)")])
         }
     }
 
@@ -179,8 +286,10 @@ public actor PodController {
         // kube-system / kube-public / kube-node-lease の Pod はスキップ。
         // DaemonSet(kindnet 等)が virtual-kubelet Node にスケジュールされる場合があるが、
         // これらは VM で実行できないため無視する。
+        // ただし static pod (annotation kanata.io/static-pod: "true") は kube-system でも処理する。
+        let isStaticPod = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
         let systemNamespaces: Set<String> = ["kube-system", "kube-public", "kube-node-lease"]
-        if systemNamespaces.contains(namespace) {
+        if systemNamespaces.contains(namespace) && !isStaticPod {
             logger.debug("PodController: skipping system namespace pod",
                          metadata: ["namespace": .string(namespace), "name": .string(name)])
             return
@@ -273,15 +382,26 @@ public actor PodController {
         try await emitEvent(pod: pod, reason: "Pulling", message: "Pulling images", eventType: "Normal")
 
         // Step 1: IP を先に確保する。downwardAPI status.podIP の fieldRef 解決に podIP が必要なため。
+        // static pod (annotation kanata.io/static-pod-ip) は採番せず固定 IP を予約する
+        // (ADR-0014 案B: vmnet 固定 IP。CP は podSubnet 内の決め打ち IP でリッスンする)。
         let podIP: String
-        do {
-            podIP = try await podRuntime.allocatePodIP(uid: uid)
-        } catch {
-            logger.error("PodController: IP allocation failed",
-                         metadata: ["namespace": .string(namespace), "name": .string(name),
-                                    "error": .string("\(error)")])
-            try await failPod(pod: pod, reason: "IPAllocationFailed: \(error)")
-            return
+        if let fixedIP = pod.metadata?.annotations?["kanata.io/static-pod-ip"], !fixedIP.isEmpty {
+            // 固定 IP を IP プールに登録して採番時の二重払い出しを防ぐ
+            await podRuntime.reservePodIP(fixedIP)
+            podIP = fixedIP
+            logger.info("PodController: using static pod fixed IP",
+                        metadata: ["namespace": .string(namespace), "name": .string(name),
+                                   "ip": .string(fixedIP)])
+        } else {
+            do {
+                podIP = try await podRuntime.allocatePodIP(uid: uid)
+            } catch {
+                logger.error("PodController: IP allocation failed",
+                             metadata: ["namespace": .string(namespace), "name": .string(name),
+                                        "error": .string("\(error)")])
+                try await failPod(pod: pod, reason: "IPAllocationFailed: \(error)")
+                return
+            }
         }
 
         // Step 2: projected SA token が必要な場合は TokenManager を起動してトークンを先取得する。
@@ -790,8 +910,13 @@ public actor PodController {
     func validatePodSpec(_ pod: core.v1.Pod) -> String? {
         guard let spec = pod.spec else { return nil }
 
+        // static pod (kubeadm 準拠 CP) は hostNetwork:true と hostPath(PKI マウント)を持つ。
+        // これらは CP として必要な構成なのでバリデーションを通す。
+        // 通常 Pod では従来どおり Failed のまま(回帰防止)。
+        let isStaticPod = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
+
         // hostNetwork / hostPID / hostIPC
-        if spec.hostNetwork == true { return "hostNetwork is not supported" }
+        if spec.hostNetwork == true && !isStaticPod { return "hostNetwork is not supported" }
         if spec.hostPID == true { return "hostPID is not supported" }
         if spec.hostIPC == true { return "hostIPC is not supported" }
 
@@ -811,12 +936,14 @@ public actor PodController {
                     return "seLinuxOptions in container '\(c.name)' is not supported"
                 }
             }
-            // hostPath ボリューム
-            for vm in c.volumeMounts ?? [] {
-                let volName = vm.name
-                if let vol = spec.volumes?.first(where: { $0.name == volName }),
-                   vol.hostPath != nil {
-                    return "hostPath volume '\(volName)' in container '\(c.name)' is not supported"
+            // hostPath ボリューム。static pod(PKI マウント等)では許可する。
+            if !isStaticPod {
+                for vm in c.volumeMounts ?? [] {
+                    let volName = vm.name
+                    if let vol = spec.volumes?.first(where: { $0.name == volName }),
+                       vol.hostPath != nil {
+                        return "hostPath volume '\(volName)' in container '\(c.name)' is not supported"
+                    }
                 }
             }
         }

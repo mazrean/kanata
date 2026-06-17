@@ -102,6 +102,12 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         allocatedIPs.insert(ip)
     }
 
+    /// 固定 IP を IP プールに予約する。static pod など外部で IP が決まっている場合に使う。
+    /// allocatedIPs に登録するだけで、採番は行わない(reserveGatewayIP と同じパターン)。
+    public func reservePodIP(_ ip: String) async {
+        allocatedIPs.insert(ip)
+    }
+
     /// recoverPods より先に GatewayVM.ensureRunning が呼ばれた場合に、
     /// 生存中のゲートウェイ shim を runningShims に手動登録する。
     /// IP 予約 + shim 再接続を行い、以後 gatewaySocketPath() が値を返す。

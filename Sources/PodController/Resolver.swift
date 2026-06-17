@@ -398,8 +398,24 @@ public struct Resolver: Sendable {
                     hostPath: volDir,
                     readOnly: true
                 )
+
+            } else if let hpVol = vol.hostPath {
+                // hostPath は通常 Pod では validatePodSpec が弾くが、
+                // static pod (kanata.io/static-pod=true) は PKI マウント等のために許可している。
+                // ホスト側パスをそのまま virtiofs マウントに pass-through する。
+                let isStaticPod = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
+                if isStaticPod {
+                    let hp = hpVol.path
+                    resolvedVolumes[vol.name] = ResolvedVolumeSource(
+                        name: vol.name,
+                        hostPath: hp,
+                        readOnly: false
+                    )
+                    logger.debug("Resolver: hostPath pass-through for static pod",
+                                 metadata: ["volume": .string(vol.name), "path": .string(hp)])
+                }
+                // 通常 Pod の場合は resolvedVolumes に追加しない(validationが弾いているため到達しないはずだが念のため)
             }
-            // hostPath は validatePodSpec で弾いているのでここには来ない
         }
 
         // --- volumes → VolumeSpec 変換 (Pod レベル) ---

@@ -7,7 +7,33 @@ import Logging
 import NodeController
 import PodController
 import PodRuntime
+import StaticPodSource
 import SwiftkubeClient
+import SwiftkubeModel
+
+// MARK: - KubernetesClient adapter for MirrorPodClient
+
+/// KubernetesClient を MirrorPodClient として使えるようにする adapter。
+/// static pod mirror pod の POST/DELETE に使う。
+extension KubernetesClient: MirrorPodClient {
+    public func createPod(namespace: String, _ pod: core.v1.Pod) async throws -> core.v1.Pod {
+        try await namespaceScoped(for: core.v1.Pod.self).create(inNamespace: .namespace(namespace), pod)
+    }
+
+    public func deletePod(namespace: String, name: String) async throws {
+        do {
+            try await namespaceScoped(for: core.v1.Pod.self).delete(
+                inNamespace: .namespace(namespace),
+                name: name,
+                options: meta.v1.DeleteOptions(gracePeriodSeconds: 0)
+            )
+        } catch let error as SwiftkubeClientError {
+            // 404 は無視 (mirror pod が既に削除済みの場合)
+            if case .statusError(let status) = error, status.code == 404 { return }
+            throw error
+        }
+    }
+}
 
 @main
 struct Kanata: AsyncParsableCommand {
@@ -75,6 +101,11 @@ struct Kanata: AsyncParsableCommand {
     @Option(help: "Bootstrap token for client CSR (required when bootstrap-mode=on).")
     var bootstrapToken: String = ""
 
+    /// static pod manifest ディレクトリ。指定しない場合は static pod 機能を無効にする。
+    /// CP bootstrap スクリプトが生成した manifest をここに置く。
+    @Option(help: "Directory to watch for static pod manifests (disabled if not set).")
+    var staticPodPath: String = ""
+
     mutating func run() async throws {
         // launchd / 手動 / e2e 全経路で run-dir を保証する(e2e スクリプトの mkdir に頼らない)。
         try? FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
@@ -118,7 +149,8 @@ struct Kanata: AsyncParsableCommand {
         let kanataConfig = KanataConfig(
             nodeName: nodeName,
             kubeconfigPath: kubeconfig,
-            kubeletPort: kubeletPort
+            kubeletPort: kubeletPort,
+            staticPodPath: staticPodPath.isEmpty ? nil : staticPodPath
         )
 
         // M12 node identity: bootstrap-mode=on のとき、bootstrap token で client CSR を提出し
@@ -200,6 +232,23 @@ struct Kanata: AsyncParsableCommand {
             nodeName: nodeName,
             logger: Logger(label: "kanata.resolver")
         )
+
+        // --static-pod-path が指定されている場合のみ StaticPodSource を初期化する。
+        // 未指定(従来挙動)では nil を渡して static pod 機能を無効にする(回帰防止)。
+        let staticPodSource: (any StaticPodEventSource)?
+        if let spPath = kanataConfig.staticPodPath {
+            logger.info("kanata: static pod path set", metadata: ["path": .string(spPath)])
+            staticPodSource = StaticPodSource(
+                manifestDir: spPath,
+                nodeName: nodeName,
+                mirrorClient: kubeClient,
+                logger: Logger(label: "kanata.staticpodsource")
+            )
+        } else {
+            staticPodSource = nil
+            logger.info("kanata: static pod path not set — static pod feature disabled")
+        }
+
         let podController = PodController(
             config: kanataConfig,
             podClient: kubeClient,
@@ -209,6 +258,8 @@ struct Kanata: AsyncParsableCommand {
             resolver: resolver,
             execRunner: podRuntime,
             restarter: podRuntime,
+            staticPodSource: staticPodSource,
+            mirrorPodClient: kubeClient,
             logger: Logger(label: "kanata.podcontroller")
         )
 
@@ -332,6 +383,7 @@ struct Kanata: AsyncParsableCommand {
         // NodeController / PodController / KubeletServer / CSRManager を即座に並行起動
         // (gateway boot を待たない)
         let capturedCsrManager = csrManager
+        let capturedStaticPodSource = staticPodSource
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 try await nodeController.start()
@@ -345,6 +397,14 @@ struct Kanata: AsyncParsableCommand {
             if let mgr = capturedCsrManager {
                 group.addTask {
                     await mgr.run()
+                }
+            }
+            // static pod ソースの FSEvents 監視ループ。
+            // PodController 内の runStaticPodLoop がイベントを消費するが、
+            // ソース側の run() もここで起動して manifest ディレクトリの watch を開始する。
+            if let source = capturedStaticPodSource, let sps = source as? StaticPodSource {
+                group.addTask {
+                    await sps.run()
                 }
             }
             do {

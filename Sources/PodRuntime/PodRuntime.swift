@@ -131,6 +131,11 @@ public protocol PodRuntime: Sendable {
     /// 事前確保した IP を解放する。startPod 失敗時のロールバックに使う。
     func releasePodIP(ip: String) async
 
+    /// 固定 IP を IP プールに予約する。static pod など外部で IP が決まっている場合に使う。
+    /// 重複割当を防ぐために allocatedIPs に登録するだけで、採番は行わない。
+    /// GatewayVM の reserveGatewayIP と同じ役割。
+    func reservePodIP(_ ip: String) async
+
     /// shim が exit (自然終了/Succeeded/Failed) したときに呼ばれる callback を登録する。
     /// uid のみ渡す。PodController はこれを受けて getPod → reconcilePod を実行し
     /// phase を Succeeded/Failed に遷移させる。

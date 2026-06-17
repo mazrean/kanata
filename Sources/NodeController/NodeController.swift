@@ -93,19 +93,75 @@ public actor NodeController {
 
     /// コントローラを起動する。Node 登録・NodeStatus 初期更新・Lease 管理ループを開始する。
     /// タスクキャンセルで graceful shutdown する。
+    ///
+    /// static pod モード(config.staticPodPath が non-nil)では apiserver 不在を許容する。
+    /// これは自前 CP の鶏卵問題に対応するため:
+    ///   kanata が起こす apiserver の静的 Pod が立つ前に NodeController が死なないよう、
+    ///   ensureNode/updateNodeStatus/ensureLease をリトライループで囲む。
+    /// 通常モード(staticPodPath=nil)では従来どおり即 throw(回帰防止)。
     public func start() async throws {
         logger.info("NodeController starting", metadata: ["node": .string(config.nodeName)])
 
-        let node = try await ensureNode()
-        logger.info("Node ensured", metadata: ["node": .string(config.nodeName), "resourceVersion": .string(node.metadata?.resourceVersion ?? "?")])
+        let tolerant = config.staticPodPath != nil
+
+        let node: core.v1.Node
+        if tolerant {
+            node = try await retryUntilSucceeds(label: "ensureNode") { [self] in
+                try await self.ensureNode()
+            }
+        } else {
+            node = try await ensureNode()
+        }
+        logger.info("Node ensured", metadata: [
+            "node": .string(config.nodeName),
+            "resourceVersion": .string(node.metadata?.resourceVersion ?? "?"),
+        ])
 
         // NodeStatus raw PUT: declaredFeatures を常にマージするため SwiftkubeClient は使わない。
-        try await updateNodeStatus()
-        try await ensureLease()
+        if tolerant {
+            try await retryUntilSucceeds(label: "updateNodeStatus") { [self] in
+                try await self.updateNodeStatus()
+            }
+            try await retryUntilSucceeds(label: "ensureLease") { [self] in
+                try await self.ensureLease()
+            }
+        } else {
+            try await updateNodeStatus()
+            try await ensureLease()
+        }
 
         logger.info("NodeController ready", metadata: ["node": .string(config.nodeName)])
 
         try await runLeaseRenewLoop()
+    }
+
+    /// apiserver が応答するまでリトライし続けるヘルパー。
+    /// タスクキャンセルで即抜ける。リトライ間隔は 5s。
+    /// CP boot は数分かかるためタイムアウトは設けない。
+    @discardableResult
+    private func retryUntilSucceeds<T: Sendable>(
+        label: String,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let retryInterval: Duration = .seconds(5)
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                return try await operation()
+            } catch {
+                attempt += 1
+                if Task.isCancelled { throw error }
+                logger.warning(
+                    "NodeController: \(label) failed, retrying (apiserver may not be ready yet)",
+                    metadata: [
+                        "attempt": .stringConvertible(attempt),
+                        "error": .string("\(error)"),
+                    ]
+                )
+                try await Task.sleep(for: retryInterval)
+            }
+        }
     }
 
     /// graceful shutdown: NotReady condition を PUT して終了する。

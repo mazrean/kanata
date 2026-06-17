@@ -68,6 +68,11 @@ let package = Package(
             url: "https://github.com/apple/swift-nio-extras.git",
             from: "1.34.1"
         ),
+        // YAML parsing for static pod manifests (M13). Already a transitive dep via swiftkube/client.
+        .package(
+            url: "https://github.com/jpsim/Yams.git",
+            .upToNextMajor(from: "5.4.0")
+        ),
         // gRPC: used for kanata ↔ kanata-pod-shim IPC (UDS gRPC, added in S4)
         .package(
             url: "https://github.com/grpc/grpc-swift-2.git",
@@ -118,10 +123,21 @@ let package = Package(
             path: "Sources/NodeController"
         ),
         .target(
+            name: "StaticPodSource",
+            dependencies: [
+                "KanataCore",
+                .product(name: "SwiftkubeModel", package: "model"),
+                .product(name: "Logging", package: "swift-log"),
+                .product(name: "Yams", package: "Yams"),
+            ],
+            path: "Sources/StaticPodSource"
+        ),
+        .target(
             name: "PodController",
             dependencies: [
                 "KanataCore",
                 "PodRuntime",
+                "StaticPodSource",
                 .product(name: "SwiftkubeClient", package: "client"),
                 .product(name: "SwiftkubeModel", package: "model"),
                 .product(name: "Logging", package: "swift-log"),
@@ -190,6 +206,7 @@ let package = Package(
                 "PodRuntime",
                 "KubeletServer",
                 "GatewayVM",
+                "StaticPodSource",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Logging", package: "swift-log"),
             ],
@@ -418,6 +435,15 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Tests/GatewayVMTests"
+        ),
+        .testTarget(
+            name: "StaticPodSourceTests",
+            dependencies: [
+                "StaticPodSource",
+                .product(name: "SwiftkubeModel", package: "model"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Tests/StaticPodSourceTests"
         ),
     ]
 )

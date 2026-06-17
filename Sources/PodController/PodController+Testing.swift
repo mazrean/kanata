@@ -78,6 +78,10 @@ public final class FakePodRuntime: PodRuntime, @unchecked Sendable {
         // no-op in fake
     }
 
+    public func reservePodIP(_ ip: String) async {
+        // no-op in fake
+    }
+
     public func setExitCallback(_ callback: @escaping @Sendable (String) async -> Void) async {
         // no-op in fake
     }

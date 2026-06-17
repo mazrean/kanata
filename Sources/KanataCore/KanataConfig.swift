@@ -31,18 +31,23 @@ public struct KanataConfig: Sendable {
     /// Bytes of memory reserved for node overhead (subtracted from allocatable).
     public let reservedMemoryBytes: Int64
 
+    /// Directory to watch for static pod manifests. nil = static pod feature disabled.
+    public let staticPodPath: String?
+
     public init(
         nodeName: String,
         kubeconfigPath: String,
         kubeletPort: Int = 10250,
         reservedCPUs: Int = 0,
-        reservedMemoryBytes: Int64 = 0
+        reservedMemoryBytes: Int64 = 0,
+        staticPodPath: String? = nil
     ) {
         self.nodeName = nodeName
         self.kubeconfigPath = kubeconfigPath
         self.kubeletPort = kubeletPort
         self.reservedCPUs = reservedCPUs
         self.reservedMemoryBytes = reservedMemoryBytes
+        self.staticPodPath = staticPodPath
     }
 }
 
@@ -61,7 +66,8 @@ extension KanataConfig {
         kubeconfigPath: String? = nil,
         kubeletPort: Int = 10250,
         reservedCPUs: Int = 0,
-        reservedMemoryBytes: Int64 = 0
+        reservedMemoryBytes: Int64 = 0,
+        staticPodPath: String? = nil
     ) -> KanataConfig {
         let resolvedName = nodeName ?? ProcessInfo.processInfo.hostName
         let resolvedKubeconfig =
@@ -73,7 +79,8 @@ extension KanataConfig {
             kubeconfigPath: resolvedKubeconfig,
             kubeletPort: kubeletPort,
             reservedCPUs: reservedCPUs,
-            reservedMemoryBytes: reservedMemoryBytes
+            reservedMemoryBytes: reservedMemoryBytes,
+            staticPodPath: staticPodPath
         )
     }
 }
