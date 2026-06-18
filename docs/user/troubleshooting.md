@@ -26,8 +26,9 @@
 
 kanata-netd が vmnet ネットワークの作成に失敗している。
 
-- kanata-netd が `sudo` なしで起動されていないか確認する。vmnet は特権操作を必要とする。
-- `io.kanata.netd.plist` の `gui/$(id -u)` ドメインで `sudo launchctl bootstrap` を使うこと。
+- kanata-netd が launchd に登録されているか確認する。`launchctl print gui/$(id -u)/io.kanata.netd` で状態を確認する。
+- vmnet の操作には `com.apple.security.virtualization` entitlement が必要。`sudo` は不要。kanata-netd は gui ドメインユーザーエージェントとして動作する。
+- 初回起動時に macOS のシステム権限許可プロンプトが表示された場合、システム環境設定 → プライバシーとセキュリティ で許可すること。
 
 ### kanata-netd が起動しているのに kanata が `netd subnet 未取得` とログに出る
 

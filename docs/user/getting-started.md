@@ -18,26 +18,24 @@ brew install mazrean/tap/kanata
 
 詳細は [インストール](./installation.md) を参照。
 
-## 2. kanata-netd を起動
+## 2. 起動を確認する
 
-kanata-netd は vmnet (仮想ネットワーク) を管理するデーモン。kanata 本体より先に登録・起動する。
+`brew install` が完了した時点で kanata-netd と kanata は launchd に自動登録・起動されている。手動での `launchctl` 実行は不要。
 
-```bash
-sudo launchctl bootstrap gui/$(id -u) \
-  $(brew --prefix)/share/kanata/io.kanata.netd.plist
-```
-
-## 3. kanata を起動
+起動状態を確認するには:
 
 ```bash
-launchctl bootstrap gui/$(id -u) \
-  $(brew --prefix)/share/kanata/io.kanata.kanata.plist
+launchctl print gui/$(id -u)/io.kanata.kanata
+launchctl print gui/$(id -u)/io.kanata.netd
 ```
 
 デフォルトでは `~/.kube/config` の current-context を使ってクラスタに接続する。
 別の kubeconfig を使いたい場合は [設定](./configuration.md) を参照。
 
-## 4. ノードが Ready になるのを確認
+> 初回起動時、macOS がシステム権限 (vmnet フレームワーク) の許可を求める場合がある。
+> システム環境設定 → プライバシーとセキュリティ で許可すること。
+
+## 3. ノードが Ready になるのを確認
 
 ```bash
 kubectl get nodes
@@ -46,7 +44,7 @@ kubectl get nodes
 kanata を起動したホストのノード名 (デフォルトはホスト名) が `Ready` になるまで待つ。
 通常 30 秒程度かかる。
 
-## 5. サンプル Pod を起動
+## 4. サンプル Pod を起動
 
 kanata ノードには toleration が必要。以下のマニフェストを適用する。
 

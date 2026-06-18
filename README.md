@@ -23,17 +23,9 @@ brew tap mazrean/tap
 brew install mazrean/tap/kanata
 ```
 
-インストール後、launchd を使ってデーモンを起動する。
+`brew install` が完了すると、kanata-netd と kanata は launchd に自動登録・起動される。手動で `launchctl` を実行する必要はない。
 
-```bash
-# kanata-netd を先に登録・起動(vmnet を管理するネットワークデーモン)
-sudo launchctl bootstrap gui/$(id -u) \
-  $(brew --prefix)/share/kanata/io.kanata.netd.plist
-
-# kanata を登録・起動(kubelet エージェント本体)
-launchctl bootstrap gui/$(id -u) \
-  $(brew --prefix)/share/kanata/io.kanata.kanata.plist
-```
+> 初回起動時、macOS がシステム権限 (vmnet フレームワーク) の許可を求める場合がある。システム環境設定 → プライバシーとセキュリティ で許可すること。
 
 **ログの確認**
 
@@ -42,13 +34,23 @@ tail -f /tmp/kanata.log        # kanata メインデーモン
 tail -f /tmp/kanata-netd.log   # kanata-netd
 ```
 
-**停止・削除**
+**起動状態の確認**
+
+```bash
+launchctl print gui/$(id -u)/io.kanata.kanata
+launchctl print gui/$(id -u)/io.kanata.netd
+```
+
+**アンインストール**
+
+`brew uninstall` の前に launchd 登録を解除すること。
 
 ```bash
 launchctl bootout gui/$(id -u) \
   $(brew --prefix)/share/kanata/io.kanata.kanata.plist
-sudo launchctl bootout gui/$(id -u) \
+launchctl bootout gui/$(id -u) \
   $(brew --prefix)/share/kanata/io.kanata.netd.plist
+brew uninstall mazrean/tap/kanata
 ```
 
 ---

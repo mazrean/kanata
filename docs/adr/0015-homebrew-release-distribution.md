@@ -166,6 +166,17 @@ vmnet フレームワーク(仮想ネットワーク)を使用します。
   tail -f /tmp/kanata-netd.log
 ```
 
+> **【M19 訂正】** M19 で `post_install` による自動 launchd 登録を実装した。`brew install` 完了時点で kanata-netd・kanata は自動登録・起動される。ユーザーが手動で `launchctl bootstrap` を実行する必要はない。
+>
+> また、上記 caveats の `sudo launchctl` は誤り。`kanata-netd` は `com.apple.security.virtualization` entitlement を持ち gui domain ユーザーエージェントとして動作するため、`sudo` は不要。正しくは:
+>
+> ```bash
+> launchctl bootstrap gui/$(id -u) \
+>   $(brew --prefix)/share/kanata/io.kanata.netd.plist
+> ```
+>
+> M19 以降は `post_install` が自動で上記を実行するため、caveats には手動手順の代わりにログ確認・状態確認・アンインストール前 bootout 手順を記載する。実際の文面は `docs/user/installation.md` および M19 設計ドキュメント (`docs/design/m19-brew-autostart.md`) を参照。
+
 launchd plist は formula の `install` ブロックで生成し `$(brew --prefix)/share/kanata/` に配置する。`kanata-install` / `netd-install` Make ターゲットで行っている python3 生成ロジックを formula Ruby コードに移植する。
 
 ---

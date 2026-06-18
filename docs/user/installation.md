@@ -17,6 +17,11 @@ brew tap mazrean/tap
 brew install mazrean/tap/kanata
 ```
 
+`brew install` が完了すると、kanata-netd と kanata は launchd に自動登録・起動される。手動で `launchctl` を実行する必要はない。
+
+> 初回起動時、macOS がシステム権限 (vmnet フレームワーク) の許可を求める場合がある。
+> システム環境設定 → プライバシーとセキュリティ で許可すること。
+
 インストールされるもの:
 
 | パス | 内容 |
@@ -28,29 +33,6 @@ brew install mazrean/tap/kanata
 | `$(brew --prefix)/share/kanata/nat-kernel/vmlinux` | ゲートウェイ VM 用 NAT カーネル |
 | `$(brew --prefix)/share/kanata/io.kanata.kanata.plist` | kanata launchd plist |
 | `$(brew --prefix)/share/kanata/io.kanata.netd.plist` | kanata-netd launchd plist |
-
-## launchd による登録・起動
-
-### kanata-netd の登録
-
-kanata-netd は vmnet フレームワークを管理するデーモンで、`sudo` が必要。
-
-```bash
-sudo launchctl bootstrap gui/$(id -u) \
-  $(brew --prefix)/share/kanata/io.kanata.netd.plist
-```
-
-### kanata の登録
-
-```bash
-launchctl bootstrap gui/$(id -u) \
-  $(brew --prefix)/share/kanata/io.kanata.kanata.plist
-```
-
-デフォルト設定では `~/.kube/config` の current-context でクラスタに接続する。
-
-> 初回起動時、macOS がシステム権限 (vmnet フレームワーク) の許可を求める場合がある。
-> システム環境設定でプライバシーとセキュリティを確認して許可すること。
 
 ## ログの確認
 
@@ -64,26 +46,23 @@ tail -f /tmp/kanata-netd.log   # kanata-netd
 launchd に登録されているかどうかを確認する。
 
 ```bash
-# kanata-netd
-sudo launchctl print gui/$(id -u)/io.kanata.netd
-
 # kanata
 launchctl print gui/$(id -u)/io.kanata.kanata
+
+# kanata-netd
+launchctl print gui/$(id -u)/io.kanata.netd
 ```
 
-## 停止・削除
+## 停止・アンインストール
 
-### kanata の停止・削除
+### アンインストール前の launchd 登録解除
+
+`brew uninstall` はバイナリを削除するが launchd 登録は自動解除されない。アンインストール前に必ず以下を実行すること。
 
 ```bash
 launchctl bootout gui/$(id -u) \
   $(brew --prefix)/share/kanata/io.kanata.kanata.plist
-```
-
-### kanata-netd の停止・削除
-
-```bash
-sudo launchctl bootout gui/$(id -u) \
+launchctl bootout gui/$(id -u) \
   $(brew --prefix)/share/kanata/io.kanata.netd.plist
 ```
 

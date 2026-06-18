@@ -719,6 +719,10 @@ test:
 # kanata-install: kanata を launchd ユーザーエージェント(gui domain)として登録し起動する。
 # user agent を選択した理由: netd と同一 launchd domain(gui)でないと io.kanata.netd Mach service
 # 接続が壊れる。また kubeconfig は $HOME 依存で root daemon にすると壊れる。
+# 注意: Homebrew 経由でインストールした場合は Formula の post_install が同等の
+# bootout → bootstrap 処理を行う。その経路では plist は
+# $(brew --prefix)/share/kanata/ に置かれ、こちらの $(KANATA_PLIST) とは別ファイル。
+# 両経路は独立して共存できる。
 kanata-install: build
 	@echo "==> kanata launchd 登録: $(KANATA_SERVICE)"
 	@echo "==> Generating plist: $(KANATA_PLIST)"
@@ -752,6 +756,8 @@ kanata-uninstall:
 
 # netd-install: kanata-netd を launchd ユーザーエージェントとして登録し起動する。
 # launchd 経由の起動なしで手動テストしたい場合は直接 kanata-netd を実行する。
+# 注意: Homebrew 経由では Formula post_install が netd を先に登録する(kanata に先行)。
+# こちらの Make 経路は開発者専用であり、Homebrew 経路とは独立して動作する。
 netd-install: build
 	@echo "==> kanata-netd launchd 登録: $(NETD_SERVICE)"
 	@echo "==> Generating plist: $(NETD_PLIST)"

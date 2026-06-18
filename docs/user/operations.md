@@ -10,7 +10,7 @@ kanata は 2 つの launchd デーモンから構成される。
 
 | サービス名 | plist ファイル | 実行バイナリ | 役割 |
 |---|---|---|---|
-| `io.kanata.netd` | `$(brew --prefix)/share/kanata/io.kanata.netd.plist` | `kanata-netd` | vmnet ネットワーク所有プロセス。`sudo` (gui ドメイン) で起動する必要がある |
+| `io.kanata.netd` | `$(brew --prefix)/share/kanata/io.kanata.netd.plist` | `kanata-netd` | vmnet ネットワーク所有プロセス。gui ドメインユーザーエージェントとして動作する |
 | `io.kanata.kanata` | `$(brew --prefix)/share/kanata/io.kanata.kanata.plist` | `kanata` | kubelet エージェント本体 |
 
 ### 起動順序
@@ -19,9 +19,13 @@ kanata は 2 つの launchd デーモンから構成される。
 
 kanata 本体は起動時に `io.kanata.netd` Mach サービスへ接続し、vmnet サブネット情報を取得する(5 秒タイムアウト)。kanata-netd が起動していない場合、kanata は CLI の `--pod-subnet` 値をそのまま使って起動を続ける(best-effort)。
 
+Homebrew でインストールした場合、`brew install` 完了時点で kanata-netd・kanata は自動登録・起動される。手動での `launchctl bootstrap` は不要。
+
+手動で再登録する必要がある場合(例: アンインストール後の再登録)は以下を実行する。
+
 ```bash
-# 1. kanata-netd を先に登録・起動(vmnet を管理するため sudo が必要)
-sudo launchctl bootstrap gui/$(id -u) \
+# 1. kanata-netd を先に登録・起動
+launchctl bootstrap gui/$(id -u) \
   $(brew --prefix)/share/kanata/io.kanata.netd.plist
 
 # 2. kanata 本体を登録・起動
@@ -37,7 +41,7 @@ launchctl bootout gui/$(id -u) \
   $(brew --prefix)/share/kanata/io.kanata.kanata.plist
 
 # kanata-netd を停止(kanata 停止後に行う)
-sudo launchctl bootout gui/$(id -u) \
+launchctl bootout gui/$(id -u) \
   $(brew --prefix)/share/kanata/io.kanata.netd.plist
 ```
 
