@@ -34,6 +34,9 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     private let shimBinary: String
     private let kernelPath: String
     private let artifactsDir: String
+    /// kanata-probe バイナリを含む host 側ディレクトリ (例: .build/kanata-probe)。
+    /// shim が VM 内 /run/kanata/bin に ro virtiofs share でマウントする。
+    private let probeBinDir: String
     private let netdService: String
     private let runDir: String
     private let podSubnet: String   // e.g. "192.168.200.0"
@@ -60,6 +63,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         shimBinary: String,
         kernelPath: String,
         artifactsDir: String = ".artifacts",
+        probeBinDir: String = ".build/kanata-probe",
         netdService: String = "io.kanata.netd",
         // デフォルトは ~/.kanata/run (非 root で書ける)。M8 launchd 化後は /var/run/kanata に変更。
         runDir: String = "\(NSHomeDirectory())/.kanata/run",
@@ -71,6 +75,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         self.shimBinary = shimBinary
         self.kernelPath = kernelPath
         self.artifactsDir = artifactsDir
+        self.probeBinDir = probeBinDir
         self.netdService = netdService
         self.runDir = runDir
         self.podSubnet = podSubnet
@@ -602,6 +607,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         req.netdService = netdService
         req.kernelPath = pod.kernelPathOverride ?? kernelPath
         req.artifactsDir = artifactsDir
+        req.probeBinDir = probeBinDir
 
         func toShimSpec(_ c: ContainerSpec) -> ShimV1_ContainerSpec {
             var spec = ShimV1_ContainerSpec()

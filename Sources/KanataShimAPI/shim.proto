@@ -51,6 +51,8 @@ message CreatePodRequest {
     repeated ContainerSpec containers      = 11;  // 本体コンテナ (全コンテナ create 後に start)
     repeated VolumeSpec    volumes         = 12;  // Pod レベルのボリューム定義
     string run_dir         = 13;  // <run-dir> — shim がログを書く場所の親 (logs は run_dir/pods/<uid>/logs/)
+    // field 14: dns_config (ShimV1_DNSConfig)
+    string probe_bin_dir   = 15;  // kanata-probe バイナリを含む host 側ディレクトリ (VM 内 /run/kanata/bin に ro mount)
 }
 
 message CreatePodResponse {

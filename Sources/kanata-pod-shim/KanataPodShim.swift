@@ -106,6 +106,10 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
     /// lastState.terminated.exitCode / restartPolicy 判定に使う。
     private let exitFilePath: String
 
+    // virtiofs で全 Pod VM に注入する kanata-probe バイナリの VM 内絶対パス。
+    // ProbeRunner.kanataProbePath と一致させること。
+    private static let kanataProbePath = "/run/kanata/bin/kanata-probe"
+
     // VM lifecycle state (protected by lock)
     private var vmState: VMState = .idle
     private var vmPod: LinuxPod?
@@ -703,6 +707,17 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
             try FileManager.default.createDirectory(atPath: logBase, withIntermediateDirectories: true)
         }
 
+        // kanata-probe virtiofs share: host 側ディレクトリを全コンテナの /run/kanata/bin に ro mount。
+        // probeBinDir が空の場合は注入しない(後方互換/テスト用)。
+        let kanataProbeMounts: [Containerization.Mount] =
+            request.probeBinDir.isEmpty ? [] : [
+                Mount.share(
+                    source: request.probeBinDir,
+                    destination: "/run/kanata/bin",
+                    options: ["ro"]
+                )
+            ]
+
         for asset in assets {
             let spec = asset.spec
             let volumeMounts = buildVolumeMounts(
@@ -722,6 +737,7 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
                     config.process.workingDirectory = spec.workingDir
                 }
                 config.mounts += volumeMounts
+                config.mounts += kanataProbeMounts
                 if let criLog {
                     config.process.stdout = criLog.stdoutWriter
                     config.process.stderr = criLog.stderrWriter
@@ -904,22 +920,30 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
     // MARK: - resolv.conf 注入
 
     /// コンテナ内の /etc/resolv.conf に resolv.conf の内容を書き込む。
-    /// exec で `sh -c 'cat > /etc/resolv.conf'` 相当を実行する。
+    /// kanata-probe writefile を execve 直叩きで起動し、内容を stdin で渡す。
+    /// sh/printf に依存しないため distroless/scratch イメージでも動作する。
     /// 書き込みに失敗してもコンテナ起動は継続する (best-effort)。
     @available(macOS 26.0, *)
     private func injectResolvConf(pod: LinuxPod, containerID: String, content: String) async {
         guard !content.isEmpty else { return }
         do {
-            let escaped = content.replacingOccurrences(of: "'", with: "'\\''")
-            let script = "printf '%s' '\(escaped)' > /etc/resolv.conf"
+            // stdin ブリッジ: resolv.conf の内容を Data として 1 チャンク流し込む
+            let (stdinStream, stdinCont) = AsyncStream<Data>.makeStream()
+            if let data = content.data(using: .utf8) {
+                stdinCont.yield(data)
+            }
+            stdinCont.finish()
+            let stdinReader = GRPCStdinReader(stream: stdinStream)
+
             let stdoutAcc = DataAccumulator()
             let stderrAcc = DataAccumulator()
             let process = try await pod.execInContainer(
                 containerID,
                 processID: "resolv-conf-\(UUID().uuidString)"
             ) { config in
-                config.arguments = ["sh", "-c", script]
-                config.environmentVariables = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+                // kanata-probe writefile: stdin の内容を --path に書き込む
+                config.arguments = [Self.kanataProbePath, "writefile", "--path", "/etc/resolv.conf"]
+                config.stdin = stdinReader
                 config.stdout = ClosureWriter { data in stdoutAcc.append(data) }
                 config.stderr = ClosureWriter { data in stderrAcc.append(data) }
             }

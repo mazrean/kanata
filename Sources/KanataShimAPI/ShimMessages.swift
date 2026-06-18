@@ -248,6 +248,9 @@ public struct ShimV1_CreatePodRequest: Sendable {
     public var runDir: String = ""
     /// DNS 設定 (resolv.conf 生成に使う)
     public var dnsConfig: ShimV1_DNSConfig = ShimV1_DNSConfig()
+    /// kanata-probe バイナリを含むホスト側ディレクトリパス (例: .build/kanata-probe)。
+    /// VM 内の /run/kanata/bin に ro virtiofs share でマウントされる。
+    public var probeBinDir: String = ""
     public var unknownFields = SwiftProtobuf.UnknownStorage()
     public init() {}
 }
@@ -257,7 +260,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
 {
     public static let protoMessageName: String = "kanata.shim.v1.CreatePodRequest"
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\0\u{04}assigned_ip\0\0\u{05}netd_service\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\0\u{0A}init_containers\0\0\u{0B}containers\0\0\u{0C}volumes\0\0\u{0D}run_dir\0\0\u{0E}dns_config\0"
+        bytecode: "\0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\0\u{04}assigned_ip\0\0\u{05}netd_service\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\0\u{0A}init_containers\0\0\u{0B}containers\0\0\u{0C}volumes\0\0\u{0D}run_dir\0\0\u{0E}dns_config\0\0\u{0F}probe_bin_dir\0"
     )
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -280,6 +283,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
                 try decoder.decodeSingularMessageField(value: &v)
                 if let v { self.dnsConfig = v }
             }()
+            case 15: try { try decoder.decodeSingularStringField(value: &self.probeBinDir) }()
             default: break
             }
         }
@@ -298,6 +302,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
         if !self.volumes.isEmpty { try visitor.visitRepeatedMessageField(value: self.volumes, fieldNumber: 12) }
         if !self.runDir.isEmpty { try visitor.visitSingularStringField(value: self.runDir, fieldNumber: 13) }
         try visitor.visitSingularMessageField(value: self.dnsConfig, fieldNumber: 14)
+        if !self.probeBinDir.isEmpty { try visitor.visitSingularStringField(value: self.probeBinDir, fieldNumber: 15) }
         try unknownFields.traverse(visitor: &visitor)
     }
 
@@ -314,6 +319,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
         if lhs.volumes != rhs.volumes { return false }
         if lhs.runDir != rhs.runDir { return false }
         if lhs.dnsConfig != rhs.dnsConfig { return false }
+        if lhs.probeBinDir != rhs.probeBinDir { return false }
         if lhs.unknownFields != rhs.unknownFields { return false }
         return true
     }

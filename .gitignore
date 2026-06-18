@@ -6,3 +6,5 @@ DerivedData/
 .swiftpm/
 .claude/settings.local.json
 /.artifacts/
+# kanata-probe Go binary (canonical output: .build/kanata-probe/kanata-probe)
+/tools/kanata-probe/kanata-probe

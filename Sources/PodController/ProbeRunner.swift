@@ -10,7 +10,11 @@
 //   (ADR-0005: 非対称ルーティングで reply が戻らない)。したがって httpGet / tcpSocket は
 //   host 側の URLSession / NWConnection ではなく、対象コンテナ内 (= VM root netns を共有)
 //   で exec したシェルコマンドとして実行する。これにより exec probe と同じ in-VM 経路に統一する。
-//   httpGet の https は kubelet と同様に TLS 検証をスキップする (--no-check-certificate / -k)。
+//   httpGet の https は kubelet と同様に TLS 検証をスキップする (--insecure)。
+//
+// M15: コンテナイメージ内ツール依存の剥離
+//   httpGet / tcpSocket は virtiofs で注入した kanata-probe バイナリを execve 直叩きで呼び出す。
+//   sh / curl / wget / nc への依存を完全に排除し、distroless / scratch ベースのイメージでも動作する。
 //
 // probe の種類:
 //   - startup:   成功するまで liveness/readiness を抑止する
@@ -356,17 +360,17 @@ actor ProbeRunner {
         return result
     }
 
-    // MARK: - httpGet / tcpSocket probe コマンド生成 (M14: in-VM-netns)
+    // MARK: - httpGet / tcpSocket probe コマンド生成 (M15: kanata-probe execve 直叩き)
 
-    /// シェル単一引用符内に安全に埋め込めるようエスケープする ('→'\'')。
-    static func shSingleQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
+    /// virtiofs で注入した kanata-probe バイナリの絶対パス。
+    /// shim-inject 側の destination と一致させること。
+    static let kanataProbePath = "/run/kanata/bin/kanata-probe"
 
-    /// httpGet probe を Pod netns 内で実行するシェルコマンドを生成する。
+    /// httpGet probe を Pod netns 内で実行するコマンド配列を生成する。
     ///
-    /// curl を優先し、無ければ wget にフォールバックする。HTTP ステータス 200-399 を成功とする。
-    /// https の場合は kubelet と同様に TLS 検証をスキップする (curl -k / wget --no-check-certificate)。
+    /// kanata-probe バイナリを execve 直叩きする。sh を介さないためクォート不要。
+    /// HTTP ステータス 200-399 を成功とする。
+    /// https の場合は kubelet と同様に TLS 検証をスキップする (--insecure)。
     static func httpGetProbeCommand(
         host: String, port: Int, path: String, scheme: String,
         headers: [(String, String)], timeoutSeconds: Int
@@ -374,43 +378,23 @@ actor ProbeRunner {
         let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
         let lscheme = scheme.lowercased()
         let url = "\(lscheme)://\(host):\(port)\(normalizedPath)"
-        let qurl = shSingleQuote(url)
-        let isTLS = lscheme == "https"
 
-        // curl 経路: ステータスコードを取得して 200-399 を判定する。
-        var curlParts = ["curl", "-s", "-o", "/dev/null", "-m", "\(timeoutSeconds)"]
-        if isTLS { curlParts.append("-k") }
-        for (name, value) in headers {
-            curlParts.append("-H")
-            curlParts.append(shSingleQuote("\(name): \(value)"))
+        var args = [kanataProbePath, "httpget", "--url", url, "--timeout", "\(timeoutSeconds)"]
+        if lscheme == "https" {
+            args.append("--insecure")
         }
-        curlParts.append(contentsOf: ["-w", "'%{http_code}'", qurl, "2>/dev/null"])
-        let curl = "code=$(\(curlParts.joined(separator: " ")))"
-        let curlCheck = "\(curl) && [ \"$code\" -ge 200 ] && [ \"$code\" -lt 400 ]"
-
-        // wget フォールバック: busybox wget は 2xx 成功時のみ exit 0。
-        var wgetParts = ["wget", "-q", "-O", "/dev/null", "-T", "\(timeoutSeconds)"]
-        if isTLS { wgetParts.append("--no-check-certificate") }
         for (name, value) in headers {
-            wgetParts.append("--header")
-            wgetParts.append(shSingleQuote("\(name): \(value)"))
+            args.append("--header")
+            args.append("\(name): \(value)")
         }
-        wgetParts.append(qurl)
-        let wget = wgetParts.joined(separator: " ")
-
-        let script = "if command -v curl >/dev/null 2>&1; then \(curlCheck); else \(wget); fi"
-        return ["sh", "-c", script]
+        return args
     }
 
-    /// tcpSocket probe を Pod netns 内で実行するシェルコマンドを生成する。
+    /// tcpSocket probe を Pod netns 内で実行するコマンド配列を生成する。
     ///
-    /// nc -z を優先し、無ければ curl の telnet スキームで接続確立を確認する。
+    /// kanata-probe バイナリを execve 直叩きする。sh を介さないためクォート不要。
     static func tcpSocketProbeCommand(host: String, port: Int, timeoutSeconds: Int) -> [String] {
-        let qhost = shSingleQuote(host)
-        let nc = "nc -z -w \(timeoutSeconds) \(qhost) \(port) 2>/dev/null"
-        let curl = "curl -s -m \(timeoutSeconds) \(shSingleQuote("telnet://\(host):\(port)")) </dev/null >/dev/null 2>&1"
-        let script = "if command -v nc >/dev/null 2>&1; then \(nc); else \(curl); fi"
-        return ["sh", "-c", script]
+        [kanataProbePath, "tcp", "--host", host, "--port", "\(port)", "--timeout", "\(timeoutSeconds)"]
     }
 }
 

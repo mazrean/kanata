@@ -3,6 +3,8 @@
         spike-s5 \
         build-nat-kernel fetch-nat-kernel-source \
         build-gw-image \
+        build-kanata-probe \
+        build-probe-test-image \
         kanata-install kanata-uninstall \
         netd-install netd-uninstall xpc-gate two-shim \
         shim-smoke \
@@ -10,6 +12,7 @@
         kind-up kind-down kind-up-m10 kind-down-m10 \
         kind-up-overlay kind-down-overlay \
         e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 e2e-m8 e2e-m9 e2e-m10 e2e-m11 e2e-m12 \
+        e2e-m15 \
         e2e-regression-m12 e2e-overlay test clean distclean
 
 # ---------------------------------------------------------------------------
@@ -52,6 +55,16 @@ GW_IMAGE_REF        := docker.io/kanata/gateway:latest
 # CLT(非 Xcode)での swift build は .build/arch-apple-macosx/{debug,release} に出力する
 BUILD_DIR        := .build/$(shell uname -m)-apple-macosx/debug
 RELEASE_DIR      := .build/$(shell uname -m)-apple-macosx/release
+
+# kanata-probe static ARM64 binary (injected into Pod VMs via virtiofs)
+KANATA_PROBE_DIR  := .build/kanata-probe
+KANATA_PROBE_DEST := $(KANATA_PROBE_DIR)/kanata-probe
+KANATA_PROBE_SRC  := tools/kanata-probe
+
+# probe-test OCI image (distroless + static echo-server; used by e2e-m15)
+PROBE_TEST_IMAGE_DIR  := $(ARTIFACTS_DIR)/probe-test-image
+PROBE_TEST_IMAGE_REF  := docker.io/kanata/probe-test:latest
+PROBE_TEST_DOCKERFILE := images/probe-test
 ENTITLEMENTS     := signing/vm.entitlements
 
 # Binaries that need VM entitlements (add to this list as spike targets are added)
@@ -567,6 +580,45 @@ build-gw-image:
 	@echo "==> gw image built: $(GW_IMAGE_DIR)"
 
 # ---------------------------------------------------------------------------
+# build-kanata-probe: static ARM64 Go binary for in-VM probe execution
+#
+# Injected into Pod VMs via virtiofs and invoked via execInContainer.
+# CGO_ENABLED=0 GOOS=linux GOARCH=arm64 ensures a fully static single file.
+# Uses only stdlib: net/http, net, crypto/tls, os.
+# ---------------------------------------------------------------------------
+build-kanata-probe:
+	@echo "==> Building kanata-probe (static ARM64)"
+	@mkdir -p $(KANATA_PROBE_DIR)
+	cd $(KANATA_PROBE_SRC) && \
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+		-ldflags '-s -w' \
+		-o $(abspath $(KANATA_PROBE_DEST)) \
+		.
+	@echo "==> kanata-probe built: $(KANATA_PROBE_DEST)"
+
+# ---------------------------------------------------------------------------
+# build-probe-test-image: distroless + static echo-server OCI image for e2e-m15
+#
+# Contains only the static echo-server binary (HTTP :8080, TCP :8081).
+# No sh/curl/nc/printf — used to prove kanata-probe drives probes independently
+# of container-resident tools.
+#
+# Requires: docker with buildx + linux/arm64 emulation (or native arm64 host).
+# Output: $(PROBE_TEST_IMAGE_DIR)/ (OCI layout) + $(PROBE_TEST_IMAGE_DIR).tar
+# ---------------------------------------------------------------------------
+build-probe-test-image:
+	@echo "==> Building probe-test image (distroless ARM64)"
+	@mkdir -p $(PROBE_TEST_IMAGE_DIR)
+	docker buildx build --platform linux/arm64 \
+		-t $(PROBE_TEST_IMAGE_REF) \
+		--output type=oci,dest=$(PROBE_TEST_IMAGE_DIR).tar \
+		$(PROBE_TEST_DOCKERFILE)/
+	@mkdir -p $(PROBE_TEST_IMAGE_DIR)
+	tar -xf $(PROBE_TEST_IMAGE_DIR).tar -C $(PROBE_TEST_IMAGE_DIR)
+	@rm -f $(PROBE_TEST_IMAGE_DIR).tar
+	@echo "==> probe-test image built: $(PROBE_TEST_IMAGE_DIR)"
+
+# ---------------------------------------------------------------------------
 # spike-s2-testa: Test A (masquerade あり) + Test B を NAT カーネルで実行
 # D2 の知見: クライアントのルート設定を先に (gateway セットアップ前に client route add)
 #            Pod VM のデフォルトルートを gateway に向ける必要がある
@@ -1066,6 +1118,38 @@ e2e-m12: build
 	[ -f .artifacts/nat-kernel/vmlinux ] || \
 		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1); \
 	KUBE_CONTEXT=$(KUBE_CONTEXT_M10) bash e2e/e2e-m12.sh; \
+	if [ -n "$$ORIG_CTX" ] && [ "$$ORIG_CTX" != "$(KUBE_CONTEXT_M10)" ]; then \
+		echo "==> context を $$ORIG_CTX に復元"; \
+		kubectl config use-context "$$ORIG_CTX"; \
+	fi
+
+# ---------------------------------------------------------------------------
+# e2e-m15: M15 受け入れテスト: distroless/scratch probe + resolv.conf 注入
+#
+# 前提:
+#   - make kind-up-m10 済み
+#   - make build 済み (kanata + kanata-pod-shim)
+#   - make build-kanata-probe 済み (.build/kanata-probe/kanata-probe)
+#   - make build-probe-test-image 済み (.artifacts/probe-test-image/)
+#   - kanata-netd 起動中
+#   - NAT カーネル (.artifacts/nat-kernel/vmlinux) ビルド済み
+# ---------------------------------------------------------------------------
+e2e-m15: build
+	@echo "==> e2e-m15: distroless probe + resolv.conf 注入 受け入れテスト"
+	@ORIG_CTX=$$(kubectl config current-context 2>/dev/null || echo ""); \
+	kubectl --context $(KUBE_CONTEXT_M10) cluster-info --request-timeout=5s >/dev/null 2>&1 || \
+		(echo "ERROR: kind クラスタ $(KUBE_CONTEXT_M10) が起動していません。make kind-up-m10 を先に実行してください"; exit 1); \
+	[ -f .artifacts/nat-kernel/vmlinux ] || \
+		(echo "ERROR: NAT カーネルが見つかりません (.artifacts/nat-kernel/vmlinux)。make build-nat-kernel を実行してください"; exit 1); \
+	[ -f $(KANATA_PROBE_DEST) ] || \
+		(echo "ERROR: kanata-probe が見つかりません ($(KANATA_PROBE_DEST))。make build-kanata-probe を実行してください"; exit 1); \
+	[ -d $(PROBE_TEST_IMAGE_DIR) ] || \
+		(echo "ERROR: probe-test イメージが見つかりません ($(PROBE_TEST_IMAGE_DIR))。make build-probe-test-image を実行してください"; exit 1); \
+	KUBE_CONTEXT=$(KUBE_CONTEXT_M10) \
+	KANATA_PROBE_BIN=$(abspath $(KANATA_PROBE_DEST)) \
+	PROBE_TEST_IMAGE_DIR=$(abspath $(PROBE_TEST_IMAGE_DIR)) \
+	PROBE_TEST_IMAGE_REF=$(PROBE_TEST_IMAGE_REF) \
+	bash e2e/e2e-m15.sh; \
 	if [ -n "$$ORIG_CTX" ] && [ "$$ORIG_CTX" != "$(KUBE_CONTEXT_M10)" ]; then \
 		echo "==> context を $$ORIG_CTX に復元"; \
 		kubectl config use-context "$$ORIG_CTX"; \
