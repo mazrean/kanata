@@ -182,3 +182,10 @@ kata prebuilt カーネルは `CONFIG_NF_NAT` が無効のため、ゲートウ�
 が動作しない。`make build-nat-kernel` で `containerization` upstream の `kernel/config-arm64`
 (NAT モジュール有効)を使って linux-6.18.5 をビルドする (Docker が必要、所要時間 ~10 分)。
 成果物: `.artifacts/nat-kernel/vmlinux`。詳細: `docs/adr/0005-gateway-vm-networking.md`
+
+## ドキュメント
+
+| ガイド | 内容 |
+|---|---|
+| [ユーザーガイド](./docs/user/README.md) | インストール・設定・運用・ネットワーク・トラブルシュート |
+| [開発者ガイド](./docs/dev/README.md) | アーキテクチャ・ビルド・テスト・コントリビュート |
