@@ -1,4 +1,5 @@
 import ArgumentParser
+import ControlPlane
 import Foundation
 import GatewayVM
 import KanataCore
@@ -108,6 +109,36 @@ struct Kanata: AsyncParsableCommand {
     @Option(help: "Directory to watch for static pod manifests (disabled if not set).")
     var staticPodPath: String = ""
 
+    /// 埋め込み CP static pod を自動展開するかどうか。
+    ///   on  (デフォルト) = 埋め込みテンプレートを --cp-manifest-dir に展開して読む。
+    ///   off             = 埋め込み展開を行わない (--static-pod-path が別途指定されている場合も同様)。
+    @Option(help: "Control plane embedded manifest mode: on (default, materialize embedded CP manifests) or off.")
+    var controlPlane: String = "on"
+
+    /// 埋め込み CP manifest を展開するディレクトリ (controlPlane=on 時のみ使用)。
+    @Option(help: "Directory where embedded CP manifests are materialized (default: ~/.kanata/static-pods).")
+    var cpManifestDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/static-pods"
+
+    /// CP コンポーネントが参照する PKI ディレクトリ (証明書・kubeconfig)。
+    @Option(help: "PKI directory for CP components (certs/kubeconfig, default: ~/.kanata/pki).")
+    var cpPkiDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/pki"
+
+    /// kube-apiserver の Pod IP。空の場合は podSubnet の .2 を使う。
+    @Option(help: "kube-apiserver Pod IP (default: podSubnet .2, e.g. 192.168.200.2).")
+    var cpApiserverIP: String = ""
+
+    /// etcd の Pod IP。空の場合は podSubnet の .3 を使う。
+    @Option(help: "etcd Pod IP (default: podSubnet .3, e.g. 192.168.200.3).")
+    var cpEtcdIP: String = ""
+
+    /// 埋め込む kube-apiserver/controller-manager/scheduler のイメージバージョン。
+    @Option(help: "Kubernetes version tag for CP component images (default: v1.36.0).")
+    var cpK8sVersion: String = "v1.36.0"
+
+    /// 埋め込む etcd のイメージバージョン。
+    @Option(help: "etcd image version for CP (default: 3.5.16-0).")
+    var cpEtcdVersion: String = "3.5.16-0"
+
     mutating func run() async throws {
         // launchd / 手動 / e2e 全経路で run-dir を保証する(e2e スクリプトの mkdir に頼らない)。
         try? FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
@@ -147,13 +178,6 @@ struct Kanata: AsyncParsableCommand {
             logger.warning("M11 mTLS: cluster has no certificate-authority-data, mTLS peer cert will be nil")
             return nil
         }()
-
-        let kanataConfig = KanataConfig(
-            nodeName: nodeName,
-            kubeconfigPath: kubeconfig,
-            kubeletPort: kubeletPort,
-            staticPodPath: staticPodPath.isEmpty ? nil : staticPodPath
-        )
 
         // M12 node identity: bootstrap-mode=on のとき、bootstrap token で client CSR を提出し
         // csrapprover による自動承認を待って node client cert を取得する。
@@ -198,14 +222,6 @@ struct Kanata: AsyncParsableCommand {
             logger.info("kanata: bootstrap-mode=off, using admin kubeconfig")
         }
 
-        let nodeController = NodeController(
-            config: kanataConfig,
-            nodeClient: kubeClient,
-            leaseClient: kubeClient,
-            rawRestClient: rawRestClient,
-            logger: logger
-        )
-
         // shimBinary が空の場合は kanata と同ディレクトリの kanata-pod-shim を使う
         let resolvedShimBinary: String
         if shimBinary.isEmpty {
@@ -234,6 +250,67 @@ struct Kanata: AsyncParsableCommand {
             logger.info("kanata: netd subnet 未取得 — CLI podSubnet を使用", metadata: ["podSubnet": .string(podSubnet)])
         }
 
+        // M16 CP 埋め込み: podSubnet 確定後(netd 整合済み)、StaticPodSource 初期化前に
+        // CP manifest を展開する。IP 導出は確定後の podSubnet を使うため、この位置に置く。
+        // --static-pod-path が明示指定されている場合は既存ディレクトリを優先し、埋め込み展開は行わない
+        // (M13 e2e の回帰防止: cp-bootstrap.sh が生成したディレクトリを上書きしない)。
+        let effectiveStaticPodPath: String?
+        if !staticPodPath.isEmpty {
+            // 明示指定された場合はそのまま使う
+            effectiveStaticPodPath = staticPodPath
+            logger.info("kanata: static-pod-path 明示指定 — 埋め込み CP materialize をスキップ",
+                        metadata: ["path": .string(staticPodPath)])
+        } else if controlPlane == "on" {
+            // podSubnet の先頭 3 オクテットから .2/.3 を導出する。
+            // 例: "192.168.200.0" → apiserver "192.168.200.2", etcd "192.168.200.3"
+            let subnetParts = podSubnet.components(separatedBy: ".")
+            let subnetPrefix = subnetParts.count == 4
+                ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2])"
+                : "192.168.200"
+            let apiserverIP = cpApiserverIP.isEmpty ? "\(subnetPrefix).2" : cpApiserverIP
+            let etcdIP = cpEtcdIP.isEmpty ? "\(subnetPrefix).3" : cpEtcdIP
+            do {
+                _ = try ControlPlaneStaticPods.materialize(
+                    into: cpManifestDir,
+                    parameters: .init(
+                        apiserverIP: apiserverIP,
+                        etcdIP: etcdIP,
+                        pkiDir: cpPkiDir,
+                        k8sVersion: cpK8sVersion,
+                        etcdVersion: cpEtcdVersion
+                    ),
+                    logger: logger
+                )
+                logger.info(
+                    "CP embedded manifests materialized to \(cpManifestDir) (apiserver=\(apiserverIP) etcd=\(etcdIP))"
+                )
+                effectiveStaticPodPath = cpManifestDir
+            } catch {
+                logger.error("kanata: CP manifest materialize 失敗 — static pod を無効化して継続",
+                             metadata: ["error": .string("\(error)")])
+                effectiveStaticPodPath = nil
+            }
+        } else {
+            // controlPlane == "off" かつ --static-pod-path 未指定 → static pod 無効
+            effectiveStaticPodPath = nil
+            logger.info("kanata: controlPlane=off かつ static-pod-path 未指定 — static pod 無効")
+        }
+
+        let kanataConfig = KanataConfig(
+            nodeName: nodeName,
+            kubeconfigPath: kubeconfig,
+            kubeletPort: kubeletPort,
+            staticPodPath: effectiveStaticPodPath
+        )
+
+        let nodeController = NodeController(
+            config: kanataConfig,
+            nodeClient: kubeClient,
+            leaseClient: kubeClient,
+            rawRestClient: rawRestClient,
+            logger: logger
+        )
+
         let podRuntime = PodRuntimeImpl(
             shimBinary: resolvedShimBinary,
             kernelPath: kernelPath,
@@ -252,8 +329,12 @@ struct Kanata: AsyncParsableCommand {
             logger: Logger(label: "kanata.resolver")
         )
 
-        // --static-pod-path が指定されている場合のみ StaticPodSource を初期化する。
-        // 未指定(従来挙動)では nil を渡して static pod 機能を無効にする(回帰防止)。
+        // effectiveStaticPodPath が確定している場合のみ StaticPodSource を初期化する。
+        // nil の場合は static pod 機能を無効にする(回帰防止)。
+        // effectiveStaticPodPath は上記の CP materialize ブロックで決定される:
+        //   - --static-pod-path 明示指定 → そのパス
+        //   - controlPlane=on           → cpManifestDir (materialize 先)
+        //   - controlPlane=off かつ未指定 → nil
         let staticPodSource: (any StaticPodEventSource)?
         if let spPath = kanataConfig.staticPodPath {
             logger.info("kanata: static pod path set", metadata: ["path": .string(spPath)])

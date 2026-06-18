@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kube-scheduler
+  namespace: kube-system
+  annotations:
+    kanata.io/static-pod: "true"
+spec:
+  containers:
+  - name: kube-scheduler
+    image: registry.k8s.io/kube-scheduler:{{K8S_VERSION}}
+    command:
+    - kube-scheduler
+    - --authentication-kubeconfig=/etc/kubernetes/pki/scheduler.conf
+    - --authorization-kubeconfig=/etc/kubernetes/pki/scheduler.conf
+    - --bind-address=0.0.0.0
+    - --kubeconfig=/etc/kubernetes/pki/scheduler.conf
+    - --leader-elect=false
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+    volumeMounts:
+    - mountPath: /etc/kubernetes/pki
+      name: k8s-certs
+      readOnly: true
+  volumes:
+  - name: k8s-certs
+    hostPath:
+      path: {{PKI_DIR}}
+      type: DirectoryOrCreate
+  restartPolicy: Always

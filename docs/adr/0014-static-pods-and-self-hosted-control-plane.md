@@ -217,3 +217,98 @@ PodController が `PodSpec.podIP` に注入する。
 - PKI 配送は**案 C(virtiofs hostPath 共有)を採用。bootstrap が `cp-bootstrap.sh` で実装済み**。Mac ホストの PKI ディレクトリを virtiofs で各 CP VM の `/etc/kubernetes/pki` にマウントする。kanata hostPath allowlist への PKI パス追加が必要。
 - e2e(e2e-m13.sh)は kind に依存せず、kanata + 自前 CP で `kubectl get nodes` を通す
   最小構成を検証する。
+
+---
+
+## 追記 — CP static pod manifest の Resource Bundle 埋め込み(M16 対応)
+
+- Date: 2026-06-18
+- Status: Accepted
+
+### 背景と動機
+
+M13 では `cp-bootstrap.sh` の heredoc が CP static pod manifest を `$STATIC_POD_DIR` に
+生成し、kanata が `--static-pod-path` でそのディレクトリを読んでいた。
+この方式には以下の課題がある:
+
+- kanata 起動前にスクリプトを手動実行する必要があり、デフォルト起動フローが煩雑。
+- manifest とバイナリのバージョンが分離していて、バージョン不整合が生じやすい。
+
+### 決定内容
+
+**CP static pod manifest 4 本を kanata の Resource Bundle として埋め込み、
+起動時にデフォルトで materialize して読み込む。**
+
+#### 埋め込みファイル
+
+```
+Sources/kanata/Resources/control-plane/
+  etcd.yaml
+  kube-apiserver.yaml
+  kube-controller-manager.yaml
+  kube-scheduler.yaml
+```
+
+4 ファイルは `cp-bootstrap.sh` の heredoc 本文と同一内容で、
+シェル変数だけを以下のプレースホルダトークンに置換してある:
+
+| シェル変数 | プレースホルダ |
+|---|---|
+| `${CP_APISERVER_IP}` | `{{CP_APISERVER_IP}}` |
+| `${CP_ETCD_IP}` | `{{CP_ETCD_IP}}` |
+| `${PKI_DIR}` | `{{PKI_DIR}}` |
+| `${K8S_VERSION}` | `{{K8S_VERSION}}` |
+| `${ETCD_VERSION}` | `{{ETCD_VERSION}}` |
+
+#### 起動時フロー(デフォルト: `--control-plane on`)
+
+1. kanata は起動時に `ControlPlaneStaticPods.materialize(into:parameters:logger:)` を呼び出す。
+2. `Bundle.module` の `control-plane/*.yaml` を読み、5 トークンを実引数で置換する。
+3. 置換後のファイルを `--cp-manifest-dir`(デフォルト `~/.kanata/static-pods`)に書き出す。
+4. そのディレクトリを `StaticPodSource` に渡して CP コンポーネントを起動する。
+
+#### 優先順位
+
+以下の 3 軸で決定する(上が優先):
+
+| 条件 | 動作 |
+|---|---|
+| `--static-pod-path` が明示指定 | 埋め込み materialize を **行わず**、指定ディレクトリをそのまま使う |
+| `--control-plane on`(デフォルト) | 埋め込みテンプレートを `--cp-manifest-dir` へ materialize して使う |
+| `--control-plane off` | static pod を無効にする(CP を起動しない) |
+
+`--static-pod-path` 明示指定は最高優先であり、`--control-plane` の設定によらず埋め込み処理をスキップする。
+
+#### CLI フラグ一覧
+
+| フラグ | デフォルト | 説明 |
+|---|---|---|
+| `--control-plane` | `on` | `on` で埋め込み CP を使う。`off` で CP なし |
+| `--cp-pki-dir` | `~/.kanata/pki` | PKI ファイルのディレクトリ(`{{PKI_DIR}}` に代入) |
+| `--cp-manifest-dir` | `~/.kanata/static-pods` | materialize 先ディレクトリ |
+| `--cp-apiserver-ip` | `` (podSubnet から `.2` を導出) | apiserver VM の固定 IP |
+| `--cp-etcd-ip` | `` (podSubnet から `.3` を導出) | etcd VM の固定 IP |
+| `--cp-k8s-version` | `v1.36.0` | K8s コンポーネントのイメージタグ |
+| `--cp-etcd-version` | `3.5.16-0` | etcd のイメージタグ |
+
+#### 責務分界
+
+| 責務 | 担当 |
+|---|---|
+| CP static pod manifest の materialize | kanata 本体(`ControlPlaneStaticPods.swift`) |
+| PKI/kubeconfig 生成(openssl) | `cp-bootstrap.sh` の PKI 部(変更なし) |
+| bootstrap token 登録 | `cp-bootstrap.sh` + e2e スクリプト(変更なし) |
+
+`cp-bootstrap.sh` は PKI/kubeconfig 生成のみを担う。
+manifest 生成は kanata 本体(`ControlPlane` ターゲット)へ移管済みであり、
+`cp-bootstrap.sh` の manifest 生成 heredoc は削除された。
+
+### Consequences
+
+- kanata のデフォルト起動で CP が立ち上がるため、`cp-bootstrap.sh` は PKI/kubeconfig 生成のみを
+  事前に実行すればよい(manifest 生成不要)。
+- `e2e-m13.sh` は埋め込みデフォルト経路(`--control-plane on`)に切り替え済み。
+  `--static-pod-path` による明示指定は引き続き動作するが、e2e での利用はなくなった。
+- `cp-bootstrap.sh` の manifest 生成 heredoc は削除済みであり、二重管理は解消された。
+- バイナリに manifest が含まれるため、テンプレート変更はバイナリ再ビルドが必要になる。
+  これはバージョン整合が自然に取れるトレードオフとして受け入れる。

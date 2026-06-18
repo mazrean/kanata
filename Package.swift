@@ -197,6 +197,17 @@ let package = Package(
 
         // MARK: - Main executables
 
+        .target(
+            name: "ControlPlane",
+            dependencies: [
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/ControlPlane",
+            resources: [
+                .copy("Resources/control-plane"),
+            ]
+        ),
+
         .executableTarget(
             name: "kanata",
             dependencies: [
@@ -208,6 +219,7 @@ let package = Package(
                 "KubeletServer",
                 "GatewayVM",
                 "StaticPodSource",
+                "ControlPlane",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Logging", package: "swift-log"),
             ],
@@ -445,6 +457,16 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Tests/StaticPodSourceTests"
+        ),
+        .testTarget(
+            name: "ControlPlaneTests",
+            dependencies: [
+                "ControlPlane",
+                "StaticPodSource",
+                .product(name: "SwiftkubeModel", package: "model"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Tests/ControlPlaneTests"
         ),
     ]
 )

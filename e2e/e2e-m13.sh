@@ -3,10 +3,13 @@
 #
 # 検証シナリオ:
 #   T0: クリーンアップ + 前提確認
-#   T1: cp-bootstrap.sh 実行 — PKI / manifest 生成(VM 起動なし、apiserver 不在で正常)
-#   T2: static pod manifest 存在確認(4 コンポーネント)
-#   T3: kanata 起動 — --static-pod-path で CP コンポーネントを VM として起動
+#   T1: cp-bootstrap.sh 実行 — PKI / kubeconfig 生成(VM 起動なし、apiserver 不在で正常)
+#       manifest 生成は kanata 埋め込みに移管済み。cp-bootstrap.sh は PKI/kubeconfig のみ生成。
+#   T2: kanata が materialize した manifest の存在確認(kanata 起動後に --cp-manifest-dir を確認)
+#   T3: kanata 起動 — 埋め込みデフォルト経路(--control-plane on)で CP を起動
 #       admin.conf (system:masters) を --kubeconfig に直結。bootstrap-mode 不使用。
+#       kanata は起動時に Bundle.module の control-plane/*.yaml を --cp-manifest-dir へ
+#       materialize し、StaticPodSource に渡して CP VM を起動する。
 #   T4: 到達性ゲート — kanata が CP VM を起こした後に nc + /healthz で確認
 #       (generous timeout: CP_BOOT_TIMEOUT, デフォルト 300s)
 #   T5: Node Ready 確認
@@ -21,18 +24,19 @@
 #   - e2e/cp-bootstrap.sh が実装済み
 #
 # cp-bootstrap.sh の契約:
-#   入力環境変数: CP_APISERVER_IP / CP_ETCD_IP / CP_KUBECONFIG / STATIC_POD_DIR
-#                 PKI_DIR / ARTIFACTS_DIR / KERNEL_PATH / NAT_KERNEL_PATH
+#   入力環境変数: CP_APISERVER_IP / CP_ETCD_IP / CP_KUBECONFIG / PKI_DIR
+#                 ARTIFACTS_DIR / KERNEL_PATH / NAT_KERNEL_PATH
 #   出力:
 #     - PKI_DIR/ に CA / 証明書 / SA 鍵ペア
 #     - CP_KUBECONFIG (admin.conf, system:masters)
-#     - STATIC_POD_DIR/ に 4 manifest (etcd/kube-apiserver/kube-controller-manager/kube-scheduler)
-#   注意: bootstrap token 登録は行わない(apiserver 未起動のため)
+#   注意: bootstrap token 登録・manifest 生成は行わない
+#         manifest は kanata が起動時に --cp-manifest-dir へ materialize する
 #
 # 環境変数:
 #   KANATA_BIN / SHIM_BIN / KERNEL_PATH / NAT_KERNEL_PATH / ARTIFACTS_DIR / RUN_DIR
 #   POD_SUBNET / NETD_SERVICE / KUBELET_PORT
 #   CP_APISERVER_IP / CP_ETCD_IP / CP_KUBECONFIG / STATIC_POD_DIR / PKI_DIR
+#   K8S_VERSION / ETCD_VERSION
 #   READY_TIMEOUT / CP_BOOT_TIMEOUT
 #
 # POD_SUBNET について:
@@ -69,8 +73,14 @@ CP_BOOT_TIMEOUT="${CP_BOOT_TIMEOUT:-300}"
 CP_APISERVER_IP="${CP_APISERVER_IP:-${POD_SUBNET%.*}.2}"
 CP_ETCD_IP="${CP_ETCD_IP:-${POD_SUBNET%.*}.3}"
 CP_KUBECONFIG="${CP_KUBECONFIG:-$HOME/.kanata/m13-cp.kubeconfig}"
+# STATIC_POD_DIR: kanata が --cp-manifest-dir として manifest を materialize する先。
+# cp-bootstrap.sh は manifest を生成しないため、このディレクトリには kanata が書き込む。
 STATIC_POD_DIR="${STATIC_POD_DIR:-$HOME/.kanata/static-pods}"
 PKI_DIR="${PKI_DIR:-$HOME/.kanata/pki}"
+# K8S_VERSION / ETCD_VERSION: kanata に --cp-k8s-version / --cp-etcd-version で渡す。
+# kanata のデフォルト値(v1.36.0 / 3.5.16-0)と同じだが、明示指定で e2e 内で管理する。
+K8S_VERSION="${K8S_VERSION:-v1.36.0}"
+ETCD_VERSION="${ETCD_VERSION:-3.5.16-0}"
 CP_BOOTSTRAP_SCRIPT="${CP_BOOTSTRAP_SCRIPT:-$SCRIPT_DIR/cp-bootstrap.sh}"
 
 NODE_NAME="$(hostname | tr '[:upper:]' '[:lower:]')"
@@ -226,16 +236,17 @@ fi
 pass "T0: クリーンアップ完了"
 
 # ---------------------------------------------------------------------------
-# T1: cp-bootstrap.sh 実行 — PKI / manifest 生成
+# T1: cp-bootstrap.sh 実行 — PKI / kubeconfig 生成
 #
 # この時点では apiserver は起動していない(kanata はまだ動いていない)。
-# cp-bootstrap.sh は PKI 生成と static pod manifest 出力のみを行い、
-# VM の起動や apiserver への接続は一切行わない。
+# cp-bootstrap.sh は PKI 生成と kubeconfig 生成のみを行い、
+# manifest 生成・VM 起動・apiserver への接続は一切行わない。
+# manifest は T3 で kanata が --cp-manifest-dir へ materialize する。
 # ---------------------------------------------------------------------------
-log "T1: CP bootstrap — PKI / manifest 生成"
+log "T1: CP bootstrap — PKI / kubeconfig 生成"
 
 log "  cp-bootstrap.sh 実行: $CP_BOOTSTRAP_SCRIPT"
-export CP_APISERVER_IP CP_ETCD_IP CP_KUBECONFIG STATIC_POD_DIR PKI_DIR \
+export CP_APISERVER_IP CP_ETCD_IP CP_KUBECONFIG PKI_DIR \
        ARTIFACTS_DIR KERNEL_PATH NAT_KERNEL_PATH
 bash "$CP_BOOTSTRAP_SCRIPT" || {
     fail "T1: cp-bootstrap.sh が失敗しました"
@@ -247,56 +258,50 @@ bash "$CP_BOOTSTRAP_SCRIPT" || {
 }
 log "  admin kubeconfig: $CP_KUBECONFIG"
 
-pass "T1: PKI / manifest 生成完了"
+pass "T1: PKI / kubeconfig 生成完了"
 
 # ---------------------------------------------------------------------------
-# T2: static pod manifest 存在確認
-#
-# cp-bootstrap.sh が 4 コンポーネントの manifest を STATIC_POD_DIR に出力したことを確認。
+# T2 の manifest 確認は kanata 起動(T3)後に行う。
+# kanata が --cp-manifest-dir($STATIC_POD_DIR)へ materialize してから存在を確認する。
+# 実際の確認処理は T3 起動直後のブロックに記載。
 # ---------------------------------------------------------------------------
-log "T2: static pod manifest 存在確認"
-
-REQUIRED_MANIFESTS=(etcd kube-apiserver kube-controller-manager kube-scheduler)
-for comp in "${REQUIRED_MANIFESTS[@]}"; do
-    found=0
-    for ext in yaml json yml; do
-        if [ -f "$STATIC_POD_DIR/${comp}.${ext}" ]; then
-            found=1
-            log "  manifest 確認: ${comp}.${ext}"
-            break
-        fi
-    done
-    if [ "$found" -ne 1 ]; then
-        fail "T2: static pod manifest が見つかりません: $STATIC_POD_DIR/${comp}.{yaml,json}"
-    fi
-done
-
-pass "T2: 4 コンポーネントの static pod manifest が存在する"
 
 # ---------------------------------------------------------------------------
-# T3: kanata 起動 — CP VM を static pod として起動
+# T3: kanata 起動 — 埋め込みデフォルト経路で CP を起動
 #
 # --kubeconfig に cp-bootstrap.sh が生成した admin.conf (system:masters) を使う。
 # bootstrap-mode / bootstrap-token / csr-mode / auth-mode は使わない:
 #   - これらは既存の apiserver を前提とした M9-M12 の機能
 #   - 自前 CP の初回起動では apiserver がまだ存在しないため両立しない
 #   - admin.conf (system:masters) で直接接続するのが最小実証として正しい
+#
+# --control-plane on(デフォルト)により、kanata は起動時に
+# Bundle.module の control-plane/*.yaml を --cp-manifest-dir($STATIC_POD_DIR)へ
+# materialize し、StaticPodSource に渡して CP VM を起動する。
+# cp-bootstrap.sh が生成した PKI(SAN = CP_APISERVER_IP/CP_ETCD_IP)と
+# kanata が materialize する manifest の IP は --cp-apiserver-ip / --cp-etcd-ip で一致させる。
 # ---------------------------------------------------------------------------
-log "T3: kanata 起動 (admin.conf 直結)"
+log "T3: kanata 起動 (admin.conf 直結、埋め込みデフォルト経路)"
 
 > "$LOG_FILE"
 "$KANATA_BIN" \
-    --node-name       "$NODE_NAME" \
-    --kubeconfig      "$CP_KUBECONFIG" \
-    --kubelet-port    "$KUBELET_PORT" \
-    --shim-binary     "$SHIM_BIN" \
-    --kernel-path     "$KERNEL_PATH" \
-    --nat-kernel-path "$NAT_KERNEL_PATH" \
-    --artifacts-dir   "$ARTIFACTS_DIR" \
-    --run-dir         "$RUN_DIR" \
-    --pod-subnet      "$POD_SUBNET" \
-    --netd-service    "$NETD_SERVICE" \
-    --static-pod-path "$STATIC_POD_DIR" \
+    --node-name        "$NODE_NAME" \
+    --kubeconfig       "$CP_KUBECONFIG" \
+    --kubelet-port     "$KUBELET_PORT" \
+    --shim-binary      "$SHIM_BIN" \
+    --kernel-path      "$KERNEL_PATH" \
+    --nat-kernel-path  "$NAT_KERNEL_PATH" \
+    --artifacts-dir    "$ARTIFACTS_DIR" \
+    --run-dir          "$RUN_DIR" \
+    --pod-subnet       "$POD_SUBNET" \
+    --netd-service     "$NETD_SERVICE" \
+    --control-plane    on \
+    --cp-pki-dir       "$PKI_DIR" \
+    --cp-manifest-dir  "$STATIC_POD_DIR" \
+    --cp-apiserver-ip  "$CP_APISERVER_IP" \
+    --cp-etcd-ip       "$CP_ETCD_IP" \
+    --cp-k8s-version   "$K8S_VERSION" \
+    --cp-etcd-version  "$ETCD_VERSION" \
     >> "$LOG_FILE" 2>&1 &
 KANATA_PID=$!
 log "  PID=$KANATA_PID, ログ: $LOG_FILE"
@@ -304,16 +309,51 @@ log "  PID=$KANATA_PID, ログ: $LOG_FILE"
 pass "T3: kanata 起動"
 
 # ---------------------------------------------------------------------------
+# T2: kanata が materialize した manifest の存在確認
+#
+# kanata は起動時に --cp-manifest-dir($STATIC_POD_DIR)へ 4 yaml を書き出す。
+# 起動直後(数秒以内)に完了するため、短い待機で確認する。
+# ---------------------------------------------------------------------------
+log "T2: materialize manifest 確認 (出力先: $STATIC_POD_DIR)"
+
+REQUIRED_MANIFESTS=(etcd kube-apiserver kube-controller-manager kube-scheduler)
+MANIFEST_TIMEOUT=30
+elapsed=0
+while [ "$elapsed" -lt "$MANIFEST_TIMEOUT" ]; do
+    all_found=1
+    for comp in "${REQUIRED_MANIFESTS[@]}"; do
+        if ! [ -f "$STATIC_POD_DIR/${comp}.yaml" ]; then
+            all_found=0
+            break
+        fi
+    done
+    [ "$all_found" -eq 1 ] && break
+    sleep 2; elapsed=$((elapsed + 2))
+done
+
+for comp in "${REQUIRED_MANIFESTS[@]}"; do
+    if [ -f "$STATIC_POD_DIR/${comp}.yaml" ]; then
+        log "  manifest 確認: ${comp}.yaml"
+    else
+        fail "T2: kanata が ${MANIFEST_TIMEOUT}s 以内に ${comp}.yaml を materialize しなかった"
+    fi
+done
+
+pass "T2: 4 コンポーネントの manifest が --cp-manifest-dir に materialize された"
+
+# ---------------------------------------------------------------------------
 # T4: 到達性ゲート — CP VM が apiserver を立ち上げるのを待つ
 #
-# kanata が static pod を VM として起動した後、etcd → kube-apiserver の順で
-# ブートするまで数分かかる場合がある。CP_BOOT_TIMEOUT(デフォルト 300s)まで待つ。
+# kanata が materialize した manifest を StaticPodSource 経由で VM として起動した後、
+# etcd → kube-apiserver の順でブートするまで数分かかる場合がある。
+# CP_BOOT_TIMEOUT(デフォルト 300s)まで待つ。
 #
 # 確認手順:
 #   1. nc で TCP 6443 への到達を確認(VM ネットワーク疎通の基本チェック)
 #   2. curl で /healthz が "ok" を返すことを確認(apiserver の起動完了)
 #
 # ここで fail した場合は以下を疑うこと:
+#   - kanata が manifest を materialize できていない(T2 の結果とログ確認)
 #   - kanata が static pod を reconcile できていない(ログ確認)
 #   - CP VM が vmnet 固定 IP で起動していない(netd/vmnet 設定確認)
 #   - etcd の起動に時間がかかっている(CP_BOOT_TIMEOUT を延ばす)
@@ -432,9 +472,9 @@ pass "T7: 自前 CP 確認 OK (server=${CP_SERVER}, context=${CURRENT_CONTEXT})"
 echo ""
 echo "=== e2e-m13 PASS ==="
 echo "  T0: クリーンアップ完了"
-echo "  T1: PKI / manifest 生成完了 (cp-bootstrap.sh)"
-echo "  T2: 4 コンポーネントの static pod manifest 存在確認"
-echo "  T3: kanata 起動 (admin.conf 直結)"
+echo "  T1: PKI / kubeconfig 生成完了 (cp-bootstrap.sh)"
+echo "  T3: kanata 起動 (admin.conf 直結、埋め込みデフォルト経路)"
+echo "  T2: 4 コンポーネントの manifest が --cp-manifest-dir へ materialize された"
 echo "  T4: 到達性ゲート OK (${CP_APISERVER_IP}:6443, /healthz=ok)"
 echo "  T5: Node Ready (${NODE_NAME})"
 echo "  T6: mirror pod 確認 (${MIRROR_FOUND}/${#MIRROR_COMPONENTS[@]} 件)"

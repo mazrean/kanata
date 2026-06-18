@@ -5,20 +5,24 @@
 #   1. PKI 生成: cluster CA / etcd CA / front-proxy CA / SA 鍵 および各証明書
 #   2. kubeconfig 生成: admin.conf / controller-manager.conf / scheduler.conf
 #   3. bootstrap token を自前 CP apiserver に登録し TOKEN_FILE へ書き出す
-#   4. static pod manifest を STATIC_POD_DIR へ生成
-#      - annotation kanata.io/static-pod: "true"
-#      - annotation kanata.io/static-pod-ip: <固定IP>  (etcd / apiserver のみ)
-#      - hostPath volume で PKI ディレクトリを /etc/kubernetes/pki にマウント
+#
+# 【責務分界】(ADR-0014 追記参照)
+#   static pod manifest 生成(旧責務 4)は kanata 本体の埋め込みリソースへ移管済み。
+#   kanata は --control-plane on(デフォルト)で起動時に
+#   Sources/ControlPlane/Resources/control-plane/*.yaml を --cp-manifest-dir へ
+#   materialize する。このスクリプトは PKI/kubeconfig 生成のみを担う。
 #
 # 環境変数(e2e-m13.sh から export される):
 #   CP_APISERVER_IP   : apiserver VM の vmnet 固定 IP (default: 192.168.200.2)
 #   CP_ETCD_IP        : etcd VM の vmnet 固定 IP (default: 192.168.200.3)
 #   CP_KUBECONFIG     : 生成する admin kubeconfig のパス
-#   STATIC_POD_DIR    : manifest 出力先ディレクトリ
 #   PKI_DIR           : PKI ファイル出力先 (default: ~/.kanata/pki)
 #   TOKEN_FILE        : bootstrap token を書き出すファイル (default: ~/.kanata/m13-bootstrap-token)
 #   K8S_VERSION       : K8s バージョン (default: v1.36.0)
-#   ETCD_VERSION      : etcd イメージタグ (default: 3.5.16-0)
+#   ETCD_VERSION      : etcd イメージタグ (不使用。kanata --cp-etcd-version で指定)
+#
+# 注記: STATIC_POD_DIR は manifest 生成が kanata へ移管されたため不要になった。
+#   manifest の出力先は kanata の --cp-manifest-dir で指定する。
 #
 # 注記:
 #   - openssl が必要。macOS Homebrew の openssl@3 を優先して使う。
@@ -43,7 +47,6 @@ CP_APISERVER_IP="${CP_APISERVER_IP:-192.168.200.2}"
 CP_ETCD_IP="${CP_ETCD_IP:-${POD_SUBNET:+${POD_SUBNET%.*}.3}}"
 CP_ETCD_IP="${CP_ETCD_IP:-192.168.200.3}"
 CP_KUBECONFIG="${CP_KUBECONFIG:-$HOME/.kanata/m13-cp.kubeconfig}"
-STATIC_POD_DIR="${STATIC_POD_DIR:-$HOME/.kanata/static-pods}"
 PKI_DIR="${PKI_DIR:-$HOME/.kanata/pki}"
 TOKEN_FILE="${TOKEN_FILE:-$HOME/.kanata/m13-bootstrap-token}"
 K8S_VERSION="${K8S_VERSION:-v1.36.0}"
@@ -68,7 +71,7 @@ echo "[cp-bootstrap] openssl: $OPENSSL ($OPENSSL_VERSION)"
 # ---------------------------------------------------------------------------
 # ディレクトリ準備
 # ---------------------------------------------------------------------------
-mkdir -p "$PKI_DIR" "$STATIC_POD_DIR" "$(dirname "$CP_KUBECONFIG")" "$(dirname "$TOKEN_FILE")"
+mkdir -p "$PKI_DIR" "$(dirname "$CP_KUBECONFIG")" "$(dirname "$TOKEN_FILE")"
 
 # ---------------------------------------------------------------------------
 # ユーティリティ
@@ -303,267 +306,24 @@ gen_kubeconfig "$PKI_DIR/scheduler.conf" \
 log "=== kubeconfig 生成完了 ==="
 
 # ---------------------------------------------------------------------------
-# static pod manifest 生成
-# ---------------------------------------------------------------------------
-log "=== static pod manifest 生成 === (出力先: $STATIC_POD_DIR)"
-
-# etcd manifest
-cat > "$STATIC_POD_DIR/etcd.yaml" <<ETCD_MANIFEST
-apiVersion: v1
-kind: Pod
-metadata:
-  name: etcd
-  namespace: kube-system
-  annotations:
-    kanata.io/static-pod: "true"
-    kanata.io/static-pod-ip: "${CP_ETCD_IP}"
-spec:
-  containers:
-  - name: etcd
-    image: registry.k8s.io/etcd:${ETCD_VERSION}
-    command:
-    - etcd
-    - --advertise-client-urls=https://${CP_ETCD_IP}:2379
-    - --cert-file=/etc/kubernetes/pki/etcd/server.crt
-    - --client-cert-auth=true
-    - --data-dir=/var/lib/etcd
-    - --experimental-initial-corrupt-check=true
-    - --experimental-watch-progress-notify-interval=5s
-    - --initial-advertise-peer-urls=https://${CP_ETCD_IP}:2380
-    - --initial-cluster=default=https://${CP_ETCD_IP}:2380
-    - --key-file=/etc/kubernetes/pki/etcd/server.key
-    - --listen-client-urls=https://0.0.0.0:2379
-    - --listen-metrics-urls=http://0.0.0.0:2381
-    - --listen-peer-urls=https://0.0.0.0:2380
-    - --name=default
-    - --peer-cert-file=/etc/kubernetes/pki/etcd/peer.crt
-    - --peer-client-cert-auth=true
-    - --peer-key-file=/etc/kubernetes/pki/etcd/peer.key
-    - --peer-trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
-    - --snapshot-count=10000
-    - --trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
-    livenessProbe:
-      failureThreshold: 8
-      httpGet:
-        host: ${CP_ETCD_IP}
-        path: /health?exclude=NOSPACE&serializable=true
-        port: 2381
-        scheme: HTTP
-      initialDelaySeconds: 10
-      periodSeconds: 10
-      timeoutSeconds: 15
-    resources:
-      requests:
-        cpu: 100m
-        memory: 100Mi
-    volumeMounts:
-    - mountPath: /var/lib/etcd
-      name: etcd-data
-    - mountPath: /etc/kubernetes/pki/etcd
-      name: etcd-certs
-      readOnly: true
-  volumes:
-  - name: etcd-data
-    emptyDir: {}
-  - name: etcd-certs
-    hostPath:
-      path: ${PKI_DIR}/etcd
-      type: DirectoryOrCreate
-  restartPolicy: Always
-ETCD_MANIFEST
-log "  manifest 生成: etcd.yaml"
-
-# kube-apiserver manifest
-cat > "$STATIC_POD_DIR/kube-apiserver.yaml" <<APISERVER_MANIFEST
-apiVersion: v1
-kind: Pod
-metadata:
-  name: kube-apiserver
-  namespace: kube-system
-  annotations:
-    kanata.io/static-pod: "true"
-    kanata.io/static-pod-ip: "${CP_APISERVER_IP}"
-spec:
-  containers:
-  - name: kube-apiserver
-    image: registry.k8s.io/kube-apiserver:${K8S_VERSION}
-    command:
-    - kube-apiserver
-    - --advertise-address=${CP_APISERVER_IP}
-    - --allow-privileged=true
-    - --authorization-mode=Node,RBAC
-    - --client-ca-file=/etc/kubernetes/pki/ca.crt
-    - --enable-bootstrap-token-auth=true
-    - --etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt
-    - --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt
-    - --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key
-    - --etcd-servers=https://${CP_ETCD_IP}:2379
-    - --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt
-    - --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key
-    - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname
-    - --proxy-client-cert-file=/etc/kubernetes/pki/front-proxy-client.crt
-    - --proxy-client-key-file=/etc/kubernetes/pki/front-proxy-client.key
-    - --requestheader-allowed-names=front-proxy-client
-    - --requestheader-client-ca-file=/etc/kubernetes/pki/front-proxy-ca.crt
-    - --requestheader-extra-headers-prefix=X-Remote-Extra-
-    - --requestheader-group-headers=X-Remote-Group
-    - --requestheader-username-headers=X-Remote-User
-    - --secure-port=6443
-    - --service-account-issuer=https://kubernetes.default.svc.cluster.local
-    - --service-account-key-file=/etc/kubernetes/pki/sa.pub
-    - --service-account-signing-key-file=/etc/kubernetes/pki/sa.key
-    - --service-cluster-ip-range=10.96.0.0/12
-    - --tls-cert-file=/etc/kubernetes/pki/apiserver.crt
-    - --tls-private-key-file=/etc/kubernetes/pki/apiserver.key
-    livenessProbe:
-      failureThreshold: 8
-      httpGet:
-        host: ${CP_APISERVER_IP}
-        path: /livez
-        port: 6443
-        scheme: HTTPS
-      initialDelaySeconds: 10
-      periodSeconds: 10
-      timeoutSeconds: 15
-    readinessProbe:
-      failureThreshold: 3
-      httpGet:
-        host: ${CP_APISERVER_IP}
-        path: /readyz
-        port: 6443
-        scheme: HTTPS
-      periodSeconds: 1
-      timeoutSeconds: 15
-    resources:
-      requests:
-        cpu: 250m
-        memory: 256Mi
-    volumeMounts:
-    - mountPath: /etc/kubernetes/pki
-      name: k8s-certs
-      readOnly: true
-  volumes:
-  - name: k8s-certs
-    hostPath:
-      path: ${PKI_DIR}
-      type: DirectoryOrCreate
-  restartPolicy: Always
-APISERVER_MANIFEST
-log "  manifest 生成: kube-apiserver.yaml"
-
-# kube-controller-manager manifest
-# ノート: --kubeconfig/--authentication-kubeconfig/--authorization-kubeconfig は
-#   pki dir マウント(/etc/kubernetes/pki)内のパスを使う。
-#   kanata virtiofs が複数ファイルマウントを捌けず pki dir ごと壊れるため、
-#   kubeconfig 単独ファイルマウントは使わない(apiserver が単一 dir で動く根拠)。
-# ノート: livenessProbe(127.0.0.1:10257)は kanata がホスト netns からプローブするため
-#   VM 内 loopback に届かず crashloop になる。M13 では除去し M14 で対応。
-cat > "$STATIC_POD_DIR/kube-controller-manager.yaml" <<CM_MANIFEST
-apiVersion: v1
-kind: Pod
-metadata:
-  name: kube-controller-manager
-  namespace: kube-system
-  annotations:
-    kanata.io/static-pod: "true"
-spec:
-  containers:
-  - name: kube-controller-manager
-    image: registry.k8s.io/kube-controller-manager:${K8S_VERSION}
-    command:
-    - kube-controller-manager
-    - --allocate-node-cidrs=true
-    - --authentication-kubeconfig=/etc/kubernetes/pki/controller-manager.conf
-    - --authorization-kubeconfig=/etc/kubernetes/pki/controller-manager.conf
-    - --bind-address=0.0.0.0
-    - --client-ca-file=/etc/kubernetes/pki/ca.crt
-    - --cluster-cidr=10.244.0.0/16
-    - --cluster-name=m13-cp
-    - --cluster-signing-cert-file=/etc/kubernetes/pki/ca.crt
-    - --cluster-signing-key-file=/etc/kubernetes/pki/ca.key
-    - --controllers=*,bootstrapsigner,tokencleaner
-    - --kubeconfig=/etc/kubernetes/pki/controller-manager.conf
-    - --leader-elect=false
-    - --requestheader-client-ca-file=/etc/kubernetes/pki/front-proxy-ca.crt
-    - --root-ca-file=/etc/kubernetes/pki/ca.crt
-    - --service-account-private-key-file=/etc/kubernetes/pki/sa.key
-    - --service-cluster-ip-range=10.96.0.0/12
-    - --use-service-account-credentials=true
-    resources:
-      requests:
-        cpu: 200m
-        memory: 128Mi
-    volumeMounts:
-    - mountPath: /etc/kubernetes/pki
-      name: k8s-certs
-      readOnly: true
-  volumes:
-  - name: k8s-certs
-    hostPath:
-      path: ${PKI_DIR}
-      type: DirectoryOrCreate
-  restartPolicy: Always
-CM_MANIFEST
-log "  manifest 生成: kube-controller-manager.yaml"
-
-# kube-scheduler manifest
-# ノート: --kubeconfig/--authentication-kubeconfig/--authorization-kubeconfig は
-#   pki dir マウント(/etc/kubernetes/pki)内のパスを使う(cm と同じ理由)。
-# ノート: livenessProbe(127.0.0.1:10259)は M13 では除去。M14 で対応。
-cat > "$STATIC_POD_DIR/kube-scheduler.yaml" <<SCHED_MANIFEST
-apiVersion: v1
-kind: Pod
-metadata:
-  name: kube-scheduler
-  namespace: kube-system
-  annotations:
-    kanata.io/static-pod: "true"
-spec:
-  containers:
-  - name: kube-scheduler
-    image: registry.k8s.io/kube-scheduler:${K8S_VERSION}
-    command:
-    - kube-scheduler
-    - --authentication-kubeconfig=/etc/kubernetes/pki/scheduler.conf
-    - --authorization-kubeconfig=/etc/kubernetes/pki/scheduler.conf
-    - --bind-address=0.0.0.0
-    - --kubeconfig=/etc/kubernetes/pki/scheduler.conf
-    - --leader-elect=false
-    resources:
-      requests:
-        cpu: 100m
-        memory: 64Mi
-    volumeMounts:
-    - mountPath: /etc/kubernetes/pki
-      name: k8s-certs
-      readOnly: true
-  volumes:
-  - name: k8s-certs
-    hostPath:
-      path: ${PKI_DIR}
-      type: DirectoryOrCreate
-  restartPolicy: Always
-SCHED_MANIFEST
-log "  manifest 生成: kube-scheduler.yaml"
-
-log "=== static pod manifest 生成完了 ==="
-
-# ---------------------------------------------------------------------------
 # 完了サマリ
 # ---------------------------------------------------------------------------
 echo ""
 echo "[cp-bootstrap] 完了サマリ"
-echo "  PKI_DIR     : $PKI_DIR"
+echo "  PKI_DIR      : $PKI_DIR"
 echo "  CP_KUBECONFIG: $CP_KUBECONFIG"
-echo "  STATIC_POD_DIR: $STATIC_POD_DIR"
-echo "  apiserver IP: $CP_APISERVER_IP"
-echo "  etcd IP     : $CP_ETCD_IP"
+echo "  apiserver IP : $CP_APISERVER_IP"
+echo "  etcd IP      : $CP_ETCD_IP"
 echo ""
 echo "[cp-bootstrap] 次のステップ:"
-echo "  1. kanata を --static-pod-path $STATIC_POD_DIR で起動"
-echo "  2. apiserver が起動したら bootstrap token を登録:"
-echo "     kubectl --kubeconfig $CP_KUBECONFIG create -f - <<EOF"
-echo "     <bootstrap token Secret>"
-echo "     EOF"
+echo "  1. kanata を起動 — manifest は kanata が --cp-manifest-dir へ materialize する:"
+echo "       kanata \\"
+echo "         --kubeconfig      $CP_KUBECONFIG \\"
+echo "         --control-plane   on \\"
+echo "         --cp-pki-dir      $PKI_DIR \\"
+echo "         --cp-manifest-dir <manifest出力先> \\"
+echo "         --cp-apiserver-ip $CP_APISERVER_IP \\"
+echo "         --cp-etcd-ip      $CP_ETCD_IP"
+echo "  2. apiserver が起動したら bootstrap token を登録"
 echo "  3. トークンを $TOKEN_FILE に書き出す"
 echo ""

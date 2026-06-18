@@ -68,6 +68,33 @@ kanata の kubelet 実装は `v5.channel.k8s.io` WebSocket コーデックのみ
 
 K8s 1.36 で KEP-4006 Phase 2(`ExtendWebSocketsToKubelet`)が Beta・デフォルト有効になり、kubelet が `Node.status.declaredFeatures` に `"ExtendWebSocketsToKubelet"` を宣言すると apiserver が WebSocket パススルーで接続するようになった。kanata はこの機能に依存する(スパイク S3 で実証)。
 
+## CP(コントロールプレーン)埋め込み起動
+
+kanata はデフォルトで CP static pod を埋め込みリソースから起動する。
+無効化するには `--control-plane off` を指定する。
+
+```bash
+# デフォルト動作: 埋め込みテンプレートから manifest を生成して CP を起動
+kanata --kubeconfig ~/.kanata/m13-cp.kubeconfig
+
+# CP を無効化して外部クラスタに接続するだけの用途
+kanata --control-plane off --kubeconfig /path/to/kubeconfig
+
+# PKI ディレクトリや IP を変更したい場合
+kanata \
+  --cp-pki-dir     ~/.kanata/pki \
+  --cp-manifest-dir ~/.kanata/static-pods \
+  --cp-apiserver-ip 192.168.200.2 \
+  --cp-etcd-ip     192.168.200.3 \
+  --cp-k8s-version  v1.36.0 \
+  --cp-etcd-version 3.5.16-0
+```
+
+PKI/kubeconfig は事前に `e2e/cp-bootstrap.sh` で生成する必要がある(openssl 依存)。
+`cp-bootstrap.sh` は PKI・kubeconfig のみを生成し、manifest 生成は kanata が起動時に自動で行う。
+
+`--static-pod-path` を明示指定した場合は埋め込みを使わず、指定ディレクトリの manifest をそのまま使う。
+
 ## スコープ外
 
 以下の機能は kanata の対象外。指定された場合は Pod を `Failed` にして Event を記録する:
