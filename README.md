@@ -6,6 +6,53 @@ macOS (Apple Silicon) ホストを Kubernetes クラスタのワーカーノー�
 - kubelet 互換 API(Node 登録 / Lease / Pod 実行 / logs / exec / stats)を Swift でフルスクラッチ実装
 - Service (ClusterIP) / クラスタ DNS はゲートウェイ VM 内の kube-proxy + CoreDNS で実現
 
+## インストール (Homebrew)
+
+macOS 26 / Apple Silicon 環境では Homebrew でインストールできる。
+
+**前提条件**
+
+| 項目 | 要件 |
+|---|---|
+| OS | macOS 26 (Tahoe) 以上 |
+| アーキテクチャ | Apple Silicon (arm64) 必須。Intel Mac は非対応 |
+
+```bash
+# tap を追加してインストール
+brew tap mazrean/tap
+brew install mazrean/tap/kanata
+```
+
+インストール後、launchd を使ってデーモンを起動する。
+
+```bash
+# kanata-netd を先に登録・起動(vmnet を管理するネットワークデーモン)
+sudo launchctl bootstrap gui/$(id -u) \
+  $(brew --prefix)/share/kanata/io.kanata.netd.plist
+
+# kanata を登録・起動(kubelet エージェント本体)
+launchctl bootstrap gui/$(id -u) \
+  $(brew --prefix)/share/kanata/io.kanata.kanata.plist
+```
+
+**ログの確認**
+
+```bash
+tail -f /tmp/kanata.log        # kanata メインデーモン
+tail -f /tmp/kanata-netd.log   # kanata-netd
+```
+
+**停止・削除**
+
+```bash
+launchctl bootout gui/$(id -u) \
+  $(brew --prefix)/share/kanata/io.kanata.kanata.plist
+sudo launchctl bootout gui/$(id -u) \
+  $(brew --prefix)/share/kanata/io.kanata.netd.plist
+```
+
+---
+
 ## 必要環境
 
 | 項目 | 要件 |

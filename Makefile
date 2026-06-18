@@ -13,7 +13,8 @@
         kind-up-overlay kind-down-overlay \
         e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 e2e-m8 e2e-m9 e2e-m10 e2e-m11 e2e-m12 \
         e2e-m15 \
-        e2e-regression-m12 e2e-overlay test clean distclean
+        e2e-regression-m12 e2e-overlay test clean distclean \
+        release sign-release generate-version
 
 # ---------------------------------------------------------------------------
 # Toolchain
@@ -1190,6 +1191,55 @@ gc-artifacts:
 	@echo "==> gc-artifacts: .artifacts/rootfs/*.img を削除"
 	@find $(ARTIFACTS_DIR)/rootfs -maxdepth 1 -name '*.img' -print -delete 2>/dev/null || true
 	@echo "==> gc-artifacts: 完了"
+
+# ---------------------------------------------------------------------------
+# release: リリース tarball 組立 (ADR-0015)
+#
+# 使い方:
+#   make release KANATA_VERSION=v0.1.0
+#
+# CI からは KANATA_VERSION 環境変数で渡す。
+# 未指定時は git describe によるフォールバックで v0.0.0-dev を使う。
+#
+# 依存:
+#   build-kanata-probe  — .build/kanata-probe/kanata-probe
+#   build-nat-kernel    — .artifacts/nat-kernel/vmlinux (Docker 必須)
+#   build-gw-image      — .artifacts/gw-image/ (Docker 必須)
+#   fetch-kernel        — .artifacts/kernel/vmlinux
+#   sign-release        — RELEASE_DIR バイナリへの ad-hoc 署名
+# ---------------------------------------------------------------------------
+
+# バージョン文字列: CI 環境変数 > git tag > フォールバック
+KANATA_VERSION ?= $(shell git describe --tags --match 'v*' --abbrev=0 2>/dev/null || echo v0.0.0-dev)
+
+release: build-kanata-probe build-nat-kernel build-gw-image fetch-kernel
+	@echo "==> Building release binaries (swift build -c release)"
+	swift build -c release
+	@$(MAKE) sign-release
+	@echo "==> Running bundle.sh (version=$(KANATA_VERSION))"
+	@bash scripts/bundle.sh $(KANATA_VERSION) $(RELEASE_DIR)
+
+# sign-release: release ビルドの VM バイナリに ad-hoc 署名を付与する。
+# 既存の sign ターゲット(debug 対象)と独立させて release バイナリへの署名漏れを防ぐ。
+sign-release:
+	@echo "==> Signing release VM binaries"
+	@for bin in $(VM_BINARIES); do \
+		path="$(RELEASE_DIR)/$$bin"; \
+		if [ -f "$$path" ]; then \
+			codesign --force --sign - --entitlements $(ENTITLEMENTS) "$$path"; \
+			echo "  signed $$path"; \
+		else \
+			echo "  skip $$path (not found)"; \
+		fi; \
+	done
+
+# generate-version: QA メンバー向け — Sources/kanata/Version.swift を生成する。
+# swift build より前に呼び出すこと。
+# 使い方: make generate-version KANATA_VERSION=v0.1.0
+generate-version:
+	@echo "==> Generating Sources/kanata/Version.swift (version=$(KANATA_VERSION))"
+	@printf 'enum KanataVersion {\n    static let current = "%s"\n}\n' "$(KANATA_VERSION)" > Sources/kanata/Version.swift
+	@echo "==> Version.swift 生成完了"
 
 # ---------------------------------------------------------------------------
 # clean / distclean

@@ -40,7 +40,8 @@ extension KubernetesClient: MirrorPodClient {
 struct Kanata: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "kanata",
-        abstract: "macOS Kubernetes node agent — runs Pods as lightweight Linux VMs."
+        abstract: "macOS Kubernetes node agent — runs Pods as lightweight Linux VMs.",
+        version: KanataVersion.current
     )
 
     @Option(help: "Path to the Linux kernel image.")
@@ -113,7 +114,7 @@ struct Kanata: AsyncParsableCommand {
 
         bootstrapLogging()
         let logger = Logger(label: "kanata")
-        logger.info("kanata \(kanataVersion) starting", metadata: ["node": .string(nodeName)])
+        logger.info("kanata \(KanataVersion.current) starting", metadata: ["node": .string(nodeName)])
 
         // kubeConfig を変数に保持して cluster CA bytes を取り出す(M11 mTLS DI 用)。
         let kubeConfig = try KubeConfig.from(url: URL(fileURLWithPath: kubeconfig))
