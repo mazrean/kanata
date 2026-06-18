@@ -135,15 +135,14 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             bootTime = Date()
         }
 
+        // CoreDNS は ADR-0016 により CP static pod へ移設済み。gw コンテナのみ。
         let gwPod = PodSpec(
             uid: Self.gatewayUID,
             namespace: "kube-system",
             name: "kanata-gateway",
             containers: [
-                ContainerSpec(name: "gw", image: "docker.io/nicolaka/netshoot:latest",
+                ContainerSpec(name: "gw", image: "docker.io/kanata/gateway:latest",
                               command: ["sleep", "infinity"]),
-                ContainerSpec(name: "coredns", image: "docker.io/coredns/coredns:1.12.1",
-                              command: ["/coredns", "-conf", "/etc/coredns/Corefile"]),
             ],
             podIP: gatewayIP,
             restartPolicy: .always

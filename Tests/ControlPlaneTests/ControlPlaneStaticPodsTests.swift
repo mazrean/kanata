@@ -1,8 +1,8 @@
 // ControlPlaneStaticPodsTests — ControlPlaneStaticPods ユニット・結合テスト
 //
 // 対象:
-//   - render(template:parameters:) の全5トークン置換と残留 "{{" 検出
-//   - materialize(into:parameters:logger:) の 4 ファイル生成と内容検証
+//   - render(template:parameters:) の全8トークン置換と残留 "{{" 検出
+//   - materialize(into:parameters:logger:) の 5 ファイル生成と内容検証
 //   - 生成 YAML の StaticPodManifestParser.parse 可能性(埋め込み manifest 妥当性回帰)
 //
 // テストフレームワーク: Swift Testing (import Testing, @Suite/@Test/#expect)
@@ -24,10 +24,13 @@ struct RenderTests {
         etcdIP: "10.0.0.3",
         pkiDir: "/etc/kubernetes/pki",
         k8sVersion: "v1.36.0",
-        etcdVersion: "3.5.16-0"
+        etcdVersion: "3.5.16-0",
+        coreDNSIP: "10.0.0.4",
+        coreDNSConfigDir: "/tmp/coredns",
+        coreDNSVersion: "1.12.1"
     )
 
-    @Test("全5トークンが置換され、出力に \"{{\" が残らない")
+    @Test("全8トークンが置換され、出力に \"{{\" が残らない")
     func allTokensReplaced() {
         let template = """
         apiserver: {{CP_APISERVER_IP}}
@@ -35,14 +38,20 @@ struct RenderTests {
         pki: {{PKI_DIR}}
         k8s: {{K8S_VERSION}}
         etcd-ver: {{ETCD_VERSION}}
+        dns-ip: {{CP_DNS_IP}}
+        dns-dir: {{COREDNS_CONFIG_DIR}}
+        dns-ver: {{COREDNS_VERSION}}
         """
         let result = ControlPlaneStaticPods.render(template: template, parameters: params)
-        #expect(!result.contains("{{"), "出力に \"{{\" が残っている: \(result)")
+        #expect(!result.contains("{{"))
         #expect(result.contains("10.0.0.2"), "CP_APISERVER_IP が置換されていない")
         #expect(result.contains("10.0.0.3"), "CP_ETCD_IP が置換されていない")
         #expect(result.contains("/etc/kubernetes/pki"), "PKI_DIR が置換されていない")
         #expect(result.contains("v1.36.0"), "K8S_VERSION が置換されていない")
         #expect(result.contains("3.5.16-0"), "ETCD_VERSION が置換されていない")
+        #expect(result.contains("10.0.0.4"), "CP_DNS_IP が置換されていない")
+        #expect(result.contains("/tmp/coredns"), "COREDNS_CONFIG_DIR が置換されていない")
+        #expect(result.contains("1.12.1"), "COREDNS_VERSION が置換されていない")
     }
 
     @Test("{{CP_APISERVER_IP}} が apiserverIP に置換される")
@@ -123,7 +132,10 @@ struct MaterializeTests {
         etcdIP: "192.168.200.3",
         pkiDir: "/var/lib/kanata/pki",
         k8sVersion: "v1.36.0",
-        etcdVersion: "3.5.16-0"
+        etcdVersion: "3.5.16-0",
+        coreDNSIP: "192.168.200.4",
+        coreDNSConfigDir: "/tmp/test-coredns",
+        coreDNSVersion: "1.12.1"
     )
 
     private func makeTmpDir() throws -> String {
@@ -134,8 +146,8 @@ struct MaterializeTests {
         return dir
     }
 
-    @Test("4 ファイルが生成される (etcd / kube-apiserver / kube-controller-manager / kube-scheduler)")
-    func fourFilesGenerated() throws {
+    @Test("5 ファイルが生成される (etcd / kube-apiserver / kube-controller-manager / kube-scheduler / coredns)")
+    func fiveFilesGenerated() throws {
         let dir = try makeTmpDir()
         defer { try? FileManager.default.removeItem(atPath: dir) }
 
@@ -145,9 +157,12 @@ struct MaterializeTests {
             logger: logger
         )
 
-        #expect(written.count == 4, "生成ファイル数が 4 でない: \(written.count)")
+        #expect(written.count == 5, "生成ファイル数が 5 でない: \(written.count)")
 
-        let expectedNames = ["etcd.yaml", "kube-apiserver.yaml", "kube-controller-manager.yaml", "kube-scheduler.yaml"]
+        let expectedNames = [
+            "etcd.yaml", "kube-apiserver.yaml", "kube-controller-manager.yaml",
+            "kube-scheduler.yaml", "coredns.yaml",
+        ]
         for name in expectedNames {
             let path = (dir as NSString).appendingPathComponent(name)
             #expect(FileManager.default.fileExists(atPath: path), "ファイルが存在しない: \(name)")
@@ -227,11 +242,29 @@ struct MaterializeTests {
 
         _ = try ControlPlaneStaticPods.materialize(into: dir, parameters: params, logger: logger)
 
-        for name in ["etcd.yaml", "kube-apiserver.yaml", "kube-controller-manager.yaml", "kube-scheduler.yaml"] {
+        for name in [
+            "etcd.yaml", "kube-apiserver.yaml", "kube-controller-manager.yaml",
+            "kube-scheduler.yaml", "coredns.yaml",
+        ] {
             let path = (dir as NSString).appendingPathComponent(name)
             let content = try String(contentsOfFile: path, encoding: .utf8)
             #expect(!content.contains("{{"), "\(name) に未置換トークンが残っている")
         }
+    }
+
+    @Test("coredns.yaml に coreDNSIP / coreDNSConfigDir / coreDNSVersion が含まれる")
+    func coreDNSTokensPresent() throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        _ = try ControlPlaneStaticPods.materialize(into: dir, parameters: params, logger: logger)
+
+        let path = (dir as NSString).appendingPathComponent("coredns.yaml")
+        let content = try String(contentsOfFile: path, encoding: .utf8)
+        #expect(content.contains("192.168.200.4"), "coredns.yaml に coreDNSIP が含まれない")
+        #expect(content.contains("/tmp/test-coredns"), "coredns.yaml に coreDNSConfigDir が含まれない")
+        #expect(content.contains("1.12.1"), "coredns.yaml に coreDNSVersion が含まれない")
+        #expect(!content.contains("{{"), "coredns.yaml に未置換トークンが残っている")
     }
 
     @Test("destDir が存在しない場合でも自動作成される")
@@ -260,7 +293,10 @@ struct ManifestValidityTests {
         etcdIP: "192.168.200.3",
         pkiDir: "/etc/kubernetes/pki",
         k8sVersion: "v1.36.0",
-        etcdVersion: "3.5.16-0"
+        etcdVersion: "3.5.16-0",
+        coreDNSIP: "192.168.200.4",
+        coreDNSConfigDir: "/tmp/validity-coredns",
+        coreDNSVersion: "1.12.1"
     )
 
     private func makeTmpDir() throws -> String {
@@ -277,6 +313,7 @@ struct ManifestValidityTests {
         ("kube-apiserver.yaml", "kube-apiserver"),
         ("kube-controller-manager.yaml", "kube-controller-manager"),
         ("kube-scheduler.yaml", "kube-scheduler"),
+        ("coredns.yaml", "coredns"),
     ]
 
     @Test("etcd.yaml が StaticPodManifestParser.parse で core.v1.Pod になる")
@@ -363,6 +400,23 @@ struct ManifestValidityTests {
             #expect(pod.metadata?.namespace == "kube-system",
                     "\(podName) の namespace が kube-system でない: \(pod.metadata?.namespace ?? "nil")")
         }
+    }
+
+    @Test("coredns.yaml が StaticPodManifestParser.parse で core.v1.Pod になる")
+    func coreDNSManifestParseable() throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        _ = try ControlPlaneStaticPods.materialize(into: dir, parameters: params, logger: logger)
+
+        let path = (dir as NSString).appendingPathComponent("coredns.yaml")
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let pod = try #require(
+            StaticPodManifestParser.parse(data, logger: logger),
+            "coredns.yaml のパースが nil を返した"
+        )
+        #expect(pod.metadata?.name == "coredns",
+                "coredns.yaml の metadata.name が不正: \(pod.metadata?.name ?? "nil")")
     }
 
     @Test("全 manifest に kanata.io/static-pod: \"true\" アノテーションが付いている")

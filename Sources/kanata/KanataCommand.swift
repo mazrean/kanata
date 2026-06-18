@@ -139,6 +139,18 @@ struct Kanata: AsyncParsableCommand {
     @Option(help: "etcd image version for CP (default: 3.5.16-0).")
     var cpEtcdVersion: String = "3.5.16-0"
 
+    /// CoreDNS Pod の固定 IP。空の場合は podSubnet の .4 を使う。
+    @Option(help: "CoreDNS Pod IP (default: podSubnet .4, e.g. 192.168.200.4).")
+    var cpDnsIP: String = ""
+
+    /// CoreDNS 設定ファイルのホスト側ディレクトリ。
+    @Option(help: "Host directory for CoreDNS config files (Corefile, cluster.hosts). Default: <runDir>/coredns.")
+    var cpDnsConfigDir: String = ""
+
+    /// 埋め込む CoreDNS のイメージバージョン。
+    @Option(help: "CoreDNS image version for CP (default: 1.12.1).")
+    var cpCoreDNSVersion: String = "1.12.1"
+
     mutating func run() async throws {
         // launchd / 手動 / e2e 全経路で run-dir を保証する(e2e スクリプトの mkdir に頼らない)。
         try? FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
@@ -254,6 +266,16 @@ struct Kanata: AsyncParsableCommand {
         // CP manifest を展開する。IP 導出は確定後の podSubnet を使うため、この位置に置く。
         // --static-pod-path が明示指定されている場合は既存ディレクトリを優先し、埋め込み展開は行わない
         // (M13 e2e の回帰防止: cp-bootstrap.sh が生成したディレクトリを上書きしない)。
+        // M18 CoreDNS: dnsIP と dnsConfigDir は podSubnet 確定後に導出し、
+        // GatewayVM 構築(applyDNSZone の配送先)と ProxyReconciler(ServiceProxyController)
+        // にも渡す必要があるため、controlPlane ブロックの外で先に計算する。
+        let subnetPartsForDNS = podSubnet.components(separatedBy: ".")
+        let subnetPrefixForDNS = subnetPartsForDNS.count == 4
+            ? "\(subnetPartsForDNS[0]).\(subnetPartsForDNS[1]).\(subnetPartsForDNS[2])"
+            : "192.168.200"
+        let coreDNSIP = cpDnsIP.isEmpty ? "\(subnetPrefixForDNS).4" : cpDnsIP
+        let coreDNSConfigDir = cpDnsConfigDir.isEmpty ? "\(runDir)/coredns" : cpDnsConfigDir
+
         let effectiveStaticPodPath: String?
         if !staticPodPath.isEmpty {
             // 明示指定された場合はそのまま使う
@@ -270,6 +292,10 @@ struct Kanata: AsyncParsableCommand {
             let apiserverIP = cpApiserverIP.isEmpty ? "\(subnetPrefix).2" : cpApiserverIP
             let etcdIP = cpEtcdIP.isEmpty ? "\(subnetPrefix).3" : cpEtcdIP
             do {
+                // CoreDNS config dir (Corefile + cluster.hosts) を materialize より前に準備する。
+                // virtiofs は startPod 時点のディレクトリをマウントするため、static pod 起動前に用意が必要。
+                try prepareCoreDNSConfigDir(at: coreDNSConfigDir, logger: logger)
+
                 _ = try ControlPlaneStaticPods.materialize(
                     into: cpManifestDir,
                     parameters: .init(
@@ -277,12 +303,15 @@ struct Kanata: AsyncParsableCommand {
                         etcdIP: etcdIP,
                         pkiDir: cpPkiDir,
                         k8sVersion: cpK8sVersion,
-                        etcdVersion: cpEtcdVersion
+                        etcdVersion: cpEtcdVersion,
+                        coreDNSIP: coreDNSIP,
+                        coreDNSConfigDir: coreDNSConfigDir,
+                        coreDNSVersion: cpCoreDNSVersion
                     ),
                     logger: logger
                 )
                 logger.info(
-                    "CP embedded manifests materialized to \(cpManifestDir) (apiserver=\(apiserverIP) etcd=\(etcdIP))"
+                    "CP embedded manifests materialized to \(cpManifestDir) (apiserver=\(apiserverIP) etcd=\(etcdIP) dns=\(coreDNSIP))"
                 )
                 effectiveStaticPodPath = cpManifestDir
             } catch {
@@ -448,6 +477,7 @@ struct Kanata: AsyncParsableCommand {
             podSubnet: podSubnet,
             podRuntime: podRuntime,
             runDir: runDir,
+            coreDNSConfigDir: coreDNSConfigDir,
             imagesDir: "\(artifactsDir)/images",
             logger: Logger(label: "kanata.gateway")
         )
@@ -455,6 +485,7 @@ struct Kanata: AsyncParsableCommand {
         // Node 登録/Ready をブロックしないこと(gateway boot は image pull + VM boot で時間がかかる)。
         // Task クロージャが mutating self をキャプチャできないため、使う値をローカルにコピーする。
         let capturedPodSubnet = podSubnet
+        let capturedCoreDNSIP = coreDNSIP
         Task {
             do {
                 try await gatewayVM.ensureRunning()
@@ -474,6 +505,7 @@ struct Kanata: AsyncParsableCommand {
                 gatewayControl: gatewayVM,
                 clusterDNS: "10.96.0.10",
                 gatewayIP: gatewayIP,
+                coreDNSIP: capturedCoreDNSIP,
                 logger: Logger(label: "kanata.proxy")
             )
             logger.info("kanata: ServiceProxyController started", metadata: ["gatewayIP": .string(gatewayIP)])
@@ -520,6 +552,51 @@ struct Kanata: AsyncParsableCommand {
         await nodeController.shutdown()
         logger.info("kanata stopped")
     }
+}
+
+// MARK: - CoreDNS config dir 準備 (M18: CoreDNS static pod 移設)
+
+/// CoreDNS 設定ディレクトリを作成し、Corefile と空の cluster.hosts を書く。
+/// `ControlPlaneStaticPods.materialize()` より前に呼ぶこと。
+/// virtiofs は startPod 時点のディレクトリスナップショットをマウントするため、
+/// CoreDNS Pod の startPod より前にディレクトリとファイルを用意しておく必要がある。
+///
+/// Corefile 内容は GatewayVM.prepareCoreDNSConfigDir() と同一。
+/// forward / fallthrough を省く理由は GatewayVM のコメント参照(ADR-0011)。
+private func prepareCoreDNSConfigDir(at configDir: String, logger: Logger) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(atPath: configDir, withIntermediateDirectories: true)
+
+    let corefilePath = "\(configDir)/Corefile"
+    let hostsPath = "\(configDir)/cluster.hosts"
+
+    // Corefile: cluster.hosts を hosts プラグインで読む (cluster DNS 専用)。
+    // forward / fallthrough は意図的に省く:
+    //   - ゲートウェイ VM の default route は .1(自分自身)のため 8.8.8.8 等に到達不可。
+    //   - forward を残すと non-cluster 名(curl/musl の search 反復クエリ)が転送されて
+    //     タイムアウトし、curl が解決を諦める(T3 失敗の根因)。
+    //   - fallthrough を省くことで hosts に無い名前は即 NXDOMAIN を返す。
+    //     musl の search 反復が速く回り FQDN(hosts にある)に到達できる。
+    // 外部名前解決は M8 エグレス課題(ADR-0011)で対応予定。
+    let corefile = """
+    . {
+        hosts /etc/coredns/cluster.hosts {
+            ttl 30
+            reload 5s
+        }
+        cache 30
+        errors
+        log . {class error}
+    }
+    """
+    try corefile.write(toFile: corefilePath, atomically: true, encoding: .utf8)
+
+    // 空の hosts ファイル (まだ ClusterIP エントリがない初期状態)
+    if !fm.fileExists(atPath: hostsPath) {
+        try "".write(toFile: hostsPath, atomically: true, encoding: .utf8)
+    }
+
+    logger.debug("kanata: CoreDNS config dir prepared", metadata: ["dir": .string(configDir)])
 }
 
 // MARK: - netd subnet 問い合わせ (M14: subnet 自動整合)

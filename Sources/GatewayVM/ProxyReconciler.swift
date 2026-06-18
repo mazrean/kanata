@@ -10,9 +10,8 @@ import SwiftkubeModel  // core.v1.Service / IntOrString は SwiftkubeModel 依�
 /// スコープ外(繰り延べ): NodePort / LoadBalancer / ExternalName / sessionAffinity / headless / topology。
 ///
 /// DNS 特別扱い: clusterDNS(通常 10.96.0.10)の clusterIP を持つ Service は endpoint ベースの
-/// DNAT を生成せず、代わりに gatewayIP:53 への固定 DNAT を生成する。
-/// これにより kind 側 CoreDNS(vmnet 非到達)へのクエリ飛びを防ぎ、ゲートウェイ VM 内の
-/// 自前 CoreDNS にクエリを届ける。
+/// DNAT を生成せず、代わりに coreDNSIP:53 への固定 DNAT を生成する。
+/// これにより CoreDNS static pod (podSubnet.4) へクエリを届ける。
 ///
 /// nft ルールセット形式(アトミック自己完結な差し替えイディオム):
 /// ```
@@ -39,6 +38,7 @@ public actor ProxyReconciler {
     private let gatewayControl: any GatewayControl
     private let clusterDNS: String   // e.g. "10.96.0.10"
     private let gatewayIP: String    // e.g. "192.168.210.1"
+    private let coreDNSIP: String    // e.g. "192.168.210.4" (podSubnet.4)
     private let logger: Logger
 
     // MARK: - init
@@ -47,19 +47,23 @@ public actor ProxyReconciler {
     ///   - gatewayControl: nft ルールセットの送信先
     ///   - clusterDNS: クラスタ DNS の ClusterIP (デフォルト: `10.96.0.10`)。
     ///     この IP を clusterIP とする Service には endpoint ベース DNAT を生成せず、
-    ///     `gatewayIP:53` への固定 DNAT を生成する。
+    ///     `coreDNSIP:53` への固定 DNAT を生成する。
     ///   - gatewayIP: ゲートウェイ VM の IP (podSubnet の .1、例: `192.168.210.1`)。
+    ///     他の ClusterIP Service のプロキシに使う。
+    ///   - coreDNSIP: CoreDNS static pod の固定 IP (podSubnet の .4、例: `192.168.210.4`)。
     ///     clusterDNS 向けの DNAT 先として使う。
     ///   - logger: ロガー
     public init(
         gatewayControl: any GatewayControl,
         clusterDNS: String = "10.96.0.10",
         gatewayIP: String,
+        coreDNSIP: String,
         logger: Logger
     ) {
         self.gatewayControl = gatewayControl
         self.clusterDNS = clusterDNS
         self.gatewayIP = gatewayIP
+        self.coreDNSIP = coreDNSIP
         self.logger = logger
     }
 
@@ -120,15 +124,16 @@ public actor ProxyReconciler {
                 clusterIP != "None"                              // headless は除外
             else { continue }
 
-            // clusterDNS は endpoint ベース DNAT を生成せず、gatewayIP:53 への固定 DNAT を使う。
-            // kind 側 CoreDNS Pod は vmnet 非到達のため、ゲートウェイ VM 内の自前 CoreDNS に向ける。
+            // clusterDNS は endpoint ベース DNAT を生成せず、coreDNSIP:53 への固定 DNAT を使う。
+            // CoreDNS static pod (podSubnet.4) は vmnet セグメント内に固定 IP で存在するため、
+            // GatewayVM ルート netns から UDP/TCP 53 ポートへの到達が成立する (ADR-0014 案 B と同経路)。
             // ct state new で新規コネクションのみゲート。established/related は conntrack が処理する。
             if clusterIP == clusterDNS {
                 preroutingRules.append(
-                    "        ip daddr \(clusterDNS) udp dport 53 ct state new dnat to \(gatewayIP):53"
+                    "        ip daddr \(clusterDNS) udp dport 53 ct state new dnat to \(coreDNSIP):53"
                 )
                 preroutingRules.append(
-                    "        ip daddr \(clusterDNS) tcp dport 53 ct state new dnat to \(gatewayIP):53"
+                    "        ip daddr \(clusterDNS) tcp dport 53 ct state new dnat to \(coreDNSIP):53"
                 )
                 continue
             }

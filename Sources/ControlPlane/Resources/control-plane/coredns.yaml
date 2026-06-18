@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: coredns
+  namespace: kube-system
+  annotations:
+    kanata.io/static-pod: "true"
+    kanata.io/static-pod-ip: "{{CP_DNS_IP}}"
+spec:
+  containers:
+  - name: coredns
+    image: docker.io/coredns/coredns:{{COREDNS_VERSION}}
+    command: ["/coredns", "-conf", "/etc/coredns/Corefile"]
+    volumeMounts:
+    - name: coredns-config
+      mountPath: /etc/coredns
+  volumes:
+  - name: coredns-config
+    hostPath:
+      path: {{COREDNS_CONFIG_DIR}}
+      type: DirectoryOrCreate
+  restartPolicy: Always

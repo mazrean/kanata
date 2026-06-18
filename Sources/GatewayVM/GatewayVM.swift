@@ -12,24 +12,21 @@
 //
 // ゲートウェイ擬似 Pod の構成:
 //   uid: "kanata-gateway" (PodRuntimeImpl.gatewayUID)
-//   containers: ["gw"(nicolaka/netshoot), "coredns"(coredns/coredns:1.12.1)]
-//   volumes: [VolumeSpec(name:"coredns-config", hostPath:<runDir>/gateway-coredns)]
-//     coredns コンテナが /etc/coredns にマウント (virtiofs)
+//   containers: ["gw"(kanata/gateway:latest)]
 //   kernelPathOverride: natKernelPath (.artifacts/nat-kernel/vmlinux)
 //   podIP: podSubnet の .1 (固定)
 //   restartPolicy: .always (kanata kill -9 後の T4 生存性)
 //
-// CoreDNS 設定フロー:
-//   startPod 前 → Foundation で <runDir>/gateway-coredns/{Corefile,cluster.hosts} を書く
-//   virtiofs により coredns コンテナ内 /etc/coredns に同期される
-//   coredns は distroless (sh なし) なので exec は不可。ホスト側書き込みのみ。
-//   applyDNSZone → <runDir>/gateway-coredns/cluster.hosts を Foundation でアトミック書き込み
+// CoreDNS は ADR-0016 により CP static pod (podSubnet.4) へ移設済み。
+//   applyDNSZone → <runDir>/coredns/cluster.hosts を Foundation でアトミック書き込み
+//   virtiofs により CoreDNS static pod VM 内 /etc/coredns に同期される
 //   CoreDNS hosts プラグインの reload 5s が mtime 変化を自動検知して反映。
 //
 // nft 駆動経路: GatewayVM →(Exec RPC)→ kanata-gateway shim → gw コンテナ → VM ルート netns
-//   gw コンテナは netshoot (sh/nft あり) なので exec 可能。
+//   gw コンテナは sh/nft 焼込みイメージなので exec 可能。
 //
 // 参照: docs/adr/0005-gateway-vm-networking.md, docs/adr/0011-gateway-vm-netns-and-control-protocol.md
+//         docs/adr/0016-coredns-static-pod.md
 
 import Containerization
 import Foundation
@@ -91,6 +88,10 @@ public actor GatewayVM: GatewayControl {
     /// ensureRunning が recoverPods より先に呼ばれた場合でも
     /// ファイルベースで shim 生存確認できるようにする。
     private let runDir: String
+    /// CoreDNS static pod 設定ディレクトリのホスト側パス。
+    /// applyDNSZone の cluster.hosts 書き込み先と CoreDNS Pod の virtiofs hostPath が一致する必要がある。
+    /// --cp-dns-config-dir で上書きされた場合は KanataCommand が非デフォルト値を注入する (ADR-0016)。
+    private let coreDNSConfigDir: String
     /// ImageStore のパス (.artifacts/images)。gw イメージの local import に使用。
     private let imagesDir: String
     private let logger: Logger
@@ -98,15 +99,6 @@ public actor GatewayVM: GatewayControl {
     // MARK: 定数
 
     private static let gwContainerID = "gw"
-    private static let coreDNSContainerID = "coredns"
-    private static let coreDNSVolumeName = "coredns-config"
-
-    /// ゲートウェイ CoreDNS 設定ディレクトリ名 (<runDir>/<coreDNSConfigDirName>)。
-    /// virtiofs で coredns コンテナの /etc/coredns にマウントされる。
-    private static let coreDNSConfigDirName = "gateway-coredns"
-
-    /// VM 内 coredns コンテナのマウントポイント。
-    private static let coreDNSMountPath = "/etc/coredns"
 
     /// gw コンテナイメージ参照名 (G8: alpine ベースの nft 焼込みイメージ)。
     /// Makefile の build-gw-image が .artifacts/gw-image/ に OCI Layout として export し、
@@ -133,6 +125,7 @@ public actor GatewayVM: GatewayControl {
         podSubnet: String,
         podRuntime: PodRuntimeImpl,
         runDir: String = "\(NSHomeDirectory())/.kanata/run",
+        coreDNSConfigDir: String = "",
         imagesDir: String = "\(NSHomeDirectory())/.kanata/.artifacts/images",
         logger: Logger
     ) {
@@ -140,6 +133,9 @@ public actor GatewayVM: GatewayControl {
         self.podSubnet = podSubnet
         self.podRuntime = podRuntime
         self.runDir = runDir
+        // coreDNSConfigDir が空の場合は runDir 確定後に既定値 (<runDir>/coredns) を組み立てる。
+        // --cp-dns-config-dir で上書きされた場合はその値をそのまま使う。
+        self.coreDNSConfigDir = coreDNSConfigDir.isEmpty ? "\(runDir)/coredns" : coreDNSConfigDir
         self.imagesDir = imagesDir
 
         let parts = podSubnet.components(separatedBy: ".")
@@ -211,15 +207,11 @@ public actor GatewayVM: GatewayControl {
                            metadata: ["dir": .string(gwOCIURL.path)])
         }
 
-        // ホスト側の CoreDNS 設定ディレクトリを startPod 前に作成し
-        // Corefile と空の cluster.hosts を書き込む。
-        // virtiofs 経由で coredns コンテナの /etc/coredns に同期される。
-        let configDir = "\(runDir)/\(Self.coreDNSConfigDirName)"
-        try prepareCoreDNSConfigDir(at: configDir)
-
         // .1 IP を IP プールから除外してから startPod を呼ぶ
         await podRuntime.reserveGatewayIP(gatewayIP)
 
+        // CoreDNS は ADR-0016 により CP static pod (podSubnet.4) へ移設済み。
+        // gw コンテナ (nft) のみを含むシンプルな Pod spec。
         let pod = PodSpec(
             uid: PodRuntimeImpl.gatewayUID,
             namespace: "kube-system",
@@ -230,23 +222,8 @@ public actor GatewayVM: GatewayControl {
                     image: Self.gwImage,
                     command: Self.gwCommand
                 ),
-                ContainerSpec(
-                    name: Self.coreDNSContainerID,
-                    image: "docker.io/coredns/coredns:1.12.1",
-                    // distroless イメージのため sh は存在しない。
-                    // Corefile は virtiofs マウントで起動時に /etc/coredns/Corefile として存在する。
-                    command: ["/coredns", "-conf", "\(Self.coreDNSMountPath)/Corefile"],
-                    volumeMounts: [
-                        ContainerVolumeMount(
-                            volumeName: Self.coreDNSVolumeName,
-                            mountPath: Self.coreDNSMountPath
-                        ),
-                    ]
-                ),
             ],
-            volumes: [
-                VolumeSpec(name: Self.coreDNSVolumeName, hostPath: configDir),
-            ],
+            volumes: [],
             cpus: 1,
             memoryBytes: 256 * 1024 * 1024,
             podIP: gatewayIP,
@@ -287,10 +264,12 @@ public actor GatewayVM: GatewayControl {
     }
 
     public func applyDNSZone(_ zoneData: String) async throws {
-        // coredns は distroless のため exec 不可。ホスト側ファイルを Foundation でアトミック書き換え。
-        // virtiofs 経由でゲスト側に伝播し、CoreDNS hosts プラグインの reload 5s が mtime 変化を検知する。
-        let configDir = "\(runDir)/\(Self.coreDNSConfigDirName)"
-        let hostsPath = "\(configDir)/cluster.hosts"
+        // CoreDNS は distroless のため exec 不可。ホスト側ファイルを Foundation でアトミック書き換え。
+        // virtiofs 経由で CoreDNS static pod VM 内 /etc/coredns/cluster.hosts に伝播し、
+        // CoreDNS hosts プラグインの reload 5s が mtime 変化を自動検知して反映する。
+        // 書き込み先は init 時に確定した coreDNSConfigDir (ADR-0016)。
+        // --cp-dns-config-dir で上書きされた場合も KanataCommand が注入した値を使うため一致が保証される。
+        let hostsPath = "\(coreDNSConfigDir)/cluster.hosts"
 
         logger.info("GatewayVM: applying DNS zone (host-side write)", metadata: ["len": "\(zoneData.count)"])
 
@@ -315,18 +294,17 @@ public actor GatewayVM: GatewayControl {
     // MARK: - Private: 初期セットアップ
 
     /// ゲートウェイ shim 起動直後に ip_forward / send_redirects を設定する。
-    /// CoreDNS は virtiofs マウント済み Corefile で自律起動するため exec による初期化は不要。
     ///
-    /// gw コンテナ (alpine) は起動後に apk add で nft/nc をインストールするため、
-    /// ツールが利用可能になるまで最大 60s (2s×30) リトライする。
+    /// gw コンテナ (nft 焼込みイメージ) は起動後すぐにツールが利用可能になるが、
+    /// 念のため "nft list ruleset" が成功するまで最大 10s (2s×5) リトライする。
+    /// CoreDNS は ADR-0016 により CP static pod へ移設済みのため、:53 待ちは不要。
     private func setupGateway() async throws {
         guard let socketPath = await podRuntime.gatewaySocketPath() else {
             throw GatewayVMError.notRunning
         }
 
-        // apk add が完了するまで nft が存在しない。
-        // "nft list ruleset" が成功するまでリトライして tooling 準備完了を確認する。
-        logger.info("GatewayVM: waiting for gw container tools (apk add in progress)")
+        // nft が利用可能になるまでリトライして tooling 準備完了を確認する。
+        logger.info("GatewayVM: waiting for gw container tools")
         var toolsReady = false
         for attempt in 0..<Self.nftReadyMaxRetries {
             try await Task.sleep(nanoseconds: 2_000_000_000)
@@ -364,65 +342,6 @@ public actor GatewayVM: GatewayControl {
                 args: ["sysctl", "-w", "net.ipv4.conf.\(iface).send_redirects=0"]
             )
         }
-
-        // CoreDNS が :53 を listen するまで待つ (最大 10 秒)
-        // gw コンテナ (alpine + netcat-openbsd) 経由で nc -zu を使う。
-        // coredns は distroless なので nc 不可。
-        var dnsReady = false
-        for _ in 0..<20 {
-            try await Task.sleep(nanoseconds: 500_000_000)
-            let checkResult = try? await execInGW(
-                socketPath: socketPath,
-                args: ["sh", "-c", "nc -zu 127.0.0.1 53 && echo ok"]
-            )
-            if checkResult?.exitCode == 0 {
-                dnsReady = true
-                break
-            }
-        }
-        if dnsReady {
-            logger.info("GatewayVM: CoreDNS ready on :53")
-        } else {
-            logger.warning("GatewayVM: CoreDNS may not be ready yet, continuing anyway")
-        }
-    }
-
-    /// ホスト側の CoreDNS 設定ディレクトリを作成し、Corefile と空の cluster.hosts を書く。
-    /// startPod より前に呼ぶこと (virtiofs はマウント時のディレクトリスナップショットを使うため)。
-    private func prepareCoreDNSConfigDir(at configDir: String) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(atPath: configDir, withIntermediateDirectories: true)
-
-        let corefilePath = "\(configDir)/Corefile"
-        let hostsPath = "\(configDir)/cluster.hosts"
-
-        // Corefile: cluster.hosts を hosts プラグインで読む (cluster DNS 専用)。
-        // forward / fallthrough は意図的に省く:
-        //   - ゲートウェイ VM の default route は .1(自分自身)のため 8.8.8.8 等に到達不可。
-        //   - forward を残すと non-cluster 名(curl/musl の search 反復クエリ)が転送されて
-        //     タイムアウトし、curl が解決を諦める(T3 失敗の根因)。
-        //   - fallthrough を省くことで hosts に無い名前は即 NXDOMAIN を返す。
-        //     musl の search 反復が速く回り FQDN(hosts にある)に到達できる。
-        // 外部名前解決は M8 エグレス課題(ADR-0011)で対応予定。
-        let corefile = """
-        . {
-            hosts /etc/coredns/cluster.hosts {
-                ttl 30
-                reload 5s
-            }
-            cache 30
-            errors
-            log . {class error}
-        }
-        """
-        try corefile.write(toFile: corefilePath, atomically: true, encoding: .utf8)
-
-        // 空の hosts ファイル (まだ ClusterIP エントリがない初期状態)
-        if !fm.fileExists(atPath: hostsPath) {
-            try "".write(toFile: hostsPath, atomically: true, encoding: .utf8)
-        }
-
-        logger.debug("GatewayVM: CoreDNS config dir prepared", metadata: ["dir": .string(configDir)])
     }
 
     // MARK: - Private: Exec RPC ヘルパ

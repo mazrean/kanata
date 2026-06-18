@@ -113,6 +113,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -155,6 +156,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -197,6 +199,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -238,6 +241,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -272,6 +276,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -305,6 +310,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -336,6 +342,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -377,6 +384,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -409,6 +417,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -446,6 +455,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -480,6 +490,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -500,6 +511,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -539,6 +551,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -568,6 +581,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -603,13 +617,14 @@ struct ProxyReconcilerTests {
 
     // MARK: clusterDNS 特別扱い
 
-    @Test("buildNftRuleset: clusterDNS の Service は gatewayIP:53 へ固定 DNAT (endpoint DNAT なし)")
+    @Test("buildNftRuleset: clusterDNS の Service は coreDNSIP:53 へ固定 DNAT (endpoint DNAT なし)")
     func testClusterDNSFixedDNAT() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             clusterDNS: "10.96.0.10",
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -639,9 +654,12 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-dns": kindCoreDNSSlice]
         )
 
-        // gatewayIP:53 への固定 DNAT が UDP/TCP 両方生成されること(ct state new でゲート)
-        #expect(ruleset.contains("ip daddr 10.96.0.10 udp dport 53 ct state new dnat to 192.168.210.1:53"))
-        #expect(ruleset.contains("ip daddr 10.96.0.10 tcp dport 53 ct state new dnat to 192.168.210.1:53"))
+        // coreDNSIP:53 への固定 DNAT が UDP/TCP 両方生成されること(ct state new でゲート)
+        // ADR-0016: clusterDNS 宛クエリは gatewayIP ではなく CoreDNS static pod (podSubnet.4) に転送する
+        #expect(ruleset.contains("ip daddr 10.96.0.10 udp dport 53 ct state new dnat to 192.168.210.4:53"))
+        #expect(ruleset.contains("ip daddr 10.96.0.10 tcp dport 53 ct state new dnat to 192.168.210.4:53"))
+        // gatewayIP:53 へは転送しないこと
+        #expect(!ruleset.contains("192.168.210.1:53"))
         // kind 側 endpoint IP (172.18.0.5) には DNAT しないこと
         #expect(!ruleset.contains("172.18.0.5"))
         // numgen も使わないこと
@@ -701,6 +719,7 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 
@@ -751,6 +770,7 @@ struct ProxyReconcilerTests {
             gatewayControl: stub,
             clusterDNS: "10.96.0.10",
             gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
 

@@ -11,19 +11,28 @@ public struct ControlPlaneStaticPods {
         public var pkiDir: String
         public var k8sVersion: String
         public var etcdVersion: String
+        public var coreDNSIP: String
+        public var coreDNSConfigDir: String
+        public var coreDNSVersion: String
 
         public init(
             apiserverIP: String,
             etcdIP: String,
             pkiDir: String,
             k8sVersion: String,
-            etcdVersion: String
+            etcdVersion: String,
+            coreDNSIP: String,
+            coreDNSConfigDir: String,
+            coreDNSVersion: String
         ) {
             self.apiserverIP = apiserverIP
             self.etcdIP = etcdIP
             self.pkiDir = pkiDir
             self.k8sVersion = k8sVersion
             self.etcdVersion = etcdVersion
+            self.coreDNSIP = coreDNSIP
+            self.coreDNSConfigDir = coreDNSConfigDir
+            self.coreDNSVersion = coreDNSVersion
         }
     }
 
@@ -43,6 +52,9 @@ public struct ControlPlaneStaticPods {
             .replacingOccurrences(of: "{{PKI_DIR}}", with: parameters.pkiDir)
             .replacingOccurrences(of: "{{K8S_VERSION}}", with: parameters.k8sVersion)
             .replacingOccurrences(of: "{{ETCD_VERSION}}", with: parameters.etcdVersion)
+            .replacingOccurrences(of: "{{CP_DNS_IP}}", with: parameters.coreDNSIP)
+            .replacingOccurrences(of: "{{COREDNS_CONFIG_DIR}}", with: parameters.coreDNSConfigDir)
+            .replacingOccurrences(of: "{{COREDNS_VERSION}}", with: parameters.coreDNSVersion)
     }
 
     /// 埋め込みテンプレート(Bundle.module の control-plane/*.yaml)を読み、
@@ -64,7 +76,7 @@ public struct ControlPlaneStaticPods {
         let fm = FileManager.default
         try fm.createDirectory(atPath: destDir, withIntermediateDirectories: true)
 
-        let templateNames = ["etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler"]
+        let templateNames = ["etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler", "coredns"]
         var written: [String] = []
 
         for name in templateNames {
