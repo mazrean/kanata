@@ -204,6 +204,18 @@ let package = Package(
             path: "Sources/KanataShimAPI"
         ),
 
+        // MARK: - ClusterManager (ADR-0021: F-0 — per-cluster パス・メタデータ)
+
+        .target(
+            name: "ClusterManager",
+            dependencies: [
+                "NetdXPC",
+                "ControlPlane",
+                "KanataCore",
+            ],
+            path: "Sources/ClusterManager"
+        ),
+
         // MARK: - Main executables
 
         .target(
@@ -232,6 +244,7 @@ let package = Package(
                 "GatewayVM",
                 "StaticPodSource",
                 "ControlPlane",
+                "ClusterManager",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Logging", package: "swift-log"),
             ],
@@ -407,6 +420,13 @@ let package = Package(
 
         // MARK: - Tests
 
+        .testTarget(
+            name: "ClusterManagerTests",
+            dependencies: [
+                "ClusterManager",
+            ],
+            path: "Tests/ClusterManagerTests"
+        ),
         .testTarget(
             name: "KanataCoreTests",
             dependencies: [
