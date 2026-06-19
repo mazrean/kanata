@@ -9,6 +9,7 @@ import ControlPlane
 import Foundation
 import KanataCore
 import Logging
+import NetdXPC
 import SwiftkubeClient
 
 /// `kanata create cluster <name>` — 新規クラスタを作成し launchd に登録する。
@@ -132,37 +133,8 @@ struct CreateCluster: AsyncParsableCommand {
             try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
         }
 
-        // 7. PKI 生成 — apiserverIP/etcdIP はサブネットの .2/.3
-        let subnetPrefix = subnet.split(separator: ".").prefix(3).joined(separator: ".")
-        let apiserverIP = "\(subnetPrefix).2"
-        let etcdIP = "\(subnetPrefix).3"
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: paths.pkiDir,
-            apiserverIP: apiserverIP,
-            etcdIP: etcdIP,
-            logger: logger
-        )
-
-        // 8. admin.kubeconfig 生成
-        try AdminKubeconfig.generate(
-            pkiDir: paths.pkiDir,
-            apiserverIP: apiserverIP,
-            outPath: paths.adminKubeconfigPath,
-            clusterName: paths.kubeClusterName,
-            contextName: paths.contextName,
-            userName: paths.kubeUserName,
-            logger: logger
-        )
-
-        // 9. ~/.kube/config へ非破壊マージ
-        let userKubeconfig = "\(NSHomeDirectory())/.kube/config"
-        try KubeconfigMerger.mergeNonDestructive(
-            adminKubeconfigPath: paths.adminKubeconfigPath,
-            into: userKubeconfig,
-            logger: logger
-        )
-
-        // 10. バイナリパス解決 + カーネル/成果物パス絶対化 + netd plist 書き出し
+        // 7. バイナリパス解決 + カーネル/成果物パス絶対化 + netd plist 書き出し
+        // PKI/kubeconfig 生成は netd 起動後・実サブネット取得後に行う(方針 Z フロー反転)。
         // argv[0] が実在しないパスに解決される場合があるため ExecutableResolver 経由で堅牢に解決する。
         let kanataBinaryPath = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
         let netdBinaryPath = try ExecutableResolver.resolveSibling(
@@ -201,7 +173,7 @@ struct CreateCluster: AsyncParsableCommand {
         }
         fm.createFile(atPath: paths.netdPlistPath, contents: netdPlistData)
 
-        // 11. node plist 書き出し
+        // 8. node plist 書き出し
         let nodePlist = LaunchdManager.nodePlistContent(
             paths: paths,
             descriptor: descriptor,
@@ -218,13 +190,55 @@ struct CreateCluster: AsyncParsableCommand {
         }
         fm.createFile(atPath: paths.nodePlistPath, contents: nodePlistData)
 
-        // 12. netd を先に bootstrap
+        // 9. netd を先に bootstrap
         try LaunchdManager.bootstrapNetd(paths: paths, userID: getuid())
 
-        // 13. node を bootstrap
+        // 10. NetdXPC で実サブネットを取得する(最大 ~10s リトライ)。
+        // netd が vmnet を初期化し XPC サービスを公開するまで数秒かかる。
+        // getNetworkBlob() が返す NetdNetworkInfo.subnet が実サブネット(x.x.x.0)。
+        let actualSubnet = try await fetchActualSubnet(
+            serviceName: paths.netdServiceName,
+            logger: logger
+        )
+
+        // 11. PKI 生成 — apiserverIP/etcdIP は実サブネットの .2/.3
+        let actualSubnetPrefix = actualSubnet.split(separator: ".").prefix(3).joined(separator: ".")
+        let apiserverIP = "\(actualSubnetPrefix).2"
+        let etcdIP = "\(actualSubnetPrefix).3"
+        try PKIBootstrapper.ensurePKI(
+            pkiDir: paths.pkiDir,
+            apiserverIP: apiserverIP,
+            etcdIP: etcdIP,
+            logger: logger
+        )
+
+        // 12. admin.kubeconfig 生成(server は 127.0.0.1 固定: AdminKubeconfig.swift で解決)
+        try AdminKubeconfig.generate(
+            pkiDir: paths.pkiDir,
+            apiserverIP: apiserverIP,
+            outPath: paths.adminKubeconfigPath,
+            clusterName: paths.kubeClusterName,
+            contextName: paths.contextName,
+            userName: paths.kubeUserName,
+            logger: logger
+        )
+
+        // 13. ~/.kube/config へ非破壊マージ
+        let userKubeconfig = "\(NSHomeDirectory())/.kube/config"
+        try KubeconfigMerger.mergeNonDestructive(
+            adminKubeconfigPath: paths.adminKubeconfigPath,
+            into: userKubeconfig,
+            logger: logger
+        )
+
+        // 14. ClusterDescriptor.subnet を実サブネットに更新
+        descriptor.subnet = actualSubnet
+        try await registry.update(descriptor)
+
+        // 15. node を bootstrap
         try LaunchdManager.bootstrapNode(paths: paths, userID: getuid())
 
-        // 14. コントロールプレーン待機 (--no-wait なら従来の fire-and-forget)
+        // 16. コントロールプレーン待機 (--no-wait なら従来の fire-and-forget)
         if wait {
             let exitCode = await waitForControlPlane(
                 adminKubeconfigPath: paths.adminKubeconfigPath,
@@ -242,13 +256,63 @@ struct CreateCluster: AsyncParsableCommand {
             }
         }
 
-        // 15. status: .running に更新
+        // 17. status: .running に更新
         descriptor.status = .running
         try await registry.update(descriptor)
 
-        // 16. 成功メッセージ
+        // 18. 成功メッセージ
         print("Cluster '\(name)' created. Try: kubectl --context kanata-\(name) get nodes")
     }
+}
+
+// MARK: - 実サブネット取得ヘルパー
+
+/// netd XPC サービスに接続し、vmnet が実際に割り当てたサブネット(x.x.x.0)を取得する。
+/// netd が起動・vmnet 初期化を完了するまで最大 ~10s リトライする。
+///
+/// - Parameters:
+///   - serviceName: netd の launchd Mach service 名(`ClusterPaths.netdServiceName`)。
+///   - logger: ロガー。
+/// - Returns: 実サブネット文字列(例: "192.168.64.0")。
+/// - Throws: リトライ上限に達した場合は `ValidationError`。
+private func fetchActualSubnet(serviceName: String, logger: Logger) async throws -> String {
+    let client = NetdClient(serviceName: serviceName)
+    let maxAttempts = 10
+    let retryIntervalNs: UInt64 = 1_000_000_000  // 1 秒
+
+    for attempt in 1...maxAttempts {
+        do {
+            let info = try await client.getNetworkBlob()
+            if let subnet = info.subnet {
+                logger.info(
+                    "fetchActualSubnet: 実サブネット取得成功",
+                    metadata: ["subnet": "\(subnet)", "attempt": "\(attempt)"]
+                )
+                return subnet
+            }
+            // subnet が nil = 旧 netd(M14 以前)。リトライはしない。
+            logger.warning("fetchActualSubnet: subnet が nil — 旧 netd と通信している可能性")
+            throw ValidationError(
+                "netd did not return actual subnet. "
+                + "Ensure kanata-netd is built with M14+ (NetdNetworkInfo.subnet support)."
+            )
+        } catch let err as ValidationError {
+            throw err
+        } catch {
+            logger.debug(
+                "fetchActualSubnet: XPC 失敗、リトライ中",
+                metadata: ["attempt": "\(attempt)", "error": "\(error)"]
+            )
+            if attempt < maxAttempts {
+                try? await Task.sleep(nanoseconds: retryIntervalNs)
+            }
+        }
+    }
+
+    throw ValidationError(
+        "netd did not become ready after \(maxAttempts)s — could not fetch actual subnet. "
+        + "Check logs: /tmp/kanata-netd-<name>.log"
+    )
 }
 
 // MARK: - コントロールプレーン待機ヘルパー

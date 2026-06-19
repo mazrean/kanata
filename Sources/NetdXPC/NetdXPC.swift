@@ -39,6 +39,9 @@ public let netdSubnetKey = "com.kanata.netd.subnet"
 /// レスポンスに subnet マスク (x.x.x.x) を埋め込むキー (M14: subnet 自動整合)。
 public let netdMaskKey = "com.kanata.netd.mask"
 
+/// レスポンスに host gateway IP (実サブネットの .1) を埋め込むキー (Z: 実サブネット採用)。
+public let netdGatewayKey = "com.kanata.netd.gateway"
+
 /// テスト用: kanata-netd が ready を通知するファイルパス。
 public let netdReadyFilePath = "/tmp/kanata-netd-ready"
 
@@ -79,8 +82,8 @@ public final class NetdServer: Sendable {
 
     /// サーバーを起動してメッセージを処理する (blocking)。
     /// `blobBox` は vmnet_network_copy_serialization の結果を XpcObjectBox でラップしたもの。
-    /// `subnet`/`mask` は vmnet が実際に割り当てた値 (M14: subnet 自動整合)。nil なら付与しない。
-    public func listen(blobBox: XpcObjectBox, subnet: String? = nil, mask: String? = nil) async {
+    /// `subnet`/`mask`/`gateway` は vmnet が実際に割り当てた値 (Z: 実サブネット採用)。nil なら付与しない。
+    public func listen(blobBox: XpcObjectBox, subnet: String? = nil, mask: String? = nil, gateway: String? = nil) async {
         let connections = AsyncStream<xpc_connection_t> { cont in
             xpc_connection_set_event_handler(serverConn) { obj in
                 switch xpc_get_type(obj) {
@@ -100,14 +103,14 @@ public final class NetdServer: Sendable {
             for await conn in connections {
                 nonisolated(unsafe) let clientConn = conn
                 group.addTask {
-                    await Self.handleClient(conn: clientConn, blobBox: blobBox, subnet: subnet, mask: mask)
+                    await Self.handleClient(conn: clientConn, blobBox: blobBox, subnet: subnet, mask: mask, gateway: gateway)
                 }
             }
         }
     }
 
     private static func handleClient(conn: xpc_connection_t, blobBox: XpcObjectBox,
-                                     subnet: String?, mask: String?) async {
+                                     subnet: String?, mask: String?, gateway: String?) async {
         let messages = AsyncStream<xpc_object_t> { cont in
             xpc_connection_set_event_handler(conn) { obj in
                 switch xpc_get_type(obj) {
@@ -139,6 +142,7 @@ public final class NetdServer: Sendable {
             xpc_dictionary_set_value(reply, netdBlobKey, blobBox.value)
             if let subnet { xpc_dictionary_set_string(reply, netdSubnetKey, subnet) }
             if let mask { xpc_dictionary_set_string(reply, netdMaskKey, mask) }
+            if let gateway { xpc_dictionary_set_string(reply, netdGatewayKey, gateway) }
             xpc_connection_send_message(conn, reply)
         }
     }
@@ -215,8 +219,9 @@ public final class NetdClient: Sendable {
                     }
                     let subnet = xpc_dictionary_get_string(reply, netdSubnetKey).map { String(cString: $0) }
                     let mask = xpc_dictionary_get_string(reply, netdMaskKey).map { String(cString: $0) }
+                    let gateway = xpc_dictionary_get_string(reply, netdGatewayKey).map { String(cString: $0) }
                     // blob (xpc_object_t) を XpcObjectBox で wrap して Sendable 境界を越える
-                    cont.resume(returning: NetdNetworkInfo(blob: XpcObjectBox(blob), subnet: subnet, mask: mask))
+                    cont.resume(returning: NetdNetworkInfo(blob: XpcObjectBox(blob), subnet: subnet, mask: mask, gateway: gateway))
                 default:
                     cont.resume(throwing: NetdXPCError.unexpectedReply)
                 }
@@ -236,11 +241,14 @@ public struct NetdNetworkInfo: Sendable {
     public let subnet: String?
     /// subnet マスク (x.x.x.x)。旧 netd では nil。
     public let mask: String?
+    /// host 側 gateway IP (実サブネットの .1 = vmnet bridge)。旧 netd では nil。
+    public let gateway: String?
 
-    public init(blob: XpcObjectBox, subnet: String?, mask: String?) {
+    public init(blob: XpcObjectBox, subnet: String?, mask: String?, gateway: String? = nil) {
         self.blob = blob
         self.subnet = subnet
         self.mask = mask
+        self.gateway = gateway
     }
 }
 

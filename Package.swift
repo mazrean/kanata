@@ -22,6 +22,7 @@ let package = Package(
         .executable(name: "spike-s5-proc-net", targets: ["spike-s5-proc-net"]),
         .executable(name: "spike-xpc-gate", targets: ["spike-xpc-gate"]),
         .executable(name: "spike-two-shim", targets: ["spike-two-shim"]),
+        .executable(name: "spike-vmnet-bridge", targets: ["spike-vmnet-bridge"]),
 
         // Libraries
         .library(name: "KanataCore", targets: ["KanataCore"]),
@@ -415,6 +416,21 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/spikes/spike-two-shim"
+        ),
+        .executableTarget(
+            name: "spike-vmnet-bridge",
+            dependencies: [
+                "SpikeSupport",
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationExtras", package: "containerization"),
+                .product(name: "ContainerizationOCI", package: "containerization"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/spikes/spike-vmnet-bridge",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+            ]
         ),
 
 

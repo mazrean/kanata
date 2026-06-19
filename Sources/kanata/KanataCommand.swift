@@ -480,6 +480,29 @@ struct RunNode: AsyncParsableCommand {
             logger.info("kanata: netd subnet 未取得 — CLI podSubnet を使用", metadata: ["podSubnet": .string(podSubnet)])
         }
 
+        // Z: host TCP proxy 起動 — podSubnet 確定後に apiserverIP (.2) を導出し、
+        // 127.0.0.1:6443 → apiserverIP:6443 の raw TCP proxy を非同期で起動する。
+        // controlPlane=on (self-host) のときのみ意味を持つが、off でも無害なので常に起動する。
+        // bind 失敗は APIServerProxy.run() 内で warning のみ出して継続する(致命にしない)。
+        if isSelfHostMode {
+            let proxySubnetParts = podSubnet.components(separatedBy: ".")
+            let proxySubnetPrefix = proxySubnetParts.count == 4
+                ? "\(proxySubnetParts[0]).\(proxySubnetParts[1]).\(proxySubnetParts[2])"
+                : "192.168.200"
+            let proxyApiserverIP = cpApiserverIP.isEmpty ? "\(proxySubnetPrefix).2" : cpApiserverIP
+            let proxy = APIServerProxy(
+                apiserverIP: proxyApiserverIP,
+                logger: Logger(label: "kanata.apiproxy")
+            )
+            Task {
+                await proxy.run()
+            }
+            logger.info(
+                "kanata: APIServerProxy started",
+                metadata: ["apiserverIP": .string(proxyApiserverIP)]
+            )
+        }
+
         // M16 CP 埋め込み: podSubnet 確定後(netd 整合済み)、StaticPodSource 初期化前に
         // CP manifest を展開する。IP 導出は確定後の podSubnet を使うため、この位置に置く。
         // --static-pod-path が明示指定されている場合は既存ディレクトリを優先し、埋め込み展開は行わない
@@ -721,10 +744,11 @@ struct RunNode: AsyncParsableCommand {
                              metadata: ["error": .string("\(error)")])
                 return  // gateway 不在なら制御ループは起動しない
             }
+            // .5 を gateway VM IP に割り当てる (.1=host bridge 衝突回避, Z: IPスキーム)
             let subnetParts = capturedPodSubnet.components(separatedBy: ".")
             let gatewayIP = subnetParts.count == 4
-                ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2]).1"
-                : "192.168.210.1"
+                ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2]).5"
+                : "192.168.210.5"
             let serviceProxyController = ServiceProxyController(
                 serviceClient: kubeClient,
                 endpointSliceClient: RawEndpointSliceClient(rawRestClient: rawRestClient),

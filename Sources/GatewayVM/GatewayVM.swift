@@ -138,11 +138,13 @@ public actor GatewayVM: GatewayControl {
         self.coreDNSConfigDir = coreDNSConfigDir.isEmpty ? "\(runDir)/coredns" : coreDNSConfigDir
         self.imagesDir = imagesDir
 
+        // .1=host bridge と衝突するため .5 を gateway VM に割り当てる (Z: IPスキーム)
+        // .1=host bridge, .2=apiserver, .3=etcd, .4=coreDNS, .5=gateway VM
         let parts = podSubnet.components(separatedBy: ".")
         if parts.count == 4 {
-            self.gatewayIP = "\(parts[0]).\(parts[1]).\(parts[2]).1"
+            self.gatewayIP = "\(parts[0]).\(parts[1]).\(parts[2]).5"
         } else {
-            self.gatewayIP = "192.168.210.1"
+            self.gatewayIP = "192.168.210.5"
         }
 
         self.logger = logger

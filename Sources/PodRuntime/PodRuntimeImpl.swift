@@ -721,8 +721,9 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             throw PodRuntimeError.ipAllocationFailed(uid: uid)
         }
         let prefix = parts.prefix(3).joined(separator: ".")
-        // .1 はゲートウェイ、.2〜.254 を Pod に割り当て
-        for i in 2...254 {
+        // .1=host bridge, .2=apiserver, .3=etcd, .4=coreDNS, .5=gateway VM を予約し、
+        // .6〜.254 を Pod に割り当てる
+        for i in 6...254 {
             let candidate = "\(prefix).\(i)"
             if !allocatedIPs.contains(candidate) {
                 allocatedIPs.insert(candidate)

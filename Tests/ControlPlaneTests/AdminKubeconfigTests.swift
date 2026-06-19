@@ -2,7 +2,7 @@
 //
 // 対象:
 //   - generate: 生成物が valid kubeconfig (apiVersion/kind/clusters/users/contexts を持つ)
-//   - server が https://<ip>:6443 形式
+//   - server が https://127.0.0.1:6443 固定(方針 Z: host-side TCP proxy 経由)
 //   - ca/cert/key が base64 改行なしで埋まる
 //   - 出力ファイルのパーミッションが 0600
 //   - 親ディレクトリが自動作成される
@@ -79,16 +79,22 @@ struct AdminKubeconfigTests {
         #expect(p["contexts"] is [[String: Any]], "contexts がない")
     }
 
-    @Test("generate: server が https://<ip>:6443 形式")
+    @Test("generate: server が https://127.0.0.1:6443 固定(host proxy 経由)")
     func serverURLFormat() throws {
+        // 方針 Z: admin kubeconfig の server は host-side TCP proxy 宛の 127.0.0.1 固定。
+        // apiserverIP 引数の値によらず 127.0.0.1:6443 が使われることを確認する。
         let apiserverIP = "192.168.210.2"
         let (_, outPath) = try makePKIAndGenerate(apiserverIP: apiserverIP)
         defer { try? FileManager.default.removeItem(atPath: (outPath as NSString).deletingLastPathComponent) }
 
         let content = try String(contentsOfFile: outPath, encoding: .utf8)
         #expect(
-            content.contains("https://\(apiserverIP):6443"),
-            "server URL が https://\(apiserverIP):6443 でない"
+            content.contains("https://127.0.0.1:6443"),
+            "server URL が https://127.0.0.1:6443 でない"
+        )
+        #expect(
+            !content.contains("https://\(apiserverIP):6443"),
+            "server URL に apiserverIP が漏れている(127.0.0.1 固定でなければならない)"
         )
     }
 

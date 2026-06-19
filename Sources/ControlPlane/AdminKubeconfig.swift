@@ -62,7 +62,10 @@ public enum AdminKubeconfig {
         let adminCrtB64   = try base64Contents(of: adminCrtPath)
         let adminKeyB64   = try base64Contents(of: adminKeyPath)
 
-        let server = "https://\(apiserverIP):6443"
+        // admin kubeconfig は常に host-side proxy 経由でアクセスする(方針 Z)。
+        // apiserver cert の SAN に 127.0.0.1 が既に含まれている(PKIBootstrapper.swift:66)。
+        _ = apiserverIP  // フロー整合のため引数は残す(PKI 生成側で使用)
+        let server = "https://127.0.0.1:6443"
 
         // cp-bootstrap.sh の gen_kubeconfig と同じ構造の YAML を構築
         let yaml = """
