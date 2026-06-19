@@ -88,6 +88,9 @@ NETD_MASK        := 255.255.255.0
 # 開発者向けバイナリインストール先 (PATH に含まれている必要がある)
 DEV_INSTALL_DIR  ?= /usr/local/bin
 
+# kanata-probe のインストール先 (brew レイアウトと同じ <kanataバイナリの親>/../share/kanata/probe)
+DEV_PROBE_DIR    := $(DEV_INSTALL_DIR)/../share/kanata/probe
+
 # create-cluster / delete-cluster で使うクラスタ名デフォルト値
 CLUSTER          ?= dev
 
@@ -740,6 +743,13 @@ install-dev: build sign
 			echo "  skip $$bin (not found in $(BUILD_DIR))"; \
 		fi; \
 	done
+	@if [ -f "$(KANATA_PROBE_DEST)" ]; then \
+		install -d "$(DEV_PROBE_DIR)"; \
+		install -m 755 "$(KANATA_PROBE_DEST)" "$(DEV_PROBE_DIR)/kanata-probe"; \
+		echo "  installed $(DEV_PROBE_DIR)/kanata-probe"; \
+	else \
+		echo "  skip kanata-probe (not found in $(KANATA_PROBE_DIR))"; \
+	fi
 	@echo "==> 完了 — 'kanata create cluster $(CLUSTER)' でクラスタを作成できます"
 
 # ---------------------------------------------------------------------------
