@@ -1,8 +1,17 @@
 # ADR-0015 — Homebrew 配布アーキテクチャ
 
-- Status: Accepted
+- Status: Superseded by [ADR-0021](./0021-multi-cluster.md)
 - Date: 2026-06-18
 - Deciders: mazrean
+
+> **【ADR-0021 により廃止】**
+> M19/M20 では `brew install` 完了時に `post_install` がシングルトンクラスタ用 launchd サービス
+> (`io.kanata.kanata`, `io.kanata.netd`) を自動 bootstrap していた。
+> ADR-0021 (マルチクラスタ対応) でこの自動起動は廃止される。
+> `brew install` はバイナリ・カーネル・ライブラリの配置のみを行い、
+> クラスタは `kanata create cluster <name>` で明示的に作成するようになった。
+> plist の生成と launchd 登録もクラスタ作成時に per-cluster で行われる。
+> 詳細は [ADR-0021](./0021-multi-cluster.md) を参照。
 
 ## Context
 
