@@ -731,7 +731,7 @@ test:
 #   make install-dev                        # /usr/local/bin にインストール
 #   make install-dev DEV_INSTALL_DIR=~/.local/bin
 # ---------------------------------------------------------------------------
-install-dev: build sign
+install-dev: build build-kanata-probe sign
 	@echo "==> Installing dev binaries to $(DEV_INSTALL_DIR)"
 	@mkdir -p "$(DEV_INSTALL_DIR)"
 	@for bin in kanata kanata-netd kanata-pod-shim; do \
