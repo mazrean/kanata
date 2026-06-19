@@ -18,6 +18,7 @@ import Foundation
 import XPC
 
 /// kanata-netd XPC Mach service 名 (launchd 本番用)。
+@available(*, deprecated, message: "Use ClusterPaths.netdServiceName / NetdClient(serviceName:) for per-cluster naming")
 public let netdServiceName = "io.kanata.netd"
 
 /// XPC メッセージのルートキー。
@@ -163,8 +164,21 @@ public final class NetdClient: Sendable {
     }
 
     /// launchd Mach service モード (本番)。
+    @available(*, deprecated, renamed: "init(serviceName:)")
     public init() {
-        let conn = xpc_connection_create_mach_service(netdServiceName, nil, 0)
+        // 後方互換のため deprecated 定数を直接参照する。
+        // 内部使用なので警告を抑制する。
+        let name = "io.kanata.netd"
+        let conn = xpc_connection_create_mach_service(name, nil, 0)
+        xpc_connection_set_event_handler(conn) { _ in }
+        xpc_connection_activate(conn)
+        self.connection = conn
+    }
+
+    /// launchd Mach service モード (per-cluster 本番)。
+    /// `serviceName` は `ClusterPaths.netdServiceName` から渡す。
+    public init(serviceName: String) {
+        let conn = xpc_connection_create_mach_service(serviceName, nil, 0)
         xpc_connection_set_event_handler(conn) { _ in }
         xpc_connection_activate(conn)
         self.connection = conn

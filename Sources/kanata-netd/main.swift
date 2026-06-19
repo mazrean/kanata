@@ -38,6 +38,9 @@ struct KanataNetd: AsyncParsableCommand {
     @Option(help: "サブネットマスク")
     var mask: String = "255.255.255.0"
 
+    @Option(help: "launchd にアドバタイズする Mach service 名 (デフォルト: io.kanata.netd、後方互換)")
+    var netdService: String = "io.kanata.netd"
+
     mutating func run() async throws {
         bootstrapLogging()
         let logger = Logger(label: "kanata-netd")
@@ -82,8 +85,8 @@ struct KanataNetd: AsyncParsableCommand {
         let blobBox = XpcObjectBox(rawBlob)
 
         // 本番モード: launchd Mach service
-        logger.info("[kanata-netd] launchd Mach service モードで XPC サーバー起動: \(netdServiceName)")
-        try await runMachServiceServer(blobBox: blobBox, subnet: actualSubnet, mask: actualMask, logger: logger)
+        logger.info("[kanata-netd] launchd Mach service モードで XPC サーバー起動: \(netdService)")
+        try await runMachServiceServer(serviceName: netdService, blobBox: blobBox, subnet: actualSubnet, mask: actualMask, logger: logger)
 
         // networkRef と rawBlob を生存させる
         _ = networkRef
@@ -147,14 +150,14 @@ private func createNetwork(subnet: String, mask: String, logger: Logger) throws 
 // MARK: - 本番モード: launchd Mach service サーバー
 
 @available(macOS 26.0, *)
-private func runMachServiceServer(blobBox: XpcObjectBox, subnet: String, mask: String, logger: Logger) async throws {
+private func runMachServiceServer(serviceName: String, blobBox: XpcObjectBox, subnet: String, mask: String, logger: Logger) async throws {
     let listener = xpc_connection_create_mach_service(
-        netdServiceName,
+        serviceName,
         nil,
         UInt64(XPC_CONNECTION_MACH_SERVICE_LISTENER)
     )
 
-    logger.info("[kanata-netd] Mach service リスナー起動: \(netdServiceName)")
+    logger.info("[kanata-netd] Mach service リスナー起動: \(serviceName)")
 
     let connections = AsyncStream<xpc_connection_t> { cont in
         xpc_connection_set_event_handler(listener) { obj in
