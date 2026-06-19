@@ -177,7 +177,7 @@ cleanup_resources() {
 # --auth-mode enforce で kanata を直接起動する。
 start_kanata_enforce() {
   log "kanata 起動 (--auth-mode enforce): $KANATA_BIN"
-  "$KANATA_BIN" \
+  "$KANATA_BIN" run-node \
     --node-name       "$NODE_NAME" \
     --kube-context    "$KUBE_CONTEXT" \
     --kubelet-port    "$KUBELET_PORT" \

@@ -432,7 +432,7 @@ pass "T1: 前提バイナリ確認 OK"
 log "T2: kanata 起動 (bootstrap mode) → Node Ready"
 
 > "$LOG_FILE"
-"$KANATA_BIN" \
+"$KANATA_BIN" run-node \
     --node-name         "$NODE_NAME" \
     --kube-context      "$KUBE_CONTEXT" \
     --kubelet-port      "$KUBELET_PORT" \

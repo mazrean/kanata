@@ -167,7 +167,7 @@ start_kanata() {
     local extra_args="${3:-}"
     log "kanata 起動 (--csr-mode $csr_mode --auth-mode $auth_mode): $KANATA_BIN"
     # shellcheck disable=SC2086
-    "$KANATA_BIN" \
+    "$KANATA_BIN" run-node \
         --node-name       "$NODE_NAME" \
         --kube-context    "$KUBE_CONTEXT" \
         --kubelet-port    "$KUBELET_PORT" \

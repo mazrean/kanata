@@ -96,7 +96,7 @@ cleanup_node() {
 start_kanata() {
   log "kanata 起動: $KANATA_BIN"
   rm -f "$LOG_FILE"
-  "$KANATA_BIN" \
+  "$KANATA_BIN" run-node \
     --node-name "$NODE_NAME" \
     --kube-context "$KUBE_CONTEXT" \
     --kubelet-port "$KUBELET_PORT" \

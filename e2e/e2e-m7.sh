@@ -151,7 +151,7 @@ cleanup_orphan_shims() {
 
 start_kanata() {
   log "kanata 起動: $KANATA_BIN"
-  "$KANATA_BIN" \
+  "$KANATA_BIN" run-node \
     --node-name       "$NODE_NAME" \
     --kube-context    "$KUBE_CONTEXT" \
     --kubelet-port    "$KUBELET_PORT" \
