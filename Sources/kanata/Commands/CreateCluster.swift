@@ -88,10 +88,22 @@ struct CreateCluster: AsyncParsableCommand {
         // 4. kubelet ポート確定
         let resolvedKubeletPort: Int
         if kubeletPort != 0 {
+            // 明示指定: OS レベルで既に占有されていないか確認する。
+            // 旧シングルトン io.kanata.kanata が :10250 を掴んでいると
+            // ここで早期に失敗し、意味のあるエラーを出せる。
+            guard KubeletPortAllocator.isPortAvailable(kubeletPort) else {
+                throw ValidationError(
+                    "kubelet port \(kubeletPort) is already in use by another process "
+                    + "(possibly a legacy `io.kanata.kanata` singleton holding :\(kubeletPort)). "
+                    + "Free it (see docs/user/troubleshooting.md) or choose a different --kubelet-port."
+                )
+            }
             resolvedKubeletPort = kubeletPort
         } else {
             let existing = try await registry.list()
             let usedPorts = Set(existing.map(\.kubeletPort))
+            // allocate は OS レベルの bind probe で実占有も回避する(porter 実装)。
+            // 旧シングルトンが :10250 を掴んでいる場合も自動的にスキップされる。
             resolvedKubeletPort = try KubeletPortAllocator.allocate(usedPorts: usedPorts)
         }
 
@@ -146,20 +158,31 @@ struct CreateCluster: AsyncParsableCommand {
             logger: logger
         )
 
-        // 10. バイナリパス解決 + netd plist 書き出し
-        let execDir = URL(fileURLWithPath: CommandLine.arguments[0])
-            .deletingLastPathComponent().path
-        let kanataBinaryPath = "\(execDir)/kanata"
-        let netdBinaryPath = "\(execDir)/kanata-netd"
-        let shimBinaryPath = "\(execDir)/kanata-pod-shim"
+        // 10. バイナリパス解決 + カーネル/成果物パス絶対化 + netd plist 書き出し
+        // argv[0] が実在しないパスに解決される場合があるため ExecutableResolver 経由で堅牢に解決する。
+        let kanataBinaryPath = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
+        let netdBinaryPath = try ExecutableResolver.resolveSibling(
+            kanataPath: kanataBinaryPath, name: "kanata-netd")
+        let shimBinaryPath = try ExecutableResolver.resolveSibling(
+            kanataPath: kanataBinaryPath, name: "kanata-pod-shim")
+
+        // kernel/nat-kernel/artifacts-dir のデフォルトが相対パスのため、
+        // kanata 起動時の cwd 基準で絶対化する(plist の WorkingDirectory はクラスタ状態ディレクトリなので
+        // そこ基準で解決すると存在しないパスになる)。解決失敗時はここで throw され bootstrap に入らない。
+        let resolvedArtifacts = try ArtifactPaths.resolve(
+            kernelPath: kernelPath,
+            natKernelPath: natKernelPath,
+            artifactsDir: artifactsDir,
+            baseDir: FileManager.default.currentDirectoryPath
+        )
 
         let netdPlist = LaunchdManager.netdPlistContent(
             paths: paths,
             descriptor: descriptor,
             netdBinaryPath: netdBinaryPath,
-            kernelPath: kernelPath,
-            natKernelPath: natKernelPath,
-            artifactsDir: artifactsDir,
+            kernelPath: resolvedArtifacts.kernelPath,
+            natKernelPath: resolvedArtifacts.natKernelPath,
+            artifactsDir: resolvedArtifacts.artifactsDir,
             homeDir: NSHomeDirectory()
         )
         guard let netdPlistData = netdPlist.data(using: .utf8) else {
@@ -173,9 +196,9 @@ struct CreateCluster: AsyncParsableCommand {
             descriptor: descriptor,
             kanataBinaryPath: kanataBinaryPath,
             shimBinaryPath: shimBinaryPath,
-            kernelPath: kernelPath,
-            natKernelPath: natKernelPath,
-            artifactsDir: artifactsDir,
+            kernelPath: resolvedArtifacts.kernelPath,
+            natKernelPath: resolvedArtifacts.natKernelPath,
+            artifactsDir: resolvedArtifacts.artifactsDir,
             homeDir: NSHomeDirectory()
         )
         guard let nodePlistData = nodePlist.data(using: .utf8) else {
@@ -196,6 +219,9 @@ struct CreateCluster: AsyncParsableCommand {
                 nodeName: nodeName,
                 clusterName: name,
                 timeoutSeconds: timeout,
+                nodeLabel: paths.nodeLabel,
+                userID: getuid(),
+                kubeletPort: resolvedKubeletPort,
                 logger: logger
             )
             if exitCode != 0 {
@@ -215,13 +241,37 @@ struct CreateCluster: AsyncParsableCommand {
 
 // MARK: - コントロールプレーン待機ヘルパー
 
+/// crash-loop 監視の結果を表す内部型。
+private enum CrashLoopResult: Sendable {
+    /// 正常: crash-loop は検出されなかった(タイムアウトか Task キャンセルで終了)。
+    case notDetected
+    /// crash-loop 検出。最後に観測した終了コードを保持する。
+    case detected(lastExitCode: Int)
+}
+
 /// admin.kubeconfig でクライアントを生成し ControlPlaneReadiness を実行する。
 /// 成功なら 0、タイムアウト/失敗なら 1 を返す。
+///
+/// crash-loop 検出時は ControlPlaneReadiness の待機を早期キャンセルし、
+/// 明確なエラーメッセージを出力して 1 を返す。
+///
+/// - Parameters:
+///   - adminKubeconfigPath: admin kubeconfig のパス。
+///   - nodeName: コントロールプレーン VM のノード名。
+///   - clusterName: クラスタ名(エラーメッセージ用)。
+///   - timeoutSeconds: 全体待機タイムアウト秒数。
+///   - nodeLabel: ノードの launchd ジョブラベル(例: `io.kanata.kanata.dev`)。
+///   - userID: 現在のユーザー UID。launchctl query に使用。
+///   - kubeletPort: 確定済み kubelet ポート(エラーメッセージ用)。
+///   - logger: ロガー。
 private func waitForControlPlane(
     adminKubeconfigPath: String,
     nodeName: String,
     clusterName: String,
     timeoutSeconds: Int,
+    nodeLabel: String,
+    userID: uid_t,
+    kubeletPort: Int,
     logger: Logger
 ) async -> Int32 {
     // admin.kubeconfig から RawRestClient を構築する。
@@ -255,20 +305,113 @@ private func waitForControlPlane(
 
     print("Waiting for control plane (timeout: \(timeoutSeconds)s)...")
 
-    let result = await waiter.wait { progress in
-        switch progress {
-        case .apiserverWaiting(let attempt):
-            // 5 回に 1 回だけ表示する(出力が多くなりすぎないよう)
-            if attempt == 1 || attempt % 5 == 0 {
-                print("  Waiting for apiserver... (attempt \(attempt))")
+    // ControlPlaneReadiness.wait と crash-loop 監視を並走させる。
+    // ControlPlaneReadiness は Task.isCancelled を見るため、
+    // 監視タスクが crash-loop を検出したら Task をキャンセルして早期脱出できる。
+    let (result, crashLoopResult) = await withTaskGroup(
+        of: (ReadinessResult?, CrashLoopResult?).self
+    ) { group in
+
+        // タスク 1: ControlPlaneReadiness.wait
+        group.addTask {
+            let r = await waiter.wait { progress in
+                switch progress {
+                case .apiserverWaiting(let attempt):
+                    // 5 回に 1 回だけ表示する(出力が多くなりすぎないよう)
+                    if attempt == 1 || attempt % 5 == 0 {
+                        print("  Waiting for apiserver... (attempt \(attempt))")
+                    }
+                case .apiserverReady:
+                    print("  ✓ apiserver /readyz ok")
+                case .componentReady(let component):
+                    print("  ✓ \(component)")
+                case .progress(let ready, let total):
+                    _ = (ready, total) // 現在は componentReady で個別表示しているため省略
+                }
             }
-        case .apiserverReady:
-            print("  ✓ apiserver /readyz ok")
-        case .componentReady(let component):
-            print("  ✓ \(component)")
-        case .progress(let ready, let total):
-            _ = (ready, total) // 現在は componentReady で個別表示しているため省略
+            return (r, nil)
         }
+
+        // タスク 2: crash-loop 監視
+        // 連続して hasFailed を観測した回数が閾値に達したら crash-loop とみなす。
+        // 起動直後は pid がまだ立っていない/初回クラッシュまでのラグがあるため、
+        // 最低 3 秒の初期猶予を設けてからポーリングを開始する。
+        group.addTask {
+            let crashLoopThreshold = 3       // 連続 hasFailed 回数でcrash-loop判定
+            let pollIntervalNs: UInt64 = 3_000_000_000  // 3 秒ごとに問い合わせ
+            let initialDelayNs: UInt64 = 3_000_000_000  // 起動直後の猶予 3 秒
+
+            // 初期猶予: launchd が ジョブを立ち上げるのを待つ
+            try? await Task.sleep(nanoseconds: initialDelayNs)
+
+            var consecutiveFailures = 0
+            var lastObservedExitCode: Int = 0
+
+            while !Task.isCancelled {
+                if let status = LaunchdJobStatus.query(label: nodeLabel, userID: userID) {
+                    if status.hasFailed {
+                        consecutiveFailures += 1
+                        lastObservedExitCode = status.lastExitCode ?? 0
+                        logger.debug(
+                            "waitForControlPlane: node job hasFailed",
+                            metadata: [
+                                "consecutiveFailures": .string("\(consecutiveFailures)"),
+                                "lastExitCode": .string("\(lastObservedExitCode)"),
+                            ]
+                        )
+                        if consecutiveFailures >= crashLoopThreshold {
+                            // crash-loop 確定 → 対応する ReadinessResult が不要なので nil
+                            return (nil, .detected(lastExitCode: lastObservedExitCode))
+                        }
+                    } else {
+                        // 起動中 or 正常稼働 → カウンタリセット
+                        consecutiveFailures = 0
+                    }
+                }
+                // ジョブが未登録(nil)の場合は「まだ登録中」として待機を継続する
+
+                try? await Task.sleep(nanoseconds: pollIntervalNs)
+            }
+            return (nil, .notDetected)
+        }
+
+        // どちらかのタスクが先に結果を返したらもう一方をキャンセルして終了する。
+        var readinessResult: ReadinessResult? = nil
+        var crashResult: CrashLoopResult = .notDetected
+
+        // 最初に完了したタスクを受け取る
+        if let first = await group.next() {
+            if let r = first.0 {
+                // ControlPlaneReadiness が先に完了 → 監視タスクをキャンセル
+                readinessResult = r
+                group.cancelAll()
+            } else if let c = first.1 {
+                // 監視タスクが先に結果を返した
+                crashResult = c
+                group.cancelAll()
+                // ControlPlaneReadiness タスクの後処理を待つ(リソース解放)
+                _ = await group.next()
+            }
+        }
+
+        // crash-loop が検出された場合は ReadinessResult は nil のまま
+        return (readinessResult, crashResult)
+    }
+
+    // crash-loop 検出: 明確なエラーを表示して早期終了
+    if case .detected(let exitCode) = crashLoopResult {
+        print("Error: node process is crash-looping (last exit code = \(exitCode)) — control plane cannot start.")
+        print("  This usually means the kubelet port :\(kubeletPort) is already in use (e.g. a legacy `io.kanata.kanata` singleton).")
+        print("  See: docs/user/troubleshooting.md")
+        print("  Logs: /tmp/kanata-\(clusterName).log")
+        print("  Cluster '\(clusterName)' left in 'creating' state for inspection.")
+        return 1
+    }
+
+    guard let result else {
+        // ControlPlaneReadiness の結果が nil になることは通常ないが念のため
+        print("Error: control plane wait was interrupted unexpectedly.")
+        return 1
     }
 
     if result.success {
@@ -276,7 +419,7 @@ private func waitForControlPlane(
     }
 
     // タイムアウト/失敗: 詳細を表示して非ゼロ終了
-    let readyNames   = result.components.filter(\.isReady).map(\.component.rawValue)
+    let readyNames    = result.components.filter(\.isReady).map(\.component.rawValue)
     let notReadyNames = result.notReady.map(\.rawValue)
 
     print("Error: control plane did not become ready within \(timeoutSeconds)s.")
