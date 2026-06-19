@@ -1,4 +1,5 @@
 import ArgumentParser
+import ClusterManager
 import ControlPlane
 import Foundation
 import GatewayVM
@@ -37,23 +38,77 @@ extension KubernetesClient: MirrorPodClient {
     }
 }
 
+// MARK: - Root command group
+
 @main
 struct Kanata: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "kanata",
         abstract: "macOS Kubernetes node agent — runs Pods as lightweight Linux VMs.",
-        version: KanataVersion.current
+        version: KanataVersion.current,
+        subcommands: [
+            Create.self,
+            Delete.self,
+            Get.self,
+            Kubeconfig.self,
+            RunNode.self,
+        ]
+    )
+}
+
+// MARK: - Intermediate command groups (ADR §C-1)
+
+struct Create: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "create",
+        abstract: "Create kanata resources.",
+        subcommands: [CreateCluster.self]
+    )
+}
+
+struct Delete: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "delete",
+        abstract: "Delete kanata resources.",
+        subcommands: [DeleteCluster.self]
+    )
+}
+
+struct Get: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "get",
+        abstract: "Display kanata resources.",
+        subcommands: [GetClusters.self]
+    )
+}
+
+// MARK: - RunNode (internal subcommand; plist invokes `kanata run-node --cluster <name>`)
+
+struct RunNode: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "run-node",
+        abstract: "Run the kanata node agent (internal — invoked by launchd).",
+        // 内部コマンドであることを明示; `kanata --help` に表示させない (ADR §C-6)
+        shouldDisplay: false
     )
 
     // self-host 判定のセンチネル定数: `--kubeconfig` のデフォルト値を一箇所で定義する。
-    // self-host 判定は `kubeconfig == Kanata.defaultKubeconfigPath` で実値比較するため、
+    // self-host 判定は `kubeconfig == RunNode.defaultKubeconfigPath` で実値比較するため、
     // このデフォルト値が変わるならば判定ロジックも連動して変わる。
     static let defaultKubeconfigPath: String = "\(NSHomeDirectory())/.kube/config"
 
-    // self-host モードで kanata 自身が使う admin kubeconfig のパス。
+    // self-host モードで kanata 自身が使う admin kubeconfig のパス (legacy: --cluster 未指定時のみ)。
     // PKIBootstrapper が生成した PKI を使い AdminKubeconfig.generate() が書き出す先。
     static let adminKubeconfigPath: String =
         "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/admin.kubeconfig"
+
+    // MARK: - Cluster-aware flag (ADR §C-6, §G-1)
+
+    /// per-cluster 名。空のとき外部クラスタ参加モード (M1〜M20 互換経路)。
+    @Option(help: "Cluster name (required when launched by launchd).")
+    var cluster: String = ""
+
+    // MARK: - Existing flags (すべて既存フラグを維持; 後方互換)
 
     @Option(help: "Path to the Linux kernel image.")
     var kernelPath: String = ".artifacts/kernel/vmlinux"
@@ -62,7 +117,7 @@ struct Kanata: AsyncParsableCommand {
     var nodeName: String = ProcessInfo.processInfo.hostName
 
     @Option(help: "Path to kubeconfig file.")
-    var kubeconfig: String = Kanata.defaultKubeconfigPath
+    var kubeconfig: String = RunNode.defaultKubeconfigPath
 
     @Option(help: "kubelet HTTPS port.")
     var kubeletPort: Int = 10250
@@ -161,7 +216,69 @@ struct Kanata: AsyncParsableCommand {
     @Option(help: "CoreDNS image version for CP (default: 1.12.1).")
     var cpCoreDNSVersion: String = "1.12.1"
 
+    // MARK: - デフォルト値のセンチネル — cluster-driven overriding 判定用
+
+    // 各フラグのデフォルト値を定数として保持し、ユーザーが明示指定した場合 (≠ デフォルト) は
+    // ClusterDescriptor の値より CLI フラグを優先する (ADR §G-1 後方互換)。
+    private static let defaultRunDir: String =
+        "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/run"
+    private static let defaultCpPkiDir: String =
+        "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/pki"
+    private static let defaultCpManifestDir: String =
+        "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/static-pods"
+    private static let defaultCpDnsConfigDir: String = ""
+    private static let defaultNetdService: String = "io.kanata.netd"
+    private static let defaultPodSubnet: String = "192.168.200.0"
+    private static let defaultKubeletPort: Int = 10250
+
     mutating func run() async throws {
+        // MARK: - Cluster-driven overriding (ADR §C-6, §G-1, §G-4)
+        //
+        // --cluster が指定されている場合:
+        //   ClusterPaths + ClusterDescriptor をロードし、各フラグのデフォルト値を上書きする。
+        //   ユーザーが明示的に渡したフラグ (≠ デフォルト値) はそのまま維持し、後方互換を保つ。
+        //
+        // --cluster が空の場合:
+        //   外部クラスタ参加モード。今日の Kanata.run() と完全同一の経路を維持する (ADR §G-1)。
+
+        // per-cluster PKI/kubeconfig 生成で使うパス (cluster 指定時に差し替える)。
+        // legacy self-host 経路では RunNode.adminKubeconfigPath / "kanata"/"kanata"/"kanata-admin" を使う。
+        var effectiveAdminKubeconfigPath = RunNode.adminKubeconfigPath
+        var effectiveContextName = "kanata"
+        var effectiveKubeClusterName = "kanata"
+        var effectiveKubeUserName = "kanata-admin"
+        // cluster 指定時は常に self-host モード (ADR §G-4)。
+        var clusterDrivenSelfHost = false
+
+        if !cluster.isEmpty {
+            // ClusterPaths バリデーション + パス導出
+            let paths = try ClusterPaths(name: cluster)
+            // ClusterDescriptor をロード (存在しなければ明確なエラー)
+            guard let desc = try await ClusterRegistry().get(name: cluster) else {
+                throw ValidationError(
+                    "cluster '\(cluster)' not found — run `kanata create cluster \(cluster)` first"
+                )
+            }
+
+            // デフォルト値のままであれば per-cluster 値で上書きする (明示指定は維持)
+            if runDir == RunNode.defaultRunDir { runDir = paths.runDir }
+            if cpPkiDir == RunNode.defaultCpPkiDir { cpPkiDir = paths.pkiDir }
+            if cpManifestDir == RunNode.defaultCpManifestDir { cpManifestDir = paths.staticPodsDir }
+            if cpDnsConfigDir == RunNode.defaultCpDnsConfigDir { cpDnsConfigDir = paths.coreDNSConfigDir }
+            if netdService == RunNode.defaultNetdService { netdService = paths.netdServiceName }
+            if podSubnet == RunNode.defaultPodSubnet { podSubnet = desc.subnet }
+            if kubeletPort == RunNode.defaultKubeletPort { kubeletPort = desc.kubeletPort }
+
+            // per-cluster admin kubeconfig / kubeconfig 名前 (ADR §E-2)
+            effectiveAdminKubeconfigPath = paths.adminKubeconfigPath
+            effectiveContextName = paths.contextName
+            effectiveKubeClusterName = paths.kubeClusterName
+            effectiveKubeUserName = paths.kubeUserName
+
+            // cluster 指定時は常に self-host モード (ADR §G-4)
+            clusterDrivenSelfHost = true
+        }
+
         // launchd / 手動 / e2e 全経路で run-dir を保証する(e2e スクリプトの mkdir に頼らない)。
         try? FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
 
@@ -169,13 +286,15 @@ struct Kanata: AsyncParsableCommand {
         let logger = Logger(label: "kanata")
         logger.info("kanata \(KanataVersion.current) starting", metadata: ["node": .string(nodeName)])
 
-        // M20 self-host 判定:
-        //   controlPlane == "on" かつ --kubeconfig がデフォルト(センチネル定数)のまま
-        //   → self-host モード。PKI/admin kubeconfig を自動生成し kanata 自身もそれを使う。
-        //   それ以外(--kubeconfig 明示, controlPlane=off)
-        //   → 外部クラスタ参加モード。生成は一切行わず M1〜M19 互換経路を維持する。
+        // M20 self-host 判定 (ADR §G-4):
+        //   cluster 指定あり → 常に self-host モード。
+        //   cluster 指定なし → controlPlane == "on" かつ --kubeconfig がデフォルト(センチネル定数)のまま
+        //                   → self-host モード。PKI/admin kubeconfig を自動生成し kanata 自身もそれを使う。
+        //                   → それ以外(--kubeconfig 明示, controlPlane=off)
+        //                   → 外部クラスタ参加モード。生成は一切行わず M1〜M19 互換経路を維持する。
         //   e2e は --kubeconfig を明示渡しするため必ず外部クラスタ参加モードに落ちる(回帰防止)。
-        let isSelfHostMode = controlPlane == "on" && kubeconfig == Kanata.defaultKubeconfigPath
+        let isSelfHostMode =
+            clusterDrivenSelfHost || (controlPlane == "on" && kubeconfig == RunNode.defaultKubeconfigPath)
 
         // M20 self-host 時は KubeConfig.from(...) より前に PKI/kubeconfig を生成し、
         // kanata 自身が読む kubeconfig パスを admin.kubeconfig に差し替える。
@@ -212,25 +331,25 @@ struct Kanata: AsyncParsableCommand {
                 try AdminKubeconfig.generate(
                     pkiDir: cpPkiDir,
                     apiserverIP: apiserverIP,
-                    outPath: Kanata.adminKubeconfigPath,
-                    clusterName: "kanata",
-                    contextName: "kanata",
-                    userName: "kanata-admin",
+                    outPath: effectiveAdminKubeconfigPath,
+                    clusterName: effectiveKubeClusterName,
+                    contextName: effectiveContextName,
+                    userName: effectiveKubeUserName,
                     logger: logger
                 )
                 logger.info(
                     "kanata: admin kubeconfig 生成完了",
-                    metadata: ["path": .string(Kanata.adminKubeconfigPath)]
+                    metadata: ["path": .string(effectiveAdminKubeconfigPath)]
                 )
 
                 try KubeconfigMerger.mergeNonDestructive(
-                    adminKubeconfigPath: Kanata.adminKubeconfigPath,
-                    into: Kanata.defaultKubeconfigPath,
+                    adminKubeconfigPath: effectiveAdminKubeconfigPath,
+                    into: RunNode.defaultKubeconfigPath,
                     logger: logger
                 )
                 logger.info(
                     "kanata: kubeconfig 非破壊マージ完了",
-                    metadata: ["merged_into": .string(Kanata.defaultKubeconfigPath)]
+                    metadata: ["merged_into": .string(RunNode.defaultKubeconfigPath)]
                 )
             } catch {
                 logger.error(
@@ -242,7 +361,7 @@ struct Kanata: AsyncParsableCommand {
 
             // kanata 自身が接続に使う kubeconfig を admin.kubeconfig に差し替える。
             // `self.kubeconfig` は書き換えず effectiveKubeconfigPath ローカル変数で管理する。
-            effectiveKubeconfigPath = Kanata.adminKubeconfigPath
+            effectiveKubeconfigPath = effectiveAdminKubeconfigPath
             logger.info(
                 "kanata: self-host モード — kubeconfig を admin.kubeconfig に差し替えます",
                 metadata: ["path": .string(effectiveKubeconfigPath)]
@@ -341,7 +460,10 @@ struct Kanata: AsyncParsableCommand {
         // M14: subnet 自動整合 — netd が vmnet から実際に割り当てた subnet を取得し、
         // kanata の podSubnet (IP 割り当て・gateway 導出に使う) をそれに整合させる。
         // netd 未起動/応答遅延/旧 netd では CLI 値 (podSubnet) を維持する (起動を止めない)。
-        if let actualSubnet = await queryNetdSubnet(timeoutSeconds: 5, logger: logger) {
+        // §G-5: cluster 指定時は per-cluster netdService 名で NetdClient を生成する。
+        if let actualSubnet = await queryNetdSubnet(
+            serviceName: netdService, timeoutSeconds: 5, logger: logger
+        ) {
             if actualSubnet != podSubnet {
                 logger.warning("kanata: podSubnet を netd の実 subnet に整合する", metadata: [
                     "requested": .string(podSubnet),
@@ -692,17 +814,18 @@ private func prepareCoreDNSConfigDir(at configDir: String, logger: Logger) throw
     logger.debug("kanata: CoreDNS config dir prepared", metadata: ["dir": .string(configDir)])
 }
 
-// MARK: - netd subnet 問い合わせ (M14: subnet 自動整合)
+// MARK: - netd subnet 問い合わせ (M14: subnet 自動整合; §G-5: per-cluster service 名)
 
 /// netd (launchd Mach service) に問い合わせて vmnet が実際に割り当てた subnet を取得する。
 /// `timeoutSeconds` 以内に応答がない、netd 未起動、旧 netd (subnet 未返却) の場合は nil を返す。
+/// `serviceName` は per-cluster `ClusterPaths.netdServiceName` を渡す (ADR §G-5)。
 /// best-effort: 失敗しても起動を止めないこと。
 @available(macOS 26.0, *)
-private func queryNetdSubnet(timeoutSeconds: Int, logger: Logger) async -> String? {
+private func queryNetdSubnet(serviceName: String, timeoutSeconds: Int, logger: Logger) async -> String? {
     await withTaskGroup(of: String?.self) { group in
         group.addTask {
             do {
-                return try await NetdClient().getNetworkBlob().subnet
+                return try await NetdClient(serviceName: serviceName).getNetworkBlob().subnet
             } catch {
                 logger.warning("kanata: netd subnet 問い合わせ失敗", metadata: ["error": .string("\(error)")])
                 return nil
