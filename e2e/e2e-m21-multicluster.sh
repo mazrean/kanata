@@ -3,18 +3,24 @@
 #
 # 検証シナリオ:
 #   T0: クリーンアップ + 前提確認
-#   T1: kanata create cluster <name> — クラスタ作成
+#   T1: kanata create cluster <name> — クラスタ作成 (CP ready まで BLOCK)
+#       → コマンドが 0 で返った時点で CP 全コンポーネントが Ready
 #       → ~/.kanata/clusters/<name>/cluster.json が生成される
 #       → ~/.kanata/clusters/<name>/admin.kubeconfig が生成される
 #       → ~/.kube/config に context "kanata-<name>" が非破壊追記される
+#       【実機要】create 自体が CP 起動を待つため
+#   T1b: --no-wait バリアント — クラスタ作成 (CP を待たずに即時復帰)
+#       → ファイルシステム成果物の確認のみ (CP 到達性はチェックしない)
+#       【自動可】launchd bootstrap をスキップした DRY_RUN 環境でも検証できる
 #   T2: kanata get clusters — クラスタ一覧に <name> が表示される
 #   T3: ~/.kube/config に context "kanata-<name>" が存在する確認
 #   T4: kubectl --context kanata-<name> cluster-info 到達確認
-#       ※ VM/CP 起動待ち (CP_BOOT_TIMEOUT まで待機)
+#       ※ create cluster が CP ready まで BLOCK するため、T1 成功後は即到達可能
 #       【実機要】vmnet/launchd が利用可能な環境でのみ実行
 #   T5: kubectl --context kanata-<name> get nodes で Node Ready 確認
+#       ※ create cluster が CP ready まで BLOCK するため、T1 成功後は即到達可能
 #       【実機要】
-#   T6: 複数クラスタ — 2 本目 kanata create cluster <name2>
+#   T6: 複数クラスタ — 2 本目 kanata create cluster <name2> (CP ready まで BLOCK)
 #       → kanata get clusters に両方表示される
 #       → kubectl --context kanata-<name2> が通る
 #       【実機要】
@@ -25,9 +31,10 @@
 #   Tn: クリーンアップ (EXIT トラップ)
 #
 # 自動 vs 実機分類:
-#   【自動可】T0/T1/T2/T3/T7: ファイルシステム・kubeconfig 操作、launchd 不要
-#             DRY_RUN=1 でも検証できる（launchd bootstrap はスキップ）
-#   【実機要】T4/T5/T6: vmnet + launchd によるプロセス起動 / kubectl 到達性
+#   【自動可】T0/T1b/T2/T3/T7: ファイルシステム・kubeconfig 操作、launchd 不要
+#             KANATA_E2E_HARDWARE=0 (デフォルト) 時に実行される
+#             注意: T1 (通常の create) は CP 起動を待つため実機が必要になった
+#   【実機要】T1/T4/T5/T6/T8: vmnet + launchd によるプロセス起動 / kubectl 到達性
 #             KANATA_E2E_HARDWARE=1 のときのみ実行
 #
 # 前提:
@@ -40,9 +47,9 @@
 #   CLUSTER_NAME          テスト用クラスタ名 (デフォルト: e2e-test)
 #   CLUSTER_NAME2         2 本目クラスタ名 (デフォルト: e2e-test2)
 #   KUBE_CONFIG           マージ先 kubeconfig (デフォルト: ~/.kube/config)
-#   CP_BOOT_TIMEOUT       CP VM 起動待ち最大秒数 (デフォルト: 300)
+#   CP_BOOT_TIMEOUT       create cluster の --timeout に渡す秒数 (デフォルト: 300)
 #   READY_TIMEOUT         Node Ready 待ち最大秒数 (デフォルト: 180)
-#   KANATA_E2E_HARDWARE   1 なら実機テスト (T4/T5/T6/T8) を実行。デフォルト: 0
+#   KANATA_E2E_HARDWARE   1 なら実機テスト (T1/T4/T5/T6/T8) を実行。デフォルト: 0
 #
 # 実機テスト実行例:
 #   sudo KANATA_E2E_HARDWARE=1 bash e2e/e2e-m21-multicluster.sh
@@ -160,21 +167,49 @@ fi
 pass "T0: 前提確認完了"
 
 # ---------------------------------------------------------------------------
-# T1: kanata create cluster <name>
+# T1b: --no-wait バリアント — CP を待たずにファイルシステム成果物のみ検証 [自動可]
 # ---------------------------------------------------------------------------
-log "T1: kanata create cluster $CLUSTER_NAME"
+log "T1b: kanata create cluster $CLUSTER_NAME --no-wait (ファイルシステム成果物のみ確認)"
 
-"$KANATA_BIN" create cluster "$CLUSTER_NAME"
+"$KANATA_BIN" create cluster "$CLUSTER_NAME" --no-wait
 
 # cluster.json が生成されたことを確認
 [ -f "$CLUSTERS_ROOT/$CLUSTER_NAME/cluster.json" ] \
-    || fail "T1: cluster.json が生成されていない: $CLUSTERS_ROOT/$CLUSTER_NAME/cluster.json"
+    || fail "T1b: cluster.json が生成されていない: $CLUSTERS_ROOT/$CLUSTER_NAME/cluster.json"
 
 # admin.kubeconfig が生成されたことを確認
 [ -f "$CLUSTERS_ROOT/$CLUSTER_NAME/admin.kubeconfig" ] \
-    || fail "T1: admin.kubeconfig が生成されていない: $CLUSTERS_ROOT/$CLUSTER_NAME/admin.kubeconfig"
+    || fail "T1b: admin.kubeconfig が生成されていない: $CLUSTERS_ROOT/$CLUSTER_NAME/admin.kubeconfig"
 
-pass "T1: kanata create cluster $CLUSTER_NAME"
+pass "T1b: --no-wait でのファイルシステム成果物を確認"
+
+# 後続テストの前にこの --no-wait クラスタを削除しておく（T1 の実機パスで再作成する）
+if [ "$KANATA_E2E_HARDWARE" = "1" ]; then
+    log "  実機テストのため --no-wait クラスタを削除して再作成する"
+    "$KANATA_BIN" delete cluster "$CLUSTER_NAME" --force 2>/dev/null || true
+fi
+
+# ---------------------------------------------------------------------------
+# T1: kanata create cluster <name> (CP ready まで BLOCK) [実機要]
+# ---------------------------------------------------------------------------
+log "T1: kanata create cluster $CLUSTER_NAME (CP ready まで BLOCK)"
+
+if [ "$KANATA_E2E_HARDWARE" = "1" ]; then
+    # create cluster は --wait (デフォルト) で CP 全コンポーネントが Ready になるまで待つ。
+    # 0 終了 = CP ready、非 0 終了 = タイムアウトまたはエラー。
+    "$KANATA_BIN" create cluster "$CLUSTER_NAME" --timeout "$CP_BOOT_TIMEOUT" \
+        || fail "T1: create cluster が CP ready 前にタイムアウトまたはエラー (timeout=${CP_BOOT_TIMEOUT}s)"
+
+    # cluster.json と admin.kubeconfig の再確認 (--no-wait パスで削除・再作成したため)
+    [ -f "$CLUSTERS_ROOT/$CLUSTER_NAME/cluster.json" ] \
+        || fail "T1: cluster.json が生成されていない: $CLUSTERS_ROOT/$CLUSTER_NAME/cluster.json"
+    [ -f "$CLUSTERS_ROOT/$CLUSTER_NAME/admin.kubeconfig" ] \
+        || fail "T1: admin.kubeconfig が生成されていない: $CLUSTERS_ROOT/$CLUSTER_NAME/admin.kubeconfig"
+
+    pass "T1: kanata create cluster $CLUSTER_NAME — CP ready (blocking create 成功)"
+else
+    skip "T1: blocking create cluster (KANATA_E2E_HARDWARE=0) — T1b で --no-wait 成果物を確認済み"
+fi
 
 # ---------------------------------------------------------------------------
 # T2: kanata get clusters に <name> が表示される
@@ -214,23 +249,17 @@ pass "T3: ~/.kube/config に kanata-$CLUSTER_NAME context を確認"
 
 # ---------------------------------------------------------------------------
 # T4: kubectl --context kanata-<name> cluster-info 到達確認 [実機要]
+#
+# create cluster が CP ready まで BLOCK するようになったため、T1 が成功していれば
+# ここで追加待機は不要。直接 cluster-info を発行して即到達できることを確認する。
 # ---------------------------------------------------------------------------
 log "T4: kubectl --context kanata-$CLUSTER_NAME cluster-info 到達確認"
 
 if [ "$KANATA_E2E_HARDWARE" = "1" ]; then
-    log "  CP VM 起動待ち (最大 ${CP_BOOT_TIMEOUT}s)"
-    elapsed=0
-    while [ "$elapsed" -lt "$CP_BOOT_TIMEOUT" ]; do
-        if kubectl --context "kanata-$CLUSTER_NAME" cluster-info \
-                --request-timeout=5s >/dev/null 2>&1; then
-            break
-        fi
-        sleep 5
-        elapsed=$((elapsed + 5))
-    done
-
-    kubectl --context "kanata-$CLUSTER_NAME" cluster-info --request-timeout=5s \
-        || fail "T4: kubectl --context kanata-$CLUSTER_NAME cluster-info タイムアウト (${CP_BOOT_TIMEOUT}s)"
+    # create cluster (T1) が CP ready まで待ったので追加ポーリングは不要。
+    # --request-timeout を短く設定して即時確認。
+    kubectl --context "kanata-$CLUSTER_NAME" cluster-info --request-timeout=10s \
+        || fail "T4: kubectl --context kanata-$CLUSTER_NAME cluster-info 失敗 (create cluster は CP ready を報告済み)"
 
     pass "T4: kubectl --context kanata-$CLUSTER_NAME cluster-info 成功"
 else
@@ -239,26 +268,19 @@ fi
 
 # ---------------------------------------------------------------------------
 # T5: kubectl --context kanata-<name> get nodes で Node Ready 確認 [実機要]
+#
+# create cluster が CP ready まで BLOCK するようになったため、T1 が成功していれば
+# Node は既に Ready 状態のはず。追加の待機ループは不要。
 # ---------------------------------------------------------------------------
 log "T5: kubectl --context kanata-$CLUSTER_NAME get nodes (Node Ready)"
 
 if [ "$KANATA_E2E_HARDWARE" = "1" ]; then
-    log "  Node Ready 待機 (最大 ${READY_TIMEOUT}s)"
-    elapsed=0
-    while [ "$elapsed" -lt "$READY_TIMEOUT" ]; do
-        READY="$(kubectl --context "kanata-$CLUSTER_NAME" \
-            get nodes --no-headers 2>/dev/null | grep -c 'Ready' || true)"
-        if [ "$READY" -ge 1 ]; then
-            break
-        fi
-        sleep 5
-        elapsed=$((elapsed + 5))
-    done
-
+    # create cluster が CP ready (全コンポーネント Running+Ready) を確認済みのため
+    # Node も即 Ready であることを確認する。
     READY="$(kubectl --context "kanata-$CLUSTER_NAME" \
         get nodes --no-headers 2>/dev/null | grep -c 'Ready' || true)"
     [ "$READY" -ge 1 ] \
-        || fail "T5: Node Ready タイムアウト (${READY_TIMEOUT}s) — context: kanata-$CLUSTER_NAME"
+        || fail "T5: Node が Ready でない — create cluster は CP ready を報告したが Node が Ready になっていない"
 
     pass "T5: kubectl --context kanata-$CLUSTER_NAME get nodes — Node Ready 確認"
 else
@@ -266,12 +288,14 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# T6: 2 本目クラスタ — kanata create cluster <name2> [実機要]
+# T6: 2 本目クラスタ — kanata create cluster <name2> (CP ready まで BLOCK) [実機要]
 # ---------------------------------------------------------------------------
 log "T6: 複数クラスタ — kanata create cluster $CLUSTER_NAME2"
 
 if [ "$KANATA_E2E_HARDWARE" = "1" ]; then
-    "$KANATA_BIN" create cluster "$CLUSTER_NAME2"
+    # create cluster は CP ready まで BLOCK する。0 終了 = CP ready。
+    "$KANATA_BIN" create cluster "$CLUSTER_NAME2" --timeout "$CP_BOOT_TIMEOUT" \
+        || fail "T6: $CLUSTER_NAME2 の create cluster がタイムアウトまたはエラー (timeout=${CP_BOOT_TIMEOUT}s)"
 
     [ -f "$CLUSTERS_ROOT/$CLUSTER_NAME2/cluster.json" ] \
         || fail "T6: $CLUSTER_NAME2 の cluster.json が生成されない"
@@ -286,22 +310,11 @@ if [ "$KANATA_E2E_HARDWARE" = "1" ]; then
     grep -q "kanata-$CLUSTER_NAME2" "$KUBE_CONFIG" \
         || fail "T6: ~/.kube/config に kanata-$CLUSTER_NAME2 が追記されない"
 
-    log "  2 本目クラスタの Node Ready 待機 (最大${READY_TIMEOUT}s)"
-    elapsed=0
-    while [ "$elapsed" -lt "$READY_TIMEOUT" ]; do
-        READY="$(kubectl --context "kanata-$CLUSTER_NAME2" \
-            get nodes --no-headers 2>/dev/null | grep -c 'Ready' || true)"
-        if [ "$READY" -ge 1 ]; then
-            break
-        fi
-        sleep 5
-        elapsed=$((elapsed + 5))
-    done
-
+    # create cluster が CP ready を報告済みのため、Node Ready は即確認できる。
     READY="$(kubectl --context "kanata-$CLUSTER_NAME2" \
         get nodes --no-headers 2>/dev/null | grep -c 'Ready' || true)"
     [ "$READY" -ge 1 ] \
-        || fail "T6: $CLUSTER_NAME2 Node Ready タイムアウト (${READY_TIMEOUT}s)"
+        || fail "T6: $CLUSTER_NAME2 Node が Ready でない (create cluster は CP ready を報告済み)"
 
     pass "T6: 2 クラスタ同時稼働・kubectl --context kanata-$CLUSTER_NAME2 get nodes 確認"
 else

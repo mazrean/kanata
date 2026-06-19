@@ -23,6 +23,17 @@ struct DeleteCluster: AsyncParsableCommand {
     var force: Bool = false
 
     mutating func run() async throws {
+        // root ガード: bootout も gui/<uid> ドメインを使うため root では失敗する。
+        // また ~/.kube/config の更新が /var/root/ に当たり通常ユーザーに影響しない。
+        // root で誤作成した残留物 (/var/root/.kanata) は手動で sudo rm -rf /var/root/.kanata で削除すること。
+        if getuid() == 0 {
+            throw ValidationError(
+                "delete cluster must run as your normal user, not root. "
+                + "launchd's gui/<uid> domain requires your login session. "
+                + "Run: `make delete-cluster` (without sudo)."
+            )
+        }
+
         let logger = Logger(label: "kanata.delete-cluster")
 
         // 1. 存在確認

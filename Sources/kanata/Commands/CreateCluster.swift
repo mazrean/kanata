@@ -7,7 +7,9 @@ import ArgumentParser
 import ClusterManager
 import ControlPlane
 import Foundation
+import KanataCore
 import Logging
+import SwiftkubeClient
 
 /// `kanata create cluster <name>` — 新規クラスタを作成し launchd に登録する。
 struct CreateCluster: AsyncParsableCommand {
@@ -39,7 +41,28 @@ struct CreateCluster: AsyncParsableCommand {
     @Option(help: "Node name (default: hostname).")
     var nodeName: String = ProcessInfo.processInfo.hostName
 
+    /// コントロールプレーンの起動を待機するかどうか。
+    /// --no-wait を渡すと旧来の fire-and-forget 動作になる。
+    @Flag(inversion: .prefixedNo, help: "Wait for control plane to be ready before returning (default: true). Use --no-wait for fire-and-forget.")
+    var wait: Bool = true
+
+    /// コントロールプレーン待機のタイムアウト秒数。
+    @Option(help: "Timeout in seconds to wait for control plane readiness (default: 300).")
+    var timeout: Int = 300
+
     mutating func run() async throws {
+        // root ガード: gui/<uid> ドメインと ~/.kanata はログインセッションを必要とする。
+        // root (uid 0) には GUI セッションがないため launchctl bootstrap gui/0 が失敗する。
+        // また PKI/kubeconfig が /var/root/ に書かれてしまい通常ユーザーから参照できなくなる。
+        // Makefile が sudo を剥がして呼び出す責務を持つ: `make install-dev` (sudo) → `make create-cluster` (非 sudo)。
+        if getuid() == 0 {
+            throw ValidationError(
+                "create cluster must run as your normal user, not root. "
+                + "launchd's gui/<uid> domain and ~/.kanata require your login session. "
+                + "Run: `make install-dev` (with sudo) then `make create-cluster` (without sudo)."
+            )
+        }
+
         let logger = Logger(label: "kanata.create-cluster")
 
         // 1. バリデーション + ClusterPaths 構築
@@ -166,11 +189,102 @@ struct CreateCluster: AsyncParsableCommand {
         // 13. node を bootstrap
         try LaunchdManager.bootstrapNode(paths: paths, userID: getuid())
 
-        // 14. status: .running に更新
+        // 14. コントロールプレーン待機 (--no-wait なら従来の fire-and-forget)
+        if wait {
+            let exitCode = await waitForControlPlane(
+                adminKubeconfigPath: paths.adminKubeconfigPath,
+                nodeName: nodeName,
+                clusterName: name,
+                timeoutSeconds: timeout,
+                logger: logger
+            )
+            if exitCode != 0 {
+                // status は .creating のまま残す (registry.update は呼ばない)
+                throw ExitCode(exitCode)
+            }
+        }
+
+        // 15. status: .running に更新
         descriptor.status = .running
         try await registry.update(descriptor)
 
-        // 15. 成功メッセージ
+        // 16. 成功メッセージ
         print("Cluster '\(name)' created. Try: kubectl --context kanata-\(name) get nodes")
     }
+}
+
+// MARK: - コントロールプレーン待機ヘルパー
+
+/// admin.kubeconfig でクライアントを生成し ControlPlaneReadiness を実行する。
+/// 成功なら 0、タイムアウト/失敗なら 1 を返す。
+private func waitForControlPlane(
+    adminKubeconfigPath: String,
+    nodeName: String,
+    clusterName: String,
+    timeoutSeconds: Int,
+    logger: Logger
+) async -> Int32 {
+    // admin.kubeconfig から RawRestClient を構築する。
+    // SwiftkubeClient の KubeConfig ローダーで TLS/認証を解決する。
+    let rawClient: any RawRestClient
+    do {
+        let kubeConfig = try KubeConfig.from(url: URL(fileURLWithPath: adminKubeconfigPath))
+        guard let kubeClient = KubernetesClient(kubeConfig: kubeConfig, contextName: nil) else {
+            logger.error("waitForControlPlane: KubernetesClient init failed")
+            print("Error: could not load admin kubeconfig — check \(adminKubeconfigPath)")
+            return 1
+        }
+        rawClient = try KubernetesRawRestClient(
+            config: kubeClient.config,
+            logger: Logger(label: "kanata.cp-wait")
+        )
+        // kubeClient は shutdown 不要: KubernetesRawRestClient が独自の HTTPClient を持つ。
+        try? kubeClient.syncShutdown()
+    } catch {
+        logger.error("waitForControlPlane: failed to build client", metadata: ["error": .string("\(error)")])
+        print("Error: failed to load admin kubeconfig: \(error)")
+        return 1
+    }
+
+    let waiter = ControlPlaneReadiness(
+        client: rawClient,
+        nodeName: nodeName,
+        timeout: .seconds(timeoutSeconds),
+        logger: Logger(label: "kanata.cp-readiness")
+    )
+
+    print("Waiting for control plane (timeout: \(timeoutSeconds)s)...")
+
+    let result = await waiter.wait { progress in
+        switch progress {
+        case .apiserverWaiting(let attempt):
+            // 5 回に 1 回だけ表示する(出力が多くなりすぎないよう)
+            if attempt == 1 || attempt % 5 == 0 {
+                print("  Waiting for apiserver... (attempt \(attempt))")
+            }
+        case .apiserverReady:
+            print("  ✓ apiserver /readyz ok")
+        case .componentReady(let component):
+            print("  ✓ \(component)")
+        case .progress(let ready, let total):
+            _ = (ready, total) // 現在は componentReady で個別表示しているため省略
+        }
+    }
+
+    if result.success {
+        return 0
+    }
+
+    // タイムアウト/失敗: 詳細を表示して非ゼロ終了
+    let readyNames   = result.components.filter(\.isReady).map(\.component.rawValue)
+    let notReadyNames = result.notReady.map(\.rawValue)
+
+    print("Error: control plane did not become ready within \(timeoutSeconds)s.")
+    if !readyNames.isEmpty {
+        print("  Ready:     \(readyNames.joined(separator: ", "))")
+    }
+    print("  Not ready: \(notReadyNames.joined(separator: ", "))")
+    print("  Logs: /tmp/kanata-\(clusterName).log")
+    print("  Cluster '\(clusterName)' left in 'creating' state for inspection.")
+    return 1
 }
