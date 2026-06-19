@@ -2,9 +2,12 @@
 //
 // kanata delete cluster <name> [--force]
 // ADR-0021 §C-3: クラスタ削除サブコマンド。
-// 実装は F-7 で行う。
 
 import ArgumentParser
+import ClusterManager
+import ControlPlane
+import Foundation
+import Logging
 
 /// `kanata delete cluster <name>` — クラスタを停止し状態ディレクトリを削除する。
 struct DeleteCluster: AsyncParsableCommand {
@@ -20,15 +23,53 @@ struct DeleteCluster: AsyncParsableCommand {
     var force: Bool = false
 
     mutating func run() async throws {
-        // TODO(F-7): 実装
-        // 1. ClusterRegistry.get(name:) で存在確認
-        // 2. --force でなければ確認プロンプト
-        // 3. ClusterRegistry.update(...) status: .deleting
-        // 4. LaunchdManager.bootoutNode(...)
-        // 5. LaunchdManager.bootoutNetd(...)
-        // 6. KubeconfigMerger.removeCluster(...) で ~/.kube/config からエントリ削除
-        // 7. FileManager.removeItem(stateDir)
-        // 8. ClusterRegistry.remove(name:)
-        throw CleanExit.message("not yet implemented (F-7)")
+        let logger = Logger(label: "kanata.delete-cluster")
+
+        // 1. 存在確認
+        let registry = ClusterRegistry()
+        guard var descriptor = try await registry.get(name: name) else {
+            throw ValidationError("no such cluster: '\(name)'")
+        }
+
+        // 2. 確認プロンプト (--force でなければ)
+        if !force {
+            print("Delete cluster '\(name)'? [y/N] ", terminator: "")
+            let answer = readLine() ?? ""
+            guard answer == "y" || answer == "Y" else {
+                print("Aborted.")
+                return
+            }
+        }
+
+        let paths = try ClusterPaths(name: name)
+
+        // 3. status: .deleting に更新
+        descriptor.status = .deleting
+        try await registry.update(descriptor)
+
+        // 4. node を先に停止してから netd を停止 (ADR §D-2)
+        try LaunchdManager.bootoutNode(paths: paths, userID: getuid())
+        try LaunchdManager.bootoutNetd(paths: paths, userID: getuid())
+
+        // 5. ~/.kube/config から kanata-<name> エントリを削除
+        let userKubeconfig = "\(NSHomeDirectory())/.kube/config"
+        try KubeconfigMerger.removeCluster(
+            contextName: paths.contextName,
+            clusterName: paths.kubeClusterName,
+            userName: paths.kubeUserName,
+            from: userKubeconfig,
+            logger: logger
+        )
+
+        // 6. 状態ディレクトリ全削除
+        try FileManager.default.removeItem(atPath: paths.stateDir)
+
+        // 7. レジストリから削除
+        // cluster.json はディレクトリごと消えているため notFound になる可能性がある。
+        // それは正常(stateDir 削除後なので)。エラーは無視する。
+        try? await registry.remove(name: name)
+
+        // 8. 完了メッセージ
+        print("Cluster '\(name)' deleted.")
     }
 }
