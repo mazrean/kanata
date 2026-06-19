@@ -205,7 +205,7 @@ if [ "$DRY_RUN" = "1" ]; then
 else
     # 【実機テスト】kanata を self-host モードで起動（controlPlane=on, --kubeconfig 未指定）
     log "  kanata を起動: $KANATA_BIN"
-    "$KANATA_BIN" \
+    "$KANATA_BIN" run-node \
         --control-plane on \
         > "$LOG_FILE" 2>&1 &
     KANATA_PID=$!

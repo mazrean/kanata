@@ -251,7 +251,7 @@ pass "T1: PKI / kubeconfig 生成完了"
 log "T2: kanata 起動 (coredns static pod 含む埋め込みデフォルト経路)"
 
 > "$LOG_FILE"
-"$KANATA_BIN" \
+"$KANATA_BIN" run-node \
     --node-name            "$NODE_NAME" \
     --kubeconfig           "$CP_KUBECONFIG" \
     --kubelet-port         "$KUBELET_PORT" \

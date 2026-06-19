@@ -159,7 +159,7 @@ start_kanata() {
     local csr_mode="${1:-off}"
     local auth_mode="${2:-none}"
     log "kanata 起動 (--csr-mode $csr_mode --auth-mode $auth_mode): $KANATA_BIN"
-    "$KANATA_BIN" \
+    "$KANATA_BIN" run-node \
         --node-name       "$NODE_NAME" \
         --kube-context    "$KUBE_CONTEXT" \
         --kubelet-port    "$KUBELET_PORT" \
