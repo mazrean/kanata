@@ -1,8 +1,16 @@
 # ADR-0017 — brew install だけで kubectl から触れる (PKI 自動生成 + kubeconfig 非破壊マージ)
 
-- Status: Accepted
+- Status: Superseded by [ADR-0021](./0021-multi-cluster.md)
 - Date: 2026-06-18
 - Deciders: mazrean
+
+> **【ADR-0021 により廃止】**
+> M20 では kanata 初回起動時に PKI・admin kubeconfig を自動生成し、
+> context 名 `kanata` を `~/.kube/config` に非破壊追記していた。
+> ADR-0021 (マルチクラスタ対応) でシングルトンクラスタの自動生成は廃止される。
+> context 名は per-cluster 形式 `kanata-<name>` になり（例: `kanata-dev`）、
+> PKI・kubeconfig の生成は `kanata create cluster <name>` 実行時に行われる。
+> 詳細は [ADR-0021](./0021-multi-cluster.md) を参照。
 
 ## Context
 

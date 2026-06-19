@@ -17,28 +17,9 @@ brew tap mazrean/tap
 brew install mazrean/tap/kanata
 ```
 
-`brew install` が完了すると、kanata-netd と kanata は launchd に自動登録・起動される。手動で `launchctl` を実行する必要はない。
+> `brew install` 完了後、kanata は何も自動起動しない。クラスタは次のステップで明示的に作成する。
 
-> 初回起動時、macOS がシステム権限 (vmnet フレームワーク) の許可を求める場合がある。
-> システム環境設定 → プライバシーとセキュリティ で許可すること。
-
-### self-host モードの自動セットアップ
-
-デフォルト（`--control-plane on` / `--kubeconfig` 未指定）の self-host モードでは、kanata の初回起動時に次の処理が自動的に行われる。追加作業は不要。
-
-| 処理 | 生成先 |
-|---|---|
-| PKI 一式の生成（冪等） | `~/.kanata/pki/` |
-| admin kubeconfig の生成 | `~/.kanata/admin.kubeconfig` |
-| `~/.kube/config` への context 追記（非破壊） | `~/.kube/config` |
-
-VM 起動とコントロールプレーンの初期化が完了したら次のコマンドで操作できる。
-
-```bash
-kubectl --context kanata get nodes
-```
-
-インストールされるもの:
+### インストールされるもの
 
 | パス | 内容 |
 |---|---|
@@ -47,14 +28,85 @@ kubectl --context kanata get nodes
 | `$(brew --prefix)/bin/kanata-netd` | ネットワークデーモン |
 | `$(brew --prefix)/share/kanata/kernel/vmlinux` | Pod VM 用 Linux カーネル |
 | `$(brew --prefix)/share/kanata/nat-kernel/vmlinux` | ゲートウェイ VM 用 NAT カーネル |
-| `$(brew --prefix)/share/kanata/io.kanata.kanata.plist` | kanata launchd plist |
-| `$(brew --prefix)/share/kanata/io.kanata.netd.plist` | kanata-netd launchd plist |
+
+## クイックスタート
+
+### クラスタを作成する
+
+```bash
+kanata create cluster dev
+```
+
+クラスタ名には `[a-z0-9-]`（小文字英数字とハイフン、63 文字以内）が使える。`dev` / `staging` / `ci` など用途に応じて命名する。
+
+`kanata create cluster` を実行すると次の処理が自動的に行われる。
+
+| 処理 | 保存先 |
+|---|---|
+| サブネット・kubelet ポートの割り当て | `~/.kanata/clusters/<name>/cluster.json` |
+| PKI 一式の生成 | `~/.kanata/clusters/<name>/pki/` |
+| admin kubeconfig の生成 | `~/.kanata/clusters/<name>/admin.kubeconfig` |
+| `~/.kube/config` への context 追記（非破壊） | `~/.kube/config` |
+| launchd サービスの登録・起動 | `io.kanata.kanata.<name>`, `io.kanata.netd.<name>` |
+
+> 初回起動時、macOS がシステム権限 (vmnet フレームワーク) の許可を求める場合がある。
+> システム環境設定 → プライバシーとセキュリティ で許可すること。
+
+### kubectl から接続する
+
+VM 起動とコントロールプレーン（kube-apiserver, etcd, CoreDNS）の初期化が完了するまで 1〜2 分かかる。
+
+```bash
+kubectl --context kanata-dev get nodes
+```
+
+context 名は `kanata-<name>` の形式になる（例: `kanata-dev`）。
+
+## クラスタの管理
+
+### クラスタ一覧の表示
+
+```bash
+kanata get clusters
+```
+
+出力例:
+
+```
+NAME        STATUS    KUBELET-PORT  SUBNET           CONTEXT
+dev         running   10250         192.168.100.0    kanata-dev
+staging     running   10251         192.168.101.0    kanata-staging
+```
+
+### クラスタの削除
+
+```bash
+kanata delete cluster dev
+```
+
+削除すると launchd サービスの停止・`~/.kube/config` からの context 除去・状態ディレクトリの削除が自動的に行われる。
+
+`--force` フラグで確認プロンプトをスキップできる。
+
+### kubeconfig の再マージ
+
+`~/.kube/config` を手動で編集した場合など、全クラスタの context を再追記したいときは:
+
+```bash
+kanata kubeconfig
+```
+
+特定クラスタの admin.kubeconfig を stdout に出力したい場合:
+
+```bash
+kanata kubeconfig dev
+```
 
 ## ログの確認
 
 ```bash
-tail -f /tmp/kanata.log        # kanata メインデーモン
-tail -f /tmp/kanata-netd.log   # kanata-netd
+tail -f /tmp/kanata-dev.log        # kanata メインデーモン (クラスタ名が dev の場合)
+tail -f /tmp/kanata-netd-dev.log   # kanata-netd (クラスタ名が dev の場合)
 ```
 
 ## 起動状態の確認
@@ -62,18 +114,37 @@ tail -f /tmp/kanata-netd.log   # kanata-netd
 launchd に登録されているかどうかを確認する。
 
 ```bash
-# kanata
-launchctl print gui/$(id -u)/io.kanata.kanata
+# kanata (クラスタ名が dev の場合)
+launchctl print gui/$(id -u)/io.kanata.kanata.dev
 
-# kanata-netd
-launchctl print gui/$(id -u)/io.kanata.netd
+# kanata-netd (クラスタ名が dev の場合)
+launchctl print gui/$(id -u)/io.kanata.netd.dev
 ```
 
 ## 停止・アンインストール
 
-### アンインストール前の launchd 登録解除
+### クラスタを削除してからアンインストール
 
-`brew uninstall` はバイナリを削除するが launchd 登録は自動解除されない。アンインストール前に必ず以下を実行すること。
+`brew uninstall` はバイナリを削除するが launchd 登録は自動解除されない。アンインストール前に全クラスタを削除すること。
+
+```bash
+# クラスタ一覧を確認
+kanata get clusters
+
+# クラスタを削除 (例: dev)
+kanata delete cluster dev
+
+# バイナリをアンインストール
+brew uninstall mazrean/tap/kanata
+```
+
+---
+
+## M19/M20 シングルクラスタからの移行
+
+M19/M20 の `brew install` を使っていた場合、シングルトンのサービス (`io.kanata.kanata`, `io.kanata.netd`) が launchd に登録されたままになっている。次の手順で移行する。
+
+### 1. 旧サービスを停止・登録解除する
 
 ```bash
 launchctl bootout gui/$(id -u) \
@@ -82,11 +153,31 @@ launchctl bootout gui/$(id -u) \
   $(brew --prefix)/share/kanata/io.kanata.netd.plist
 ```
 
-### アンインストール
+サービスが登録されていない場合はエラーになるが無視してよい。
+
+### 2. kanata を最新版に更新する
 
 ```bash
-brew uninstall mazrean/tap/kanata
+brew upgrade mazrean/tap/kanata
 ```
+
+### 3. 新しいクラスタを作成する
+
+```bash
+kanata create cluster dev
+```
+
+旧シングルトンの context 名は `kanata` だった。新しいクラスタの context 名は `kanata-<name>` 形式になるため、`kubectl --context kanata` ではなく `kubectl --context kanata-dev` を使う。
+
+旧 context (`kanata`) は `~/.kube/config` に残ったままになる。不要であれば手動で削除する。
+
+```bash
+kubectl config delete-context kanata
+kubectl config delete-cluster kanata
+kubectl config delete-user kanata-admin
+```
+
+---
 
 ## 関連
 
