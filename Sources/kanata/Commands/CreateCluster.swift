@@ -146,20 +146,31 @@ struct CreateCluster: AsyncParsableCommand {
             logger: logger
         )
 
-        // 10. バイナリパス解決 + netd plist 書き出し
-        let execDir = URL(fileURLWithPath: CommandLine.arguments[0])
-            .deletingLastPathComponent().path
-        let kanataBinaryPath = "\(execDir)/kanata"
-        let netdBinaryPath = "\(execDir)/kanata-netd"
-        let shimBinaryPath = "\(execDir)/kanata-pod-shim"
+        // 10. バイナリパス解決 + カーネル/成果物パス絶対化 + netd plist 書き出し
+        // argv[0] が実在しないパスに解決される場合があるため ExecutableResolver 経由で堅牢に解決する。
+        let kanataBinaryPath = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
+        let netdBinaryPath = try ExecutableResolver.resolveSibling(
+            kanataPath: kanataBinaryPath, name: "kanata-netd")
+        let shimBinaryPath = try ExecutableResolver.resolveSibling(
+            kanataPath: kanataBinaryPath, name: "kanata-pod-shim")
+
+        // kernel/nat-kernel/artifacts-dir のデフォルトが相対パスのため、
+        // kanata 起動時の cwd 基準で絶対化する(plist の WorkingDirectory はクラスタ状態ディレクトリなので
+        // そこ基準で解決すると存在しないパスになる)。解決失敗時はここで throw され bootstrap に入らない。
+        let resolvedArtifacts = try ArtifactPaths.resolve(
+            kernelPath: kernelPath,
+            natKernelPath: natKernelPath,
+            artifactsDir: artifactsDir,
+            baseDir: FileManager.default.currentDirectoryPath
+        )
 
         let netdPlist = LaunchdManager.netdPlistContent(
             paths: paths,
             descriptor: descriptor,
             netdBinaryPath: netdBinaryPath,
-            kernelPath: kernelPath,
-            natKernelPath: natKernelPath,
-            artifactsDir: artifactsDir,
+            kernelPath: resolvedArtifacts.kernelPath,
+            natKernelPath: resolvedArtifacts.natKernelPath,
+            artifactsDir: resolvedArtifacts.artifactsDir,
             homeDir: NSHomeDirectory()
         )
         guard let netdPlistData = netdPlist.data(using: .utf8) else {
@@ -173,9 +184,9 @@ struct CreateCluster: AsyncParsableCommand {
             descriptor: descriptor,
             kanataBinaryPath: kanataBinaryPath,
             shimBinaryPath: shimBinaryPath,
-            kernelPath: kernelPath,
-            natKernelPath: natKernelPath,
-            artifactsDir: artifactsDir,
+            kernelPath: resolvedArtifacts.kernelPath,
+            natKernelPath: resolvedArtifacts.natKernelPath,
+            artifactsDir: resolvedArtifacts.artifactsDir,
             homeDir: NSHomeDirectory()
         )
         guard let nodePlistData = nodePlist.data(using: .utf8) else {
