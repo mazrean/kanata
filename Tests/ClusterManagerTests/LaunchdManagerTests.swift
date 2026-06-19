@@ -124,6 +124,7 @@ struct LaunchdManagerTests {
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
             shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
+            probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/usr/local/share/kanata/vmlinux",
             natKernelPath: "/usr/local/share/kanata/vmlinux-nat",
             artifactsDir: "/usr/local/var/kanata/artifacts",
@@ -141,6 +142,7 @@ struct LaunchdManagerTests {
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
             shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
+            probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/k",
             natKernelPath: "/knat",
             artifactsDir: "/a",
@@ -160,6 +162,7 @@ struct LaunchdManagerTests {
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
             shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
+            probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/k",
             natKernelPath: "/knat",
             artifactsDir: "/a",
@@ -179,6 +182,7 @@ struct LaunchdManagerTests {
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
             shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
+            probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/k",
             natKernelPath: "/knat",
             artifactsDir: "/a",
@@ -197,6 +201,7 @@ struct LaunchdManagerTests {
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
             shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
+            probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/usr/local/share/kanata/vmlinux",
             natKernelPath: "/usr/local/share/kanata/vmlinux-nat",
             artifactsDir: "/a",
@@ -215,11 +220,31 @@ struct LaunchdManagerTests {
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
             shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
+            probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/k",
             natKernelPath: "/knat",
             artifactsDir: "/a",
             homeDir: "/home/user"
         )
         #expect(plist.contains("<string>io.kanata.kanata.my-cluster-1</string>"))
+    }
+
+    @Test("nodePlistContent の ProgramArguments に --probe-bin-dir とその値が含まれる")
+    func nodePlistProbeBinDir() throws {
+        let paths = try makePaths()
+        let descriptor = try makeDescriptor()
+        let plist = LaunchdManager.nodePlistContent(
+            paths: paths,
+            descriptor: descriptor,
+            kanataBinaryPath: "/usr/local/bin/kanata",
+            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
+            probeBinDir: "/usr/local/share/kanata/probe",
+            kernelPath: "/k",
+            natKernelPath: "/knat",
+            artifactsDir: "/a",
+            homeDir: "/home/user"
+        )
+        #expect(plist.contains("<string>--probe-bin-dir</string>"))
+        #expect(plist.contains("<string>/usr/local/share/kanata/probe</string>"))
     }
 }

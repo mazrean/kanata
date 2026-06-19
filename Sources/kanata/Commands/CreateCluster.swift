@@ -50,6 +50,10 @@ struct CreateCluster: AsyncParsableCommand {
     @Option(help: "Timeout in seconds to wait for control plane readiness (default: 300).")
     var timeout: Int = 300
 
+    /// kanata-probe バイナリを含むディレクトリの絶対パス。省略時は brew/dev レイアウトから自動検出。
+    @Option(help: "Directory containing the kanata-probe binary (default: auto-detect brew/dev layout).")
+    var probeBinDir: String = ""
+
     mutating func run() async throws {
         // root ガード: gui/<uid> ドメインと ~/.kanata はログインセッションを必要とする。
         // root (uid 0) には GUI セッションがないため launchctl bootstrap gui/0 が失敗する。
@@ -176,6 +180,13 @@ struct CreateCluster: AsyncParsableCommand {
             baseDir: FileManager.default.currentDirectoryPath
         )
 
+        // probe バイナリディレクトリを解決する。probe が存在しない場合はここで fail-fast する。
+        let resolvedProbeDir = try ProbePathResolver.resolve(
+            explicit: probeBinDir,
+            kanataBinaryPath: kanataBinaryPath,
+            baseDir: FileManager.default.currentDirectoryPath
+        )
+
         let netdPlist = LaunchdManager.netdPlistContent(
             paths: paths,
             descriptor: descriptor,
@@ -196,6 +207,7 @@ struct CreateCluster: AsyncParsableCommand {
             descriptor: descriptor,
             kanataBinaryPath: kanataBinaryPath,
             shimBinaryPath: shimBinaryPath,
+            probeBinDir: resolvedProbeDir,
             kernelPath: resolvedArtifacts.kernelPath,
             natKernelPath: resolvedArtifacts.natKernelPath,
             artifactsDir: resolvedArtifacts.artifactsDir,

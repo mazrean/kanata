@@ -82,6 +82,8 @@ public struct LaunchdManager: Sendable {
     ///   - descriptor: `ClusterDescriptor` — クラスタ固有値 (WorkingDirectory に stateDir を使用)。
     ///   - kanataBinaryPath: kanata バイナリの絶対パス。
     ///   - shimBinaryPath: kanata-pod-shim バイナリの絶対パス。
+    ///   - probeBinDir: kanata-probe バイナリを含むディレクトリの絶対パス。
+    ///     `ProbePathResolver.resolve(...)` で導出した値を渡す。virtiofs 経由で VM 内に注入される。
     ///   - kernelPath: Linux カーネルイメージの絶対パス。
     ///   - natKernelPath: NAT カーネルイメージの絶対パス。
     ///   - artifactsDir: OCI イメージキャッシュディレクトリ。
@@ -92,6 +94,7 @@ public struct LaunchdManager: Sendable {
         descriptor: ClusterDescriptor,
         kanataBinaryPath: String,
         shimBinaryPath: String,
+        probeBinDir: String,
         kernelPath: String,
         natKernelPath: String,
         artifactsDir: String,
@@ -120,6 +123,8 @@ public struct LaunchdManager: Sendable {
                 <string>\(natKernelPath)</string>
                 <string>--shim-binary</string>
                 <string>\(shimBinaryPath)</string>
+                <string>--probe-bin-dir</string>
+                <string>\(probeBinDir)</string>
                 <string>--artifacts-dir</string>
                 <string>\(artifactsDir)</string>
             </array>

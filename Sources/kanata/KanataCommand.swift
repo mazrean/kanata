@@ -131,6 +131,9 @@ struct RunNode: AsyncParsableCommand {
     @Option(help: "Directory for OCI image cache and rootfs images.")
     var artifactsDir: String = ".artifacts"
 
+    @Option(help: "Directory containing the kanata-probe binary (default: auto-detect brew/dev layout).")
+    var probeBinDir: String = ""
+
     // デフォルトは ~/.kanata/run (非 root で書ける)。M8 launchd 化後は /var/run/kanata に変更。
     @Option(help: "Run directory for shim sockets and PID files (default: ~/.kanata/run).")
     var runDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/run"
@@ -555,10 +558,18 @@ struct RunNode: AsyncParsableCommand {
             logger: logger
         )
 
+        let resolvedKanata = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
+        let resolvedProbeDir = try ProbePathResolver.resolve(
+            explicit: probeBinDir,
+            kanataBinaryPath: resolvedKanata,
+            baseDir: FileManager.default.currentDirectoryPath
+        )
+
         let podRuntime = PodRuntimeImpl(
             shimBinary: resolvedShimBinary,
             kernelPath: kernelPath,
             artifactsDir: artifactsDir,
+            probeBinDir: resolvedProbeDir,
             netdService: netdService,
             runDir: runDir,
             podSubnet: podSubnet,
