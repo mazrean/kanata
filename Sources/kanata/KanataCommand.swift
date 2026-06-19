@@ -45,6 +45,16 @@ struct Kanata: AsyncParsableCommand {
         version: KanataVersion.current
     )
 
+    // self-host 判定のセンチネル定数: `--kubeconfig` のデフォルト値を一箇所で定義する。
+    // self-host 判定は `kubeconfig == Kanata.defaultKubeconfigPath` で実値比較するため、
+    // このデフォルト値が変わるならば判定ロジックも連動して変わる。
+    static let defaultKubeconfigPath: String = "\(NSHomeDirectory())/.kube/config"
+
+    // self-host モードで kanata 自身が使う admin kubeconfig のパス。
+    // PKIBootstrapper が生成した PKI を使い AdminKubeconfig.generate() が書き出す先。
+    static let adminKubeconfigPath: String =
+        "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/admin.kubeconfig"
+
     @Option(help: "Path to the Linux kernel image.")
     var kernelPath: String = ".artifacts/kernel/vmlinux"
 
@@ -52,7 +62,7 @@ struct Kanata: AsyncParsableCommand {
     var nodeName: String = ProcessInfo.processInfo.hostName
 
     @Option(help: "Path to kubeconfig file.")
-    var kubeconfig: String = "\(NSHomeDirectory())/.kube/config"
+    var kubeconfig: String = Kanata.defaultKubeconfigPath
 
     @Option(help: "kubelet HTTPS port.")
     var kubeletPort: Int = 10250
@@ -159,8 +169,91 @@ struct Kanata: AsyncParsableCommand {
         let logger = Logger(label: "kanata")
         logger.info("kanata \(KanataVersion.current) starting", metadata: ["node": .string(nodeName)])
 
+        // M20 self-host 判定:
+        //   controlPlane == "on" かつ --kubeconfig がデフォルト(センチネル定数)のまま
+        //   → self-host モード。PKI/admin kubeconfig を自動生成し kanata 自身もそれを使う。
+        //   それ以外(--kubeconfig 明示, controlPlane=off)
+        //   → 外部クラスタ参加モード。生成は一切行わず M1〜M19 互換経路を維持する。
+        //   e2e は --kubeconfig を明示渡しするため必ず外部クラスタ参加モードに落ちる(回帰防止)。
+        let isSelfHostMode = controlPlane == "on" && kubeconfig == Kanata.defaultKubeconfigPath
+
+        // M20 self-host 時は KubeConfig.from(...) より前に PKI/kubeconfig を生成し、
+        // kanata 自身が読む kubeconfig パスを admin.kubeconfig に差し替える。
+        // --kubeconfig 明示指定の場合はこのブロックをスキップする(回帰防止)。
+        let effectiveKubeconfigPath: String
+        if isSelfHostMode {
+            // apiserverIP / etcdIP の導出 (CP materialize ブロックと同一ロジック、重複なく共有)。
+            // podSubnet は netd 整合前だが PKI/kubeconfig 生成は IP のみ必要なので問題ない。
+            // cpApiserverIP/cpEtcdIP が明示されていればそれを優先する(既存挙動を維持)。
+            let subnetParts = podSubnet.components(separatedBy: ".")
+            let subnetPrefix = subnetParts.count == 4
+                ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2])"
+                : "192.168.200"
+            let apiserverIP = cpApiserverIP.isEmpty ? "\(subnetPrefix).2" : cpApiserverIP
+            let etcdIP = cpEtcdIP.isEmpty ? "\(subnetPrefix).3" : cpEtcdIP
+
+            logger.info(
+                "kanata: self-host モード — PKI/kubeconfig を自動生成します",
+                metadata: ["apiserverIP": .string(apiserverIP), "etcdIP": .string(etcdIP)]
+            )
+
+            // PKI 生成は致命的失敗 → logger.error 後 throw でプロセス終了。
+            // PKI/admin kubeconfig が無ければ CP も kanata 接続も成立しないため、
+            // フォールバックせず即終了することで不整合状態を防ぐ。
+            do {
+                try PKIBootstrapper.ensurePKI(
+                    pkiDir: cpPkiDir,
+                    apiserverIP: apiserverIP,
+                    etcdIP: etcdIP,
+                    logger: logger
+                )
+                logger.info("kanata: PKI 生成完了", metadata: ["pkiDir": .string(cpPkiDir)])
+
+                try AdminKubeconfig.generate(
+                    pkiDir: cpPkiDir,
+                    apiserverIP: apiserverIP,
+                    outPath: Kanata.adminKubeconfigPath,
+                    clusterName: "kanata",
+                    contextName: "kanata",
+                    userName: "kanata-admin",
+                    logger: logger
+                )
+                logger.info(
+                    "kanata: admin kubeconfig 生成完了",
+                    metadata: ["path": .string(Kanata.adminKubeconfigPath)]
+                )
+
+                try KubeconfigMerger.mergeNonDestructive(
+                    adminKubeconfigPath: Kanata.adminKubeconfigPath,
+                    into: Kanata.defaultKubeconfigPath,
+                    logger: logger
+                )
+                logger.info(
+                    "kanata: kubeconfig 非破壊マージ完了",
+                    metadata: ["merged_into": .string(Kanata.defaultKubeconfigPath)]
+                )
+            } catch {
+                logger.error(
+                    "kanata: self-host PKI/kubeconfig 生成に失敗しました — 起動を中止します",
+                    metadata: ["error": .string("\(error)")]
+                )
+                throw error
+            }
+
+            // kanata 自身が接続に使う kubeconfig を admin.kubeconfig に差し替える。
+            // `self.kubeconfig` は書き換えず effectiveKubeconfigPath ローカル変数で管理する。
+            effectiveKubeconfigPath = Kanata.adminKubeconfigPath
+            logger.info(
+                "kanata: self-host モード — kubeconfig を admin.kubeconfig に差し替えます",
+                metadata: ["path": .string(effectiveKubeconfigPath)]
+            )
+        } else {
+            // 外部クラスタ参加モード: --kubeconfig 明示指定またはcontrolPlane=off。生成なし。
+            effectiveKubeconfigPath = kubeconfig
+        }
+
         // kubeConfig を変数に保持して cluster CA bytes を取り出す(M11 mTLS DI 用)。
-        let kubeConfig = try KubeConfig.from(url: URL(fileURLWithPath: kubeconfig))
+        let kubeConfig = try KubeConfig.from(url: URL(fileURLWithPath: effectiveKubeconfigPath))
         guard let kubeClient = KubernetesClient(
             kubeConfig: kubeConfig,
             contextName: kubeContext.isEmpty ? nil : kubeContext
@@ -327,7 +420,7 @@ struct Kanata: AsyncParsableCommand {
 
         let kanataConfig = KanataConfig(
             nodeName: nodeName,
-            kubeconfigPath: kubeconfig,
+            kubeconfigPath: effectiveKubeconfigPath,
             kubeletPort: kubeletPort,
             staticPodPath: effectiveStaticPodPath
         )

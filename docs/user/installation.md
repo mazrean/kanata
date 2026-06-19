@@ -22,6 +22,22 @@ brew install mazrean/tap/kanata
 > 初回起動時、macOS がシステム権限 (vmnet フレームワーク) の許可を求める場合がある。
 > システム環境設定 → プライバシーとセキュリティ で許可すること。
 
+### self-host モードの自動セットアップ
+
+デフォルト（`--control-plane on` / `--kubeconfig` 未指定）の self-host モードでは、kanata の初回起動時に次の処理が自動的に行われる。追加作業は不要。
+
+| 処理 | 生成先 |
+|---|---|
+| PKI 一式の生成（冪等） | `~/.kanata/pki/` |
+| admin kubeconfig の生成 | `~/.kanata/admin.kubeconfig` |
+| `~/.kube/config` への context 追記（非破壊） | `~/.kube/config` |
+
+VM 起動とコントロールプレーンの初期化が完了したら次のコマンドで操作できる。
+
+```bash
+kubectl --context kanata get nodes
+```
+
 インストールされるもの:
 
 | パス | 内容 |

@@ -4,6 +4,24 @@ kanata のネットワークモデルと、ユーザーが意識すべき挙動�
 
 ---
 
+## self-host モードにおける kubectl 接続先
+
+self-host モード（デフォルト）では kube-apiserver は vmnet サブネット上の固定 IP で動作する。
+
+| 項目 | 値（本番 pod-subnet `192.168.210.0` の場合） |
+|---|---|
+| kube-apiserver IP | `192.168.210.2` |
+| kube-apiserver ポート | `6443` |
+| apiserver URL | `https://192.168.210.2:6443` |
+
+この URL は kanata 初回起動時に `~/.kanata/admin.kubeconfig` へ書き込まれ、
+`~/.kube/config` の context `kanata` からも参照される。
+
+`kubectl --context kanata` は macOS ホスト上のローカルアドレスへ直接接続する。
+外部ネットワークを経由しないため、インターネット接続は不要。
+
+---
+
 ## 全体像
 
 ```text

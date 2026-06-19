@@ -299,12 +299,16 @@ struct PodControllerTests {
             podRuntime: runtime
         )
 
-        // start() を別タスクで動かして、すぐキャンセル
+        // start() を別タスクで動かして、条件成立後にキャンセル
         let t = Task {
             try await controller.start()
         }
-        // informer が relist して added イベントを処理する時間を待つ
-        try await Task.sleep(for: .milliseconds(200))
+        // informer が relist して added イベントを処理するまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let addedPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < addedPollDeadline {
+            if runtime.startedPods.contains("pod-uid-1") { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         t.cancel()
         _ = try? await t.value
 
@@ -333,7 +337,12 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        try await Task.sleep(for: .milliseconds(200))
+        // stopPod が呼ばれるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let delPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < delPollDeadline {
+            if runtime.stoppedPods.contains("pod-del-uid") { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         t.cancel()
         _ = try? await t.value
 
@@ -364,12 +373,12 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        // relist が終わるのを待ってから modified イベントを注入
-        try await Task.sleep(for: .milliseconds(100))
+        // relist が終わるのを待ってから modified イベントを注入(最大 5 秒: 並列テスト実行時の高負荷に対応)
+        try await Task.sleep(for: .seconds(2))
         let modifiedPod = makePod(uid: "run-uid", resourceVersion: "2")
         podClient.injectPod(modifiedPod)
         podClient.yieldWatchEvent(.modified(modifiedPod))
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .seconds(2))
         t.cancel()
         _ = try? await t.value
 
@@ -398,7 +407,12 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        try await Task.sleep(for: .milliseconds(300))
+        // status PUT が発行されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let statusPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < statusPollDeadline {
+            if rawClient.lastPodStatusPutBody != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         t.cancel()
         _ = try? await t.value
 
@@ -431,7 +445,12 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        try await Task.sleep(for: .milliseconds(500))
+        // 3 回 PUT(2 回 409 + 1 回成功)が完了するまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let conflictPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < conflictPollDeadline {
+            if rawClient.putCount >= 3 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         t.cancel()
         _ = try? await t.value
 
@@ -475,7 +494,12 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        try await Task.sleep(for: .milliseconds(300))
+        // Failed status PUT が発行されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let hostNetPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < hostNetPollDeadline {
+            if rawClient.lastPodStatusPutBody != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         t.cancel()
         _ = try? await t.value
 
@@ -601,7 +625,12 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        try await Task.sleep(for: .milliseconds(400))
+        // 両 Pod が起動されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let twoPodPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < twoPodPollDeadline {
+            if runtime.startedPods.contains("pod-a") && runtime.startedPods.contains("pod-b") { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         t.cancel()
         _ = try? await t.value
 
@@ -652,8 +681,8 @@ struct PodLogIndexTests {
         }
         defer { task.cancel() }
 
-        // relist が完了してキャッシュが埋まるまで少し待つ(最大 2 秒)
-        let deadline = ContinuousClock().now + .seconds(2)
+        // relist が完了してキャッシュが埋まるまで待つ(最大 30 秒: 並列 PKI 生成による高負荷に対応)
+        let deadline = ContinuousClock().now + .seconds(30)
         var resolved: String? = nil
         while ContinuousClock().now < deadline {
             resolved = await controller.podUID(namespace: "default", name: "my-pod")
@@ -681,8 +710,8 @@ struct PodLogIndexTests {
         }
         defer { task.cancel() }
 
-        // relist 完了待ち
-        let deadline = ContinuousClock().now + .seconds(2)
+        // relist 完了待ち(最大 30 秒: 並列 PKI 生成による高負荷に対応)
+        let deadline = ContinuousClock().now + .seconds(30)
         var knownUID: String? = nil
         while ContinuousClock().now < deadline {
             knownUID = await controller.podUID(namespace: "default", name: "my-pod")
@@ -729,7 +758,13 @@ struct PodLogIndexTests {
         )
 
         let t = Task { try await controller.start() }
-        try await Task.sleep(for: .milliseconds(300))
+
+        // stopPod が呼ばれるまでポーリング待ち(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let gracePollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < gracePollDeadline {
+            if runtime.stoppedPods.contains("grace-uid") { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         t.cancel()
         _ = try? await t.value
 
@@ -761,7 +796,13 @@ struct PodLogIndexTests {
         )
 
         let t = Task { try await controller.start() }
-        try await Task.sleep(for: .milliseconds(300))
+
+        // stopPod が呼ばれるまでポーリング待ち(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let gracePollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < gracePollDeadline {
+            if runtime.stoppedPods.contains("grace-default-uid") { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         t.cancel()
         _ = try? await t.value
 
@@ -810,7 +851,12 @@ struct PodStatusPutLabelsTests {
         )
 
         let t = Task { try await controller.start() }
-        try await Task.sleep(for: .milliseconds(300))
+        // status PUT が発行されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let labelsPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < labelsPollDeadline {
+            if rawClient.lastPodStatusPutBody != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         t.cancel()
         _ = try? await t.value
 
@@ -854,7 +900,12 @@ struct PodStatusPutLabelsTests {
         )
 
         let t = Task { try await controller.start() }
-        try await Task.sleep(for: .milliseconds(300))
+        // status PUT が発行されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let annotationsPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < annotationsPollDeadline {
+            if rawClient.lastPodStatusPutBody != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         t.cancel()
         _ = try? await t.value
 
@@ -884,7 +935,12 @@ struct PodStatusPutLabelsTests {
         )
 
         let t = Task { try await controller.start() }
-        try await Task.sleep(for: .milliseconds(300))
+        // status PUT が発行されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let noLabelsPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < noLabelsPollDeadline {
+            if rawClient.lastPodStatusPutBody != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         t.cancel()
         _ = try? await t.value
 

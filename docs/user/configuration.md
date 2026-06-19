@@ -5,6 +5,53 @@ kanata (`kanata`) と kanata-netd (`kanata-netd`) の全 CLI フラグを網羅�
 
 ---
 
+## 動作モードの切り替え
+
+kanata には 2 つの動作モードがある。モードは `--control-plane` と `--kubeconfig` の組み合わせで決まる。
+
+### self-host モード（デフォルト）
+
+`--control-plane on`（デフォルト）かつ `--kubeconfig` を指定しない場合。
+
+kanata 起動時に PKI と kubeconfig を自動生成し、コントロールプレーン（kube-apiserver / etcd / CoreDNS）を自身の VM 上で立ち上げる。
+
+| 項目 | パス / 値 |
+|---|---|
+| PKI ディレクトリ | `~/.kanata/pki/` |
+| admin kubeconfig | `~/.kanata/admin.kubeconfig` |
+| ユーザーの kubectl 向け kubeconfig | `~/.kube/config`（context `kanata` を非破壊追記） |
+| cluster 名 | `kanata` |
+| context 名 | `kanata` |
+| user 名 | `kanata-admin` |
+| apiserver URL | `https://192.168.210.2:6443`（本番 pod-subnet: `192.168.210.0` の場合） |
+
+接続コマンド:
+
+```bash
+kubectl --context kanata get nodes
+# または context を切り替えてから
+kubectl config use-context kanata
+kubectl get nodes
+```
+
+生成は冪等。kanata を再起動しても `~/.kanata/pki` と `~/.kube/config` の既存内容は保たれる。
+`~/.kube/config` の `current-context` は変更されない。
+
+### 外部クラスタ参加モード
+
+`--kubeconfig <パス>` を明示指定した場合、または `--control-plane off` の場合。
+
+既存のクラスタに worker node として参加する。PKI・kubeconfig の自動生成は一切行わない。
+
+```bash
+# 既存クラスタへの参加（M1〜M19 と同じ挙動）
+kanata \
+  --control-plane off \
+  --kubeconfig /path/to/kubeconfig
+```
+
+---
+
 ## kanata
 
 ### 基本フラグ
@@ -13,7 +60,7 @@ kanata (`kanata`) と kanata-netd (`kanata-netd`) の全 CLI フラグを網羅�
 |---|---|---|
 | `--kernel-path` | `.artifacts/kernel/vmlinux` | Pod VM に使う Linux カーネルイメージのパス |
 | `--node-name` | `$(hostname)` | クラスタに登録するノード名。省略時はホスト名を使用 |
-| `--kubeconfig` | `~/.kube/config` | kubeconfig ファイルのパス |
+| `--kubeconfig` | `~/.kube/config` | kubeconfig ファイルのパス。未指定（デフォルト）かつ `--control-plane on` の場合は self-host モードとみなし、kanata 起動時に `~/.kanata/admin.kubeconfig` を自動生成してそちらを接続先に使う（`KanataCommand.defaultKubeconfigPath` 定数で判定） |
 | `--kubelet-port` | `10250` | kubelet HTTPS ポート番号 |
 | `--kube-context` | `""` (現在のコンテキスト) | 使用する Kubernetes コンテキスト名。空の場合は `current-context` を使用 |
 | `--shim-binary` | `""` (kanata と同ディレクトリの `kanata-pod-shim`) | kanata-pod-shim バイナリのパス。空の場合は kanata 本体と同ディレクトリを使用 |
@@ -81,6 +128,20 @@ kanata-netd は vmnet ネットワークオーナープロセス。launchd Mach 
 ---
 
 ## 設定例
+
+### self-host モード（デフォルト）
+
+`brew install` 後に launchd から自動起動される構成。追加の引数は不要。
+
+```bash
+# launchd plist のデフォルト起動と等価（引数なし = self-host モード）
+kanata \
+  --kernel-path $(brew --prefix)/share/kanata/kernel/vmlinux \
+  --nat-kernel-path $(brew --prefix)/share/kanata/nat-kernel/vmlinux \
+  --shim-binary $(brew --prefix)/bin/kanata-pod-shim \
+  --pod-subnet 192.168.210.0 \
+  --netd-service io.kanata.netd
+```
 
 ### 外部クラスタに接続するだけの用途(CP 無効)
 

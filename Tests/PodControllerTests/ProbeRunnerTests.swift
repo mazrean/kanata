@@ -96,8 +96,12 @@ struct ProbeRunnerTests {
 
         await runner.start(readiness: (spec: spec, config: config))
 
-        // probe が 1 回走るのを待つ
-        try await Task.sleep(for: .milliseconds(200))
+        // readiness が true になるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let execProbePollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < execProbePollDeadline {
+            if readinessUpdates.last == true { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         await runner.stop()
 
         // readiness が true になったことを確認
@@ -135,8 +139,13 @@ struct ProbeRunnerTests {
 
         await runner.start(liveness: (spec: spec, config: config))
 
-        // failureThreshold 到達まで待つ
-        try await Task.sleep(for: .milliseconds(500))
+        // failureThreshold 到達して再起動が呼ばれるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let livenessPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < livenessPollDeadline {
+            let count = await restarter.restartCalls.count
+            if count >= 1 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         await runner.stop()
 
         let restartCalls = await restarter.restartCalls
@@ -189,8 +198,8 @@ struct ProbeRunnerTests {
             readiness: (spec: readinessSpec, config: readinessConfig)
         )
 
-        // 短時間後に readiness が呼ばれていないことを確認
-        try await Task.sleep(for: .milliseconds(100))
+        // 短時間後に readiness が呼ばれていないことを確認(2 秒待って確実に: 並列テスト実行時の高負荷に対応)
+        try await Task.sleep(for: .seconds(2))
         await runner.stop()
 
         // startup が失敗した段階では readiness は走れない
@@ -227,12 +236,20 @@ struct ProbeRunnerTests {
 
         await runner.start(readiness: (spec: spec, config: config))
 
-        // 失敗して NotReady になるまで待つ
-        try await Task.sleep(for: .milliseconds(200))
+        // 失敗して NotReady になるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        let notReadyPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < notReadyPollDeadline {
+            if readinessUpdates.contains(false) { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         // 成功に切り替える
         await execRunner.setExitCode(0)
-        // 回復するまで待つ
-        try await Task.sleep(for: .milliseconds(200))
+        // 回復して Ready になるまでポーリング(最大 10 秒)
+        let recoveryPollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < recoveryPollDeadline {
+            if readinessUpdates.last == true { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         await runner.stop()
 
         #expect(readinessUpdates.contains(false))

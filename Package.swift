@@ -73,6 +73,15 @@ let package = Package(
             url: "https://github.com/jpsim/Yams.git",
             .upToNextMajor(from: "5.4.0")
         ),
+        // PKI generation (M20). swift-certificates provides X.509 cert building; swift-crypto/_CryptoExtras provides RSA 2048.
+        .package(
+            url: "https://github.com/apple/swift-certificates.git",
+            from: "1.0.0"
+        ),
+        .package(
+            url: "https://github.com/apple/swift-crypto.git",
+            from: "3.0.0"
+        ),
         // gRPC: used for kanata ↔ kanata-pod-shim IPC (UDS gRPC, added in S4)
         .package(
             url: "https://github.com/grpc/grpc-swift-2.git",
@@ -201,6 +210,9 @@ let package = Package(
             name: "ControlPlane",
             dependencies: [
                 .product(name: "Logging", package: "swift-log"),
+                .product(name: "X509", package: "swift-certificates"),
+                .product(name: "_CryptoExtras", package: "swift-crypto"),
+                .product(name: "Yams", package: "Yams"),
             ],
             path: "Sources/ControlPlane",
             resources: [
@@ -465,6 +477,9 @@ let package = Package(
                 "StaticPodSource",
                 .product(name: "SwiftkubeModel", package: "model"),
                 .product(name: "Logging", package: "swift-log"),
+                .product(name: "X509", package: "swift-certificates"),
+                .product(name: "_CryptoExtras", package: "swift-crypto"),
+                .product(name: "Yams", package: "Yams"),
             ],
             path: "Tests/ControlPlaneTests"
         ),

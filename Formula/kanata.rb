@@ -168,6 +168,30 @@ class Kanata < Formula
       初回起動時、macOS がシステム権限(vmnet フレームワーク)の許可を求める場合があります。
       システム環境設定 → プライバシーとセキュリティ で許可してください。
 
+      --- kubectl context の自動設定 (self-host モード) ---
+
+      kanata はデフォルト(--control-plane on / --kubeconfig 未指定)で self-host モードで
+      動作します。このモードでは kanata の初回起動時に次の処理が自動的に行われます:
+
+        1. PKI 一式を ~/.kanata/pki に生成(2 回目以降はスキップ)
+        2. admin kubeconfig を ~/.kanata/admin.kubeconfig に生成
+        3. ~/.kube/config に context "kanata" を非破壊追記
+           (既存の cluster / context / ユーザーはすべて温存。current-context は変更しない)
+
+      context が追記された後は次のコマンドで kanata クラスタを操作できます:
+
+        kubectl --context kanata get nodes
+
+      context を既定にしたい場合:
+
+        kubectl config use-context kanata
+
+      注意: VM 起動とコントロールプレーンの初期化が完了するまで 1〜2 分かかります。
+      kubectl が接続できない場合はしばらく待ってから再試行してください。
+      起動状況は /tmp/kanata.log で確認できます。
+
+      --- ログ・起動状態の確認 ---
+
       ログの確認:
         tail -f /tmp/kanata.log        # kanata メインデーモン
         tail -f /tmp/kanata-netd.log   # kanata-netd
@@ -175,6 +199,8 @@ class Kanata < Formula
       起動状態の確認:
         launchctl print gui/$(id -u)/io.kanata.kanata
         launchctl print gui/$(id -u)/io.kanata.netd
+
+      --- アンインストール ---
 
       アンインストール前に launchd 登録を必ず解除してください:
         launchctl bootout gui/$(id -u) \\

@@ -1,4 +1,5 @@
 [tools]
-kind   = "0.32.0"
+kind = "0.32.0"
 kubectl = "1.36.1"
-protoc  = "31.0"
+protoc = "31.0"
+go = "1.26.4"
