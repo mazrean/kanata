@@ -758,11 +758,21 @@ install-dev: build sign
 # ---------------------------------------------------------------------------
 create-cluster: install-dev
 	@echo "==> Creating cluster: $(CLUSTER)"
-	"$(DEV_INSTALL_DIR)/kanata" create cluster "$(CLUSTER)"
+	@if [ "$$(id -u)" = "0" ] && [ -n "$$SUDO_USER" ]; then \
+		echo "  (dropping to $$SUDO_USER for cluster creation)"; \
+		sudo -u "$$SUDO_USER" -H "$(DEV_INSTALL_DIR)/kanata" create cluster "$(CLUSTER)"; \
+	else \
+		"$(DEV_INSTALL_DIR)/kanata" create cluster "$(CLUSTER)"; \
+	fi
 
 delete-cluster:
 	@echo "==> Deleting cluster: $(CLUSTER)"
-	"$(DEV_INSTALL_DIR)/kanata" delete cluster "$(CLUSTER)" --force
+	@if [ "$$(id -u)" = "0" ] && [ -n "$$SUDO_USER" ]; then \
+		echo "  (dropping to $$SUDO_USER for cluster deletion)"; \
+		sudo -u "$$SUDO_USER" -H "$(DEV_INSTALL_DIR)/kanata" delete cluster "$(CLUSTER)" --force; \
+	else \
+		"$(DEV_INSTALL_DIR)/kanata" delete cluster "$(CLUSTER)" --force; \
+	fi
 
 # ---------------------------------------------------------------------------
 # kanata-install / kanata-uninstall — DEPRECATED (ADR-0021)
