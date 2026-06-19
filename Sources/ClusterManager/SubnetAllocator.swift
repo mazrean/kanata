@@ -4,6 +4,12 @@
 // kubelet ポート (10250〜10349) の割り当ても同一ファイルで管理する。
 // 呼び出し側 (ClusterRegistry actor) が使用済み集合を収集して渡す純粋関数。
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
 /// 192.168.<N>.0/24 形式のサブネットを N=100〜199 の範囲から割り当てる。
 /// ClusterRegistry に依存せず、使用済み集合を受け取って純粋に最小空き値を決定する。
 public struct SubnetAllocator: Sendable {
@@ -54,19 +60,56 @@ public struct SubnetExhaustedError: Error, CustomStringConvertible {
 /// ClusterRegistry に依存せず、使用済み集合を受け取って純粋に最小空き値を決定する。
 public struct KubeletPortAllocator: Sendable {
 
-    /// 使用中ポートの集合をもとに、次の空きポートを返す。走査範囲は 10250〜10349。
+    /// 指定ポートが OS レベルで使用可能か確認する。
     ///
-    /// - Parameter usedPorts: 登録済みクラスタの kubeletPort 値の集合。
+    /// POSIX TCP ソケットで `0.0.0.0:port` への bind を試みる。
+    /// `SO_REUSEADDR` は付けないため、既に LISTEN しているプロセスがいれば false を返す。
+    /// kubelet は `0.0.0.0` で listen するので `INADDR_ANY` で probe する。
+    ///
+    /// - Parameter port: 確認対象のポート番号。
+    /// - Returns: bind 成功(ポート空き)なら `true`、`EADDRINUSE` 等ならば `false`。
+    public static func isPortAvailable(_ port: Int) -> Bool {
+        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        guard sock >= 0 else { return false }
+        defer { close(sock) }
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+
+        let result = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                bind(sock, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return result == 0
+    }
+
+    /// 使用中ポートの集合と OS 占有状況をもとに、次の空きポートを返す。走査範囲は 10250〜10349。
+    ///
+    /// レジストリ登録済みポートに加え、OS レベルで既に LISTEN しているポート
+    /// (旧シングルトン launchd ジョブ等)も避けて割り当てる。
+    ///
+    /// - Parameters:
+    ///   - usedPorts: 登録済みクラスタの kubeletPort 値の集合。
+    ///   - isAvailable: ポートが OS 上で使用可能か判定するクロージャ。
+    ///     デフォルトは `isPortAvailable(_:)` を使う実装になっており、
+    ///     テスト時は差し替えることで OS に依存しない検証が可能。
     /// - Returns: 最小空きポート番号。
-    /// - Throws: `PortExhaustedError` — 10250〜10349 がすべて使用中の場合。
-    public static func allocate(usedPorts: Set<Int>) throws -> Int {
+    /// - Throws: `PortExhaustedError` — 10250〜10349 がレジストリ使用済みまたは OS 占有で全滅の場合。
+    public static func allocate(
+        usedPorts: Set<Int>,
+        isAvailable: (Int) -> Bool = { isPortAvailable($0) }
+    ) throws -> Int {
         for port in 10250...10349 {
-            if !usedPorts.contains(port) {
+            if !usedPorts.contains(port) && isAvailable(port) {
                 return port
             }
         }
         throw PortExhaustedError(
-            description: "all kubelet ports in 10250–10349 are in use (100 clusters maximum)"
+            description: "all kubelet ports in 10250–10349 are in use (100 clusters maximum); OS 上で使用中のポートも除外した結果、空きポートが見つかりませんでした"
         )
     }
 }

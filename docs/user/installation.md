@@ -144,16 +144,43 @@ brew uninstall mazrean/tap/kanata
 
 M19/M20 の `brew install` を使っていた場合、シングルトンのサービス (`io.kanata.kanata`, `io.kanata.netd`) が launchd に登録されたままになっている。次の手順で移行する。
 
+> **注意**: M19/M20 の `post_install` が登録したシングルトンの plist は
+> `~/Library/LaunchAgents/` に置かれている。`$(brew --prefix)/share/kanata/` ではない。
+
+### 0. 旧 plist ファイルの場所を確認する
+
+```bash
+find ~/Library/LaunchAgents /Library/LaunchAgents \
+  -name 'io.kanata.kanata.plist' -o -name 'io.kanata.netd.plist' 2>/dev/null
+```
+
+通常は以下のパスに存在する。
+
+```
+~/Library/LaunchAgents/io.kanata.kanata.plist
+~/Library/LaunchAgents/io.kanata.netd.plist
+```
+
 ### 1. 旧サービスを停止・登録解除する
 
 ```bash
-launchctl bootout gui/$(id -u) \
-  $(brew --prefix)/share/kanata/io.kanata.kanata.plist
-launchctl bootout gui/$(id -u) \
-  $(brew --prefix)/share/kanata/io.kanata.netd.plist
+# plist ファイルで bootout (推奨: 正確なラベルで停止できる)
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/io.kanata.kanata.plist
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/io.kanata.netd.plist
+
+# plist ファイルがない場合はラベル指定でも停止できる
+# launchctl bootout gui/$(id -u)/io.kanata.kanata
+# launchctl bootout gui/$(id -u)/io.kanata.netd
 ```
 
 サービスが登録されていない場合はエラーになるが無視してよい。
+
+停止後、不要になった plist ファイルを削除する。
+
+```bash
+rm -f ~/Library/LaunchAgents/io.kanata.kanata.plist
+rm -f ~/Library/LaunchAgents/io.kanata.netd.plist
+```
 
 ### 2. kanata を最新版に更新する
 
