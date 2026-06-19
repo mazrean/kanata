@@ -197,6 +197,7 @@ public struct LaunchdManager: Sendable {
     /// `launchctl bootstrap <domain> <plistPath>` を実行する。
     /// 非ゼロ終了コードを `LaunchdError` として throw する。
     private static func launchctlBootstrap(domain: String, plistPath: String) throws {
+        // stdout/stderr は親プロセスに引き継ぐ(デバッグしやすさ優先)
         try runLaunchctl(arguments: ["bootstrap", domain, plistPath])
     }
 
@@ -204,16 +205,24 @@ public struct LaunchdManager: Sendable {
     /// 未登録などで非ゼロ終了しても無視する(冪等 bootout のため)。
     private static func launchctlBootout(domain: String, plistPath: String) throws {
         // bootout は未登録なら非ゼロを返すが、それは正常。無視して続行する。
-        try? runLaunchctl(arguments: ["bootout", domain, plistPath])
+        // 出力も抑制する(未登録時の "Boot-out failed" メッセージをコンソールに漏らさない)。
+        try? runLaunchctl(arguments: ["bootout", domain, plistPath], suppressOutput: true)
     }
 
     /// Foundation.Process で `/bin/launchctl <arguments>` を実行する。
     /// 非ゼロ終了コードを `LaunchdError.nonZeroExit` として throw する。
-    private static func runLaunchctl(arguments: [String]) throws {
+    ///
+    /// - Parameters:
+    ///   - arguments: launchctl に渡す引数。
+    ///   - suppressOutput: `true` のとき stdout/stderr を `/dev/null` へリダイレクトする。
+    private static func runLaunchctl(arguments: [String], suppressOutput: Bool = false) throws {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         proc.arguments = arguments
-        // stdout/stderr は親プロセスに引き継ぐ(デバッグしやすさ優先)
+        if suppressOutput {
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+        }
         try proc.run()
         proc.waitUntilExit()
 
