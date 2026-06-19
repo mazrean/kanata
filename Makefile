@@ -7,6 +7,7 @@
         build-probe-test-image \
         kanata-install kanata-uninstall \
         netd-install netd-uninstall xpc-gate two-shim \
+        install-dev create-cluster delete-cluster \
         shim-smoke \
         gc-artifacts \
         kind-up kind-down kind-up-m10 kind-down-m10 \
@@ -83,6 +84,12 @@ NETD_PLIST       := $(HOME)/Library/LaunchAgents/$(NETD_SERVICE).plist
 # 2026-06-13 の SIGKILL 事故でリーク済み。
 NETD_SUBNET      := 192.168.210.0
 NETD_MASK        := 255.255.255.0
+
+# 開発者向けバイナリインストール先 (PATH に含まれている必要がある)
+DEV_INSTALL_DIR  ?= /usr/local/bin
+
+# create-cluster / delete-cluster で使うクラスタ名デフォルト値
+CLUSTER          ?= dev
 
 XPC_GATE_RESULT  := /tmp/xpc-gate-result.txt
 
@@ -713,70 +720,95 @@ test:
 	swift test $(SWIFT_TESTING_FLAGS)
 
 # ---------------------------------------------------------------------------
-# kanata launchd 登録 / 削除
+# install-dev: ビルド成果物を開発用パスにインストールする
+#
+# launchd 登録は行わない。クラスタ起動には make create-cluster を使う。
+#
+# 使い方:
+#   make install-dev                        # /usr/local/bin にインストール
+#   make install-dev DEV_INSTALL_DIR=~/.local/bin
 # ---------------------------------------------------------------------------
+install-dev: build sign
+	@echo "==> Installing dev binaries to $(DEV_INSTALL_DIR)"
+	@mkdir -p "$(DEV_INSTALL_DIR)"
+	@for bin in kanata kanata-netd kanata-pod-shim; do \
+		src="$(BUILD_DIR)/$$bin"; \
+		if [ -f "$$src" ]; then \
+			install -m 755 "$$src" "$(DEV_INSTALL_DIR)/$$bin"; \
+			echo "  installed $(DEV_INSTALL_DIR)/$$bin"; \
+		else \
+			echo "  skip $$bin (not found in $(BUILD_DIR))"; \
+		fi; \
+	done
+	@echo "==> 完了 — 'kanata create cluster $(CLUSTER)' でクラスタを作成できます"
 
-# kanata-install: kanata を launchd ユーザーエージェント(gui domain)として登録し起動する。
-# user agent を選択した理由: netd と同一 launchd domain(gui)でないと io.kanata.netd Mach service
-# 接続が壊れる。また kubeconfig は $HOME 依存で root daemon にすると壊れる。
-# 注意: Homebrew 経由でインストールした場合は Formula の post_install が同等の
-# bootout → bootstrap 処理を行う。その経路では plist は
-# $(brew --prefix)/share/kanata/ に置かれ、こちらの $(KANATA_PLIST) とは別ファイル。
-# 両経路は独立して共存できる。
-kanata-install: build
-	@echo "==> kanata launchd 登録: $(KANATA_SERVICE)"
-	@echo "==> Generating plist: $(KANATA_PLIST)"
-	@python3 -c " \
-import os; \
-kanata_bin = os.path.abspath('$(BUILD_DIR)/kanata'); \
-kernel_path = os.path.abspath('$(KERNEL_DEST)'); \
-nat_kernel_path = os.path.abspath('$(NAT_KERNEL_DEST)'); \
-shim_bin = os.path.abspath('$(BUILD_DIR)/kanata-pod-shim'); \
-artifacts_dir = os.path.abspath('$(ARTIFACTS_DIR)'); \
-run_dir = os.path.expanduser('~/.kanata/run'); \
-work_dir = os.path.abspath('.'); \
-home_dir = os.path.expanduser('~'); \
-plist = '''<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>io.kanata.kanata</string>\n    <key>ProgramArguments</key>\n    <array>\n        <string>''' + kanata_bin + '''</string>\n        <string>--kernel-path</string>\n        <string>''' + kernel_path + '''</string>\n        <string>--nat-kernel-path</string>\n        <string>''' + nat_kernel_path + '''</string>\n        <string>--shim-binary</string>\n        <string>''' + shim_bin + '''</string>\n        <string>--artifacts-dir</string>\n        <string>''' + artifacts_dir + '''</string>\n        <string>--run-dir</string>\n        <string>''' + run_dir + '''</string>\n        <string>--pod-subnet</string>\n        <string>$(NETD_SUBNET)</string>\n        <string>--netd-service</string>\n        <string>io.kanata.netd</string>\n        <string>--kubelet-port</string>\n        <string>10250</string>\n    </array>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n    <key>StandardOutPath</key>\n    <string>/tmp/kanata.log</string>\n    <key>StandardErrorPath</key>\n    <string>/tmp/kanata.log</string>\n    <key>WorkingDirectory</key>\n    <string>''' + work_dir + '''</string>\n    <key>EnvironmentVariables</key>\n    <dict>\n        <key>HOME</key>\n        <string>''' + home_dir + '''</string>\n    </dict>\n</dict>\n</plist>\n'''; \
-open('$(KANATA_PLIST)', 'w').write(plist) \
-"
-	@launchctl bootout gui/$$(id -u) $(KANATA_PLIST) 2>/dev/null || true
-	@launchctl bootstrap gui/$$(id -u) $(KANATA_PLIST)
-	@echo "==> kanata 起動完了 (ログ: /tmp/kanata.log)"
-	@echo "    launchctl print gui/$$(id -u)/$(KANATA_SERVICE) で状態確認"
+# ---------------------------------------------------------------------------
+# create-cluster / delete-cluster: クラスタライフサイクル管理
+#
+# kanata create cluster <name> が per-cluster plist 生成 + launchd bootstrap を行う
+# (ADR-0021 §C-2)。Makefile 側では plist を一切生成しない。
+#
+# 使い方:
+#   make create-cluster              # CLUSTER=dev でクラスタ作成
+#   make create-cluster CLUSTER=staging
+#   make delete-cluster              # CLUSTER=dev を削除
+#   make delete-cluster CLUSTER=staging
+#
+# 前提: make install-dev 済みで 'kanata' が DEV_INSTALL_DIR 配下に存在すること。
+# ---------------------------------------------------------------------------
+create-cluster: install-dev
+	@echo "==> Creating cluster: $(CLUSTER)"
+	"$(DEV_INSTALL_DIR)/kanata" create cluster "$(CLUSTER)"
+
+delete-cluster:
+	@echo "==> Deleting cluster: $(CLUSTER)"
+	"$(DEV_INSTALL_DIR)/kanata" delete cluster "$(CLUSTER)" --force
+
+# ---------------------------------------------------------------------------
+# kanata-install / kanata-uninstall — DEPRECATED (ADR-0021)
+#
+# これらのターゲットはシングルトン launchd エージェントを手動で生成していたが、
+# ADR-0021 のマルチクラスタ対応により廃止された。
+# plist 生成と launchd bootstrap は 'kanata create cluster <name>' が担う。
+#
+# 移行方法:
+#   旧: make kanata-install
+#   新: make install-dev && kanata create cluster dev
+#       または: make create-cluster CLUSTER=dev
+# ---------------------------------------------------------------------------
+kanata-install:
+	@echo "ERROR: kanata-install は ADR-0021 により廃止されました。"
+	@echo "  旧: make kanata-install"
+	@echo "  新: make install-dev && make create-cluster CLUSTER=dev"
+	@exit 1
 
 kanata-uninstall:
-	@echo "==> kanata launchd 削除: $(KANATA_SERVICE)"
-	@launchctl bootout gui/$$(id -u) $(KANATA_PLIST) 2>/dev/null || true
-	@rm -f "$(KANATA_PLIST)"
-	@echo "==> 完了"
+	@echo "ERROR: kanata-uninstall は ADR-0021 により廃止されました。"
+	@echo "  旧: make kanata-uninstall"
+	@echo "  新: make delete-cluster CLUSTER=dev"
+	@exit 1
 
 # ---------------------------------------------------------------------------
-# kanata-netd launchd 登録 / 削除
+# netd-install / netd-uninstall — DEPRECATED (ADR-0021)
+#
+# netd の launchd 登録は 'kanata create cluster <name>' が per-cluster で行う。
+# Makefile から直接 netd を登録する経路は廃止。
+#
+# 移行方法:
+#   旧: make netd-install
+#   新: make create-cluster CLUSTER=dev  (netd も自動登録される)
 # ---------------------------------------------------------------------------
-
-# netd-install: kanata-netd を launchd ユーザーエージェントとして登録し起動する。
-# launchd 経由の起動なしで手動テストしたい場合は直接 kanata-netd を実行する。
-# 注意: Homebrew 経由では Formula post_install が netd を先に登録する(kanata に先行)。
-# こちらの Make 経路は開発者専用であり、Homebrew 経路とは独立して動作する。
-netd-install: build
-	@echo "==> kanata-netd launchd 登録: $(NETD_SERVICE)"
-	@echo "==> Generating plist: $(NETD_PLIST)"
-	@python3 -c " \
-import os; \
-netd_bin = os.path.abspath('$(BUILD_DIR)/kanata-netd'); \
-plist = '''<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>io.kanata.netd</string>\n    <key>ProgramArguments</key>\n    <array>\n        <string>''' + netd_bin + '''</string>\n        <string>--subnet</string>\n        <string>$(NETD_SUBNET)</string>\n        <string>--mask</string>\n        <string>$(NETD_MASK)</string>\n    </array>\n    <key>MachServices</key>\n    <dict>\n        <key>io.kanata.netd</key>\n        <true/>\n    </dict>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n    <key>StandardOutPath</key>\n    <string>/tmp/kanata-netd.log</string>\n    <key>StandardErrorPath</key>\n    <string>/tmp/kanata-netd.log</string>\n</dict>\n</plist>\n'''; \
-open('$(NETD_PLIST)', 'w').write(plist) \
-"
-	@launchctl bootout gui/$$(id -u) $(NETD_PLIST) 2>/dev/null || true
-	@launchctl bootstrap gui/$$(id -u) $(NETD_PLIST)
-	@echo "==> kanata-netd 起動完了 (ログ: /tmp/kanata-netd.log)"
-	@echo "    launchctl print gui/$$(id -u)/$(NETD_SERVICE) で状態確認"
+netd-install:
+	@echo "ERROR: netd-install は ADR-0021 により廃止されました。"
+	@echo "  旧: make netd-install"
+	@echo "  新: make create-cluster CLUSTER=dev  (netd も内包)"
+	@exit 1
 
 netd-uninstall:
-	@echo "==> kanata-netd launchd 削除: $(NETD_SERVICE)"
-	@launchctl bootout gui/$$(id -u) $(NETD_PLIST) 2>/dev/null || true
-	@rm -f "$(NETD_PLIST)"
-	@echo "==> 完了"
+	@echo "ERROR: netd-uninstall は ADR-0021 により廃止されました。"
+	@echo "  旧: make netd-uninstall"
+	@echo "  新: make delete-cluster CLUSTER=dev  (netd も内包)"
+	@exit 1
 
 # ---------------------------------------------------------------------------
 # xpc-gate: ADR-0008 必須ゲート実証 (2 独立プロセス版)
