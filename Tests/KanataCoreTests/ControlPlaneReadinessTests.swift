@@ -78,43 +78,127 @@ final class ScriptedHealthClient: RawRestClient, @unchecked Sendable {
     }
 }
 
-// MARK: - Fixtures (kube-system pods JSON)
+// MARK: - PathRoutedHealthClient
+
+/// パスによって応答を切り替えるクライアント。
+///
+/// /readyz および /livez は ScriptedHealthClient 同様のシーケンス応答。
+/// /api/v1/namespaces/kube-system/pods/<name> は podResponders テーブルで解決。
+/// podResponders に登録されていないパスは 404 を返す。
+/// スレッドセーフ: NSLock で保護。
+final class PathRoutedHealthClient: RawRestClient, @unchecked Sendable {
+    enum Response: Sendable {
+        case http(statusCode: Int, body: Data?)
+        case error(String)
+    }
+
+    /// /readyz・/livez 用シーケンス応答。
+    private let lock = NSLock()
+    private var healthResponses: [Response]
+
+    /// pod 名 → シーケンス応答。呼び出しごとに先頭を消費し末尾を繰り返す。
+    private var podResponders: [String: [Response]]
+
+    /// listPods (/api/v1/namespaces/kube-system/pods) 用シーケンス応答。
+    /// nil の場合は常に error をスロー(大 LIST 失敗シミュレーション)。
+    private var listPodsResponses: [Response]?
+
+    init(
+        healthResponses: [Response],
+        podResponders: [String: [Response]],
+        listPodsResponses: [Response]? = nil
+    ) {
+        self.healthResponses = healthResponses
+        self.podResponders = podResponders
+        self.listPodsResponses = listPodsResponses
+    }
+
+    private func nextHealth() -> Response {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !healthResponses.isEmpty else { return .http(statusCode: 200, body: nil) }
+        if healthResponses.count == 1 { return healthResponses[0] }
+        return healthResponses.removeFirst()
+    }
+
+    private func nextPod(name: String) -> Response {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var seq = podResponders[name], !seq.isEmpty else {
+            return .http(statusCode: 404, body: nil)
+        }
+        let r: Response
+        if seq.count == 1 {
+            r = seq[0]
+        } else {
+            r = seq.removeFirst()
+            podResponders[name] = seq
+        }
+        return r
+    }
+
+    private func nextListPods() -> Response {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var seq = listPodsResponses, !seq.isEmpty else {
+            struct ListPodsDisabled: Error, CustomStringConvertible {
+                let description = "listPods disabled (simulating large-response stall)"
+            }
+            return .error("listPods disabled (simulating large-response stall)")
+        }
+        let r: Response
+        if seq.count == 1 {
+            r = seq[0]
+        } else {
+            r = seq.removeFirst()
+            listPodsResponses = seq
+        }
+        return r
+    }
+
+    func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
+        let response: Response
+        if path == "/readyz" || path == "/livez" {
+            response = nextHealth()
+        } else if path.hasPrefix("/api/v1/namespaces/kube-system/pods/") {
+            let name = String(path.dropFirst("/api/v1/namespaces/kube-system/pods/".count))
+            response = nextPod(name: name)
+        } else if path == "/api/v1/namespaces/kube-system/pods" {
+            response = nextListPods()
+        } else {
+            response = .http(statusCode: 404, body: nil)
+        }
+
+        switch response {
+        case .http(let code, let body):
+            return RawRestResponse(statusCode: code, body: body)
+        case .error(let msg):
+            struct RoutedError: Error, CustomStringConvertible {
+                let description: String
+            }
+            throw RoutedError(description: msg)
+        }
+    }
+
+    func put(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
+        RawRestResponse(statusCode: 200, body: nil)
+    }
+
+    func post(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
+        RawRestResponse(statusCode: 201, body: nil)
+    }
+
+    func patch(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
+        RawRestResponse(statusCode: 200, body: nil)
+    }
+}
+
+// MARK: - Fixtures (single pod JSON)
 
 private enum PodFixtures {
 
-    /// kube-system の全 5 コンポーネントが Running+Ready な pods レスポンス。
-    static func allReady(nodeName: String) -> Data {
-        let components = ControlPlaneComponent.allCases
-        let items = components.map { c in readyPodJSON(name: "\(c.staticPodName)-\(nodeName)") }
-        return podListJSON(items: items)
-    }
-
-    /// 指定コンポーネントのみが Ready で残りは Pending な pods レスポンス。
-    static func onlyReady(_ ready: Set<ControlPlaneComponent>, nodeName: String) -> Data {
-        let items = ControlPlaneComponent.allCases.map { c -> String in
-            let name = "\(c.staticPodName)-\(nodeName)"
-            return ready.contains(c) ? readyPodJSON(name: name) : pendingPodJSON(name: name)
-        }
-        return podListJSON(items: items)
-    }
-
-    /// 空の pods レスポンス (items: [])。
-    static let empty: Data = podListJSON(items: [])
-
-    // MARK: JSON helpers
-
-    private static func podListJSON(items: [String]) -> Data {
-        let body = """
-        {
-            "apiVersion": "v1",
-            "kind": "PodList",
-            "items": [\(items.joined(separator: ","))]
-        }
-        """
-        return body.data(using: .utf8)!
-    }
-
-    private static func readyPodJSON(name: String) -> String {
+    /// 単一 pod が Running+Ready な JSON。
+    static func readyPodJSON(name: String) -> Data {
         """
         {
             "metadata": {"name": "\(name)", "namespace": "kube-system"},
@@ -124,10 +208,11 @@ private enum PodFixtures {
                 "containerStatuses": [{"ready": true}]
             }
         }
-        """
+        """.data(using: .utf8)!
     }
 
-    private static func pendingPodJSON(name: String) -> String {
+    /// 単一 pod が Pending な JSON。
+    static func pendingPodJSON(name: String) -> Data {
         """
         {
             "metadata": {"name": "\(name)", "namespace": "kube-system"},
@@ -135,7 +220,34 @@ private enum PodFixtures {
                 "phase": "Pending"
             }
         }
-        """
+        """.data(using: .utf8)!
+    }
+
+    /// per-pod GET が全コンポーネント Ready を返す podResponders テーブルを生成。
+    static func allReadyResponders(nodeName: String) -> [String: [PathRoutedHealthClient.Response]] {
+        var table: [String: [PathRoutedHealthClient.Response]] = [:]
+        for component in ControlPlaneComponent.allCases {
+            let name = "\(component.staticPodName)-\(nodeName)"
+            table[name] = [.http(statusCode: 200, body: readyPodJSON(name: name))]
+        }
+        return table
+    }
+
+    /// 指定コンポーネントだけ Ready、残りは Pending の podResponders テーブル。
+    static func onlyReadyResponders(
+        ready: Set<ControlPlaneComponent>,
+        nodeName: String
+    ) -> [String: [PathRoutedHealthClient.Response]] {
+        var table: [String: [PathRoutedHealthClient.Response]] = [:]
+        for component in ControlPlaneComponent.allCases {
+            let name = "\(component.staticPodName)-\(nodeName)"
+            if ready.contains(component) {
+                table[name] = [.http(statusCode: 200, body: readyPodJSON(name: name))]
+            } else {
+                table[name] = [.http(statusCode: 200, body: pendingPodJSON(name: name))]
+            }
+        }
+        return table
     }
 }
 
@@ -151,22 +263,22 @@ struct ControlPlaneReadinessTests {
 
     @Test("Phase A: unreachable → notReady → ready のフェーズ遷移")
     func phaseATransitions() async {
-        // 1 回目: 接続拒否 (unreachable)
-        // 2 回目: 503 (reachable だが not ready)
-        // 3 回目以降: 200 OK (ready) + Phase B 用 pod 一覧 (全 Ready)
-        let client = ScriptedHealthClient([
-            .error("connection refused"),            // /readyz 1回目
-            .http(statusCode: 503, body: nil),       // /readyz 2回目
-            .http(statusCode: 200, body: nil),       // /readyz 3回目 → Phase A 完了
-            .http(statusCode: 200, body: PodFixtures.allReady(nodeName: nodeName)), // Phase B
-        ])
+        // Phase A: 3回でok。Phase B: 全コンポーネント即 Ready。
+        let client = PathRoutedHealthClient(
+            healthResponses: [
+                .error("connection refused"),           // /readyz 1回目
+                .http(statusCode: 503, body: nil),      // /readyz 2回目
+                .http(statusCode: 200, body: nil),      // /readyz 3回目 → Phase A 完了
+            ],
+            podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
+        )
 
         nonisolated(unsafe) var progressEvents: [ReadinessProgress] = []
         let waiter = ControlPlaneReadiness(
             client: client,
             nodeName: nodeName,
             timeout: .seconds(5),
-            pollInterval: .milliseconds(10),  // テストを速く
+            pollInterval: .milliseconds(10),
             logger: logger
         )
 
@@ -223,17 +335,40 @@ struct ControlPlaneReadinessTests {
     @Test("Phase B: コンポーネントが 1 つずつ Ready になる")
     func phaseBComponentsAppearOneByOne() async {
         // Phase A: 即成功
-        // Phase B 1回目: etcd のみ Ready
-        // Phase B 2回目: etcd + apiserver Ready
-        // Phase B 3回目: 全 5 コンポーネント Ready
-        let etcdOnly: Set<ControlPlaneComponent> = [.etcd]
-        let etcdAndApi: Set<ControlPlaneComponent> = [.etcd, .kubeApiserver]
-        let client = ScriptedHealthClient([
-            .http(statusCode: 200, body: nil),   // /readyz → Phase A 完了
-            .http(statusCode: 200, body: PodFixtures.onlyReady(etcdOnly, nodeName: nodeName)),
-            .http(statusCode: 200, body: PodFixtures.onlyReady(etcdAndApi, nodeName: nodeName)),
-            .http(statusCode: 200, body: PodFixtures.allReady(nodeName: nodeName)),
-        ])
+        // Phase B:
+        //   1回目: etcd のみ Ready、残りは Pending
+        //   2回目: etcd は latch 済みでスキップ。apiserver が Ready に。残りは Pending。
+        //   3回目以降: 全コンポーネント Ready に。
+        //
+        // 各 pod の応答シーケンスを設定する。
+        let nodeName = nodeName
+        var podResponders: [String: [PathRoutedHealthClient.Response]] = [:]
+
+        // etcd: 1回目から Ready
+        let etcdName = "etcd-\(nodeName)"
+        podResponders[etcdName] = [.http(statusCode: 200, body: PodFixtures.readyPodJSON(name: etcdName))]
+
+        // kube-apiserver: 1回目 Pending → 2回目以降 Ready
+        let apiName = "kube-apiserver-\(nodeName)"
+        podResponders[apiName] = [
+            .http(statusCode: 200, body: PodFixtures.pendingPodJSON(name: apiName)),
+            .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: apiName)),
+        ]
+
+        // 残りのコンポーネント: 1回目・2回目 Pending → 3回目以降 Ready
+        for component in [ControlPlaneComponent.kubeControllerManager, .kubeScheduler, .coredns] {
+            let name = "\(component.staticPodName)-\(nodeName)"
+            podResponders[name] = [
+                .http(statusCode: 200, body: PodFixtures.pendingPodJSON(name: name)),
+                .http(statusCode: 200, body: PodFixtures.pendingPodJSON(name: name)),
+                .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: name)),
+            ]
+        }
+
+        let client = PathRoutedHealthClient(
+            healthResponses: [.http(statusCode: 200, body: nil)],
+            podResponders: podResponders
+        )
 
         nonisolated(unsafe) var componentReadyEvents: [ControlPlaneComponent] = []
         nonisolated(unsafe) var progressEvents: [ReadinessProgress] = []
@@ -269,13 +404,22 @@ struct ControlPlaneReadinessTests {
 
     @Test("Phase B タイムアウト: 一部コンポーネントが Ready にならない → structured result")
     func phaseBTimeout() async {
-        // Phase A: 即成功、Phase B: etcd のみ Ready のまま永続
-        let etcdOnly: Set<ControlPlaneComponent> = [.etcd]
+        // Phase A: 即成功、Phase B: etcd のみ Ready のまま永続。他は Pending。
+        let nodeName = nodeName
+        var podResponders: [String: [PathRoutedHealthClient.Response]] = [:]
 
-        let client = ScriptedHealthClient([
-            .http(statusCode: 200, body: nil),   // /readyz → Phase A 完了
-            .http(statusCode: 200, body: PodFixtures.onlyReady(etcdOnly, nodeName: nodeName)),
-        ])
+        let etcdName = "etcd-\(nodeName)"
+        podResponders[etcdName] = [.http(statusCode: 200, body: PodFixtures.readyPodJSON(name: etcdName))]
+
+        for component in [ControlPlaneComponent.kubeApiserver, .kubeControllerManager, .kubeScheduler, .coredns] {
+            let name = "\(component.staticPodName)-\(nodeName)"
+            podResponders[name] = [.http(statusCode: 200, body: PodFixtures.pendingPodJSON(name: name))]
+        }
+
+        let client = PathRoutedHealthClient(
+            healthResponses: [.http(statusCode: 200, body: nil)],
+            podResponders: podResponders
+        )
 
         nonisolated(unsafe) var componentReadyEvents: [ControlPlaneComponent] = []
 
@@ -309,10 +453,10 @@ struct ControlPlaneReadinessTests {
 
     @Test("Phase B: 全コンポーネントが最初から Ready → 即 success=true")
     func phaseBAllReadyImmediately() async {
-        let client = ScriptedHealthClient([
-            .http(statusCode: 200, body: nil),   // /readyz
-            .http(statusCode: 200, body: PodFixtures.allReady(nodeName: nodeName)),
-        ])
+        let client = PathRoutedHealthClient(
+            healthResponses: [.http(statusCode: 200, body: nil)],
+            podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
+        )
 
         let waiter = ControlPlaneReadiness(
             client: client,
@@ -332,11 +476,13 @@ struct ControlPlaneReadinessTests {
 
     @Test("progress コールバックが apiserverWaiting → apiserverReady → componentReady の順で呼ばれる")
     func progressCallbackOrder() async {
-        let client = ScriptedHealthClient([
-            .error("not yet"),                   // /readyz 1回目 → unreachable
-            .http(statusCode: 200, body: nil),   // /readyz 2回目 → Phase A 完了
-            .http(statusCode: 200, body: PodFixtures.allReady(nodeName: nodeName)),
-        ])
+        let client = PathRoutedHealthClient(
+            healthResponses: [
+                .error("not yet"),                   // /readyz 1回目 → unreachable
+                .http(statusCode: 200, body: nil),   // /readyz 2回目 → Phase A 完了
+            ],
+            podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
+        )
 
         nonisolated(unsafe) var events: [ReadinessProgress] = []
 
@@ -389,13 +535,15 @@ struct ControlPlaneReadinessTests {
     @Test("progress: apiserverWaiting の attempt は 1 起算で単調増加する")
     func progressAttemptMonotonicallyIncreasing() async {
         // 3 回失敗してから成功
-        let client = ScriptedHealthClient([
-            .error("refused"),
-            .http(statusCode: 503, body: nil),
-            .error("refused again"),
-            .http(statusCode: 200, body: nil),   // Phase A 完了
-            .http(statusCode: 200, body: PodFixtures.allReady(nodeName: nodeName)),
-        ])
+        let client = PathRoutedHealthClient(
+            healthResponses: [
+                .error("refused"),
+                .http(statusCode: 503, body: nil),
+                .error("refused again"),
+                .http(statusCode: 200, body: nil),   // Phase A 完了
+            ],
+            podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
+        )
 
         nonisolated(unsafe) var attempts: [Int] = []
 
@@ -455,18 +603,26 @@ struct ControlPlaneReadinessTests {
         #expect(result.notReady.isEmpty)
     }
 
-    // MARK: - Phase B: pod 一覧取得エラー (接続失敗) は継続として扱う
+    // MARK: - Phase B: per-pod GET エラー (transient) は継続として扱う
 
-    @Test("Phase B: pod 一覧取得が一時的に失敗しても待ち続ける")
-    func phaseBListPodsTransientError() async {
+    @Test("Phase B: per-pod GET が一時的に失敗しても待ち続ける")
+    func phaseBGetPodTransientError() async {
         // Phase A: 即成功
-        // Phase B 1回目: pod 一覧取得エラー → 空配列扱いで継続
-        // Phase B 2回目: 全 Ready
-        let client = ScriptedHealthClient([
-            .http(statusCode: 200, body: nil),      // /readyz
-            .error("pod list failed"),               // Phase B 1回目エラー
-            .http(statusCode: 200, body: PodFixtures.allReady(nodeName: nodeName)),
-        ])
+        // 各 pod: 1回目はエラー → 2回目以降は Ready
+        let nodeName = nodeName
+        var podResponders: [String: [PathRoutedHealthClient.Response]] = [:]
+        for component in ControlPlaneComponent.allCases {
+            let name = "\(component.staticPodName)-\(nodeName)"
+            podResponders[name] = [
+                .error("transient error"),
+                .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: name)),
+            ]
+        }
+
+        let client = PathRoutedHealthClient(
+            healthResponses: [.http(statusCode: 200, body: nil)],
+            podResponders: podResponders
+        )
 
         let waiter = ControlPlaneReadiness(
             client: client,
@@ -478,7 +634,36 @@ struct ControlPlaneReadinessTests {
 
         let result = await waiter.wait { _ in }
 
-        #expect(result.success, "一時的なエラーがあっても最終的に成功すること")
+        #expect(result.success, "一時的な getPod エラーがあっても最終的に成功すること")
+    }
+
+    // MARK: - 回帰防止: 大 listPods が常に失敗しても小 getPod で全コンポーネント確定
+
+    @Test("大 listPods が常に失敗しても小 getPod が成功すれば全コンポーネント確定して success になる")
+    func largeListFailsButSmallGetSucceeds() async {
+        // 実機で直したかった核心の回帰防止テスト。
+        // listPodsResponses = nil → 全 listPods 呼び出しが error をスローする設定。
+        // per-pod GET は全コンポーネント Ready を返す。
+        // → waitForComponents が success=true を返せることを確認する。
+        let client = PathRoutedHealthClient(
+            healthResponses: [.http(statusCode: 200, body: nil)],   // Phase A: 即成功
+            podResponders: PodFixtures.allReadyResponders(nodeName: nodeName),
+            listPodsResponses: nil  // listPods は常に失敗
+        )
+
+        let waiter = ControlPlaneReadiness(
+            client: client,
+            nodeName: nodeName,
+            timeout: .seconds(5),
+            pollInterval: .milliseconds(10),
+            logger: logger
+        )
+
+        let result = await waiter.wait { _ in }
+
+        #expect(result.success,
+                "大 listPods が常に失敗しても、小 getPod が成功すれば success=true になること")
+        #expect(result.notReady.isEmpty, "全コンポーネントが Ready なので notReady は空")
     }
 }
 

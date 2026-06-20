@@ -424,6 +424,135 @@ struct ControlPlaneHealthClientListPodsTests {
     }
 }
 
+// MARK: - getPod テスト
+
+@Suite("ControlPlaneHealthClient.getPod")
+struct ControlPlaneHealthClientGetPodTests {
+    private let logger = Logger(label: "test.health.getpod")
+
+    /// Running+Ready な単一 pod JSON。
+    private static let readyPodJSON = """
+    {
+        "metadata": {"name": "etcd-kanata-test", "namespace": "kube-system"},
+        "status": {
+            "phase": "Running",
+            "conditions": [{"type": "Ready", "status": "True"}],
+            "containerStatuses": [{"ready": true}]
+        }
+    }
+    """.data(using: .utf8)!
+
+    /// Pending な単一 pod JSON。
+    private static let pendingPodJSON = """
+    {
+        "metadata": {"name": "kube-scheduler-kanata-test", "namespace": "kube-system"},
+        "status": {
+            "phase": "Pending"
+        }
+    }
+    """.data(using: .utf8)!
+
+    @Test("2xx + Ready な単一 pod → PodReadinessInfo(isReady=true) を返す")
+    func twoXXReadyPodReturnsInfo() async throws {
+        let client = ScriptedRawRestClient(
+            fixed: RawRestResponse(statusCode: 200, body: Self.readyPodJSON)
+        )
+        let healthClient = ControlPlaneHealthClient(client: client, logger: logger)
+
+        let info = try await healthClient.getPod(name: "etcd-kanata-test", namespace: "kube-system")
+
+        let pod = try #require(info, "2xx+Ready pod は nil でないこと")
+        #expect(pod.name == "etcd-kanata-test")
+        #expect(pod.isReady, "Running+Ready pod は isReady=true であること")
+    }
+
+    @Test("2xx + Pending な単一 pod → PodReadinessInfo(isReady=false) を返す")
+    func twoXXPendingPodReturnsInfo() async throws {
+        let client = ScriptedRawRestClient(
+            fixed: RawRestResponse(statusCode: 200, body: Self.pendingPodJSON)
+        )
+        let healthClient = ControlPlaneHealthClient(client: client, logger: logger)
+
+        let info = try await healthClient.getPod(name: "kube-scheduler-kanata-test", namespace: "kube-system")
+
+        let pod = try #require(info, "2xx+Pending pod は nil でないこと")
+        #expect(pod.phase == "Pending")
+        #expect(!pod.isReady, "Pending pod は isReady=false であること")
+    }
+
+    @Test("404 → nil を返す (throw しない)")
+    func notFoundReturnsNil() async throws {
+        let client = ScriptedRawRestClient(
+            fixed: RawRestResponse(statusCode: 404, body: nil)
+        )
+        let healthClient = ControlPlaneHealthClient(client: client, logger: logger)
+
+        let info = try await healthClient.getPod(name: "no-such-pod", namespace: "kube-system")
+
+        #expect(info == nil, "404 は nil を返すこと (throw しないこと)")
+    }
+
+    @Test("503 → ControlPlaneHealthError.getPodFailed をスロー")
+    func serverErrorThrows() async {
+        let client = ScriptedRawRestClient(
+            fixed: RawRestResponse(statusCode: 503, body: "Service Unavailable".data(using: .utf8))
+        )
+        let healthClient = ControlPlaneHealthClient(client: client, logger: logger)
+
+        await #expect(throws: ControlPlaneHealthError.self) {
+            _ = try await healthClient.getPod(name: "etcd-kanata-test", namespace: "kube-system")
+        }
+    }
+
+    @Test("503 → getPodFailed のステータスコードが 503")
+    func serverErrorHasCorrectStatusCode() async {
+        let client = ScriptedRawRestClient(
+            fixed: RawRestResponse(statusCode: 503, body: nil)
+        )
+        let healthClient = ControlPlaneHealthClient(client: client, logger: logger)
+
+        do {
+            _ = try await healthClient.getPod(name: "etcd-kanata-test", namespace: "kube-system")
+            Issue.record("エラーがスローされるべき")
+        } catch let err as ControlPlaneHealthError {
+            if case .getPodFailed(let code, _) = err {
+                #expect(code == 503, "getPodFailed のステータスコードが 503 であること")
+            } else {
+                Issue.record("想定外の ControlPlaneHealthError: \(err)")
+            }
+        } catch {
+            Issue.record("想定外のエラー型: \(error)")
+        }
+    }
+
+    @Test("2xx だが body が nil → nil を返す")
+    func twoXXNilBodyReturnsNil() async throws {
+        let client = ScriptedRawRestClient(
+            fixed: RawRestResponse(statusCode: 200, body: nil)
+        )
+        let healthClient = ControlPlaneHealthClient(client: client, logger: logger)
+
+        let info = try await healthClient.getPod(name: "etcd-kanata-test", namespace: "kube-system")
+
+        #expect(info == nil, "2xx だが body なしは nil を返すこと")
+    }
+
+    @Test("transport エラー → throw が呼び出し元に伝播する")
+    func transportErrorPropagates() async {
+        struct NetworkError: Error {}
+        let client = ScriptedRawRestClient(error: NetworkError())
+        let healthClient = ControlPlaneHealthClient(client: client, logger: logger)
+
+        var threw = false
+        do {
+            _ = try await healthClient.getPod(name: "etcd-kanata-test", namespace: "kube-system")
+        } catch {
+            threw = true
+        }
+        #expect(threw, "transport エラーは throw で伝播すること")
+    }
+}
+
 // MARK: - PodReadinessInfo ユニットテスト
 
 @Suite("PodReadinessInfo")

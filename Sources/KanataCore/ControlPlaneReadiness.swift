@@ -191,6 +191,8 @@ public struct ControlPlaneReadiness: Sendable {
     // MARK: - Phase B
 
     /// kube-system の mirror pod がすべて Ready になるまでポーリングする。
+    /// 1回の大きな listPods ではなく、コンポーネントごとに個別 GET(小レスポンス)を使う。
+    /// 各 GET が成功するたびに readySet へ latch を累積させる。
     private func waitForComponents(
         started: ContinuousClock.Instant,
         onProgress: @Sendable (ReadinessProgress) async -> Void
@@ -202,39 +204,26 @@ public struct ControlPlaneReadiness: Sendable {
             guard ContinuousClock.now - started < timeout else { break }
             guard !Task.isCancelled else { break }
 
-            // kube-system の pod 一覧を取得。
-            // HTTP 5xx や接続エラーは「まだ準備中」として poll 継続。
-            // JSON デコード失敗など予期しないエラーもログに残して継続（黙って捨てない）。
-            let pods: [PodReadinessInfo]
-            do {
-                pods = try await health.listPods(namespace: "kube-system")
-            } catch {
-                logger.warning(
-                    "ControlPlaneReadiness: listPods error (keep waiting)",
-                    metadata: ["error": .string("\(error)")]
-                )
-                pods = []
-            }
-
-            var statuses: [ComponentStatus] = []
-            for component in ControlPlaneComponent.allCases {
+            // コンポーネントごとに個別 GET。latch 済みはスキップして負荷削減。
+            for component in ControlPlaneComponent.allCases where !readySet.contains(component) {
                 let mirrorName = "\(component.staticPodName)-\(nodeName)"
-                let pod = pods.first { $0.name == mirrorName }
-                let ready = pod?.isReady ?? false
-
-                statuses.append(ComponentStatus(
-                    component: component,
-                    isReady: ready,
-                    podName: pod?.name
-                ))
-
-                if ready && !readySet.contains(component) {
-                    readySet.insert(component)
-                    await onProgress(.componentReady(component))
-                    logger.info(
-                        "ControlPlaneReadiness: component Ready",
+                do {
+                    let pod = try await health.getPod(name: mirrorName, namespace: "kube-system")
+                    if let pod = pod, pod.isReady {
+                        readySet.insert(component)
+                        await onProgress(.componentReady(component))
+                        logger.info(
+                            "ControlPlaneReadiness: component Ready",
+                            metadata: ["component": .string(component.rawValue),
+                                       "pod": .string(mirrorName)]
+                        )
+                    }
+                } catch {
+                    // transient エラー: 警告ログして未確認のまま poll 継続
+                    logger.warning(
+                        "ControlPlaneReadiness: getPod error (keep waiting)",
                         metadata: ["component": .string(component.rawValue),
-                                   "pod": .string(mirrorName)]
+                                   "error": .string("\(error)")]
                     )
                 }
             }
@@ -247,6 +236,13 @@ public struct ControlPlaneReadiness: Sendable {
                     "ControlPlaneReadiness: all components Ready",
                     metadata: ["elapsed": .string("\(elapsed)")]
                 )
+                let statuses = ControlPlaneComponent.allCases.map { component in
+                    ComponentStatus(
+                        component: component,
+                        isReady: true,
+                        podName: "\(component.staticPodName)-\(nodeName)"
+                    )
+                }
                 return ReadinessResult(success: true, components: statuses, elapsed: elapsed)
             }
 
@@ -256,26 +252,14 @@ public struct ControlPlaneReadiness: Sendable {
             try? await Task.sleep(for: sleep)
         }
 
-        // タイムアウト: 最終状態を確認して返す
+        // タイムアウト: readySet を真として最終 status を組む(余計な大 LIST は打たない)
         let elapsed = ContinuousClock.now - started
-        let timeoutPods: [PodReadinessInfo]
-        do {
-            timeoutPods = try await health.listPods(namespace: "kube-system")
-        } catch {
-            logger.warning(
-                "ControlPlaneReadiness: listPods error on timeout snapshot",
-                metadata: ["error": .string("\(error)")]
-            )
-            timeoutPods = []
-        }
-        let pods = timeoutPods
         let finalStatuses: [ComponentStatus] = ControlPlaneComponent.allCases.map { component in
-            let mirrorName = "\(component.staticPodName)-\(nodeName)"
-            let pod = pods.first { $0.name == mirrorName }
+            let isReady = readySet.contains(component)
             return ComponentStatus(
                 component: component,
-                isReady: pod?.isReady ?? false,
-                podName: pod?.name
+                isReady: isReady,
+                podName: isReady ? "\(component.staticPodName)-\(nodeName)" : nil
             )
         }
 

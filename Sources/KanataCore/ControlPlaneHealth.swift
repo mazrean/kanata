@@ -141,17 +141,50 @@ public struct ControlPlaneHealthClient: Sendable {
         let list = try JSONDecoder().decode(RawPodList.self, from: data)
         return list.items.map { $0.toReadinessInfo() }
     }
+
+    // MARK: - Single pod GET
+
+    /// 単一 mirror pod を名前で取得する(小レスポンス)。
+    ///
+    /// GET /api/v1/namespaces/<ns>/pods/<name>。
+    /// 404 (NotFound) は「まだ存在しない」として nil を返す(throw しない)。
+    /// それ以外の非2xx / デコード失敗は throw(呼び出し側が transient として poll 継続する)。
+    public func getPod(name: String, namespace: String) async throws -> PodReadinessInfo? {
+        let path = "/api/v1/namespaces/\(namespace)/pods/\(name)"
+        let response = try await client.get(path: path)
+
+        if response.statusCode == 404 {
+            logger.debug("ControlPlaneHealthClient: \(path) → 404 (not yet)")
+            return nil
+        }
+
+        guard (200..<300).contains(response.statusCode) else {
+            let body = response.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            throw ControlPlaneHealthError.getPodFailed(statusCode: response.statusCode, body: body)
+        }
+
+        guard let data = response.body else {
+            // 2xx だが body 無し
+            return nil
+        }
+
+        let raw = try JSONDecoder().decode(RawPod.self, from: data)
+        return raw.toReadinessInfo()
+    }
 }
 
 // MARK: - ControlPlaneHealthError
 
 public enum ControlPlaneHealthError: Error, CustomStringConvertible {
     case podListFailed(statusCode: Int, body: String)
+    case getPodFailed(statusCode: Int, body: String)
 
     public var description: String {
         switch self {
         case .podListFailed(let code, let body):
             return "pod list returned \(code): \(body)"
+        case .getPodFailed(let code, let body):
+            return "pod GET returned \(code): \(body)"
         }
     }
 }
