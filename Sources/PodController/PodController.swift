@@ -197,12 +197,12 @@ public actor PodController {
         switch event {
         case .upserted(let pod):
             try await reconcilePod(pod)
-            // mirror pod を best-effort で生成する。
+            // mirror pod を再試行ループで生成し、作成後に現在の runtime status を push する。
             // apiserver 不在・エラーは握りつぶし、static pod の実行をブロックしない。
             if let client = mirrorPodClient {
                 Task { [weak self] in
                     guard let self else { return }
-                    await self.ensureMirrorPod(pod: pod, client: client)
+                    await self.ensureMirrorPodWithStatus(pod: pod, client: client)
                 }
             }
         case .removed(let uid):
@@ -214,6 +214,76 @@ public actor PodController {
                 // 既に停止済み — 無視
             }
             logger.info("PodController: static pod removed", metadata: ["uid": .string(uid)])
+        }
+    }
+
+    /// mirror pod 作成を成功まで再試行し、作成後に現在の runtime status を push する。
+    ///
+    /// - apiserver が起動中(connectTimeout 等)の間は ensureMirrorPod が失敗し続ける。
+    /// - 再試行ループ(最大 36 回、指数 backoff base 2s〜max 10s)で数分をカバーする。
+    /// - 終了条件は「mirror 名で getPod が成功する=mirror pod が apiserver に実在する」こと。
+    ///   updatePodStatus は getPod 404 を黙って return するため、その成否は終了判定に使えない
+    ///   (mirror pod 未作成のまま break してしまうため)。実在確認後に現在の runtime status を
+    ///   push し、以降は watch/reconcile 機構に委ねて break する。
+    /// - static pod の実行はブロックしない(エラーはすべて握りつぶす)。
+    private func ensureMirrorPodWithStatus(
+        pod: core.v1.Pod,
+        client: any MirrorPodClient,
+        retryIntervals: [Duration]? = nil
+    ) async {
+        guard let uid = pod.metadata?.uid,
+              let name = pod.metadata?.name else { return }
+        let namespace = pod.metadata?.namespace ?? "kube-system"
+        // static pod → mirror 名(getPod / status PUT で使う apiserver 上の名前)。
+        guard let mirrorName = apiserverPodName(for: pod) else { return }
+
+        // テスト注入可能な間隔リスト。nil のとき指数 backoff(base 2s〜max 10s)を使う。
+        let intervals: [Duration]? = retryIntervals
+        let maxAttempts = intervals.map { $0.count } ?? 36
+
+        var attempt = 0
+        while attempt < maxAttempts {
+            guard !Task.isCancelled else { break }
+
+            // mirror pod 作成(冪等。create 失敗は握りつぶす)。
+            await ensureMirrorPod(pod: pod, client: client)
+
+            // mirror pod が apiserver に実在するか明示確認する。
+            // updatePodStatus は getPod 404 を黙って return するため、それを早期終了の
+            // 証拠にはできない(mirror pod 未作成のまま break してしまう)。
+            // mirror 名で getPod が成功する=create が apiserver に届いた、を終了条件にする。
+            let mirrorExists = (try? await podClient.getPod(namespace: namespace, name: mirrorName)) != nil
+            if mirrorExists {
+                // 現在の runtime status を push してから break する。
+                if let status = try? await podRuntime.getPodStatus(uid: uid),
+                   status.phase == "Running" || status.phase == "Succeeded" || status.phase == "Failed" {
+                    try? await updatePodStatus(pod: pod, runtimeStatus: status)
+                }
+                logger.info("PodController: mirror pod exists, status pushed, handing off to reconcile",
+                            metadata: ["name": .string(name), "uid": .string(uid)])
+                return
+            }
+
+            // mirror pod まだ不在(getPod 404)→ break せず backoff して再試行。
+            logger.debug("PodController: mirror pod not yet present, will retry",
+                         metadata: ["name": .string(name), "attempt": .stringConvertible(attempt + 1)])
+
+            // backoff sleep
+            let sleepDuration: Duration
+            if let intervals {
+                sleepDuration = intervals[attempt]
+            } else {
+                // 指数 backoff: 2s * 2^attempt、上限 10s
+                let expSeconds = min(2 * (1 << min(attempt, 10)), 10)
+                sleepDuration = .seconds(expSeconds)
+            }
+            attempt += 1
+            try? await Task.sleep(for: sleepDuration)
+        }
+
+        if attempt >= maxAttempts {
+            logger.warning("PodController: mirror pod creation/status push gave up after \(maxAttempts) attempts",
+                           metadata: ["name": .string(name), "uid": .string(uid)])
         }
     }
 
@@ -566,9 +636,9 @@ public actor PodController {
 
         // Pod status を更新して Ready condition を反映する
         guard let namespace = pod.metadata?.namespace,
-              let name = pod.metadata?.name else { return }
+              let apiserverName = apiserverPodName(for: pod) else { return }
         do {
-            let currentPod = try await podClient.getPod(namespace: namespace, name: name)
+            let currentPod = try await podClient.getPod(namespace: namespace, name: apiserverName)
             if let status = try await podRuntime.getPodStatus(uid: podUID) {
                 // readiness を runtimeStatus に反映させた形で PUT する
                 var adjustedStatus = status
@@ -686,14 +756,14 @@ public actor PodController {
     /// Pod status を raw JSON PUT で更新する。409 conflict は 5 回リトライ。
     private func updatePodStatus(pod: core.v1.Pod, runtimeStatus: PodRuntimeStatus) async throws {
         guard let namespace = pod.metadata?.namespace,
-              let name = pod.metadata?.name else { return }
+              let apiserverName = apiserverPodName(for: pod) else { return }
 
-        let path = "/api/v1/namespaces/\(namespace)/pods/\(name)/status"
+        let path = "/api/v1/namespaces/\(namespace)/pods/\(apiserverName)/status"
         let maxRetries = 5
         for attempt in 1...maxRetries {
             let current: core.v1.Pod
             do {
-                current = try await podClient.getPod(namespace: namespace, name: name)
+                current = try await podClient.getPod(namespace: namespace, name: apiserverName)
             } catch {
                 logger.warning("PodController: getPod failed for status update",
                                metadata: ["error": .string("\(error)")])
@@ -715,7 +785,7 @@ public actor PodController {
                 throw PodControllerError.podStatusPutFailed(statusCode: resp.statusCode)
             }
             logger.debug("PodController: Pod status updated",
-                         metadata: ["namespace": .string(namespace), "name": .string(name),
+                         metadata: ["namespace": .string(namespace), "name": .string(apiserverName),
                                     "phase": .string(runtimeStatus.phase)])
             return
         }
@@ -965,6 +1035,23 @@ public actor PodController {
     }
 
     // MARK: - Helpers
+
+    /// pod が apiserver 上で登録されている名前を返す。
+    /// static pod(annotation kanata.io/static-pod == "true")は mirror pod 名
+    /// `<staticPodName>-<nodeName>`、それ以外はローカル名そのまま。
+    ///
+    /// 冪等性: 名前が既に `-<nodeName>` で終わっている場合は再付与しない。
+    /// これにより handleReadinessChange が getPod で取得した mirror pod を
+    /// updatePodStatus に渡しても二重接尾辞が付かない。
+    func apiserverPodName(for pod: core.v1.Pod) -> String? {
+        guard let name = pod.metadata?.name else { return nil }
+        let isStatic = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
+        guard isStatic else { return name }
+        // 既に mirror 名(末尾が -<nodeName>)なら冪等にそのまま返す
+        let suffix = "-\(config.nodeName)"
+        if name.hasSuffix(suffix) { return name }
+        return StaticPodSource.mirrorPodName(staticPodName: name, nodeName: config.nodeName)
+    }
 
     private func iso8601String(_ date: Date) -> String {
         var cal = Calendar(identifier: .gregorian)

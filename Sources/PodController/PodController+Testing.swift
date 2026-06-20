@@ -16,6 +16,11 @@ extension PodController {
     public func emitEventForTest(pod: core.v1.Pod, reason: String, message: String, eventType: String) async throws {
         try await emitEvent(pod: pod, reason: reason, message: message, eventType: eventType)
     }
+
+    /// テスト用: apiserverPodName を直接呼んで mirror 名解決ロジックを検証できるようにする。
+    public func apiserverPodNameForTest(_ pod: core.v1.Pod) -> String? {
+        apiserverPodName(for: pod)
+    }
 }
 
 // MARK: - FakePodRuntime

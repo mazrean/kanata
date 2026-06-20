@@ -307,6 +307,18 @@ for c in "$CLUSTER_DEV" "$CLUSTER_TEST"; do
     fi
 done
 
+# 古いログを truncate — launchd の StandardOut/Err ログは実行ごとに「追記」されるため、
+# 前回 run の 1001/VMNET_FAILURE 等が残っていると assert_no_vmnet_exhaustion が
+# 今回の健全な run でも誤検出する。各クラスタの既知ログを空にしてから始める。
+# (このタイミングではクラスタ未起動なので truncate は安全)
+for c in "$CLUSTER_DEV" "$CLUSTER_TEST"; do
+    # shellcheck disable=SC2207
+    old_logs=($(cluster_logs "$c" | sort -u))
+    for lf in "${old_logs[@]}"; do
+        : > "$lf" 2>/dev/null || true
+    done
+done
+
 # ~/.kube/config を退避 (テスト後復元)
 mkdir -p "$HOME/.kube"
 KUBE_CONFIG_BACKUP="/tmp/kube-config-m23-backup-$$"
