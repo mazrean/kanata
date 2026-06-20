@@ -171,16 +171,22 @@ public actor PodController {
     /// static pod イベントストリームを消費する。
     /// apiserver への接続に依存せず、エラーは握りつぶしてキャンセルまで継続する。
     /// reconcile は informer ループと同じ `reconcilePod` / `reconcileDeletedPod` 経路を使う。
+    /// イベントごとに独立した Task で並列実行する。
+    /// 二重起動は PodRuntimeImpl.startingPods セット + reconcilePod の冪等性(getPodStatus 確認)で防ぐ。
     private func runStaticPodLoop(source: any StaticPodEventSource) async {
         logger.info("PodController: static pod loop started")
         for await event in source.events {
             guard !Task.isCancelled else { break }
-            do {
-                try await reconcileStaticPodEvent(event)
-            } catch {
-                logger.warning("PodController: static pod reconcile error",
-                               metadata: ["error": .string("\(error)")])
-                // エラーを吸収してループを継続する(apiserver 不在でも static pod は動く)
+            // etcd/apiserver を並列起動するため、イベントごとに非同期 Task で処理する。
+            // エラーはログして握りつぶし、ループ自体はキャンセルまで継続する。
+            Task {
+                guard !Task.isCancelled else { return }
+                do {
+                    try await self.reconcileStaticPodEvent(event)
+                } catch {
+                    self.logger.warning("PodController: static pod reconcile error",
+                                        metadata: ["error": .string("\(error)")])
+                }
             }
         }
         logger.info("PodController: static pod loop stopped")
@@ -379,7 +385,8 @@ public actor PodController {
               let namespace = pod.metadata?.namespace,
               let name = pod.metadata?.name else { return }
 
-        try await emitEvent(pod: pod, reason: "Pulling", message: "Pulling images", eventType: "Normal")
+        // emitEvent は best-effort。await しないことで apiserver 不在でもブロックしない。
+        Task { try? await self.emitEvent(pod: pod, reason: "Pulling", message: "Pulling images", eventType: "Normal") }
 
         // Step 1: IP を先に確保する。downwardAPI status.podIP の fieldRef 解決に podIP が必要なため。
         // static pod (annotation kanata.io/static-pod-ip) は採番せず固定 IP を予約する
@@ -481,8 +488,8 @@ public actor PodController {
         logger.info("PodController: starting pod",
                     metadata: ["namespace": .string(namespace), "name": .string(name)])
 
-        try await emitEvent(pod: pod, reason: "Pulled", message: "Images pulled", eventType: "Normal")
-        try await emitEvent(pod: pod, reason: "Created", message: "Pod VM created", eventType: "Normal")
+        Task { try? await self.emitEvent(pod: pod, reason: "Pulled", message: "Images pulled", eventType: "Normal") }
+        Task { try? await self.emitEvent(pod: pod, reason: "Created", message: "Pod VM created", eventType: "Normal") }
 
         let status: PodRuntimeStatus
         do {
@@ -495,7 +502,7 @@ public actor PodController {
             return
         }
 
-        try await emitEvent(pod: pod, reason: "Started", message: "Pod VM started", eventType: "Normal")
+        Task { try? await self.emitEvent(pod: pod, reason: "Started", message: "Pod VM started", eventType: "Normal") }
         try await updatePodStatus(pod: pod, runtimeStatus: status)
 
         // probe を開始する。ExecRunner がなければ probe は実行しない。

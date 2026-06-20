@@ -548,7 +548,7 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
     private func bootVM(request: ShimV1_CreatePodRequest) async throws -> ShimV1_CreatePodResponse {
         // --- netd XPC: blob 取得 ---
         logger.info("connecting to netd", metadata: ["service": .string(request.netdService)])
-        let client = NetdClient()
+        let client = NetdClient(serviceName: request.netdService)
         let netInfo = try await client.getNetworkBlob()
         let blobObj = netInfo.blob.value
         logger.info("netd blob received", metadata: [

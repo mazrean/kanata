@@ -146,7 +146,14 @@ public final class APIServerProxy: Sendable {
         return fd
     }
 
+    /// nonblocking connect の完了を poll(2) で最大 `connectTimeoutSeconds` 秒待つ。
+    /// 成功なら true、タイムアウト/エラーなら false を返す。
+    /// relay は O_NONBLOCK 前提(DispatchSource ベース)なので fd はノンブロッキングのまま渡す。
+    private static let connectTimeoutSeconds: Double = 2.0
+
     /// `apiserverIP:apiserverPort` への接続ソケットを作成する。
+    /// upstream socket を O_NONBLOCK に設定し、connect → EINPROGRESS なら poll で短タイムアウト待機する。
+    /// 成功した fd はノンブロッキングのまま返す(relay は DispatchSource ベースで O_NONBLOCK 前提)。
     /// 失敗時は `retryCount` 回リトライし、それでも失敗なら nil を返す。
     private static func connectToApiserver(
         apiserverIP: String,
@@ -162,25 +169,70 @@ public final class APIServerProxy: Sendable {
                 return nil
             }
 
+            // O_NONBLOCK 設定 — connect がブロックしないようにする
+            let flags = Darwin.fcntl(fd, F_GETFL)
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
             var addr = sockaddr_in()
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = in_port_t(apiserverPort).bigEndian
             addr.sin_addr.s_addr = inet_addr(apiserverIP)
 
-            let result = withUnsafePointer(to: &addr) {
+            let connectResult = withUnsafePointer(to: &addr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                     Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
-            if result == 0 {
+
+            let connected: Bool
+            if connectResult == 0 {
+                // 即時接続成功(ローカルループバック等)
+                connected = true
+            } else if errno == EINPROGRESS {
+                // 非同期接続中 — poll で書込可能になるまで最大 connectTimeoutSeconds 待つ
+                var pfd = pollfd()
+                pfd.fd = fd
+                pfd.events = Int16(POLLOUT)
+                let timeoutMs = Int32(connectTimeoutSeconds * 1000)
+                let pollRet = Darwin.poll(&pfd, 1, timeoutMs)
+                if pollRet > 0 {
+                    // SO_ERROR で実際の接続結果を確認する
+                    var soError: Int32 = 0
+                    var soLen = socklen_t(MemoryLayout<Int32>.size)
+                    Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen)
+                    connected = (soError == 0)
+                    if !connected {
+                        logger.debug(
+                            "APIServerProxy: upstream connect SO_ERROR",
+                            metadata: ["errno": .string("\(soError)")]
+                        )
+                    }
+                } else {
+                    // タイムアウト(pollRet==0)またはエラー(pollRet<0)
+                    connected = false
+                    logger.debug(
+                        "APIServerProxy: upstream connect timeout(\(connectTimeoutSeconds)s)",
+                        metadata: ["attempt": .string("\(attempt)")]
+                    )
+                }
+            } else {
+                // ECONNREFUSED/EHOSTDOWN 等、即時エラー
+                connected = false
+                logger.debug(
+                    "APIServerProxy: upstream connect failed immediately",
+                    metadata: ["errno": .string("\(errno)")]
+                )
+            }
+
+            if connected {
+                // relay は O_NONBLOCK 前提なのでそのまま渡す
                 return fd
             }
             Darwin.close(fd)
 
             if attempt < retryCount {
                 logger.debug(
-                    "APIServerProxy: upstream connect failed, retry \(attempt)/\(retryCount)",
-                    metadata: ["errno": .string("\(errno)")]
+                    "APIServerProxy: upstream connect failed, retry \(attempt)/\(retryCount)"
                 )
                 try? await Task.sleep(for: .seconds(retryDelaySeconds))
             } else {
@@ -220,7 +272,7 @@ public final class APIServerProxy: Sendable {
 
     /// fd1 ↔ fd2 を双方向に中継し、どちらか一方が EOF/エラーになったら終了する。
     private static func relay(fd1: Int32, fd2: Int32, logger: Logger) async {
-        // 両 fd をノンブロッキングに設定
+        // 両 fd をノンブロッキングに設定(DispatchSource ベースの relay は O_NONBLOCK 前提)
         for fd in [fd1, fd2] {
             let flags = Darwin.fcntl(fd, F_GETFL)
             _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
@@ -230,74 +282,101 @@ public final class APIServerProxy: Sendable {
             let queue = DispatchQueue(label: "io.kanata.proxy.relay")
             let finished = Mutex(false)
 
-            func closeAll() {
+            // src1/src2 を teardown から参照できるよう Optional で保持する
+            var src1: DispatchSourceRead?
+            var src2: DispatchSourceRead?
+
+            // teardown: ちょうど一度だけ呼ばれることを finished mutex で保証する。
+            // 1. DispatchSource を両方 cancel して read handler の追加起動を防ぐ。
+            // 2. 両 fd を shutdown + close して CLOSE_WAIT を解消する。
+            // 3. continuation を resume する(これが唯一の resume 箇所)。
+            //
+            // cancel handler には teardown を登録しない。
+            // teardown が src.cancel() を呼び、cancel handler が再び teardown を呼ぶ
+            // 再入は finished mutex で遮断されるが、cancel handler を空にしておくことで
+            // DispatchSource の lifetime を teardown が完全に制御できる。
+            func teardown() {
                 let alreadyDone = finished.withLock { val -> Bool in
                     if val { return true }
                     val = true
                     return false
                 }
                 if alreadyDone { return }
+                // DispatchSource をキャンセルして以降の read handler 起動を止める
+                src1?.cancel()
+                src2?.cancel()
+                // 両 fd を shutdown してピア側に EOF を通知し、続けて close する
                 Darwin.shutdown(fd1, SHUT_RDWR)
                 Darwin.shutdown(fd2, SHUT_RDWR)
                 Darwin.close(fd1)
                 Darwin.close(fd2)
+                // continuation を resume — これが唯一の resume 箇所
                 cont.resume()
             }
 
             // bufSize は page size 相当
             let bufSize = 4096
 
-            // fd1 → fd2 方向
-            let src1 = DispatchSource.makeReadSource(fileDescriptor: fd1, queue: queue)
-            src1.setEventHandler {
+            // fd1 → fd2 方向: fd1 が readable になったら fd2 へ書く
+            let s1 = DispatchSource.makeReadSource(fileDescriptor: fd1, queue: queue)
+            s1.setEventHandler {
                 var buf = [UInt8](repeating: 0, count: bufSize)
                 let n = buf.withUnsafeMutableBytes { Darwin.read(fd1, $0.baseAddress!, bufSize) }
                 if n <= 0 {
-                    closeAll()
+                    // EOF またはエラー → teardown
+                    teardown()
                     return
                 }
-                // EAGAIN ループで書き込む
                 var offset = 0
                 while offset < n {
-                    let nw = buf.withUnsafeBytes { Darwin.write(fd2, $0.baseAddress!.advanced(by: offset), n - offset) }
+                    let nw = buf.withUnsafeBytes {
+                        Darwin.write(fd2, $0.baseAddress!.advanced(by: offset), n - offset)
+                    }
                     if nw > 0 {
                         offset += nw
                     } else if nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                         continue
                     } else {
-                        closeAll()
+                        teardown()
                         return
                     }
                 }
             }
-            src1.setCancelHandler { closeAll() }
+            // cancel handler は teardown を呼ばない
+            // (teardown が src.cancel() を呼ぶので二重起動を防ぐ)
 
-            // fd2 → fd1 方向
-            let src2 = DispatchSource.makeReadSource(fileDescriptor: fd2, queue: queue)
-            src2.setEventHandler {
+            // fd2 → fd1 方向: fd2 が readable になったら fd1 へ書く
+            let s2 = DispatchSource.makeReadSource(fileDescriptor: fd2, queue: queue)
+            s2.setEventHandler {
                 var buf = [UInt8](repeating: 0, count: bufSize)
                 let n = buf.withUnsafeMutableBytes { Darwin.read(fd2, $0.baseAddress!, bufSize) }
                 if n <= 0 {
-                    closeAll()
+                    teardown()
                     return
                 }
                 var offset = 0
                 while offset < n {
-                    let nw = buf.withUnsafeBytes { Darwin.write(fd1, $0.baseAddress!.advanced(by: offset), n - offset) }
+                    let nw = buf.withUnsafeBytes {
+                        Darwin.write(fd1, $0.baseAddress!.advanced(by: offset), n - offset)
+                    }
                     if nw > 0 {
                         offset += nw
                     } else if nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                         continue
                     } else {
-                        closeAll()
+                        teardown()
                         return
                     }
                 }
             }
-            src2.setCancelHandler { closeAll() }
 
-            src1.activate()
-            src2.activate()
+            // activate より前に src1/src2 を両方設定する。
+            // activate 直後から read handler が queue に積まれる可能性があり、
+            // その時点で teardown() が src?.cancel() を呼べるよう non-nil でなければならない。
+            src1 = s1
+            src2 = s2
+            s1.activate()
+            s2.activate()
         }
     }
 }
