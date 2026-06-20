@@ -22,11 +22,20 @@
 //                  本番 kanata-netd は launchd Mach service として動作
 
 import ArgumentParser
+import Darwin
 import Foundation
 import Logging
 import NetdXPC
 import XPC
 import vmnet
+
+// vmnet_network_ref は CF_BRIDGED_TYPE アノテーション無しの struct vmnet_network * なので
+// Swift の ARC 管理外。vmnet.h L1052 "Use CFRelease() to release the network object" に従い
+// C シンボルを直接引き出して解放する。
+// Swift では CFRelease() は "Core Foundation objects are automatically memory managed" として
+// unavailable になっているが、vmnet_network_ref は CF 自動管理の対象外のため、この手法が必要。
+@_silgen_name("CFRelease")
+private func _cfRelease(_ cf: UnsafeRawPointer)
 
 @main
 @available(macOS 26.0, *)
@@ -76,6 +85,34 @@ struct KanataNetd: AsyncParsableCommand {
         }
         logger.info("[kanata-netd] blob シリアライズ完了")
         let blobBox = XpcObjectBox(rawBlob)
+
+        // SIGTERM / SIGINT graceful 解放
+        // vmnet_network_ref は CF_BRIDGED_TYPE アノテーション無しの struct vmnet_network * なので
+        // Swift の ARC 管理外。vmnet.h L1052 "Use CFRelease() to release the network object" に従い
+        // _cfRelease (@_silgen_name("CFRelease")) で解放する。
+        // signal(SIG*, SIG_IGN) で default disposition(即終了)を先に無効化してから
+        // DispatchSource でハンドラを登録する。
+        nonisolated(unsafe) let capturedNetworkRef = networkRef
+        let signalLogger = logger
+
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+
+        let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        sigtermSource.setEventHandler {
+            signalLogger.info("[kanata-netd] SIGTERM 受信 → vmnet 解放 → 終了")
+            _cfRelease(UnsafeRawPointer(capturedNetworkRef))
+            Darwin.exit(0)
+        }
+        sigtermSource.activate()
+
+        let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        sigintSource.setEventHandler {
+            signalLogger.info("[kanata-netd] SIGINT 受信 → vmnet 解放 → 終了")
+            _cfRelease(UnsafeRawPointer(capturedNetworkRef))
+            Darwin.exit(0)
+        }
+        sigintSource.activate()
 
         // 本番モード: launchd Mach service
         logger.info("[kanata-netd] launchd Mach service モードで XPC サーバー起動: \(netdService)")
