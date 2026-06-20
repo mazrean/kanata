@@ -140,6 +140,14 @@ public protocol PodRuntime: Sendable {
     /// uid のみ渡す。PodController はこれを受けて getPod → reconcilePod を実行し
     /// phase を Succeeded/Failed に遷移させる。
     func setExitCallback(_ callback: @escaping @Sendable (String) async -> Void) async
+
+    /// 管理下の全 Pod VM を graceful に停止する。
+    ///
+    /// run-node の graceful shutdown (SIGTERM 受信) 時に呼ぶ。
+    /// 各 Pod に StopPod RPC → grace 待機 → SIGTERM の順で停止する。
+    /// vmnet リークを防ぐため SIGKILL は使わない。
+    /// 全 Pod の停止が完了するか `timeout` 秒が経過するまで待機する。
+    func stopAllPods(gracePeriodSeconds: UInt32) async
 }
 
 // MARK: - VolumeSpec

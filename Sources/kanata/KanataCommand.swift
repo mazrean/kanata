@@ -789,6 +789,29 @@ struct RunNode: AsyncParsableCommand {
                     await sps.run()
                 }
             }
+            // SIGTERM / SIGINT graceful shutdown:
+            //   launchd bootout が SIGTERM を送る。受信時に管理下の全 pod VM を停止してから
+            //   メインループをキャンセルする。これにより pod-shim が vmnet を解放した後に
+            //   netd を停止できる(DeleteCluster の bootout 順序: node → netd)。
+            // signal(SIG*, SIG_IGN) で default disposition(即終了)を先に無効化してから
+            // DispatchSource でハンドルする (kanata-netd と同一パターン)。
+            group.addTask {
+                signal(SIGTERM, SIG_IGN)
+                signal(SIGINT, SIG_IGN)
+                let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+                let sigintSource  = DispatchSource.makeSignalSource(signal: SIGINT,  queue: .main)
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    let handler: () -> Void = {
+                        sigtermSource.cancel()
+                        sigintSource.cancel()
+                        cont.resume()
+                    }
+                    sigtermSource.setEventHandler(handler: handler)
+                    sigintSource.setEventHandler(handler: handler)
+                    sigtermSource.resume()
+                    sigintSource.resume()
+                }
+            }
             do {
                 try await group.next()
                 group.cancelAll()
@@ -798,6 +821,13 @@ struct RunNode: AsyncParsableCommand {
                 throw error
             }
         }
+
+        // graceful shutdown: 全 pod VM を停止してから終了する。
+        // launchd の ExitTimeout(120s) 内に収まるよう gracePeriodSeconds=30 で停止する。
+        // これにより pod-shim が vmnet を解放した後、DeleteCluster が netd を bootout できる。
+        logger.info("kanata: graceful shutdown — stopping all pod VMs")
+        await podRuntime.stopAllPods(gracePeriodSeconds: 30)
+        logger.info("kanata: all pod VMs stopped")
 
         await nodeController.shutdown()
         logger.info("kanata stopped")

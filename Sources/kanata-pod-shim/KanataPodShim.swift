@@ -8,6 +8,14 @@
 //   5. Status / StopPod RPC を提供
 //   6. SIGTERM → graceful shutdown
 
+// vmnet_network_ref は CF_BRIDGED_TYPE アノテーション無しの struct vmnet_network * なので
+// Swift の ARC 管理外。vmnet.h "Use CFRelease() to release the network object" に従い
+// C シンボルを直接引き出して解放する。
+// Swift では CFRelease() は "Core Foundation objects are automatically memory managed" として
+// unavailable になっているが、vmnet_network_ref は CF 自動管理の対象外のため、この手法が必要。
+@_silgen_name("CFRelease")
+private func _cfRelease(_ cf: UnsafeRawPointer)
+
 import ArgumentParser
 import Containerization
 import ContainerizationExtras
@@ -117,8 +125,10 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
     private var assignedIP: String = ""
     // containerStatuses: id → (state, exitCode, reason)
     private var containerStatuses: [String: ContainerStatusEntry] = [:]
-    // vmnet_network_ref を生存させる
+    // vmnet_network_ref を生存させる + 終了時に CFRelease するための保持
     private var vmnetRef: VmnetRefBox?
+    // vmnet 二重解放防止フラグ (lock で保護)
+    private var vmnetReleased: Bool = false
     // createPod の完了を待つ continuation
     private var createPodContinuation: CheckedContinuation<ShimV1_CreatePodResponse, Error>?
 
@@ -447,9 +457,17 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
         guard let pod else {
             // vmState が .stopping/.stopped/.idle のとき: VM は未起動または既に停止処理中。
             // ここではコンテナ exit code だけ記録してから exit する。
-            let repExitCode: Int32 = lock.withLock {
+            let (repExitCode, refToRelease): (Int32, VmnetRefBox?) = lock.withLock {
                 vmState = .stopped
-                return containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
+                let code = containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
+                // once ガード: 二重解放防止
+                let ref: VmnetRefBox? = vmnetReleased ? nil : vmnetRef
+                if ref != nil { vmnetReleased = true }
+                return (code, ref)
+            }
+            if let ref = refToRelease {
+                logger.info("graceful stop (early): releasing vmnet_network_ref")
+                _cfRelease(UnsafeRawPointer(ref.ref))
             }
             do {
                 try "\(repExitCode)\n".write(toFile: exitFilePath, atomically: true, encoding: .utf8)
@@ -517,7 +535,7 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
         // Step 4: VM を停止する
         logger.info("graceful stop: stopping VM")
         try? await pod.stop()
-        let repExitCode: Int32 = lock.withLock {
+        let (repExitCode, refToRelease): (Int32, VmnetRefBox?) = lock.withLock {
             vmState = .stopped
             for key in containerStatuses.keys {
                 if containerStatuses[key]?.state == "running" {
@@ -526,7 +544,16 @@ final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sendable {
             }
             // 代表 exit code: 最初の非ゼロ。全て 0 なら 0。
             // 単一コンテナ Pod ではそのコンテナの exit code そのもの。
-            return containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
+            let code = containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
+            // once ガード: 二重解放防止。VM stop 後に解放するため ref を取り出す。
+            let ref: VmnetRefBox? = vmnetReleased ? nil : vmnetRef
+            if ref != nil { vmnetReleased = true }
+            return (code, ref)
+        }
+        // VM stop 完了後に vmnet_network_ref を解放する (VM → network の順序を保証)
+        if let ref = refToRelease {
+            logger.info("graceful stop: releasing vmnet_network_ref")
+            _cfRelease(UnsafeRawPointer(ref.ref))
         }
         // シム終了コードは常に 0 のため、コンテナ exit code をファイルに残して
         // PodRuntime が lastState / restartPolicy 判定に使えるようにする。

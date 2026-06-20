@@ -85,4 +85,8 @@ public final class FakePodRuntime: PodRuntime, @unchecked Sendable {
     public func setExitCallback(_ callback: @escaping @Sendable (String) async -> Void) async {
         // no-op in fake
     }
+
+    public func stopAllPods(gracePeriodSeconds: UInt32) async {
+        // no-op in fake
+    }
 }

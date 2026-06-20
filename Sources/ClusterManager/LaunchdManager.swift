@@ -143,6 +143,8 @@ public struct LaunchdManager: Sendable {
                 <key>HOME</key>
                 <string>\(homeDir)</string>
             </dict>
+            <key>ExitTimeout</key>
+            <integer>120</integer>
         </dict>
         </plist>
         """

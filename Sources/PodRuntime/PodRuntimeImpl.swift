@@ -387,6 +387,35 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                                   lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt)
     }
 
+    // MARK: - stopAllPods
+
+    public func stopAllPods(gracePeriodSeconds: UInt32) async {
+        let uids = Array(runningShims.keys)
+        guard !uids.isEmpty else { return }
+
+        logger.info("PodRuntime: stopping all pods on shutdown",
+                    metadata: ["count": .stringConvertible(uids.count)])
+
+        // 各 Pod を並行して停止する。
+        // StopPod RPC → grace 待機 → SIGTERM。SIGKILL は vmnet リークを起こすため使わない。
+        let capturedLogger = logger
+        await withTaskGroup(of: Void.self) { group in
+            for uid in uids {
+                group.addTask {
+                    do {
+                        try await self.stopPod(uid: uid, gracePeriod: .seconds(Int64(gracePeriodSeconds)))
+                    } catch {
+                        capturedLogger.warning("PodRuntime: stopAllPods: stopPod failed",
+                                               metadata: ["uid": .string(uid), "error": "\(error)"])
+                    }
+                }
+            }
+            await group.waitForAll()
+        }
+
+        logger.info("PodRuntime: all pods stopped")
+    }
+
     // MARK: - recoverPods
 
     public func recoverPods() async throws -> [PodRuntimeStatus] {
