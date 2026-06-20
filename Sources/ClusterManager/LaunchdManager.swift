@@ -89,6 +89,18 @@ public struct LaunchdManager: Sendable {
     ///   - artifactsDir: OCI イメージキャッシュディレクトリ。
     ///   - homeDir: ホームディレクトリ (環境変数 HOME に設定)。
     /// - Returns: plist XML 文字列。呼び出し元が `ClusterPaths.nodePlistPath` に書き出す。
+    /// run-node の pod-host モード既定値。
+    /// ADR-0022 (M23 Stage C): in-process pod-host を既定にする。run-node が vmnet network を
+    /// 1 つ所有し全 pod VM をプロセス内で起動する (予約 1/クラスタ、netd 不要)。
+    /// レガシー (shim spawn + netd) に戻す場合は CreateCluster 側で `podHostMode: "off"` を渡す。
+    public static let defaultPodHostMode: String = "on"
+
+    /// node (run-node) が SIGTERM 受信から全 pod VM stop + vmnet network 解放までに使える猶予秒数。
+    /// pod-host 統合により 1 プロセスが多数の pod VM を抱えるため、graceful 停止時間が
+    /// pod 数に比例して伸びる。SIGKILL に格上げされると vmnet がリークし reboot が必要になるため、
+    /// pod 数を見込んだ十分大きい固定値を取る (ADR-0022 §vmnet ライフサイクルと安全性)。
+    public static let nodeExitTimeoutSeconds: Int = 300
+
     public static func nodePlistContent(
         paths: ClusterPaths,
         descriptor: ClusterDescriptor,
@@ -98,7 +110,9 @@ public struct LaunchdManager: Sendable {
         kernelPath: String,
         natKernelPath: String,
         artifactsDir: String,
-        homeDir: String
+        homeDir: String,
+        // ADR-0022: in-process pod-host を既定。"off" でレガシー (shim+netd) に戻せる逃げ道。
+        podHostMode: String = LaunchdManager.defaultPodHostMode
     ) -> String {
         let name = paths.name
         let label = paths.nodeLabel   // "io.kanata.kanata.<name>"
@@ -127,6 +141,8 @@ public struct LaunchdManager: Sendable {
                 <string>\(probeBinDir)</string>
                 <string>--artifacts-dir</string>
                 <string>\(artifactsDir)</string>
+                <string>--pod-host-mode</string>
+                <string>\(podHostMode)</string>
             </array>
             <key>RunAtLoad</key>
             <true/>
@@ -144,7 +160,7 @@ public struct LaunchdManager: Sendable {
                 <string>\(homeDir)</string>
             </dict>
             <key>ExitTimeout</key>
-            <integer>120</integer>
+            <integer>\(LaunchdManager.nodeExitTimeoutSeconds)</integer>
         </dict>
         </plist>
         """

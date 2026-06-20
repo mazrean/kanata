@@ -144,6 +144,13 @@ struct RunNode: AsyncParsableCommand {
     @Option(help: "Launchd Mach service name for kanata-netd.")
     var netdService: String = "io.kanata.netd"
 
+    // M23 Stage B: pod-host mode。
+    //   off (デフォルト) = 従来の shim spawn + netd 経路 (後方互換)。
+    //   on               = in-process pod-host (run-node が vmnet network を 1 つ所有し
+    //                      全 pod VM をプロセス内で起動。予約 1/クラスタ)。Stage C で既定化予定。
+    @Option(help: "Pod host mode: off (default, shim spawn + netd) or on (in-process pod-host, vmnet reservation 1/cluster).")
+    var podHostMode: String = "off"
+
     @Option(help: "Path to the NAT-enabled kernel image for the gateway VM (default: .artifacts/nat-kernel/vmlinux).")
     var natKernelPath: String = ".artifacts/nat-kernel/vmlinux"
 
@@ -460,13 +467,66 @@ struct RunNode: AsyncParsableCommand {
         }
         logger.info("PodRuntime: shim binary", metadata: ["path": .string(resolvedShimBinary)])
 
-        // M14: subnet 自動整合 — netd が vmnet から実際に割り当てた subnet を取得し、
-        // kanata の podSubnet (IP 割り当て・gateway 導出に使う) をそれに整合させる。
-        // netd 未起動/応答遅延/旧 netd では CLI 値 (podSubnet) を維持する (起動を止めない)。
-        // §G-5: cluster 指定時は per-cluster netdService 名で NetdClient を生成する。
-        if let actualSubnet = await queryNetdSubnet(
+        // M23 Stage C: pod-host モード判定。on のとき in-process で vmnet network を 1 つ所有する。
+        let inProcessPodHost = (podHostMode == "on")
+
+        // PodRuntime を構築する。PKI/CP 起動より前に作るのは、in-process モードで vmnet network を
+        // 早期に生成し read-back 値を割当 subnet と照合する (ADR-0022 §subnet/PKI 再配線) ため。
+        // 同一 PodRuntimeImpl を後段でもそのまま使うので network 予約は 1 つに保たれる。
+        let resolvedKanataBin = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
+        let resolvedProbeDirEarly = try ProbePathResolver.resolve(
+            explicit: probeBinDir,
+            kanataBinaryPath: resolvedKanataBin,
+            baseDir: FileManager.default.currentDirectoryPath
+        )
+        if inProcessPodHost {
+            logger.info("kanata: pod-host-mode=on — in-process pod-host (vmnet reservation 1/cluster)")
+        }
+        let podRuntime = PodRuntimeImpl(
+            shimBinary: resolvedShimBinary,
+            kernelPath: kernelPath,
+            artifactsDir: artifactsDir,
+            probeBinDir: resolvedProbeDirEarly,
+            netdService: netdService,
+            runDir: runDir,
+            podSubnet: podSubnet,
+            inProcessMode: inProcessPodHost,
+            vmnetSubnet: podSubnet,
+            logger: Logger(label: "kanata.runtime")
+        )
+
+        // subnet 整合 / read-back 検証。
+        //   - pod-host-mode=on (ADR-0022): run-node が所有する vmnet network の read-back subnet を
+        //     割当 subnet (podSubnet = descriptor.subnet) と照合する。一致しなければ証明書 IP が
+        //     ズレるため fail-fast する (silent 不整合は厳禁)。netd XPC は使わない。
+        //   - pod-host-mode=off (レガシー): 従来どおり netd XPC で実 subnet を取得し podSubnet に整合する。
+        if inProcessPodHost {
+            guard let actualSubnet = await podRuntime.actualSubnet() else {
+                logger.error(
+                    "kanata: pod-host-mode=on だが vmnet network の作成に失敗しました — 起動を中止します。真因は VmnetNetworkOwner.create の throw です (どの vmnet API がどの status で失敗したかは直前の \"PodRuntime: vmnet network create failed\" ログ行の message / status_raw を参照)。確認: macOS 26 / vm.entitlements 署名 / vmnet 予約枯渇"
+                )
+                throw ExitCode(1)
+            }
+            if actualSubnet != podSubnet {
+                // 割当 subnet と read-back が不一致。PKI は割当 subnet で生成済みのため証明書 IP がズレる。
+                // 黙って続行せず fail-fast する (ADR-0022: hint==actual 前提が崩れたら気づける)。
+                logger.error(
+                    "kanata: vmnet read-back subnet が割当 subnet と不一致 — PKI 証明書 IP がズレるため起動を中止します",
+                    metadata: [
+                        "assigned": .string(podSubnet),
+                        "actual": .string(actualSubnet),
+                    ]
+                )
+                throw ExitCode(1)
+            }
+            logger.info(
+                "kanata: vmnet read-back subnet は割当 subnet と一致 (pod-host)",
+                metadata: ["subnet": .string(actualSubnet)]
+            )
+        } else if let actualSubnet = await queryNetdSubnet(
             serviceName: netdService, timeoutSeconds: 5, logger: logger
         ) {
+            // レガシー: netd が vmnet から実際に割り当てた subnet を取得し podSubnet に整合する。
             if actualSubnet != podSubnet {
                 logger.warning("kanata: podSubnet を netd の実 subnet に整合する", metadata: [
                     "requested": .string(podSubnet),
@@ -581,24 +641,7 @@ struct RunNode: AsyncParsableCommand {
             logger: logger
         )
 
-        let resolvedKanata = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
-        let resolvedProbeDir = try ProbePathResolver.resolve(
-            explicit: probeBinDir,
-            kanataBinaryPath: resolvedKanata,
-            baseDir: FileManager.default.currentDirectoryPath
-        )
-
-        let podRuntime = PodRuntimeImpl(
-            shimBinary: resolvedShimBinary,
-            kernelPath: kernelPath,
-            artifactsDir: artifactsDir,
-            probeBinDir: resolvedProbeDir,
-            netdService: netdService,
-            runDir: runDir,
-            podSubnet: podSubnet,
-            logger: Logger(label: "kanata.runtime")
-        )
-
+        // podRuntime は上流 (read-back 検証ブロック) で既に構築済み。
         let resolver = Resolver(
             configMapClient: kubeClient,
             secretClient: kubeClient,

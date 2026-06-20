@@ -1,6 +1,7 @@
 .PHONY: check-toolchain bootstrap fetch-kernel build sign \
         spike-s1 spike-s2 spike-s2-testd spike-s2-testa spike-s3 spike-s4 spike-s3-test \
         spike-s5 \
+        spike-m23-census-build spike-m23-census-cap \
         build-nat-kernel fetch-nat-kernel-source \
         build-gw-image \
         build-kanata-probe \
@@ -70,7 +71,7 @@ PROBE_TEST_DOCKERFILE := images/probe-test
 ENTITLEMENTS     := signing/vm.entitlements
 
 # Binaries that need VM entitlements (add to this list as spike targets are added)
-VM_BINARIES      := kanata kanata-pod-shim kanata-netd spike-s1-pod spike-s2-gateway spike-s4-parent spike-s4-shim spike-s5-proc-a spike-s5-proc-b spike-s5-proc-net spike-xpc-gate
+VM_BINARIES      := kanata kanata-pod-shim kanata-netd spike-s1-pod spike-s2-gateway spike-s4-parent spike-s4-shim spike-s5-proc-a spike-s5-proc-b spike-s5-proc-net spike-xpc-gate spike-m23-vmnet-census
 
 # kanata launchd plist
 KANATA_SERVICE   := io.kanata.kanata
@@ -494,6 +495,38 @@ spike-s5: build
 		echo "  結果ファイルなし"; \
 	fi
 	@echo "==> spike-s5 完了"
+
+# ---------------------------------------------------------------------------
+# spike-m23-census: M23 vmnet 予約モデルの実測 spike
+#
+# 3 測定をサブコマンドで切替: cap / one-ref-many / serialization-cost
+# 別 scratch-path (/tmp/kanata-m23-build) でビルドして root 所有 .build 残骸を回避。
+#
+# 重要: one-ref-many / cap(大 max) は実機で VM・予約を消費する。枯渇/SIGKILL すると
+#       vmnet 予約がシステムに残留し reboot まで解放されない。値は小さく始めること。
+# ---------------------------------------------------------------------------
+M23_SCRATCH      := /tmp/kanata-m23-build
+M23_RELEASE_DIR  := $(M23_SCRATCH)/$(shell uname -m)-apple-macosx/release
+M23_BIN          := $(M23_RELEASE_DIR)/spike-m23-vmnet-census
+
+# spike-m23-census-build: ビルド + 署名のみ (実機実行なし)
+spike-m23-census-build:
+	@echo "==> Building spike-m23-vmnet-census (release, scratch=$(M23_SCRATCH))"
+	swift build --scratch-path $(M23_SCRATCH) --product spike-m23-vmnet-census -c release
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(M23_BIN)
+	@echo "==> 署名済み: $(M23_BIN)"
+	@echo ""
+	@echo "実行例 (cap は超軽量 dry / one-ref-many は VM を起こすので枯渇注意):"
+	@echo "  $(M23_BIN) cap --max 3"
+	@echo "  $(M23_BIN) one-ref-many --vms 3 --artifacts-dir $(ARTIFACTS_DIR)"
+	@echo "  $(M23_BIN) serialization-cost --count 3 --probe-budget 40  # budget は vmnet 上限 32 超必須"
+
+# spike-m23-census-cap: 超軽量な cap census のみ (--max 小、VM 起動なし)
+# CAP_MAX を上書き可能 (デフォルト 3)。枯渇リスクが低い測定のみ実行する。
+CAP_MAX ?= 3
+spike-m23-census-cap: spike-m23-census-build
+	@echo "==> Running cap census (--max $(CAP_MAX), VM 起動なし)"
+	$(M23_BIN) cap --max $(CAP_MAX)
 
 # ---------------------------------------------------------------------------
 # NAT カーネルビルド: linux-6.18.5 + containerization の config-arm64

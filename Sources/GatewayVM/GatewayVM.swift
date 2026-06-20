@@ -34,6 +34,7 @@ import GRPCCore
 import GRPCNIOTransportHTTP2
 import KanataShimAPI
 import Logging
+import NIOCore
 import PodRuntime
 
 // MARK: - GatewayControl プロトコル
@@ -361,10 +362,14 @@ public actor GatewayVM: GatewayControl {
 
     /// shim の Exec RPC (bidi streaming) を呼び出してコマンドを実行し、終了コードと出力を返す。
     private func execViaShim(socketPath: String, containerID: String, args: [String]) async throws -> ExecResult {
-        try await withGRPCClient(
+        // M23 CP 収束修正: loopback exec も singleton ELG を奪わないよう
+        // PodRuntime の loopback 専用 ELG に載せる (in-process のとき)。
+        let elg = await podRuntime.loopbackEventLoopGroup()
+        return try await withGRPCClient(
             transport: .http2NIOPosix(
                 target: .unixDomainSocket(path: socketPath),
-                transportSecurity: .plaintext
+                transportSecurity: .plaintext,
+                eventLoopGroup: elg
             )
         ) { grpcClient in
             let client = PodShim.Client(wrapping: grpcClient)

@@ -26,16 +26,9 @@ import Darwin
 import Foundation
 import Logging
 import NetdXPC
+import VmnetSupport
 import XPC
 import vmnet
-
-// vmnet_network_ref は CF_BRIDGED_TYPE アノテーション無しの struct vmnet_network * なので
-// Swift の ARC 管理外。vmnet.h L1052 "Use CFRelease() to release the network object" に従い
-// C シンボルを直接引き出して解放する。
-// Swift では CFRelease() は "Core Foundation objects are automatically memory managed" として
-// unavailable になっているが、vmnet_network_ref は CF 自動管理の対象外のため、この手法が必要。
-@_silgen_name("CFRelease")
-private func _cfRelease(_ cf: UnsafeRawPointer)
 
 @main
 @available(macOS 26.0, *)
@@ -63,18 +56,24 @@ struct KanataNetd: AsyncParsableCommand {
             "hint_mask": .string(mask),
         ])
 
-        // vmnet ネットワーク作成 (Containerization VmnetNetwork.swift 忠実再現)
-        let created = try createNetwork(subnet: subnet, mask: mask, logger: logger)
-        let networkRef = created.ref
+        // vmnet ネットワーク作成 (VmnetSupport.VmnetNetworkOwner = 旧 createNetwork の抽出先)
+        let owner: VmnetNetworkOwner
+        do {
+            owner = try VmnetNetworkOwner.create(subnet: subnet, mask: mask)
+        } catch {
+            logger.error("[kanata-netd] vmnet network 作成失敗: \(error)")
+            throw ExitCode.failure
+        }
+        let networkRef = owner.ref
         logger.info("[kanata-netd] vmnet ネットワーク作成済み", metadata: [
-            "actual_subnet": .string(created.actualSubnet),
-            "actual_mask": .string(created.actualMask),
-            "actual_gateway": .string(created.actualGateway),
+            "actual_subnet": .string(owner.actualSubnet),
+            "actual_mask": .string(owner.actualMask),
+            "actual_gateway": .string(owner.actualGateway),
         ])
 
-        let actualSubnet = created.actualSubnet
-        let actualMask = created.actualMask
-        let actualGateway = created.actualGateway
+        let actualSubnet = owner.actualSubnet
+        let actualMask = owner.actualMask
+        let actualGateway = owner.actualGateway
 
         // vmnet blob をシリアライズ (raw xpc_object_t)
         var serStatus: vmnet_return_t = .VMNET_FAILURE
@@ -87,12 +86,10 @@ struct KanataNetd: AsyncParsableCommand {
         let blobBox = XpcObjectBox(rawBlob)
 
         // SIGTERM / SIGINT graceful 解放
-        // vmnet_network_ref は CF_BRIDGED_TYPE アノテーション無しの struct vmnet_network * なので
-        // Swift の ARC 管理外。vmnet.h L1052 "Use CFRelease() to release the network object" に従い
-        // _cfRelease (@_silgen_name("CFRelease")) で解放する。
+        // VmnetNetworkOwner.release() が @_silgen_name("CFRelease") + 二重解放ガードを内包する。
         // signal(SIG*, SIG_IGN) で default disposition(即終了)を先に無効化してから
         // DispatchSource でハンドラを登録する。
-        nonisolated(unsafe) let capturedNetworkRef = networkRef
+        let capturedOwner = owner
         let signalLogger = logger
 
         signal(SIGTERM, SIG_IGN)
@@ -101,7 +98,7 @@ struct KanataNetd: AsyncParsableCommand {
         let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         sigtermSource.setEventHandler {
             signalLogger.info("[kanata-netd] SIGTERM 受信 → vmnet 解放 → 終了")
-            _cfRelease(UnsafeRawPointer(capturedNetworkRef))
+            capturedOwner.release()
             Darwin.exit(0)
         }
         sigtermSource.activate()
@@ -109,7 +106,7 @@ struct KanataNetd: AsyncParsableCommand {
         let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         sigintSource.setEventHandler {
             signalLogger.info("[kanata-netd] SIGINT 受信 → vmnet 解放 → 終了")
-            _cfRelease(UnsafeRawPointer(capturedNetworkRef))
+            capturedOwner.release()
             Darwin.exit(0)
         }
         sigintSource.activate()
@@ -118,103 +115,11 @@ struct KanataNetd: AsyncParsableCommand {
         logger.info("[kanata-netd] launchd Mach service モードで XPC サーバー起動: \(netdService)")
         try await runMachServiceServer(serviceName: netdService, blobBox: blobBox, subnet: actualSubnet, mask: actualMask, gateway: actualGateway, logger: logger)
 
-        // networkRef と rawBlob を生存させる
+        // owner (networkRef 所有) と rawBlob を生存させる
+        _ = owner
         _ = networkRef
         _ = rawBlob
     }
-}
-
-// MARK: - vmnet ネットワーク作成
-
-/// vmnet ネットワーク作成結果。
-/// `actualSubnet`/`actualMask` は vmnet が実際に割り当てた値 (read-back で確定)。
-/// `actualGateway` は vmnet bridge に付与される host 側 IP (= actualSubnet の .1)。
-@available(macOS 26.0, *)
-private struct CreatedNetwork {
-    let ref: vmnet_network_ref
-    let actualSubnet: String
-    let actualMask: String
-    let actualGateway: String
-}
-
-/// Containerization VmnetNetwork.swift の configureSubnetV4/getSubnetV4 を忠実再現。
-///
-/// - set_ipv4_subnet には **gateway (.1)** と mask を渡す (configureSubnetV4 と同形)。
-///   ネットワークアドレス (.0) を渡すと host bridge inet が出なくなる (実機検証済み)。
-/// - read-back: vmnet_network_get_ipv4_subnet → s_addr & mask でネットワークアドレス (.0) を計算。
-/// - gateway = ネットワークアドレス + 1 (= .1)。
-@available(macOS 26.0, *)
-private func createNetwork(subnet: String, mask: String, logger: Logger) throws -> CreatedNetwork {
-    var configStatus: vmnet_return_t = .VMNET_FAILURE
-    guard let config = vmnet_network_configuration_create(.VMNET_SHARED_MODE, &configStatus),
-          configStatus == .VMNET_SUCCESS else {
-        logger.error("vmnet_network_configuration_create 失敗: \(configStatus)")
-        throw ExitCode.failure
-    }
-
-    // apple/container 必須: disable_dhcp
-    vmnet_network_configuration_disable_dhcp(config)
-
-    // Containerization configureSubnetV4 と同形:
-    // gateway アドレス (.1) と mask を set_ipv4_subnet に渡す。
-    // hint subnet は x.x.x.0 形式なので、第4オクテットを 1 に変換して gateway を導出。
-    var gatewayAddr = in_addr()
-    var maskAddr = in_addr()
-    let gatewayStr = subnetToGateway(subnet)
-    guard inet_pton(AF_INET, gatewayStr, &gatewayAddr) == 1 else {
-        logger.error("inet_pton 失敗: gateway=\(gatewayStr)")
-        throw ExitCode.failure
-    }
-    guard inet_pton(AF_INET, mask, &maskAddr) == 1 else {
-        logger.error("inet_pton 失敗: mask=\(mask)")
-        throw ExitCode.failure
-    }
-    let subnetResult = vmnet_network_configuration_set_ipv4_subnet(config, &gatewayAddr, &maskAddr)
-    guard subnetResult == .VMNET_SUCCESS else {
-        logger.error("vmnet_network_configuration_set_ipv4_subnet 失敗: \(subnetResult)")
-        throw ExitCode.failure
-    }
-
-    var netStatus: vmnet_return_t = .VMNET_FAILURE
-    guard let networkRef = vmnet_network_create(config, &netStatus), netStatus == .VMNET_SUCCESS else {
-        logger.error("vmnet_network_create 失敗: \(netStatus)")
-        throw ExitCode.failure
-    }
-
-    // Containerization getSubnetV4 と同形:
-    // vmnet が実際に割り当てた subnet/mask を read-back し、
-    // bigEndian UInt32 の AND 演算でネットワークアドレス (.0) を確定する。
-    var rawSubnet = in_addr()
-    var rawMask = in_addr()
-    vmnet_network_get_ipv4_subnet(networkRef, &rawSubnet, &rawMask)
-
-    let subnetU32 = UInt32(bigEndian: rawSubnet.s_addr)
-    let maskU32   = UInt32(bigEndian: rawMask.s_addr)
-    let networkU32 = subnetU32 & maskU32   // ネットワークアドレス (.0)
-    let gatewayU32 = networkU32 + 1         // gateway (.1)
-
-    let actualSubnet  = u32ToIPString(networkU32)
-    let actualMask    = u32ToIPString(maskU32)
-    let actualGateway = u32ToIPString(gatewayU32)
-
-    return CreatedNetwork(ref: networkRef, actualSubnet: actualSubnet, actualMask: actualMask, actualGateway: actualGateway)
-}
-
-/// hint subnet (x.x.x.0) の第4オクテットを 1 に変換して gateway アドレスを返す。
-private func subnetToGateway(_ subnet: String) -> String {
-    let octets = subnet.components(separatedBy: ".")
-    guard octets.count == 4 else { return subnet }
-    return "\(octets[0]).\(octets[1]).\(octets[2]).1"
-}
-
-/// UInt32 (ホストバイトオーダー) を "x.x.x.x" 形式の文字列に変換する。
-private func u32ToIPString(_ value: UInt32) -> String {
-    var addr = in_addr(s_addr: value.bigEndian)
-    var buf = [UInt8](repeating: 0, count: Int(INET_ADDRSTRLEN))
-    inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN))
-    // null 終端を除いてデコードする
-    let end = buf.firstIndex(of: 0) ?? buf.endIndex
-    return String(decoding: buf[..<end], as: UTF8.self)
 }
 
 // MARK: - 本番モード: launchd Mach service サーバー

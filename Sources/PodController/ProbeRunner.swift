@@ -122,6 +122,12 @@ struct ProbeState {
 /// 1コンテナの全 probe を管理する actor。
 /// PodController が Pod 起動後に作成し、停止時にキャンセルする。
 actor ProbeRunner {
+    /// 切り分けトグル: KANATA_DISABLE_PROBES=1 のとき全 probe を実行せず常に success 扱いにする。
+    /// startExec を一切張らないため loopback gRPC 負荷を完全に排除できる。
+    /// 未設定 (デフォルト) は従来どおり probe を実行する。
+    private static let probesDisabled =
+        ProcessInfo.processInfo.environment["KANATA_DISABLE_PROBES"] == "1"
+
     private let podUID: String
     private let containerName: String
     private let podIP: String
@@ -296,6 +302,9 @@ actor ProbeRunner {
     // MARK: - Probe execution
 
     private func executeProbe(spec: ProbeSpec, timeoutSeconds: Int) async -> Bool {
+        // 切り分けトグル: probe 無効化時は startExec を張らず常に success 扱い。
+        if Self.probesDisabled { return true }
+
         // M14: httpGet / tcpSocket は対象コンテナ内 (VM netns) で exec する。
         let command: [String]
         switch spec {

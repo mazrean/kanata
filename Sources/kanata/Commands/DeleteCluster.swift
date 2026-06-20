@@ -58,9 +58,10 @@ struct DeleteCluster: AsyncParsableCommand {
         descriptor.status = .deleting
         try await registry.update(descriptor)
 
-        // 4. node を先に停止してから netd を停止 (ADR §D-2)
+        // 4. node を停止 (ADR-0022: netd は廃止済み、node 1 ジョブのみ)。
+        // node (run-node) が SIGTERM で全 pod VM を stop → クラスタ所有 vmnet network を解放する。
+        // 旧 netd bootout は不要 (network 所有が run-node に統合されたため)。
         try LaunchdManager.bootoutNode(paths: paths, userID: getuid())
-        try LaunchdManager.bootoutNetd(paths: paths, userID: getuid())
 
         // 5. ~/.kube/config から kanata-<name> エントリを削除
         let userKubeconfig = "\(NSHomeDirectory())/.kube/config"

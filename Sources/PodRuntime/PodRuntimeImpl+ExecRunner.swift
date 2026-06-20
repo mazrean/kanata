@@ -10,6 +10,7 @@ import GRPCProtobuf
 import KanataCore
 import KanataShimAPI
 import Logging
+import NIOCore
 
 // MARK: - ExecRunner conformance
 
@@ -26,6 +27,12 @@ extension PodRuntimeImpl: ExecRunner {
 
         let socketPath = entry.socketPath
         let log = logger
+
+        // M23 CP 収束修正: in-process では exec client も singleton ELG を奪わないよう
+        // loopback 専用 ELG に載せる。shim-spawn では従来どおり singleton を使う。
+        let execELG: any EventLoopGroup = entry.isInProcess
+            ? loopbackEventLoopGroup()
+            : .singletonMultiThreadedEventLoopGroup
 
         // 上り (KubeletServer→shim) を橋渡しする AsyncStream を作る。
         // continuation は ShimExecSession が保持して send() で書き込む。
@@ -48,7 +55,8 @@ extension PodRuntimeImpl: ExecRunner {
                 try await withGRPCClient(
                     transport: .http2NIOPosix(
                         target: .unixDomainSocket(path: socketPath),
-                        transportSecurity: .plaintext
+                        transportSecurity: .plaintext,
+                        eventLoopGroup: execELG
                     )
                 ) { grpcClient in
                     let shimClient = PodShim.Client(wrapping: grpcClient)

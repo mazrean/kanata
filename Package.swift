@@ -23,10 +23,13 @@ let package = Package(
         .executable(name: "spike-xpc-gate", targets: ["spike-xpc-gate"]),
         .executable(name: "spike-two-shim", targets: ["spike-two-shim"]),
         .executable(name: "spike-vmnet-bridge", targets: ["spike-vmnet-bridge"]),
+        .executable(name: "spike-m23-vmnet-census", targets: ["spike-m23-vmnet-census"]),
 
         // Libraries
         .library(name: "KanataCore", targets: ["KanataCore"]),
         .library(name: "NetdXPC", targets: ["NetdXPC"]),
+        .library(name: "VmnetSupport", targets: ["VmnetSupport"]),
+        .library(name: "PodHost", targets: ["PodHost"]),
     ],
     dependencies: [
         .package(
@@ -120,6 +123,38 @@ let package = Package(
             path: "Sources/KanataCore"
         ),
 
+        // MARK: - VmnetSupport (M23 Stage A: vmnet network 所有ライブラリ)
+
+        .target(
+            name: "VmnetSupport",
+            dependencies: [],
+            path: "Sources/VmnetSupport",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+            ]
+        ),
+
+        // MARK: - PodHost (M23 Stage A: per-pod VM スーパバイザ核ライブラリ)
+
+        .target(
+            name: "PodHost",
+            dependencies: [
+                "KanataCore",
+                "KanataShimAPI",
+                "NetdXPC",
+                "VmnetSupport",
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationOCI", package: "containerization"),
+                .product(name: "ContainerizationExtras", package: "containerization"),
+                .product(name: "GRPCCore", package: "grpc-swift-2"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/PodHost",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+            ]
+        ),
+
         // MARK: - Controller / Runtime libraries (stubs, implemented in M1+)
 
         .target(
@@ -159,13 +194,18 @@ let package = Package(
             dependencies: [
                 "KanataCore",
                 "KanataShimAPI",
+                "PodHost",
+                "VmnetSupport",
                 .product(name: "Containerization", package: "containerization"),
                 .product(name: "GRPCCore", package: "grpc-swift-2"),
                 .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
                 .product(name: "GRPCProtobuf", package: "grpc-swift-protobuf"),
                 .product(name: "Logging", package: "swift-log"),
             ],
-            path: "Sources/PodRuntime"
+            path: "Sources/PodRuntime",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+            ]
         ),
         .target(
             name: "KubeletServer",
@@ -257,6 +297,7 @@ let package = Package(
                 "KanataCore",
                 "KanataShimAPI",
                 "NetdXPC",
+                "PodHost",
                 .product(name: "Containerization", package: "containerization"),
                 .product(name: "ContainerizationOCI", package: "containerization"),
                 .product(name: "ContainerizationExtras", package: "containerization"),
@@ -274,6 +315,7 @@ let package = Package(
             name: "kanata-netd",
             dependencies: [
                 "NetdXPC",
+                "VmnetSupport",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Logging", package: "swift-log"),
             ],
@@ -428,6 +470,21 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/spikes/spike-vmnet-bridge",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+            ]
+        ),
+        .executableTarget(
+            name: "spike-m23-vmnet-census",
+            dependencies: [
+                "SpikeSupport",
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationExtras", package: "containerization"),
+                .product(name: "ContainerizationOCI", package: "containerization"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/spikes/spike-m23-vmnet-census",
             linkerSettings: [
                 .linkedFramework("vmnet"),
             ]

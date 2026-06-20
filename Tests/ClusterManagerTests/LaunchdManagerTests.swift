@@ -247,4 +247,64 @@ struct LaunchdManagerTests {
         #expect(plist.contains("<string>--probe-bin-dir</string>"))
         #expect(plist.contains("<string>/usr/local/share/kanata/probe</string>"))
     }
+
+    // ADR-0022 (M23 Stage C): in-process pod-host を既定にする。
+    @Test("nodePlistContent は既定で --pod-host-mode on を含む")
+    func nodePlistPodHostModeDefault() throws {
+        let paths = try makePaths()
+        let descriptor = try makeDescriptor()
+        let plist = LaunchdManager.nodePlistContent(
+            paths: paths,
+            descriptor: descriptor,
+            kanataBinaryPath: "/usr/local/bin/kanata",
+            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
+            probeBinDir: "/usr/local/share/kanata/probe",
+            kernelPath: "/k",
+            natKernelPath: "/knat",
+            artifactsDir: "/a",
+            homeDir: "/home/user"
+        )
+        #expect(plist.contains("<string>--pod-host-mode</string>"))
+        #expect(plist.contains("<string>on</string>"))
+    }
+
+    // pod 数に比例した graceful 停止のため ExitTimeout を十分大きく取る (SIGKILL 回避)。
+    @Test("nodePlistContent の ExitTimeout は十分大きい (>= 300)")
+    func nodePlistExitTimeout() throws {
+        let paths = try makePaths()
+        let descriptor = try makeDescriptor()
+        let plist = LaunchdManager.nodePlistContent(
+            paths: paths,
+            descriptor: descriptor,
+            kanataBinaryPath: "/usr/local/bin/kanata",
+            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
+            probeBinDir: "/usr/local/share/kanata/probe",
+            kernelPath: "/k",
+            natKernelPath: "/knat",
+            artifactsDir: "/a",
+            homeDir: "/home/user"
+        )
+        #expect(plist.contains("<integer>300</integer>"))
+    }
+
+    // レガシー逃げ道: pod-host-mode=off を明示できる。
+    @Test("nodePlistContent は podHostMode=off を反映する")
+    func nodePlistPodHostModeOff() throws {
+        let paths = try makePaths()
+        let descriptor = try makeDescriptor()
+        let plist = LaunchdManager.nodePlistContent(
+            paths: paths,
+            descriptor: descriptor,
+            kanataBinaryPath: "/usr/local/bin/kanata",
+            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
+            probeBinDir: "/usr/local/share/kanata/probe",
+            kernelPath: "/k",
+            natKernelPath: "/knat",
+            artifactsDir: "/a",
+            homeDir: "/home/user",
+            podHostMode: "off"
+        )
+        #expect(plist.contains("<string>--pod-host-mode</string>"))
+        #expect(plist.contains("<string>off</string>"))
+    }
 }

@@ -9,7 +9,6 @@ import ControlPlane
 import Foundation
 import KanataCore
 import Logging
-import NetdXPC
 import SwiftkubeClient
 
 /// `kanata create cluster <name>` — 新規クラスタを作成し launchd に登録する。
@@ -133,12 +132,14 @@ struct CreateCluster: AsyncParsableCommand {
             try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
         }
 
-        // 7. バイナリパス解決 + カーネル/成果物パス絶対化 + netd plist 書き出し
-        // PKI/kubeconfig 生成は netd 起動後・実サブネット取得後に行う(方針 Z フロー反転)。
+        // 7. バイナリパス解決 + カーネル/成果物パス絶対化
+        // ADR-0022 (M23 Stage C): pod-host 統合により netd は廃止。
+        //   - 旧フロー: netd bootstrap → XPC で実 subnet 取得 → その subnet で PKI 生成。
+        //   - 新フロー: 割当 subnet (SubnetAllocator が返した descriptor.subnet) を直接 PKI に使う。
+        //     run-node が in-process で同じ subnet を hint に vmnet network を 1 つ所有し、
+        //     read-back 値が割当 subnet と一致することを run-node 側で検証する (silent 不整合を防ぐ)。
         // argv[0] が実在しないパスに解決される場合があるため ExecutableResolver 経由で堅牢に解決する。
         let kanataBinaryPath = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
-        let netdBinaryPath = try ExecutableResolver.resolveSibling(
-            kanataPath: kanataBinaryPath, name: "kanata-netd")
         let shimBinaryPath = try ExecutableResolver.resolveSibling(
             kanataPath: kanataBinaryPath, name: "kanata-pod-shim")
 
@@ -159,21 +160,19 @@ struct CreateCluster: AsyncParsableCommand {
             baseDir: FileManager.default.currentDirectoryPath
         )
 
-        let netdPlist = LaunchdManager.netdPlistContent(
-            paths: paths,
-            descriptor: descriptor,
-            netdBinaryPath: netdBinaryPath,
-            kernelPath: resolvedArtifacts.kernelPath,
-            natKernelPath: resolvedArtifacts.natKernelPath,
-            artifactsDir: resolvedArtifacts.artifactsDir,
-            homeDir: NSHomeDirectory()
-        )
-        guard let netdPlistData = netdPlist.data(using: .utf8) else {
-            throw ValidationError("failed to encode netd plist")
+        // 8. node plist 書き出し (ADR-0022: netd plist は廃止、node 1 ジョブのみ)
+        // pod-host モードは既定で in-process (新モデル)。
+        // レガシー (shim spawn + netd) に戻す逃げ道として環境変数 KANATA_LEGACY_POD_HOST=1 を残す。
+        // ただし新モデルが netd ジョブを立てないため、レガシーを使う場合は別途 netd を手当てする必要がある
+        // (レガシー経路は shim 用に温存しているのみで、create cluster の標準フローではない)。
+        let podHostMode = (ProcessInfo.processInfo.environment["KANATA_LEGACY_POD_HOST"] == "1")
+            ? "off"
+            : LaunchdManager.defaultPodHostMode
+        if podHostMode == "off" {
+            logger.warning(
+                "CreateCluster: KANATA_LEGACY_POD_HOST=1 — レガシー shim 経路 (pod-host-mode=off)。新フローは netd ジョブを立てないため、レガシー経路は別途 netd 手当てが必要。"
+            )
         }
-        fm.createFile(atPath: paths.netdPlistPath, contents: netdPlistData)
-
-        // 8. node plist 書き出し
         let nodePlist = LaunchdManager.nodePlistContent(
             paths: paths,
             descriptor: descriptor,
@@ -183,28 +182,25 @@ struct CreateCluster: AsyncParsableCommand {
             kernelPath: resolvedArtifacts.kernelPath,
             natKernelPath: resolvedArtifacts.natKernelPath,
             artifactsDir: resolvedArtifacts.artifactsDir,
-            homeDir: NSHomeDirectory()
+            homeDir: NSHomeDirectory(),
+            podHostMode: podHostMode
         )
         guard let nodePlistData = nodePlist.data(using: .utf8) else {
             throw ValidationError("failed to encode node plist")
         }
         fm.createFile(atPath: paths.nodePlistPath, contents: nodePlistData)
 
-        // 9. netd を先に bootstrap
-        try LaunchdManager.bootstrapNetd(paths: paths, userID: getuid())
+        // 9-10. (ADR-0022 で削除) netd bootstrap + XPC subnet fetch は廃止。
+        // pod-host 統合により run-node が in-process で vmnet network を所有するため、
+        // ここで先に PKI/kubeconfig を生成 → run-node bootstrap → run-node が同じ subnet で
+        // network 作成 → 生成済み PKI で CP 起動、の順を保つ。
+        // PKI に使う subnet は割当値 (descriptor.subnet) を直接使う。
+        // run-node 起動後の read-back 検証で割当 subnet と実 subnet の一致を保証する (KanataCommand)。
 
-        // 10. NetdXPC で実サブネットを取得する(最大 ~10s リトライ)。
-        // netd が vmnet を初期化し XPC サービスを公開するまで数秒かかる。
-        // getNetworkBlob() が返す NetdNetworkInfo.subnet が実サブネット(x.x.x.0)。
-        let actualSubnet = try await fetchActualSubnet(
-            serviceName: paths.netdServiceName,
-            logger: logger
-        )
-
-        // 11. PKI 生成 — apiserverIP/etcdIP は実サブネットの .2/.3
-        let actualSubnetPrefix = actualSubnet.split(separator: ".").prefix(3).joined(separator: ".")
-        let apiserverIP = "\(actualSubnetPrefix).2"
-        let etcdIP = "\(actualSubnetPrefix).3"
+        // 11. PKI 生成 — apiserverIP/etcdIP は割当サブネットの .2/.3
+        let assignedSubnetPrefix = descriptor.subnet.split(separator: ".").prefix(3).joined(separator: ".")
+        let apiserverIP = "\(assignedSubnetPrefix).2"
+        let etcdIP = "\(assignedSubnetPrefix).3"
         try PKIBootstrapper.ensurePKI(
             pkiDir: paths.pkiDir,
             apiserverIP: apiserverIP,
@@ -254,11 +250,11 @@ struct CreateCluster: AsyncParsableCommand {
             logger: logger
         )
 
-        // 14. ClusterDescriptor.subnet を実サブネットに更新
-        descriptor.subnet = actualSubnet
-        try await registry.update(descriptor)
+        // 14. (ADR-0022 で削除) descriptor.subnet は割当値のまま。
+        // run-node の read-back 検証が実 subnet と割当 subnet の一致を保証するため、
+        // ここでの subnet 上書きは不要 (XPC fetch を廃止したことに伴う)。
 
-        // 15. node を bootstrap
+        // 15. node を bootstrap (in-process pod-host。netd ジョブは存在しない)
         try LaunchdManager.bootstrapNode(paths: paths, userID: getuid())
 
         // 16. コントロールプレーン待機 (--no-wait なら従来の fire-and-forget)
@@ -286,56 +282,6 @@ struct CreateCluster: AsyncParsableCommand {
         // 18. 成功メッセージ
         print("Cluster '\(name)' created. Try: kubectl --context kanata-\(name) get nodes")
     }
-}
-
-// MARK: - 実サブネット取得ヘルパー
-
-/// netd XPC サービスに接続し、vmnet が実際に割り当てたサブネット(x.x.x.0)を取得する。
-/// netd が起動・vmnet 初期化を完了するまで最大 ~10s リトライする。
-///
-/// - Parameters:
-///   - serviceName: netd の launchd Mach service 名(`ClusterPaths.netdServiceName`)。
-///   - logger: ロガー。
-/// - Returns: 実サブネット文字列(例: "192.168.64.0")。
-/// - Throws: リトライ上限に達した場合は `ValidationError`。
-private func fetchActualSubnet(serviceName: String, logger: Logger) async throws -> String {
-    let client = NetdClient(serviceName: serviceName)
-    let maxAttempts = 10
-    let retryIntervalNs: UInt64 = 1_000_000_000  // 1 秒
-
-    for attempt in 1...maxAttempts {
-        do {
-            let info = try await client.getNetworkBlob()
-            if let subnet = info.subnet {
-                logger.info(
-                    "fetchActualSubnet: 実サブネット取得成功",
-                    metadata: ["subnet": "\(subnet)", "attempt": "\(attempt)"]
-                )
-                return subnet
-            }
-            // subnet が nil = 旧 netd(M14 以前)。リトライはしない。
-            logger.warning("fetchActualSubnet: subnet が nil — 旧 netd と通信している可能性")
-            throw ValidationError(
-                "netd did not return actual subnet. "
-                + "Ensure kanata-netd is built with M14+ (NetdNetworkInfo.subnet support)."
-            )
-        } catch let err as ValidationError {
-            throw err
-        } catch {
-            logger.debug(
-                "fetchActualSubnet: XPC 失敗、リトライ中",
-                metadata: ["attempt": "\(attempt)", "error": "\(error)"]
-            )
-            if attempt < maxAttempts {
-                try? await Task.sleep(nanoseconds: retryIntervalNs)
-            }
-        }
-    }
-
-    throw ValidationError(
-        "netd did not become ready after \(maxAttempts)s — could not fetch actual subnet. "
-        + "Check logs: /tmp/kanata-netd-<name>.log"
-    )
 }
 
 // MARK: - コントロールプレーン待機ヘルパー
