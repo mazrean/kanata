@@ -223,6 +223,29 @@ struct CreateCluster: AsyncParsableCommand {
             logger: logger
         )
 
+        // 12b. controller-manager.conf / scheduler.conf 生成(server は apiserverIP 実 IP)
+        // cm/scheduler は VM 内で直接 apiserver に繋ぐため 127.0.0.1 ではなく実 IP を使う。
+        try AdminKubeconfig.generateComponentKubeconfig(
+            pkiDir: paths.pkiDir,
+            apiserverIP: apiserverIP,
+            outPath: (paths.pkiDir as NSString).appendingPathComponent("controller-manager.conf"),
+            clusterName: paths.kubeClusterName,
+            contextName: "system:kube-controller-manager",
+            userName: "system:kube-controller-manager",
+            certName: "controller-manager",
+            logger: logger
+        )
+        try AdminKubeconfig.generateComponentKubeconfig(
+            pkiDir: paths.pkiDir,
+            apiserverIP: apiserverIP,
+            outPath: (paths.pkiDir as NSString).appendingPathComponent("scheduler.conf"),
+            clusterName: paths.kubeClusterName,
+            contextName: "system:kube-scheduler",
+            userName: "system:kube-scheduler",
+            certName: "scheduler",
+            logger: logger
+        )
+
         // 13. ~/.kube/config へ非破壊マージ
         let userKubeconfig = "\(NSHomeDirectory())/.kube/config"
         try KubeconfigMerger.mergeNonDestructive(

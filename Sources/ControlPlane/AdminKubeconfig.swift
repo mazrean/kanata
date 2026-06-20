@@ -139,6 +139,117 @@ public enum AdminKubeconfig {
         return outPath
     }
 
+    /// PKI ディレクトリの証明書から control-plane コンポーネント用 kubeconfig を生成する。
+    ///
+    /// admin kubeconfig と異なり、`server` は `apiserverIP` の実 IP を使う。
+    /// cm/scheduler は各自の VM 内で動くため、host-side proxy を経由しない。
+    ///
+    /// - Parameters:
+    ///   - pkiDir:       PKI ファイルが格納されているディレクトリパス。
+    ///   - apiserverIP:  API サーバーの実 IP アドレス（`https://<apiserverIP>:6443` に展開）。
+    ///   - outPath:      出力先 kubeconfig ファイルパス（例: pkiDir/controller-manager.conf）。
+    ///   - clusterName:  clusters[].name。
+    ///   - contextName:  contexts[].name および current-context。
+    ///   - userName:     users[].name および contexts[].context.user。
+    ///   - certName:     クライアント証明書のベース名（例: "controller-manager"）。
+    ///   - logger:       ロガー。
+    /// - Returns: outPath（`@discardableResult`）。
+    @discardableResult
+    public static func generateComponentKubeconfig(
+        pkiDir: String,
+        apiserverIP: String,
+        outPath: String,
+        clusterName: String,
+        contextName: String,
+        userName: String,
+        certName: String,
+        logger: Logger
+    ) throws -> String {
+        // 既存の .conf はスキップ(冪等)
+        if FileManager.default.fileExists(atPath: outPath) {
+            logger.info("AdminKubeconfig: 既存ファイルをスキップ", metadata: ["path": "\(outPath)"])
+            return outPath
+        }
+
+        let caCrtPath  = (pkiDir as NSString).appendingPathComponent("ca.crt")
+        let certPath   = (pkiDir as NSString).appendingPathComponent("\(certName).crt")
+        let keyPath    = (pkiDir as NSString).appendingPathComponent("\(certName).key")
+
+        let caCrtB64  = try base64Contents(of: caCrtPath)
+        let certB64   = try base64Contents(of: certPath)
+        let keyB64    = try base64Contents(of: keyPath)
+
+        // cm/scheduler は VM 内で直接 apiserver に繋ぐため実 IP を使う
+        let server = "https://\(apiserverIP):6443"
+
+        let yaml = """
+            apiVersion: v1
+            kind: Config
+            clusters:
+            - cluster:
+                certificate-authority-data: \(caCrtB64)
+                server: \(server)
+              name: \(clusterName)
+            contexts:
+            - context:
+                cluster: \(clusterName)
+                user: \(userName)
+              name: \(contextName)
+            current-context: \(contextName)
+            users:
+            - name: \(userName)
+              user:
+                client-certificate-data: \(certB64)
+                client-key-data: \(keyB64)
+            """
+
+        // 出力先ディレクトリを作成
+        let outDir = (outPath as NSString).deletingLastPathComponent
+        if !outDir.isEmpty {
+            do {
+                try FileManager.default.createDirectory(
+                    atPath: outDir,
+                    withIntermediateDirectories: true,
+                    attributes: nil
+                )
+            } catch {
+                throw Error.mkdirFailure(path: outDir, underlying: error)
+            }
+        }
+
+        // アトミック書き込み: 一時ファイルに書いてリネーム
+        let tmpPath = outPath + ".tmp.\(ProcessInfo.processInfo.processIdentifier)"
+        guard let data = yaml.data(using: .utf8) else {
+            throw Error.writeFailure(path: tmpPath, underlying: CocoaError(.fileWriteUnknown))
+        }
+
+        do {
+            try data.write(to: URL(fileURLWithPath: tmpPath), options: .atomic)
+        } catch {
+            throw Error.writeFailure(path: tmpPath, underlying: error)
+        }
+
+        try setPermission(path: tmpPath, mode: 0o600)
+
+        do {
+            try FileManager.default.moveItem(atPath: tmpPath, toPath: outPath)
+        } catch {
+            do {
+                _ = try FileManager.default.replaceItemAt(
+                    URL(fileURLWithPath: outPath),
+                    withItemAt: URL(fileURLWithPath: tmpPath),
+                    backupItemName: nil,
+                    options: []
+                )
+            } catch {
+                throw Error.renameFailure(src: tmpPath, dst: outPath, underlying: error)
+            }
+        }
+
+        logger.info("AdminKubeconfig: コンポーネント kubeconfig 生成完了", metadata: ["path": "\(outPath)"])
+        return outPath
+    }
+
     // MARK: - Private Helpers
 
     /// ファイルを読み込み、base64 改行なし文字列として返す。

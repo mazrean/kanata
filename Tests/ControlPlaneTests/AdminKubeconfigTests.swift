@@ -206,3 +206,151 @@ struct AdminKubeconfigTests {
         #expect(FileManager.default.fileExists(atPath: outPath), "outPath が生成されていない")
     }
 }
+
+// MARK: - generateComponentKubeconfig テスト
+
+@Suite("AdminKubeconfig.generateComponentKubeconfig")
+struct AdminKubeconfigComponentTests {
+    private let logger = Logger(label: "test.componentkubeconfig")
+
+    private func makePKIAndGenerateComponent(
+        apiserverIP: String = "192.168.210.2",
+        certName: String = "controller-manager",
+        userName: String = "system:kube-controller-manager"
+    ) throws -> (pkiDir: String, outPath: String) {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("compkube-\(UUID().uuidString)")
+            .path
+        let pkiDir = (base as NSString).appendingPathComponent("pki")
+        let outPath = (pkiDir as NSString).appendingPathComponent("\(certName).conf")
+
+        try PKIBootstrapper.ensurePKI(
+            pkiDir: pkiDir,
+            apiserverIP: apiserverIP,
+            etcdIP: "192.168.210.3",
+            logger: logger
+        )
+
+        try AdminKubeconfig.generateComponentKubeconfig(
+            pkiDir: pkiDir,
+            apiserverIP: apiserverIP,
+            outPath: outPath,
+            clusterName: "kanata",
+            contextName: userName,
+            userName: userName,
+            certName: certName,
+            logger: logger
+        )
+
+        return (pkiDir, outPath)
+    }
+
+    @Test("generateComponentKubeconfig: controller-manager.conf が生成される")
+    func controllerManagerConfExists() throws {
+        let (base, outPath) = try makePKIAndGenerateComponent(
+            certName: "controller-manager",
+            userName: "system:kube-controller-manager"
+        )
+        defer { try? FileManager.default.removeItem(atPath: (base as NSString).deletingLastPathComponent) }
+
+        #expect(FileManager.default.fileExists(atPath: outPath), "controller-manager.conf が生成されていない")
+    }
+
+    @Test("generateComponentKubeconfig: scheduler.conf が生成される")
+    func schedulerConfExists() throws {
+        let (base, outPath) = try makePKIAndGenerateComponent(
+            certName: "scheduler",
+            userName: "system:kube-scheduler"
+        )
+        defer { try? FileManager.default.removeItem(atPath: (base as NSString).deletingLastPathComponent) }
+
+        #expect(FileManager.default.fileExists(atPath: outPath), "scheduler.conf が生成されていない")
+    }
+
+    @Test("generateComponentKubeconfig: server が apiserverIP の実 IP を使う(127.0.0.1 ではない)")
+    func serverURLIsApiserverIP() throws {
+        let apiserverIP = "192.168.210.2"
+        let (base, outPath) = try makePKIAndGenerateComponent(apiserverIP: apiserverIP)
+        defer { try? FileManager.default.removeItem(atPath: (base as NSString).deletingLastPathComponent) }
+
+        let content = try String(contentsOfFile: outPath, encoding: .utf8)
+        #expect(
+            content.contains("https://\(apiserverIP):6443"),
+            "server URL が https://\(apiserverIP):6443 でない"
+        )
+        #expect(
+            !content.contains("https://127.0.0.1:6443"),
+            "server URL が 127.0.0.1 になっている(cm/scheduler は実 IP が必要)"
+        )
+    }
+
+    @Test("generateComponentKubeconfig: user 名が system:kube-controller-manager")
+    func controllerManagerUserName() throws {
+        let userName = "system:kube-controller-manager"
+        let (base, outPath) = try makePKIAndGenerateComponent(
+            certName: "controller-manager",
+            userName: userName
+        )
+        defer { try? FileManager.default.removeItem(atPath: (base as NSString).deletingLastPathComponent) }
+
+        let content = try String(contentsOfFile: outPath, encoding: .utf8)
+        let parsed = try Yams.load(yaml: content) as? [String: Any]
+        let p = try #require(parsed)
+
+        let users = try #require(p["users"] as? [[String: Any]])
+        #expect(users.first?["name"] as? String == userName, "users[0].name が \(userName) でない")
+        #expect(p["current-context"] as? String == userName, "current-context が \(userName) でない")
+    }
+
+    @Test("generateComponentKubeconfig: user 名が system:kube-scheduler")
+    func schedulerUserName() throws {
+        let userName = "system:kube-scheduler"
+        let (base, outPath) = try makePKIAndGenerateComponent(
+            certName: "scheduler",
+            userName: userName
+        )
+        defer { try? FileManager.default.removeItem(atPath: (base as NSString).deletingLastPathComponent) }
+
+        let content = try String(contentsOfFile: outPath, encoding: .utf8)
+        let parsed = try Yams.load(yaml: content) as? [String: Any]
+        let p = try #require(parsed)
+
+        let users = try #require(p["users"] as? [[String: Any]])
+        #expect(users.first?["name"] as? String == userName, "users[0].name が \(userName) でない")
+        #expect(p["current-context"] as? String == userName, "current-context が \(userName) でない")
+    }
+
+    @Test("generateComponentKubeconfig: 出力ファイルのパーミッションが 0600")
+    func outputPermission() throws {
+        let (base, outPath) = try makePKIAndGenerateComponent()
+        defer { try? FileManager.default.removeItem(atPath: (base as NSString).deletingLastPathComponent) }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: outPath)
+        let perm = attrs[.posixPermissions] as? Int
+        #expect(perm == 0o600, "controller-manager.conf のパーミッションが 0600 でない: \(String(format: "%04o", perm ?? 0))")
+    }
+
+    @Test("generateComponentKubeconfig: 既存ファイルがある場合はスキップ(冪等)")
+    func idempotent() throws {
+        let apiserverIP = "192.168.210.2"
+        let (base, outPath) = try makePKIAndGenerateComponent(apiserverIP: apiserverIP)
+        defer { try? FileManager.default.removeItem(atPath: (base as NSString).deletingLastPathComponent) }
+
+        // 2 回目は例外を投げないこと
+        #expect(throws: Never.self) {
+            try AdminKubeconfig.generateComponentKubeconfig(
+                pkiDir: base,
+                apiserverIP: apiserverIP,
+                outPath: outPath,
+                clusterName: "kanata",
+                contextName: "system:kube-controller-manager",
+                userName: "system:kube-controller-manager",
+                certName: "controller-manager",
+                logger: logger
+            )
+        }
+        // 内容が変わっていないこと
+        let content = try String(contentsOfFile: outPath, encoding: .utf8)
+        #expect(content.contains("https://\(apiserverIP):6443"), "冪等後も server URL が正しくない")
+    }
+}
