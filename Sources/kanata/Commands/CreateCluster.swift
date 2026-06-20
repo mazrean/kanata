@@ -55,6 +55,10 @@ struct CreateCluster: AsyncParsableCommand {
     @Option(help: "Directory containing the kanata-probe binary (default: auto-detect brew/dev layout).")
     var probeBinDir: String = ""
 
+    /// gw-image OCI Layout ディレクトリの絶対パス。省略時は brew/dev レイアウトから自動検出。
+    @Option(help: "Directory containing the gw-image OCI layout (default: auto-detect brew/dev layout).")
+    var gwImageDir: String = ""
+
     mutating func run() async throws {
         // root ガード: gui/<uid> ドメインと ~/.kanata はログインセッションを必要とする。
         // root (uid 0) には GUI セッションがないため launchctl bootstrap gui/0 が失敗する。
@@ -146,14 +150,30 @@ struct CreateCluster: AsyncParsableCommand {
         // argv[0] が実在しないパスに解決される場合があるため ExecutableResolver 経由で堅牢に解決する。
         let kanataBinaryPath = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
 
+        // artifacts-dir は OCI キャッシュ/rootfs を書き出す書込可能ディレクトリ。
+        // brew インストールでは cwd に .artifacts が無く(read-only な brew prefix にも書けない)ため、
+        // デフォルト値かつ cwd に .artifacts が存在しない場合は per-cluster の書込可能ディレクトリへ退避する。
+        // dev(リポジトリ cwd に .artifacts が在る)は挙動不変。
+        var artifactsDirInput = artifactsDir
+        if artifactsDir == ".artifacts" {
+            let cwdArtifacts = "\(FileManager.default.currentDirectoryPath)/.artifacts"
+            if !fm.fileExists(atPath: cwdArtifacts) {
+                artifactsDirInput = "\(paths.stateDir)/artifacts"
+                try fm.createDirectory(atPath: artifactsDirInput, withIntermediateDirectories: true)
+            }
+        }
+
         // kernel/nat-kernel/artifacts-dir のデフォルトが相対パスのため、
         // kanata 起動時の cwd 基準で絶対化する(plist の WorkingDirectory はクラスタ状態ディレクトリなので
-        // そこ基準で解決すると存在しないパスになる)。解決失敗時はここで throw され bootstrap に入らない。
+        // そこ基準で解決すると存在しないパスになる)。kernel/nat-kernel は cwd で見つからなければ
+        // brew レイアウト(<binDir>/../share/kanata/...)へフォールバックする。
+        // 解決失敗時はここで throw され bootstrap に入らない。
         let resolvedArtifacts = try ArtifactPaths.resolve(
             kernelPath: kernelPath,
             natKernelPath: natKernelPath,
-            artifactsDir: artifactsDir,
-            baseDir: FileManager.default.currentDirectoryPath
+            artifactsDir: artifactsDirInput,
+            baseDir: FileManager.default.currentDirectoryPath,
+            kanataBinaryPath: kanataBinaryPath
         )
 
         // probe バイナリディレクトリを解決する。probe が存在しない場合はここで fail-fast する。
@@ -162,6 +182,14 @@ struct CreateCluster: AsyncParsableCommand {
             kanataBinaryPath: kanataBinaryPath,
             baseDir: FileManager.default.currentDirectoryPath
         )
+
+        // gw-image OCI Layout を解決する。見つからなくても gateway はレジストリ pull に
+        // フォールバックできるため fail-fast せず空文字列を渡す(run-node 側で再解決される)。
+        let resolvedGwImageDir = (try? GwImagePathResolver.resolve(
+            explicit: gwImageDir,
+            kanataBinaryPath: kanataBinaryPath,
+            baseDir: FileManager.default.currentDirectoryPath
+        )) ?? ""
 
         // 8. node plist 書き出し (ADR-0022: netd plist は廃止、node 1 ジョブのみ)
         let nodePlist = LaunchdManager.nodePlistContent(
@@ -172,6 +200,7 @@ struct CreateCluster: AsyncParsableCommand {
             kernelPath: resolvedArtifacts.kernelPath,
             natKernelPath: resolvedArtifacts.natKernelPath,
             artifactsDir: resolvedArtifacts.artifactsDir,
+            gwImageDir: resolvedGwImageDir,
             homeDir: NSHomeDirectory()
         )
         guard let nodePlistData = nodePlist.data(using: .utf8) else {

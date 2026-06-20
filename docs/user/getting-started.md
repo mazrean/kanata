@@ -44,7 +44,7 @@ kanata create cluster dev
 4. `~/.kube/config` に context `kanata-dev` を非破壊追記
    - 既存の cluster / context / ユーザーはすべて温存
    - `current-context` は変更しない
-5. launchd に `io.kanata.netd.dev` と `io.kanata.kanata.dev` を登録・起動
+5. launchd に `io.kanata.kanata.dev` を登録・起動
 
 > 初回起動時、macOS がシステム権限 (vmnet フレームワーク) の許可を求める場合がある。
 > システム環境設定 → プライバシーとセキュリティ で許可すること。

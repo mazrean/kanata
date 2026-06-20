@@ -34,6 +34,10 @@ struct ArtifactPathsTests {
         }
     }
 
+    /// brew レイアウト検出に使う架空の kanata バイナリパス。
+    /// `<binDir>/../share/kanata/...` = `/opt/kanata/share/kanata/...` に解決される。
+    private static let kanataBin = "/opt/kanata/bin/kanata"
+
     // MARK: - 相対パス → 絶対化
 
     @Test("相対パスは baseDir を基準に絶対化される")
@@ -47,6 +51,7 @@ struct ArtifactPathsTests {
             natKernelPath: "nat-kernel",
             artifactsDir:  "artifacts",
             baseDir:       "/base",
+            kanataBinaryPath: Self.kanataBin,
             fileManager:   fm
         )
 
@@ -68,6 +73,7 @@ struct ArtifactPathsTests {
             natKernelPath: "/abs/nat-kernel",
             artifactsDir:  "/abs/artifacts",
             baseDir:       "/base",
+            kanataBinaryPath: Self.kanataBin,
             fileManager:   fm
         )
 
@@ -87,6 +93,7 @@ struct ArtifactPathsTests {
             natKernelPath: "/abs/nat-kernel",
             artifactsDir:  "artifacts",
             baseDir:       "/base",
+            kanataBinaryPath: Self.kanataBin,
             fileManager:   fm
         )
 
@@ -95,9 +102,58 @@ struct ArtifactPathsTests {
         #expect(result.artifactsDir  == "/base/artifacts")
     }
 
+    // MARK: - brew レイアウトフォールバック
+
+    @Test("kernel/nat-kernel が cwd で見つからなければ brew レイアウトへフォールバックする")
+    func relativeKernelFallsBackToBrewLayout() throws {
+        let fm = MockFileManager()
+        // cwd (/base) には存在しない。brew レイアウトのみに存在する。
+        fm.readableFiles = [
+            "/opt/kanata/share/kanata/kernel/vmlinux",
+            "/opt/kanata/share/kanata/nat-kernel/vmlinux",
+        ]
+        fm.directories = ["/base/artifacts"]
+
+        let result = try ArtifactPaths.resolve(
+            kernelPath:    ".artifacts/kernel/vmlinux",
+            natKernelPath: ".artifacts/nat-kernel/vmlinux",
+            artifactsDir:  "artifacts",
+            baseDir:       "/base",
+            kanataBinaryPath: Self.kanataBin,
+            fileManager:   fm
+        )
+
+        #expect(result.kernelPath    == "/opt/kanata/share/kanata/kernel/vmlinux")
+        #expect(result.natKernelPath == "/opt/kanata/share/kanata/nat-kernel/vmlinux")
+    }
+
+    @Test("cwd と brew の両方にあれば cwd (dev) が優先される")
+    func devLayoutWinsOverBrew() throws {
+        let fm = MockFileManager()
+        fm.readableFiles = [
+            "/base/.artifacts/kernel/vmlinux",
+            "/base/.artifacts/nat-kernel/vmlinux",
+            "/opt/kanata/share/kanata/kernel/vmlinux",
+            "/opt/kanata/share/kanata/nat-kernel/vmlinux",
+        ]
+        fm.directories = ["/base/artifacts"]
+
+        let result = try ArtifactPaths.resolve(
+            kernelPath:    ".artifacts/kernel/vmlinux",
+            natKernelPath: ".artifacts/nat-kernel/vmlinux",
+            artifactsDir:  "artifacts",
+            baseDir:       "/base",
+            kanataBinaryPath: Self.kanataBin,
+            fileManager:   fm
+        )
+
+        #expect(result.kernelPath    == "/base/.artifacts/kernel/vmlinux")
+        #expect(result.natKernelPath == "/base/.artifacts/nat-kernel/vmlinux")
+    }
+
     // MARK: - 欠損エラー
 
-    @Test("kernelPath が存在しない場合は notFound を throw する")
+    @Test("kernelPath が存在しない場合は throw する")
     func missingKernelThrows() throws {
         let fm = MockFileManager()
         // kernelPath を登録しない
@@ -110,12 +166,13 @@ struct ArtifactPathsTests {
                 natKernelPath: "nat-kernel",
                 artifactsDir:  "artifacts",
                 baseDir:       "/base",
+                kanataBinaryPath: Self.kanataBin,
                 fileManager:   fm
             )
         }
     }
 
-    @Test("natKernelPath が存在しない場合は notFound を throw する")
+    @Test("natKernelPath が存在しない場合は throw する")
     func missingNatKernelThrows() throws {
         let fm = MockFileManager()
         fm.readableFiles = ["/base/kernel"]
@@ -128,6 +185,7 @@ struct ArtifactPathsTests {
                 natKernelPath: "nat-kernel",
                 artifactsDir:  "artifacts",
                 baseDir:       "/base",
+                kanataBinaryPath: Self.kanataBin,
                 fileManager:   fm
             )
         }
@@ -145,6 +203,7 @@ struct ArtifactPathsTests {
                 natKernelPath: "nat-kernel",
                 artifactsDir:  "artifacts",
                 baseDir:       "/base",
+                kanataBinaryPath: Self.kanataBin,
                 fileManager:   fm
             )
         }
@@ -163,28 +222,52 @@ struct ArtifactPathsTests {
                 natKernelPath: "nat-kernel",
                 artifactsDir:  "artifacts",
                 baseDir:       "/base",
+                kanataBinaryPath: Self.kanataBin,
                 fileManager:   fm
             )
         }
     }
 
-    @Test("notFound エラーは欠損パスを含むメッセージを返す")
-    func notFoundDescriptionContainsPath() throws {
+    @Test("絶対指定の欠損は notFound(path:) を返す")
+    func absoluteMissingThrowsNotFoundPath() throws {
         let fm = MockFileManager()
         fm.readableFiles = []
         fm.directories   = []
 
         do {
-            try ArtifactPaths.resolve(
+            _ = try ArtifactPaths.resolve(
                 kernelPath:    "/missing/kernel",
                 natKernelPath: "/missing/nat-kernel",
                 artifactsDir:  "/missing/artifacts",
                 baseDir:       "/base",
+                kanataBinaryPath: Self.kanataBin,
                 fileManager:   fm
             )
             Issue.record("notFound が throw されるべき")
         } catch ArtifactPathError.notFound(let path) {
             #expect(path == "/missing/kernel")
+        }
+    }
+
+    @Test("相対指定の欠損は notFoundSearched に dev/brew 両候補を含む")
+    func relativeMissingThrowsNotFoundSearched() throws {
+        let fm = MockFileManager()
+        fm.readableFiles = []
+        fm.directories   = []
+
+        do {
+            _ = try ArtifactPaths.resolve(
+                kernelPath:    ".artifacts/kernel/vmlinux",
+                natKernelPath: ".artifacts/nat-kernel/vmlinux",
+                artifactsDir:  "artifacts",
+                baseDir:       "/base",
+                kanataBinaryPath: Self.kanataBin,
+                fileManager:   fm
+            )
+            Issue.record("notFoundSearched が throw されるべき")
+        } catch ArtifactPathError.notFoundSearched(let searched) {
+            #expect(searched.contains("/base/.artifacts/kernel/vmlinux"))
+            #expect(searched.contains("/opt/kanata/share/kanata/kernel/vmlinux"))
         }
     }
 }

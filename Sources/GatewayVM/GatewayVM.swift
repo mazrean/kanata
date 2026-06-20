@@ -95,6 +95,9 @@ public actor GatewayVM: GatewayControl {
     private let coreDNSConfigDir: String
     /// ImageStore のパス (.artifacts/images)。gw イメージの local import に使用。
     private let imagesDir: String
+    /// gw-image OCI Layout ディレクトリ (read-only バンドル資産)。
+    /// 空の場合は後方互換で `<imagesDir>/../gw-image` を使う。
+    private let gwImageDir: String
     private let logger: Logger
 
     // MARK: 定数
@@ -128,6 +131,7 @@ public actor GatewayVM: GatewayControl {
         runDir: String = "\(NSHomeDirectory())/.kanata/run",
         coreDNSConfigDir: String = "",
         imagesDir: String = "\(NSHomeDirectory())/.kanata/.artifacts/images",
+        gwImageDir: String = "",
         logger: Logger
     ) {
         self.natKernelPath = natKernelPath
@@ -138,6 +142,7 @@ public actor GatewayVM: GatewayControl {
         // --cp-dns-config-dir で上書きされた場合はその値をそのまま使う。
         self.coreDNSConfigDir = coreDNSConfigDir.isEmpty ? "\(runDir)/coredns" : coreDNSConfigDir
         self.imagesDir = imagesDir
+        self.gwImageDir = gwImageDir
 
         // .1=host bridge と衝突するため .5 を gateway VM に割り当てる (Z: IPスキーム)
         // .1=host bridge, .2=apiserver, .3=etcd, .4=coreDNS, .5=gateway VM
@@ -175,7 +180,8 @@ public actor GatewayVM: GatewayControl {
         // gw イメージを ImageStore に import する (ローカル OCI Layout から)。
         // shim の CreatePod が store.get() でヒットするため network pull が不要になる。
         // OCI Layout ディレクトリが存在しない場合は警告して続行 (shim が pull を試みる)。
-        let gwOCIDir = "\(imagesDir)/../\(Self.gwImageOCIDirName)"
+        // gwImageDir が解決済み(brew/dev)ならそれを使い、空なら後方互換で <imagesDir>/../gw-image を導出する。
+        let gwOCIDir = gwImageDir.isEmpty ? "\(imagesDir)/../\(Self.gwImageOCIDirName)" : gwImageDir
         let gwOCIURL = URL(fileURLWithPath: gwOCIDir).standardized
         if FileManager.default.fileExists(atPath: gwOCIURL.path) {
             do {

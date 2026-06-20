@@ -20,44 +20,7 @@
 | `ClientCSRBootstrapper.swift` | bootstrap token → node client cert 取得フロー (ADR-0013) |
 | `Version.swift` | `KanataVersion.current` — `--version` フラグに使用 |
 
-**依存モジュール**: `KanataCore`, `NetdXPC`, `NodeController`, `PodController`, `PodRuntime`, `KubeletServer`, `GatewayVM`, `StaticPodSource`, `ControlPlane`
-
----
-
-### `kanata-pod-shim`
-
-**役割**: Pod 1 つにつき 1 プロセスが起動するシムプロセス。kanata 本体がクラッシュしても Pod VM を生かし続ける (ADR-0004)。
-
-**主要な型 / エントリポイント**
-
-| ファイル | 内容 |
-|---|---|
-| `main.swift` | エントリポイント。CLI フラグ解析・shim サービス起動 |
-| `KanataPodShim.swift` | shim actor 本体。VM ライフサイクル管理 |
-| `ShimService.swift` | `PodShim` gRPC サービス実装 (`CreatePod`, `Status`, `StopPod`, `Exec`, `Statistics`) |
-| `CRILogWriter.swift` | CRI ログ形式 (`<ts> <stream> <flags> <msg>`) でコンテナログを書き出す |
-
-`VZVirtualMachine`・`VmnetNetwork`・`LinuxPod` はすべてこのプロセスが所有する。
-ソケットパス: `/tmp/kanata-shim-<pod-uid>.sock`。
-
-**依存モジュール**: `KanataCore`, `KanataShimAPI`, `NetdXPC`, `Containerization`, `ContainerizationOCI`, `ContainerizationExtras`
-
----
-
-### `kanata-netd`
-
-**役割**: vmnet の `VmnetNetwork` を所有する特権デーモン。vmnet framework は呼び出しプロセスが持ち続ける必要があるため、独立プロセスとして常駐する。
-
-**主要な型 / エントリポイント**
-
-| ファイル | 内容 |
-|---|---|
-| `main.swift` | エントリポイント。XPC Mach service `io.kanata.netd` を公開 |
-
-XPC `getNetworkBlob` ルートに応答し、`vmnet_network_copy_serialization` の生 `xpc_object_t` を返す。
-レスポンスには vmnet が実際に払い出した subnet と mask も含まれる (M14 subnet 自動整合)。
-
-**依存モジュール**: `NetdXPC`
+**依存モジュール**: `KanataCore`, `NodeController`, `PodController`, `PodRuntime`, `KubeletServer`, `GatewayVM`, `StaticPodSource`, `ControlPlane`, `ClusterManager`
 
 ---
 
@@ -65,7 +28,7 @@ XPC `getNetworkBlob` ルートに応答し、`vmnet_network_copy_serialization` 
 
 ### `KanataCore`
 
-**役割**: kanata / kanata-pod-shim が共有するコア型・ユーティリティ。ロギング初期化・設定・低レベル HTTP クライアントを含む。
+**役割**: kanata が利用するコア型・ユーティリティ。ロギング初期化・設定・低レベル HTTP クライアントを含む。
 
 **主要な型**
 
@@ -85,7 +48,7 @@ XPC `getNetworkBlob` ルートに応答し、`vmnet_network_copy_serialization` 
 
 ### `KanataShimAPI`
 
-**役割**: kanata ↔ kanata-pod-shim の IPC 契約。`shim.proto` の手書き Swift スタブを提供する。
+**役割**: `PodHost`(`PodShimService`) と `PodRuntime` の間の in-process IPC 契約。`shim.proto` の手書き Swift スタブを提供する。ループバック UDS gRPC 経由で使用される。
 
 **主要な型**
 
@@ -101,20 +64,35 @@ XPC `getNetworkBlob` ルートに応答し、`vmnet_network_copy_serialization` 
 
 ---
 
-### `NetdXPC`
+### `VmnetSupport`
 
-**役割**: `kanata-netd` と `kanata-pod-shim` の間の XPC プロトコル定数を定義する軽量ライブラリ。
+**役割**: vmnet framework の `VmnetNetwork` 所有を in-process で管理するライブラリ。
+vmnet ネットワーク所有権は `kanata` プロセス内に直接持ち、外部デーモン不要 (M23 Stage A)。
 
-**主要な定数**
+**主要な型**
 
-| 定数 | 内容 |
+| 型 | 内容 |
 |---|---|
-| `netdServiceName` | `"io.kanata.netd"` — Mach service 名 |
-| `netdRouteKey` / `netdRouteGetBlob` | XPC メッセージのルートキー |
-| `netdBlobKey` | ネットワーク blob のキー |
-| `netdSubnetKey` / `netdMaskKey` | vmnet 実 subnet / mask のキー |
+| `VmnetNetworkOwner` | `VmnetNetwork` のライフサイクル管理 |
 
-**依存**: `Logging`
+**依存**: `vmnet` (リンカフレームワーク)
+
+---
+
+### `PodHost`
+
+**役割**: Pod 1 つにつき 1 つの `PodShimService` を in-process で管理するライブラリ。
+`VZVirtualMachine`・`VmnetNetwork`・`LinuxPod` はこのモジュールが所有する。
+ソケットパス: `/tmp/kanata-shim-<pod-uid>.sock` (ループバック UDS gRPC)。
+
+**主要な型**
+
+| 型 | 内容 |
+|---|---|
+| `PodShimService` | `PodShim` gRPC サービス実装 (`CreatePod`, `Status`, `StopPod`, `Exec`, `Statistics`) |
+| `CRILogWriter` | CRI ログ形式 (`<ts> <stream> <flags> <msg>`) でコンテナログを書き出す |
+
+**依存**: `KanataCore`, `KanataShimAPI`, `VmnetSupport`, `Containerization`, `ContainerizationOCI`, `ContainerizationExtras`, `GRPCCore`
 
 ---
 
@@ -160,21 +138,21 @@ apiserver watch と同一のワークキューで処理する。
 
 ### `PodRuntime`
 
-**役割**: Pod VM のライフサイクル管理。shim の spawn・gRPC 接続・IP 割当・recover を担う。
+**役割**: Pod VM のライフサイクル管理。in-process `PodHost` の起動・ループバック gRPC 接続・IP 割当・recover を担う。
 
 **主要な型**
 
 | 型 | 内容 |
 |---|---|
 | `PodRuntime` | プロトコル: `startPod`, `stopPod`, `statusPod`, `execInPod`, `statistics` 等 |
-| `PodRuntimeImpl` | 実装 actor。shim spawn・UDS gRPC client・IP プール管理 |
+| `PodRuntimeImpl` | 実装 actor。`PodHost` 起動・ループバック UDS gRPC client・IP プール管理 |
 | `PodRuntimeImpl+ExecRunner` | exec streaming の実装 |
 | `PodRuntimeImpl+PortForwardIndex` | portforward セッションのインデックス管理 |
 
-orphan shim の検出・掃除 (`PIDファイル + kill(pid,0)`) も `PodRuntimeImpl` が起動時に実行する。
-`recoverPods` で kanata 再起動後に既存 shim に再接続する。
+起動時に孤立ソケット/PID ファイルの検出・掃除も実行する。
+`recoverPods` で kanata 再起動後に既存 in-process shim サービスに再接続する。
 
-**依存**: `KanataCore`, `KanataShimAPI`, `Containerization`, `GRPCCore`, `GRPCNIOTransportHTTP2`, `GRPCProtobuf`, `Logging`
+**依存**: `KanataCore`, `KanataShimAPI`, `PodHost`, `VmnetSupport`, `Containerization`, `GRPCCore`, `GRPCNIOTransportHTTP2`, `GRPCProtobuf`, `Logging`
 
 ---
 
@@ -265,17 +243,30 @@ manifest の SHA-256 から安定 UID を生成する。`kanata.io/static-pod-ip
 
 ---
 
+### `ClusterManager`
+
+**役割**: クラスタごとのパス・メタデータを一元管理する。ADR-0021 の F-0 (per-cluster パス設計)。
+クラスタ名ごとに独立した設定ディレクトリ・ソケットパス・ポートを導出する唯一のソース。
+
+**主要な型**
+
+| 型 | 内容 |
+|---|---|
+| `ClusterManager` | クラスタの作成・削除・列挙 |
+| `ClusterPaths` | クラスタ名から全パスを導出する値型 |
+
+**依存**: `ControlPlane`, `KanataCore`
+
+---
+
 ## スパイク (`spikes/`)
 
-M0 で実施した実証実験コード。ADR 採択後は削除予定 (ADR-0007)。
+実証実験コード。ADR 採択後は削除予定 (ADR-0007)。
 
 | ターゲット | 内容 |
 |---|---|
-| `spike-s1-pod` | LinuxPod / OCI イメージ起動の基礎実証 |
-| `spike-s3-exec-server` | WebSocket exec の基礎実証 |
-| `spike-s4-parent` / `spike-s4-shim` | シムプロセス liveness の実証 (ADR-0004 の根拠) |
-| `spike-s5-proc-a/b/net` | クロスプロセス vmnet 共有の実証 (ADR-0008 の根拠) |
-| `spike-xpc-gate` | XPC 経由の vmnet blob 転送実証 |
-| `spike-two-shim` | 2 shim 間通信の実証 |
+| `spike-two-shim` | 2 shim 間通信の実証 (現役: `Sources/spikes/spike-two-shim/`) |
+| `spike-m23-vmnet-census` | M23 vmnet 予約モデル実測 (現役: `Sources/spikes/spike-m23-vmnet-census/`) |
 
+以前実施した初期スパイク (spike-s1〜s5, spike-xpc-gate) は ADR 採択後に削除済み。
 各スパイクの結果は `docs/spikes/` に記録されている。

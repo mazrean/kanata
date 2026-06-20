@@ -1,7 +1,7 @@
 # kanata 設定リファレンス
 
-kanata (`kanata`) と kanata-netd (`kanata-netd`) の全 CLI フラグを網羅する。
-フラグ名・デフォルト値・説明はソースコード (`Sources/kanata/KanataCommand.swift`, `Sources/kanata-netd/main.swift`) から直接引用している。
+kanata の全 CLI フラグを網羅する。
+フラグ名・デフォルト値・説明はソースコード (`Sources/kanata/KanataCommand.swift`) から直接引用している。
 
 ---
 
@@ -63,11 +63,9 @@ kanata \
 | `--kubeconfig` | `~/.kube/config` | kubeconfig ファイルのパス。未指定（デフォルト）かつ `--control-plane on` の場合は self-host モードとみなし、kanata 起動時に `~/.kanata/admin.kubeconfig` を自動生成してそちらを接続先に使う（`KanataCommand.defaultKubeconfigPath` 定数で判定） |
 | `--kubelet-port` | `10250` | kubelet HTTPS ポート番号 |
 | `--kube-context` | `""` (現在のコンテキスト) | 使用する Kubernetes コンテキスト名。空の場合は `current-context` を使用 |
-| `--shim-binary` | `""` (kanata と同ディレクトリの `kanata-pod-shim`) | kanata-pod-shim バイナリのパス。空の場合は kanata 本体と同ディレクトリを使用 |
 | `--artifacts-dir` | `.artifacts` | OCI イメージキャッシュと rootfs イメージのディレクトリ |
-| `--run-dir` | `~/.kanata/run` | shim ソケット・PID ファイル用の実行ディレクトリ |
+| `--run-dir` | `~/.kanata/run` | 実行ディレクトリ(PID ファイル等) |
 | `--pod-subnet` | `192.168.200.0` | Pod IP 払い出しに使う vmnet サブネットベースアドレス(例: `192.168.200.0`) |
-| `--netd-service` | `io.kanata.netd` | kanata-netd の launchd Mach サービス名 |
 | `--nat-kernel-path` | `.artifacts/nat-kernel/vmlinux` | ゲートウェイ VM 用 NAT カーネルイメージのパス |
 
 ### 認証・認可フラグ
@@ -114,33 +112,18 @@ kanata \
 
 ---
 
-## kanata-netd
-
-kanata-netd は vmnet ネットワークオーナープロセス。launchd Mach サービス(`io.kanata.netd`)として動作し、vmnet blob を XPC 経由で配布する。
-
-| フラグ | デフォルト値 | 説明 |
-|---|---|---|
-| `--subnet` | `192.168.200.0` | vmnet サブネット(`x.x.x.0` 形式) |
-| `--mask` | `255.255.255.0` | サブネットマスク |
-
-> **注意**: vmnet は要求したサブネットと実際に割り当てられるサブネットが異なる場合がある(既存ルートとの衝突等)。kanata-netd は実際に割り当てられたサブネット(actual subnet)を権威として配布し、kanata 本体が起動時に `--pod-subnet` の値を実 subnet に自動整合する。
-
----
-
 ## 設定例
 
 ### self-host モード（デフォルト）
 
-`brew install` 後に launchd から自動起動される構成。追加の引数は不要。
+`kanata create cluster dev` で launchd から自動起動される構成。追加の引数は不要。
 
 ```bash
 # launchd plist のデフォルト起動と等価（引数なし = self-host モード）
 kanata \
   --kernel-path $(brew --prefix)/share/kanata/kernel/vmlinux \
   --nat-kernel-path $(brew --prefix)/share/kanata/nat-kernel/vmlinux \
-  --shim-binary $(brew --prefix)/bin/kanata-pod-shim \
-  --pod-subnet 192.168.210.0 \
-  --netd-service io.kanata.netd
+  --pod-subnet 192.168.210.0
 ```
 
 ### 外部クラスタに接続するだけの用途(CP 無効)

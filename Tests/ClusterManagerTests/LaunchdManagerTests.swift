@@ -41,6 +41,7 @@ struct LaunchdManagerTests {
             kernelPath: "/usr/local/share/kanata/vmlinux",
             natKernelPath: "/usr/local/share/kanata/vmlinux-nat",
             artifactsDir: "/usr/local/var/kanata/artifacts",
+            gwImageDir: "/usr/local/share/kanata/gw-image",
             homeDir: "/home/user"
         )
         #expect(plist.contains("<string>io.kanata.kanata.dev</string>"))
@@ -58,6 +59,7 @@ struct LaunchdManagerTests {
             kernelPath: "/k",
             natKernelPath: "/knat",
             artifactsDir: "/a",
+            gwImageDir: "/usr/local/share/kanata/gw-image",
             homeDir: "/home/user"
         )
         #expect(plist.contains("<string>run-node</string>"))
@@ -77,6 +79,7 @@ struct LaunchdManagerTests {
             kernelPath: "/k",
             natKernelPath: "/knat",
             artifactsDir: "/a",
+            gwImageDir: "/usr/local/share/kanata/gw-image",
             homeDir: "/home/user"
         )
         #expect(plist.contains("<key>WorkingDirectory</key>"))
@@ -96,6 +99,7 @@ struct LaunchdManagerTests {
             kernelPath: "/k",
             natKernelPath: "/knat",
             artifactsDir: "/a",
+            gwImageDir: "/usr/local/share/kanata/gw-image",
             homeDir: "/home/user"
         )
         #expect(plist.contains("<key>HOME</key>"))
@@ -114,6 +118,7 @@ struct LaunchdManagerTests {
             kernelPath: "/usr/local/share/kanata/vmlinux",
             natKernelPath: "/usr/local/share/kanata/vmlinux-nat",
             artifactsDir: "/a",
+            gwImageDir: "/usr/local/share/kanata/gw-image",
             homeDir: "/home/user"
         )
         #expect(plist.contains("<string>--kernel-path</string>"))
@@ -132,6 +137,7 @@ struct LaunchdManagerTests {
             kernelPath: "/k",
             natKernelPath: "/knat",
             artifactsDir: "/a",
+            gwImageDir: "/usr/local/share/kanata/gw-image",
             homeDir: "/home/user"
         )
         #expect(plist.contains("<string>io.kanata.kanata.my-cluster-1</string>"))
@@ -149,10 +155,30 @@ struct LaunchdManagerTests {
             kernelPath: "/k",
             natKernelPath: "/knat",
             artifactsDir: "/a",
+            gwImageDir: "/usr/local/share/kanata/gw-image",
             homeDir: "/home/user"
         )
         #expect(plist.contains("<string>--probe-bin-dir</string>"))
         #expect(plist.contains("<string>/usr/local/share/kanata/probe</string>"))
+    }
+
+    @Test("nodePlistContent の ProgramArguments に --gw-image-dir とその値が含まれる")
+    func nodePlistGwImageDir() throws {
+        let paths = try makePaths()
+        let descriptor = try makeDescriptor()
+        let plist = LaunchdManager.nodePlistContent(
+            paths: paths,
+            descriptor: descriptor,
+            kanataBinaryPath: "/usr/local/bin/kanata",
+            probeBinDir: "/usr/local/share/kanata/probe",
+            kernelPath: "/k",
+            natKernelPath: "/knat",
+            artifactsDir: "/a",
+            gwImageDir: "/usr/local/share/kanata/gw-image",
+            homeDir: "/home/user"
+        )
+        #expect(plist.contains("<string>--gw-image-dir</string>"))
+        #expect(plist.contains("<string>/usr/local/share/kanata/gw-image</string>"))
     }
 
     // pod 数に比例した graceful 停止のため ExitTimeout を十分大きく取る (SIGKILL 回避)。
@@ -168,6 +194,7 @@ struct LaunchdManagerTests {
             kernelPath: "/k",
             natKernelPath: "/knat",
             artifactsDir: "/a",
+            gwImageDir: "/usr/local/share/kanata/gw-image",
             homeDir: "/home/user"
         )
         #expect(plist.contains("<integer>300</integer>"))
@@ -187,6 +214,7 @@ struct LaunchdManagerTests {
             kernelPath: "/k",
             natKernelPath: "/knat",
             artifactsDir: "/a",
+            gwImageDir: "/usr/local/share/kanata/gw-image",
             homeDir: "/home/user"
         )
         #expect(plist.contains("<key>ThrottleInterval</key>"))

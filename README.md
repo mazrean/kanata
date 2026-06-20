@@ -23,33 +23,36 @@ brew tap mazrean/tap
 brew install mazrean/tap/kanata
 ```
 
-`brew install` が完了すると、kanata-netd と kanata は launchd に自動登録・起動される。手動で `launchctl` を実行する必要はない。
+`brew install` が完了しても kanata は何も自動起動しない。クラスタは `kanata create cluster <name>` で明示的に作成する。
 
 > 初回起動時、macOS がシステム権限 (vmnet フレームワーク) の許可を求める場合がある。システム環境設定 → プライバシーとセキュリティ で許可すること。
+
+**クラスタの作成**
+
+```bash
+kanata create cluster dev
+```
+
+クラスタ名ごとに独立した launchd サービス (`io.kanata.kanata.<name>`) が登録・起動される。
 
 **ログの確認**
 
 ```bash
-tail -f /tmp/kanata.log        # kanata メインデーモン
-tail -f /tmp/kanata-netd.log   # kanata-netd
+tail -f /tmp/kanata-<name>.log   # クラスタ名を指定 (例: /tmp/kanata-dev.log)
 ```
 
 **起動状態の確認**
 
 ```bash
-launchctl print gui/$(id -u)/io.kanata.kanata
-launchctl print gui/$(id -u)/io.kanata.netd
+launchctl print gui/$(id -u)/io.kanata.kanata.<name>
 ```
 
 **アンインストール**
 
-`brew uninstall` の前に launchd 登録を解除すること。
+`brew uninstall` の前に全クラスタを削除すること。
 
 ```bash
-launchctl bootout gui/$(id -u) \
-  $(brew --prefix)/share/kanata/io.kanata.kanata.plist
-launchctl bootout gui/$(id -u) \
-  $(brew --prefix)/share/kanata/io.kanata.netd.plist
+kanata delete cluster dev
 brew uninstall mazrean/tap/kanata
 ```
 
@@ -131,7 +134,6 @@ ConfigMap / Secret / emptyDir / downwardAPI / projected ボリュームは M3 �
 .
 ├── Sources/
 │   ├── kanata/           # メインデーモン
-│   ├── kanata-pod-shim/  # Pod VM シムプロセス
 │   ├── KanataCore/       # 共有ライブラリ
 │   ├── KanataShimAPI/    # shim.proto + 生成コード
 │   ├── NodeController/   # Node 登録 / Lease

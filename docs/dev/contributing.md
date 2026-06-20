@@ -122,7 +122,7 @@ sudo xcode-select -s /Applications/Xcode26.app
 
 ### コード署名
 
-VM 系バイナリ(kanata / kanata-pod-shim など)には Apple Virtualization フレームワークへのアクセス権限が必要なため、コード署名が必須。`make build` が自動的に `make sign` を呼び出すため、通常は意識しなくてよい。署名設定: `signing/vm.entitlements`
+VM エンタイトルメントが必要なバイナリは `kanata` と `spike-m23-vmnet-census` のみ (`Makefile` の `VM_BINARIES` 変数で管理)。`make build` が自動的に `make sign` を呼び出すため、通常は意識しなくてよい。署名設定: `signing/vm.entitlements`
 
 ### リリース CI
 

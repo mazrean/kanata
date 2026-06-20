@@ -4,9 +4,7 @@
         build-gw-image \
         build-kanata-probe \
         build-probe-test-image \
-        two-shim \
         install-dev create-cluster delete-cluster \
-        shim-smoke \
         gc-artifacts \
         kind-up kind-down \
         e2e-m23 e2e-m23-census \
@@ -71,14 +69,6 @@ VM_BINARIES      := kanata spike-m23-vmnet-census
 # kanata launchd plist
 KANATA_SERVICE   := io.kanata.kanata
 KANATA_PLIST     := $(HOME)/Library/LaunchAgents/$(KANATA_SERVICE).plist
-
-# kanata-netd launchd plist
-NETD_SERVICE     := io.kanata.netd
-# 注意: netd を SIGKILL すると vmnet のサブネット予約がシステム側に残留する
-# (再起動まで解放されない)。その場合はサブネットを変えて復旧する。192.168.200.0 は
-# 2026-06-13 の SIGKILL 事故でリーク済み。
-NETD_SUBNET      := 192.168.210.0
-NETD_MASK        := 255.255.255.0
 
 # 開発者向けバイナリインストール先 (PATH に含まれている必要がある)
 DEV_INSTALL_DIR  ?= /usr/local/bin
@@ -405,7 +395,7 @@ test:
 install-dev: build build-kanata-probe sign
 	@echo "==> Installing dev binaries to $(DEV_INSTALL_DIR)"
 	@mkdir -p "$(DEV_INSTALL_DIR)"
-	@for bin in kanata kanata-netd kanata-pod-shim; do \
+	@for bin in kanata; do \
 		src="$(BUILD_DIR)/$$bin"; \
 		if [ -f "$$src" ]; then \
 			install -m 755 "$$src" "$(DEV_INSTALL_DIR)/$$bin"; \
@@ -456,88 +446,11 @@ delete-cluster:
 	fi
 
 # ---------------------------------------------------------------------------
-# two-shim: ADR-0008 実プロセス境界ゲート + #17 二 shim プローブ
-#
-# 前提:
-#   make netd-install  — kanata-netd を launchd Mach service として起動 (subnet 192.168.200.0)
-#   make fetch-kernel  — .artifacts/kernel/vmlinux が存在すること
-#
-# 検証シナリオ:
-#   1. kanata-pod-shim を 2 プロセス spawn
-#      Shim-A: nginx:alpine、IP 192.168.200.10
-#      Shim-B: alpine:3.21、wget -qO- http://192.168.200.10、IP 192.168.200.11
-#   2. Shim-B の container exit_code == 0 → ADR-0008 PASS
-# ---------------------------------------------------------------------------
-TWO_SHIM_RESULT := /tmp/two-shim-result.txt
-
-two-shim: build
-	@echo "==> Building spike-two-shim + kanata-pod-shim (release)"
-	swift build --product spike-two-shim -c release
-	swift build --product kanata-pod-shim -c release
-	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/spike-two-shim
-	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(RELEASE_DIR)/kanata-pod-shim
-	@echo "==> Checking kernel"
-	@if [ ! -f "$(ARTIFACTS_DIR)/kernel/vmlinux" ]; then \
-		echo "ERROR: kernel が見つかりません: $(ARTIFACTS_DIR)/kernel/vmlinux"; \
-		echo "  -> make fetch-kernel を先に実行してください"; \
-		exit 1; \
-	fi
-	@echo "==> Checking kanata-netd (launchd)"
-	@if ! launchctl print "gui/$$(id -u)/$(NETD_SERVICE)" >/dev/null 2>&1; then \
-		echo "ERROR: kanata-netd が launchd に登録されていません"; \
-		echo "  -> make netd-install を先に実行してください"; \
-		exit 1; \
-	fi
-	@echo "==> Cleaning stale two-shim artifacts"
-	@rm -f /tmp/kanata-two-shim/shim-*.sock /tmp/kanata-two-shim/shim-*.pid
-	@rm -f $(TWO_SHIM_RESULT)
-	@echo "==> Running spike-two-shim"
-	$(RELEASE_DIR)/spike-two-shim \
-		--shim-binary $(RELEASE_DIR)/kanata-pod-shim \
-		--artifacts-dir $(ARTIFACTS_DIR) \
-		--kernel-path $(KERNEL_DEST) \
-		--subnet $(NETD_SUBNET) \
-		--result-path $(TWO_SHIM_RESULT)
-	@echo ""
-	@echo "==> two-shim 結果:"
-	@if [ -f "$(TWO_SHIM_RESULT)" ]; then \
-		cat $(TWO_SHIM_RESULT); \
-	else \
-		echo "  結果ファイルなし"; \
-	fi
-	@echo "==> two-shim 完了"
-
-# ---------------------------------------------------------------------------
-# shim-smoke: kanata-pod-shim スモークテスト
-#
-# netd XPC ゲートが不要なスタンドアロンモード:
-#   1. spike-xpc-gate と同じ方法で vmnet + NetdServer を直接起動
-#   2. kanata-pod-shim をサブプロセスとして起動、CreatePod RPC を送信
-#   3. Status RPC で running 状態を確認
-#   4. StopPod RPC で停止
-#
-# 注意: この目標は kanata-netd (launchd Mach service) がなくても動作しない。
-#       shim は NetdClient() (launchd モード) で接続を試みるため。
-#       完全なスモークテストは e2e-m23 で行う。
-#       この目標はビルドとコードサインの確認のみ。
-# ---------------------------------------------------------------------------
-SHIM_SMOKE_SOCKET := /tmp/kanata-shim-smoke.sock
-SHIM_SMOKE_POD_UID := smoke-test-pod-uid
-
-shim-smoke: build
-	@echo "==> shim-smoke: kanata-pod-shim ビルド確認"
-	@echo "  binary: $(BUILD_DIR)/kanata-pod-shim"
-	@ls -la $(BUILD_DIR)/kanata-pod-shim
-	@echo "  entitlements: $(ENTITLEMENTS)"
-	@codesign -dv $(BUILD_DIR)/kanata-pod-shim 2>&1 | grep -E "(TeamIdentifier|Entitlements|Identifier)" || true
-	@echo "==> shim-smoke: 完了 (完全な統合テストは e2e-m23 で)"
-
-# ---------------------------------------------------------------------------
 # e2e-m23: M23 受け入れテスト (vmnet をクラスタ単位に集約 + 2 クラスタ同時稼働検証)
 #
 # 前提:
 #   - make build 済み (M23 案A: pod-host per-cluster 統合が実装・署名済み)
-#   - kanata-netd / pod-host が entitlement 署名済みで launchd gui/<uid> 下で sudo 不要であること
+#   - kanata が entitlement 署名済みで launchd gui/<uid> 下で sudo 不要であること (in-process pod-host)
 #   - vmnet 予約に余裕があること (枯渇 1001 を踏んでいると reboot が必要)
 #
 # 検証シナリオ:
@@ -570,12 +483,8 @@ e2e-m23-census: build spike-m23-census-build
 # ---------------------------------------------------------------------------
 # gc-artifacts — オフライン rootfs .img 一掃 (clean/distclean の中間)
 # ---------------------------------------------------------------------------
-# 生存 shim がいる場合は安全のためスキップする。手動クリーンアップに使う。
+# kanata が起動中の場合は安全のためスキップする。手動クリーンアップに使う。
 gc-artifacts:
-	@if pgrep -f kanata-pod-shim >/dev/null 2>&1; then \
-		echo "ERROR: kanata-pod-shim が起動中です。shim を停止してから実行してください。"; \
-		exit 1; \
-	fi
 	@echo "==> gc-artifacts: .artifacts/rootfs/*.img を削除"
 	@find $(ARTIFACTS_DIR)/rootfs -maxdepth 1 -name '*.img' -print -delete 2>/dev/null || true
 	@echo "==> gc-artifacts: 完了"

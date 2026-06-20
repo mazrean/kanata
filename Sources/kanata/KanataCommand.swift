@@ -125,6 +125,9 @@ struct RunNode: AsyncParsableCommand {
     @Option(help: "Directory containing the kanata-probe binary (default: auto-detect brew/dev layout).")
     var probeBinDir: String = ""
 
+    @Option(help: "Directory containing the gw-image OCI layout (default: auto-detect brew/dev layout).")
+    var gwImageDir: String = ""
+
     // デフォルトは ~/.kanata/run (非 root で書ける)。M8 launchd 化後は /var/run/kanata に変更。
     @Option(help: "Run directory for shim sockets and PID files (default: ~/.kanata/run).")
     var runDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/run"
@@ -691,6 +694,14 @@ struct RunNode: AsyncParsableCommand {
         // ゲートウェイ VM を起動する。NAT カーネルが存在する場合のみ起動し、
         // 存在しない場合は警告を出してスキップする (ClusterIP/DNS は未対応になるが
         // Pod の起動自体は継続できる)。
+        // gw-image OCI Layout を解決する。plist が --gw-image-dir で絶対値を渡していればそれを使い、
+        // 空(直接起動など)の場合は brew/dev レイアウトから自動検出する。見つからなくても gateway は
+        // レジストリ pull にフォールバックできるため fail-fast しない。
+        let resolvedGwImageDir = (try? GwImagePathResolver.resolve(
+            explicit: gwImageDir,
+            kanataBinaryPath: resolvedKanataBin,
+            baseDir: FileManager.default.currentDirectoryPath
+        )) ?? ""
         let gatewayVM = GatewayVM(
             natKernelPath: natKernelPath,
             podSubnet: podSubnet,
@@ -698,6 +709,7 @@ struct RunNode: AsyncParsableCommand {
             runDir: runDir,
             coreDNSConfigDir: coreDNSConfigDir,
             imagesDir: "\(artifactsDir)/images",
+            gwImageDir: resolvedGwImageDir,
             logger: Logger(label: "kanata.gateway")
         )
         // ゲートウェイ VM + 制御ループはバックグラウンドで起動する。

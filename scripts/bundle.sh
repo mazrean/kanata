@@ -9,7 +9,7 @@
 #   $2  release ビルドディレクトリ (例: .build/arm64-apple-macosx/release)
 #
 # 前提 (呼び出し元が保証すること):
-#   - $2/kanata, $2/kanata-pod-shim, $2/kanata-netd (署名済み)
+#   - $2/kanata (署名済み)
 #   - .artifacts/kernel/vmlinux
 #   - .artifacts/nat-kernel/vmlinux
 #   - .artifacts/gw-image/ (OCI layout ディレクトリ)
@@ -22,9 +22,7 @@
 # ADR-0015 §Decision-1 のレイアウト:
 #   kanata-<version>/
 #   ├── bin/
-#   │   ├── kanata
-#   │   ├── kanata-pod-shim
-#   │   └── kanata-netd
+#   │   └── kanata
 #   ├── kernel/
 #   │   └── vmlinux
 #   ├── nat-kernel/
@@ -90,8 +88,6 @@ check_dir() {
 }
 
 check_file "${RELEASE_DIR}/kanata"
-check_file "${RELEASE_DIR}/kanata-pod-shim"
-check_file "${RELEASE_DIR}/kanata-netd"
 check_file "${KERNEL_DEST}"
 check_file "${NAT_KERNEL_DEST}"
 check_dir  "${GW_IMAGE_DIR}"
@@ -128,15 +124,10 @@ mkdir -p \
 # ---------------------------------------------------------------------------
 
 # バイナリ (署名済み)
-cp "${RELEASE_DIR}/kanata"         "${STAGE}/bin/kanata"
-cp "${RELEASE_DIR}/kanata-pod-shim" "${STAGE}/bin/kanata-pod-shim"
-cp "${RELEASE_DIR}/kanata-netd"    "${STAGE}/bin/kanata-netd"
+cp "${RELEASE_DIR}/kanata" "${STAGE}/bin/kanata"
 
 # 実行ビットを保証
-chmod 755 \
-    "${STAGE}/bin/kanata" \
-    "${STAGE}/bin/kanata-pod-shim" \
-    "${STAGE}/bin/kanata-netd"
+chmod 755 "${STAGE}/bin/kanata"
 
 # 標準 kernel
 cp "${KERNEL_DEST}" "${STAGE}/kernel/vmlinux"

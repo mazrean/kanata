@@ -14,8 +14,6 @@ class Kanata < Formula
 
     # バイナリを bin/ にインストール
     bin.install "bin/kanata"
-    bin.install "bin/kanata-pod-shim"
-    bin.install "bin/kanata-netd"
 
     # ランタイム依存物を share/kanata/ に配置
     # tarball 内レイアウト(ADR §Decision-1): share/kanata/vm.entitlements として同梱済み
@@ -35,8 +33,8 @@ class Kanata < Formula
     (share/"kanata/probe").mkpath
     (share/"kanata/probe").install "probe/kanata-probe"
 
-    # bin/ の 3 バイナリに ad-hoc 再署名(vm.entitlements 付き)
-    ["kanata", "kanata-pod-shim", "kanata-netd"].each do |b|
+    # bin/kanata に ad-hoc 再署名(vm.entitlements 付き)
+    ["kanata"].each do |b|
       system "codesign", "--force", "--sign", "-",
              "--entitlements", (share/"kanata/vm.entitlements").to_s,
              (bin/b).to_s
@@ -105,12 +103,10 @@ class Kanata < Formula
       --- ログ・起動状態の確認 ---
 
       ログの確認:
-        tail -f /tmp/kanata-<name>.log        # kanata ノードプロセス
-        tail -f /tmp/kanata-netd-<name>.log   # kanata-netd
+        tail -f /tmp/kanata-<name>.log
 
       起動状態の確認:
         launchctl print gui/$(id -u)/io.kanata.kanata.<name>
-        launchctl print gui/$(id -u)/io.kanata.netd.<name>
 
       --- アンインストール ---
 
@@ -125,8 +121,6 @@ class Kanata < Formula
 
   test do
     assert_path_exists bin/"kanata"
-    assert_path_exists bin/"kanata-pod-shim"
-    assert_path_exists bin/"kanata-netd"
     assert_path_exists share/"kanata/vm.entitlements"
     assert_path_exists share/"kanata/kernel/vmlinux"
     assert_path_exists share/"kanata/nat-kernel/vmlinux"

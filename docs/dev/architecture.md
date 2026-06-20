@@ -8,36 +8,35 @@ kanata は macOS (Apple Silicon) ホストを Kubernetes ワーカーノード�
 ## コンポーネント全体図
 
 ```
-  ┌──────────────────────────────────────────────────────────────────┐
-  │  macOS ホスト                                                     │
-  │                                                                  │
-  │  ┌─────────────────────────────────────────────────────────┐     │
-  │  │  kanata (メインデーモン)                                  │     │
-  │  │                                                         │     │
-  │  │  KubeletServer ──── 10250/HTTPS ◄── apiserver           │     │
-  │  │  NodeController ──────────────────► apiserver           │     │
-  │  │  PodController  ──────────────────► apiserver           │     │
-  │  │  GatewayVM      ────────────────── GatewayVM shim       │     │
-  │  │  ControlPlane   ── manifest materialize                 │     │
-  │  │  StaticPodSource── fs watch                             │     │
-  │  └───────────────────────┬─────────────────────────────────┘     │
-  │                          │ UDS gRPC (PodShim service)            │
-  │        ┌─────────────────┼─────────────────────────┐            │
-  │        │                 │                         │            │
-  │  ┌─────▼────┐   ┌────────▼────┐         ┌──────────▼────────┐   │
-  │  │ pod-shim │   │  pod-shim   │   ...   │ gateway-vm shim   │   │
-  │  │ (Pod A)  │   │  (Pod B)    │         │ (kanata-gateway)  │   │
-  │  └─────┬────┘   └────────┬────┘         └──────────┬────────┘   │
-  │        │                 │                         │            │
-  │  ┌─────▼────┐   ┌────────▼────┐         ┌──────────▼────────┐   │
-  │  │ Linux VM │   │  Linux VM   │         │  GatewayVM        │   │
-  │  │ (Pod A)  │   │  (Pod B)    │         │  (NAT カーネル)   │   │
-  │  └──────────┘   └─────────────┘         └───────────────────┘   │
-  │                                                                  │
-  │  kanata-netd (launchd デーモン)                                   │
-  │    vmnet VmnetNetwork 所有 / XPC Mach service (io.kanata.netd)    │
-  │                                                                  │
-  └──────────────────────────────────────────────────────────────────┘
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  macOS ホスト                                                        │
+  │                                                                     │
+  │  ┌──────────────────────────────────────────────────────────────┐   │
+  │  │  kanata (唯一の出荷バイナリ)                                   │   │
+  │  │                                                              │   │
+  │  │  KubeletServer  ──── 10250/HTTPS ◄── apiserver              │   │
+  │  │  NodeController ───────────────────► apiserver              │   │
+  │  │  PodController  ───────────────────► apiserver              │   │
+  │  │  GatewayVM      ─────────────────── GatewayVM PodShim       │   │
+  │  │  ControlPlane   ── manifest materialize                     │   │
+  │  │  StaticPodSource── fs watch                                 │   │
+  │  │  VmnetSupport   ── VmnetNetwork 所有 (in-process)           │   │
+  │  │                                                              │   │
+  │  │  ┌──────────────────────────────────────────────────────┐   │   │
+  │  │  │  PodHost (in-process)                                │   │   │
+  │  │  │  ┌─────────────────┐  ┌─────────────────┐           │   │   │
+  │  │  │  │  PodShimService │  │  PodShimService │  ...      │   │   │
+  │  │  │  │  (Pod A)        │  │  (Pod B)        │           │   │   │
+  │  │  │  └────────┬────────┘  └────────┬────────┘           │   │   │
+  │  │  │           │ ループバック UDS gRPC (KanataShimAPI)    │   │   │
+  │  │  │  ┌────────▼────────┐  ┌────────▼────────┐           │   │   │
+  │  │  │  │  Linux VM       │  │  Linux VM       │           │   │   │
+  │  │  │  │  (Pod A)        │  │  (Pod B)        │           │   │   │
+  │  │  │  └─────────────────┘  └─────────────────┘           │   │   │
+  │  │  └──────────────────────────────────────────────────────┘   │   │
+  │  └──────────────────────────────────────────────────────────────┘   │
+  │                                                                     │
+  └─────────────────────────────────────────────────────────────────────┘
 
   ┌───────────────────────────┐
   │  CP static pods (VM 群)   │
@@ -55,25 +54,28 @@ kanata は macOS (Apple Silicon) ホストを Kubernetes ワーカーノード�
 
 ---
 
-## シムプロセス方式 (ADR-0004)
+## Pod ホスティング: in-process PodHost
 
-kanata 本体がクラッシュ・再起動しても Pod VM を生かし続けるため、Pod 1 つにつき 1 つの
-`kanata-pod-shim` プロセスを spawn する。VM のライフサイクル(VZVirtualMachine・VmnetNetwork)
-はすべて shim が所有する。
+Pod の VM ライフサイクル管理は `PodHost` モジュールの `PodShimService` が in-process で担う。
+別プロセスの spawn は行わない。`VZVirtualMachine`・`VmnetNetwork`・`LinuxPod` はすべて
+`kanata` プロセス内に所有される。
 
 ```
-kanata ──spawn──► kanata-pod-shim
-                      │ 所有
-                      ├── VZVirtualMachine (Linux VM)
-                      ├── VmnetNetwork     (vmnet)
-                      └── Linux containers (LinuxPod)
+kanata プロセス
+  │
+  └── PodHost (in-process)
+        │ PodShimService (Pod A) ─── VZVirtualMachine / VmnetNetwork / LinuxPod
+        │ PodShimService (Pod B) ─── VZVirtualMachine / VmnetNetwork / LinuxPod
+        └── ...
 
-kanata crash → shim は孤立プロセスとして生存
-kanata restart → 同一 UDS に再接続して Status RPC で引き継ぎ
+PodRuntime ◄──ループバック UDS gRPC (KanataShimAPI / shim.proto)──► PodShimService
 ```
 
-kanata と shim の IPC は Unix Domain Socket 上の gRPC (`PodShim` サービス: `shim.proto`)。
-ソケットパスは `/tmp/kanata-shim-<pod-uid>.sock`、PID ファイルは `/tmp/kanata-shim-<pod-uid>.pid`。
+IPC は Unix Domain Socket 上の gRPC (`PodShim` サービス: `shim.proto`)。ループバックのみ。
+ソケットパスは `/tmp/kanata-shim-<pod-uid>.sock`。
+
+vmnet ネットワーク所有権は `VmnetSupport` モジュールが `kanata` プロセス内で直接保持する。
+外部デーモン・XPC は使用しない (M23 Stage A)。
 
 詳細: [../adr/0004-shim-process-per-pod.md](../adr/0004-shim-process-per-pod.md)
 
@@ -243,18 +245,19 @@ PKI/kubeconfig 生成は `e2e/cp-bootstrap.sh` (openssl 依存)。manifest 生�
 
 ---
 
-## vmnet とネットワーク所有権 (ADR-0008)
+## vmnet とネットワーク所有権 (ADR-0008 / M23)
 
-vmnet の `VmnetNetwork` はプロセスをまたいで共有できないため、`kanata-netd` が所有する。
-各 `kanata-pod-shim` は `kanata-netd` に XPC Mach service 経由でネットワーク blob
-(`vmnet_network_copy_serialization` の生 `xpc_object_t`)を問い合わせて再構築する。
+vmnet の `VmnetNetwork` はプロセスをまたいで共有できない。
+M23 Stage A 以降、`VmnetSupport` モジュールが `kanata` プロセス内で直接所有する。
+外部デーモン・XPC は不要。
 
 ```
-kanata-netd
-  VmnetNetwork 所有 (vmnet framework リンク必須)
-  XPC Mach service: io.kanata.netd
-    getNetworkBlob → raw xpc_object_t (networkBlob) + subnet + mask を返す
-
-kanata-pod-shim
-  XPC client → kanata-netd → blob 取得 → VM の vmnet 再構築
+kanata プロセス
+  VmnetSupport (VmnetNetworkOwner)
+    VmnetNetwork 所有 (vmnet framework in-process リンク)
+      │
+      └─ PodHost の各 PodShimService が VmnetNetwork を参照して VM に渡す
 ```
+
+1 クラスタあたりの vmnet 予約は kanata プロセス 1 つ分(= 1 予約)で済む。
+詳細: [../adr/0022-vmnet-ownership-in-process.md](../adr/0022-vmnet-ownership-in-process.md) (ADR-0022)

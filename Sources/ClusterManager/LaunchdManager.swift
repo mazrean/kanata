@@ -25,7 +25,9 @@ public struct LaunchdManager: Sendable {
     ///     `ProbePathResolver.resolve(...)` で導出した値を渡す。virtiofs 経由で VM 内に注入される。
     ///   - kernelPath: Linux カーネルイメージの絶対パス。
     ///   - natKernelPath: NAT カーネルイメージの絶対パス。
-    ///   - artifactsDir: OCI イメージキャッシュディレクトリ。
+    ///   - artifactsDir: OCI イメージキャッシュ/rootfs を書き出す書込可能ディレクトリ。
+    ///   - gwImageDir: gw-image OCI Layout ディレクトリの絶対パス。
+    ///     `GwImagePathResolver.resolve(...)` で導出した値を渡す。空文字列なら run-node が起動時に自動検出する。
     ///   - homeDir: ホームディレクトリ (環境変数 HOME に設定)。
     /// - Returns: plist XML 文字列。呼び出し元が `ClusterPaths.nodePlistPath` に書き出す。
 
@@ -43,6 +45,7 @@ public struct LaunchdManager: Sendable {
         kernelPath: String,
         natKernelPath: String,
         artifactsDir: String,
+        gwImageDir: String,
         homeDir: String
     ) -> String {
         let name = paths.name
@@ -70,6 +73,8 @@ public struct LaunchdManager: Sendable {
                 <string>\(probeBinDir)</string>
                 <string>--artifacts-dir</string>
                 <string>\(artifactsDir)</string>
+                <string>--gw-image-dir</string>
+                <string>\(gwImageDir)</string>
             </array>
             <key>RunAtLoad</key>
             <true/>
