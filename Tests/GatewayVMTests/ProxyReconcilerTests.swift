@@ -575,7 +575,7 @@ struct ProxyReconcilerTests {
         #expect(!ruleset.contains("dnat to"))
     }
 
-    @Test("buildNftRuleset: 2 回 reconcile しても同じ結果 (冪等性確認)")
+    @Test("reconcile: 同一スナップショットで 2 回呼ばれた場合、apply は 1 回だけ(冪等スキップ)")
     func testIdempotentReconcile() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -602,17 +602,64 @@ struct ProxyReconcilerTests {
         let services = ["svc-uid-13": svc]
         let slices = ["slice-uid-13": slice]
 
-        // 1 回目
+        // 1 回目: 初回なので必ず apply が呼ばれる
         await reconciler.reconcile(services: services, endpointSlices: slices)
-        // 2 回目
-        await reconciler.reconcile(services: services, endpointSlices: slices)
+        #expect(stub.appliedRulesets.count == 1)
+        #expect(stub.appliedRulesets[0].contains("10.96.1.13"))
 
-        // 2 回とも apply が呼ばれ、同一のルールセットが生成されること
+        // 2 回目: 同一スナップショット → 生成 ruleset も同一 → apply はスキップ
+        await reconciler.reconcile(services: services, endpointSlices: slices)
+        #expect(stub.appliedRulesets.count == 1, "同一 ruleset は 2 回目の apply をスキップすること")
+
+        // アトミックイディオムが 1 回目の apply に含まれること
+        #expect(stub.appliedRulesets[0].components(separatedBy: "\n")[0] == "table ip kanata_proxy")
+        #expect(stub.appliedRulesets[0].components(separatedBy: "\n")[1] == "delete table ip kanata_proxy")
+    }
+
+    @Test("reconcile: スナップショットが変化したら再 apply される(スキップは同一時のみ)")
+    func testIdempotentSkipClearsOnChange() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControl: stub,
+            gatewayIP: "192.168.210.1",
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        let svc = makeService(
+            name: "my-svc",
+            uid: "svc-uid-14",
+            clusterIP: "10.96.1.14",
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+        )
+        let slice1 = makeEndpointSlice(
+            name: "my-svc-slice",
+            uid: "slice-uid-14",
+            serviceName: "my-svc",
+            addresses: [["10.0.0.2"]],
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+        let slice2 = makeEndpointSlice(
+            name: "my-svc-slice",
+            uid: "slice-uid-14",
+            serviceName: "my-svc",
+            addresses: [["10.0.0.3"]],  // endpoint が変化
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+
+        // 1 回目: 初回適用
+        await reconciler.reconcile(services: ["svc-uid-14": svc], endpointSlices: ["slice-uid-14": slice1])
+        #expect(stub.appliedRulesets.count == 1)
+
+        // 2 回目: 同一 → スキップ
+        await reconciler.reconcile(services: ["svc-uid-14": svc], endpointSlices: ["slice-uid-14": slice1])
+        #expect(stub.appliedRulesets.count == 1)
+
+        // 3 回目: endpoint 変化 → 再 apply
+        await reconciler.reconcile(services: ["svc-uid-14": svc], endpointSlices: ["slice-uid-14": slice2])
         #expect(stub.appliedRulesets.count == 2)
-        #expect(stub.appliedRulesets[0] == stub.appliedRulesets[1])
-        // アトミックイディオムが 2 回とも含まれること
-        #expect(stub.appliedRulesets[1].components(separatedBy: "\n")[0] == "table ip kanata_proxy")
-        #expect(stub.appliedRulesets[1].components(separatedBy: "\n")[1] == "delete table ip kanata_proxy")
+        #expect(stub.appliedRulesets[1].contains("10.0.0.3:8080"))
+        #expect(!stub.appliedRulesets[1].contains("10.0.0.2:8080"))
     }
 
     // MARK: clusterDNS 特別扱い

@@ -161,6 +161,8 @@ public struct LaunchdManager: Sendable {
             </dict>
             <key>ExitTimeout</key>
             <integer>\(LaunchdManager.nodeExitTimeoutSeconds)</integer>
+            <key>ThrottleInterval</key>
+            <integer>30</integer>
         </dict>
         </plist>
         """

@@ -41,6 +41,13 @@ public actor ProxyReconciler {
     private let coreDNSIP: String    // e.g. "192.168.210.4" (podSubnet.4)
     private let logger: Logger
 
+    // MARK: - Idempotency cache
+
+    /// 前回 applyNftRuleset に渡したルールセット文字列。
+    /// 次回 reconcile 時に生成した文字列と一致すれば gRPC exec をスキップする。
+    /// 初回は nil → 必ず適用。
+    private var lastAppliedRuleset: String? = nil
+
     // MARK: - init
 
     /// - Parameters:
@@ -73,16 +80,31 @@ public actor ProxyReconciler {
     ///
     /// reconcile は毎回フルセットを受け取って全文を再計算するアトミック差し替え方式。
     /// 差分計算はせず、常に `nft -f` で全ルールを上書きする。
+    ///
+    /// 冪等スキップ: 生成したルールセット文字列が前回適用時と同一であれば
+    /// `applyNftRuleset`(GatewayVM への gRPC exec)を呼ばずスキップする。
+    /// 比較キーは**出力(生成 ruleset 文字列)**であり、入力スナップショットではない。
+    /// 入力比較ではマップのキー順序等で偽一致・偽不一致が起きうるため出力比較を採用。
+    /// 初回(lastAppliedRuleset == nil)は必ず適用。
     public func reconcile(
         services: [String: core.v1.Service],
         endpointSlices: [String: RawEndpointSlice]
     ) async {
         let ruleset = buildNftRuleset(services: services, endpointSlices: endpointSlices)
+
+        // 冪等スキップ: 前回と同一ルールセットなら apply を省略する
+        if ruleset == lastAppliedRuleset {
+            logger.debug("ProxyReconciler: nft ruleset unchanged, skipping apply")
+            return
+        }
+
         do {
             try await gatewayControl.applyNftRuleset(ruleset)
+            lastAppliedRuleset = ruleset
             logger.info("ProxyReconciler: nft ruleset applied",
                         metadata: ["rules": .stringConvertible(ruleset.components(separatedBy: "\n").count)])
         } catch {
+            // apply 失敗時はキャッシュを更新しない(次回 reconcile で再試行させる)
             logger.error("ProxyReconciler: failed to apply nft ruleset",
                          metadata: ["error": .string("\(error)")])
         }

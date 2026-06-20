@@ -287,6 +287,27 @@ struct LaunchdManagerTests {
         #expect(plist.contains("<integer>300</integer>"))
     }
 
+    // vmnet leak 後の即 respawn 抑制: ThrottleInterval=30 で crash 後 30s 待ってから respawn。
+    // launchd デフォルト 10s では leak 直後に再 create → 1001 crash-loop になりうる (Bug3)。
+    @Test("nodePlistContent に ThrottleInterval=30 が含まれる")
+    func nodePlistThrottleInterval() throws {
+        let paths = try makePaths()
+        let descriptor = try makeDescriptor()
+        let plist = LaunchdManager.nodePlistContent(
+            paths: paths,
+            descriptor: descriptor,
+            kanataBinaryPath: "/usr/local/bin/kanata",
+            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
+            probeBinDir: "/usr/local/share/kanata/probe",
+            kernelPath: "/k",
+            natKernelPath: "/knat",
+            artifactsDir: "/a",
+            homeDir: "/home/user"
+        )
+        #expect(plist.contains("<key>ThrottleInterval</key>"))
+        #expect(plist.contains("<integer>30</integer>"))
+    }
+
     // レガシー逃げ道: pod-host-mode=off を明示できる。
     @Test("nodePlistContent は podHostMode=off を反映する")
     func nodePlistPodHostModeOff() throws {

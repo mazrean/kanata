@@ -117,10 +117,25 @@ public actor ServiceProxyController {
     /// Service / EndpointSlice のどちらかが変化したら reconcile する。
     /// AsyncStream を `merge` する代わりに、両ストリームを非同期タスクで購読して
     /// 共有チャネルに通知する方式を使う。
+    ///
+    /// debounce/coalesce: トリガーを受けたら 500ms の drain 窓(sleep)を設け、
+    /// その間に来た追加トリガーをまとめて 1 回の reconcileOnce にまとめる。
+    ///
+    /// 取りこぼし防止の仕組み:
+    ///   - triggerStream は AsyncStream のバッファ付きキューとして機能する。
+    ///   - sleep 中に yield されたトリガーはバッファに積まれる。
+    ///   - reconcileOnce 完了後、for await の次イテレーションが積まれたトリガーを
+    ///     順番に処理するため、最終状態への収束が保証される。
+    ///   - 連続する複数トリガーは sleep 窓でまとめて消費される(先頭のトリガーで
+    ///     sleep 開始、sleep 中のトリガーは for await の後続イテレーションに残る)。
+    ///     後続イテレーションも同様に sleep + reconcile するため重複 reconcile は
+    ///     発生するが、ProxyReconciler の冪等スキップで実際の gRPC exec は抑制される。
     private func reconcileLoop() async {
-        // Service イベント / EndpointSlice イベントを統合するための trigger ストリーム
+        // Service イベント / EndpointSlice イベントを統合するための trigger ストリーム。
+        // bufferingNewest(1): sleep 中に来た複数トリガーは最新 1 件に圧縮される。
+        // これにより sleep 窓で連続トリガーを 1 回の reconcile にまとめる効果が得られる。
         var triggerContinuation: AsyncStream<Void>.Continuation!
-        let triggerStream = AsyncStream<Void> { triggerContinuation = $0 }
+        let triggerStream = AsyncStream<Void>(bufferingPolicy: .bufferingNewest(1)) { triggerContinuation = $0 }
 
         // Service イベントを trigger に変換するサブタスク
         let svcTask = Task { [self] in
@@ -145,11 +160,24 @@ public actor ServiceProxyController {
             epsTask.cancel()
         }
 
-        // trigger が来るたびに reconcile。連続変化はまとめて処理しない
-        // (nft はアトミック差し替えなので頻繁に呼んでも安全)。
+        // trigger が来たら 500ms 待ってその間の連続トリガーを drain する。
+        // その後 reconcileOnce を 1 回実行して最新スナップショットに収束させる。
+        // ProxyReconciler の冪等スキップにより、内容が変化していない場合は
+        // gRPC exec は走らないため、drain 後に残ったトリガーによる重複 reconcile は無害。
         for await _ in triggerStream {
             if Task.isCancelled { break }
+
+            // drain 窓: 500ms 待つ間に来た追加トリガーはバッファに積まれ、
+            // このイテレーション内では消費されない。
+            // → sleep 後に reconcileOnce を 1 回だけ実行し最新状態に収束。
+            try? await Task.sleep(for: .milliseconds(500))
+
+            if Task.isCancelled { break }
             await reconcileOnce()
+
+            // sleep 中に積まれた残りのトリガーは for await の後続イテレーションで処理される。
+            // 後続イテレーションも同様に sleep + reconcileOnce を行う。
+            // 冪等スキップが有効なため、変化のない reconcile は gRPC exec を発生させない。
         }
     }
 

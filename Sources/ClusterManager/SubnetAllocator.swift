@@ -17,18 +17,29 @@ public struct SubnetAllocator: Sendable {
     /// 使用中サブネット ("192.168.<N>.0" 形式) の集合をもとに、
     /// 次の空きサブネットを返す。N の走査範囲は 100〜199。
     ///
-    /// - Parameter usedSubnets: 登録済みクラスタの subnet 文字列の集合。
+    /// `isAvailable` クロージャを差し替えることで、OS/vmnet レベルの probe を注入できる。
+    /// デフォルト実装は `{ _ in true }` (registry check のみ) であり、
+    /// vmnet probe を行う場合は呼び出し側で `VmnetNetworkOwner.isSubnetAvailable` を渡す。
+    ///
+    /// - Parameters:
+    ///   - usedSubnets: 登録済みクラスタの subnet 文字列の集合。
+    ///   - isAvailable: subnet が OS/vmnet レベルで使用可能か判定するクロージャ。
+    ///     デフォルトは常に `true` を返す(registry check のみ)。
+    ///     テスト時は差し替えることで vmnet に依存しない検証が可能。
     /// - Returns: "192.168.<N>.0" 形式の最小空きサブネット文字列。
-    /// - Throws: `SubnetExhaustedError` — N=100〜199 がすべて使用中の場合。
-    public static func allocate(usedSubnets: Set<String>) throws -> String {
+    /// - Throws: `SubnetExhaustedError` — N=100〜199 がすべて registry/probe で埋まった場合。
+    public static func allocate(
+        usedSubnets: Set<String>,
+        isAvailable: (String) -> Bool = { _ in true }
+    ) throws -> String {
         for n in 100...199 {
             let candidate = "192.168.\(n).0"
-            if !usedSubnets.contains(candidate) {
+            if !usedSubnets.contains(candidate) && isAvailable(candidate) {
                 return candidate
             }
         }
         throw SubnetExhaustedError(
-            description: "all subnets in 192.168.100.0/24–192.168.199.0/24 are in use (100 clusters maximum)"
+            description: "all subnets in 192.168.100.0/24–192.168.199.0/24 are in use or unavailable (100 clusters maximum)"
         )
     }
 

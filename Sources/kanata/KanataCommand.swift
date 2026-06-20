@@ -505,6 +505,9 @@ struct RunNode: AsyncParsableCommand {
                 logger.error(
                     "kanata: pod-host-mode=on だが vmnet network の作成に失敗しました — 起動を中止します。真因は VmnetNetworkOwner.create の throw です (どの vmnet API がどの status で失敗したかは直前の \"PodRuntime: vmnet network create failed\" ログ行の message / status_raw を参照)。確認: macOS 26 / vm.entitlements 署名 / vmnet 予約枯渇"
                 )
+                // vmnet network 作成失敗時: ネットワークが確立していないため解放不要。
+                // throw ExitCode は Darwin.exit に変換されるため ARC deinit を保証しない。
+                // ただし network が未確立なので stopAllPods の呼び出しは不要。
                 throw ExitCode(1)
             }
             if actualSubnet != podSubnet {
@@ -517,6 +520,11 @@ struct RunNode: AsyncParsableCommand {
                         "actual": .string(actualSubnet),
                     ]
                 )
+                // vmnet network は作成済み(actualSubnet が non-nil)なので CFRelease のために解放が必要。
+                // throw ExitCode は Darwin.exit に変換されるため ARC deinit を保証しない。
+                // stopAllPods(gracePeriodSeconds: 0) が vmnet network を解放する唯一の安全経路。
+                await podRuntime.stopAllPods(gracePeriodSeconds: 0)
+                logger.info("kanata: early-exit — vmnet network を解放しました (subnet 不一致)")
                 throw ExitCode(1)
             }
             logger.info(
@@ -841,8 +849,13 @@ struct RunNode: AsyncParsableCommand {
             group.addTask {
                 signal(SIGTERM, SIG_IGN)
                 signal(SIGINT, SIG_IGN)
-                let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-                let sigintSource  = DispatchSource.makeSignalSource(signal: SIGINT,  queue: .main)
+                // .global() を使う理由: 起動タスク群が main queue をブロックすると
+                // .main で SIGTERM ハンドラが滞留し launchd ExitTimeout(300s)を超過して
+                // SIGKILL → vmnet leak になりうる。.global() で即時配送を保証する。
+                // cont.resume() は一度だけ呼ばれる: handler 内で両 source を cancel() した後に
+                // resume() するため二重呼び出しは起きない。
+                let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+                let sigintSource  = DispatchSource.makeSignalSource(signal: SIGINT,  queue: .global())
                 await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                     let handler: () -> Void = {
                         sigtermSource.cancel()
@@ -866,8 +879,10 @@ struct RunNode: AsyncParsableCommand {
         }
 
         // graceful shutdown: 全 pod VM を停止してから終了する。
-        // launchd の ExitTimeout(120s) 内に収まるよう gracePeriodSeconds=30 で停止する。
-        // これにより pod-shim が vmnet を解放した後、DeleteCluster が netd を bootout できる。
+        // launchd の ExitTimeout(300s、nodePlistContent の nodeExitTimeoutSeconds 参照)内に収まるよう
+        // gracePeriodSeconds=30 で停止する。pod-host 統合により 1 プロセスが多数の pod VM を抱えるが、
+        // stopAllPods 内部は並列 stop のため pod 数増でも 300s 以内に収まる前提。
+        // これにより vmnet network を CFRelease した後に DeleteCluster が終了できる。
         logger.info("kanata: graceful shutdown — stopping all pod VMs")
         await podRuntime.stopAllPods(gracePeriodSeconds: 30)
         logger.info("kanata: all pod VMs stopped")

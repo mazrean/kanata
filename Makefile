@@ -15,6 +15,7 @@
         kind-up-overlay kind-down-overlay \
         e2e-m1 e2e-m2 e2e-m3 e2e-m4 e2e-m5 e2e-m6 e2e-m7 e2e-m8 e2e-m9 e2e-m10 e2e-m11 e2e-m12 \
         e2e-m15 \
+        e2e-m23 e2e-m23-census \
         e2e-regression-m12 e2e-overlay test clean distclean \
         release sign-release generate-version
 
@@ -1246,6 +1247,41 @@ e2e-m15: build
 		echo "==> context を $$ORIG_CTX に復元"; \
 		kubectl config use-context "$$ORIG_CTX"; \
 	fi
+
+# ---------------------------------------------------------------------------
+# e2e-m23: M23 受け入れテスト (vmnet をクラスタ単位に集約 + 2 クラスタ同時稼働検証)
+#
+# 前提:
+#   - make build 済み (M23 案A: pod-host per-cluster 統合が実装・署名済み)
+#   - kanata-netd / pod-host が entitlement 署名済みで launchd gui/<uid> 下で sudo 不要であること
+#   - vmnet 予約に余裕があること (枯渇 1001 を踏んでいると reboot が必要)
+#
+# 検証シナリオ:
+#   T0: 前提確認 + 残骸クラスタ削除 + kubeconfig 退避
+#   T1: dev クラスタ create (CP ready まで BLOCK)
+#   T2: test クラスタ create (2 つ目作成後も dev が生きていること)
+#   T3: 2 クラスタ同時稼働の総合確認
+#   T4: vmnet 枯渇 (1001/VMNET_FAILURE) が無いこと
+#   T5: dev + test 両方で create→delete→create 回帰 (reboot 無し)
+#   T6: 明示削除 → context 消失確認
+#
+# 環境変数:
+#   KANATA_E2E_HARDWARE=1   必須 (VM/launchd を要するため明示オプトイン)
+#   CENSUS_BIN              (任意) spike-m23-vmnet-census バイナリ。指定時のみ headroom 測定
+#   VMNET_HEADROOM_MIN      (任意) headroom アサート閾値 (デフォルト 20)
+#   CP_BOOT_TIMEOUT         (任意) create cluster の timeout 秒数 (デフォルト 300)
+#
+# 注意: SIGKILL 厳禁。vmnet 予約リーク防止のため kill -9 ではなく SIGTERM を使うこと。
+# ---------------------------------------------------------------------------
+e2e-m23: build
+	@echo "==> e2e-m23: M23 multicluster-vmnet 受け入れテスト (実機必須)"
+	KANATA_E2E_HARDWARE=1 bash e2e/e2e-m23-multicluster-vmnet.sh
+
+# e2e-m23-census: census バイナリをビルドした上で headroom 定量アサート込みで e2e-m23 を実行
+# CENSUS_BIN に spike-m23-vmnet-census を自動で渡す。
+e2e-m23-census: build spike-m23-census-build
+	@echo "==> e2e-m23-census: census 込みで M23 受け入れテスト実行"
+	KANATA_E2E_HARDWARE=1 CENSUS_BIN=$(M23_BIN) bash e2e/e2e-m23-multicluster-vmnet.sh
 
 # ---------------------------------------------------------------------------
 # e2e-regression-m12: M1〜M11 全 e2e を node identity 構成(kanata-m10)で流す回帰ハーネス

@@ -10,6 +10,7 @@ import Foundation
 import KanataCore
 import Logging
 import SwiftkubeClient
+import VmnetSupport
 
 /// `kanata create cluster <name>` — 新規クラスタを作成し launchd に登録する。
 struct CreateCluster: AsyncParsableCommand {
@@ -86,7 +87,13 @@ struct CreateCluster: AsyncParsableCommand {
         } else {
             let existing = try await registry.list()
             let usedSubnets = Set(existing.map(\.subnet))
-            subnet = try SubnetAllocator.allocate(usedSubnets: usedSubnets)
+            subnet = try SubnetAllocator.allocate(
+                usedSubnets: usedSubnets,
+                isAvailable: { candidate in
+                    guard #available(macOS 26.0, *) else { return true }
+                    return VmnetNetworkOwner.isSubnetAvailable(subnet: candidate)
+                }
+            )
         }
 
         // 4. kubelet ポート確定

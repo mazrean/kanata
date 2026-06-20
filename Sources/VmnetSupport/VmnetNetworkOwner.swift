@@ -159,6 +159,28 @@ public final class VmnetNetworkOwner: @unchecked Sendable {
             _cfRelease(UnsafeRawPointer(ref))
         }
     }
+
+    /// 候補 subnet が vmnet kernel で使用可能か非破壊 probe する。
+    ///
+    /// `vmnet_network_create` を1回試行し、成功かつ read-back 一致なら即 release(予約を残さない)して `true`。
+    /// create 失敗(VMNET_FAILURE=使用中) or read-back 不一致(kernel が別 subnet を割当=hint 使用中)なら `false`。
+    ///
+    /// - Parameters:
+    ///   - subnet: 確認対象のネットワークアドレス (x.x.x.0 形式)。
+    ///   - mask: サブネットマスク (例: "255.255.255.0")。
+    /// - Returns: subnet が利用可能なら `true`、kernel に leak 済みまたは使用中なら `false`。
+    public static func isSubnetAvailable(subnet: String, mask: String = "255.255.255.0") -> Bool {
+        guard let owner = try? create(subnet: subnet, mask: mask) else {
+            // vmnet_network_create 失敗 = 使用中
+            return false
+        }
+        // read-back で実際に割り当てられた subnet を確認する。
+        // hint が使用中の場合 kernel は別 subnet を割り当てる(不一致)。
+        let available = owner.actualSubnet == subnet
+        // 成功・不一致いずれでも必ず release して予約を残さない。
+        owner.release()
+        return available
+    }
 }
 
 // MARK: - IP helpers

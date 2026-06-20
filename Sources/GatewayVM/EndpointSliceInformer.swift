@@ -51,10 +51,16 @@ enum EndpointSliceClientError: Error {
 ///
 /// SwiftkubeClient の typed watch API は EndpointSlice のデコードに失敗するため、
 /// RawRestClient で生 JSON を取得して最小 struct にデコードする方式を採用。
-/// watch の代わりに pollInterval(デフォルト 2s)間隔で relist し、
+/// watch の代わりに pollInterval(デフォルト 10s)間隔で relist し、
 /// キャッシュ差分からイベントを emit する。
 ///
-/// e2e T4 は endpoint 削除後 10s 待つため、2s ポーリングで十分間に合う。
+/// e2e T4 は endpoint 削除後 10s 待つため、10s ポーリングでも許容範囲内。
+/// ProxyReconciler の冪等スキップと組み合わせることで、ポーリング後に内容変化が
+/// なければ gRPC exec は走らず apiserver 負荷を最小化できる。
+///
+/// TODO: 将来的には `?watch=true` ストリームを使った watch 化に移行することで
+/// apiserver→etcd の LIST 負荷をさらに削減できる。現状は RawRestClient の
+/// watch デコード問題があるため、ポーリング間隔の緩和で対応する。
 actor EndpointSliceInformer {
     private let endpointSliceClient: any K8sEndpointSliceClient
     private let logger: Logger
@@ -68,7 +74,7 @@ actor EndpointSliceInformer {
         endpointSliceClient: any K8sEndpointSliceClient,
         logger: Logger,
         eventContinuation: AsyncStream<EndpointSliceWatchEvent>.Continuation,
-        pollInterval: Duration = .seconds(2)
+        pollInterval: Duration = .seconds(10)
     ) {
         self.endpointSliceClient = endpointSliceClient
         self.logger = logger

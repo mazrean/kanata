@@ -59,6 +59,73 @@ struct SubnetAllocatorTests {
     }
 }
 
+// MARK: - SubnetAllocator (vmnet probe 注入テスト)
+
+@Suite("SubnetAllocator+VmnetProbe")
+struct SubnetAllocatorVmnetProbeTests {
+
+    // isAvailable クロージャを差し替えることで vmnet/OS に依存しないテストを実施する。
+
+    @Test("registry 未登録でも probe が false → スキップして次候補を返す")
+    func allocateSkipsProbeUnavailable() throws {
+        // 192.168.100.0 を kernel leak 相当(probe=false)とみなす
+        let result = try SubnetAllocator.allocate(
+            usedSubnets: [],
+            isAvailable: { candidate in candidate != "192.168.100.0" }
+        )
+        #expect(result == "192.168.101.0")
+    }
+
+    @Test("registry 登録済み + probe が false の組み合わせで次候補を返す")
+    func allocateSkipsRegistryAndProbeUnavailable() throws {
+        // 100 は registry 登録済み、101 は probe 失敗(leak) → 最小空きは 102
+        let result = try SubnetAllocator.allocate(
+            usedSubnets: ["192.168.100.0"],
+            isAvailable: { candidate in candidate != "192.168.101.0" }
+        )
+        #expect(result == "192.168.102.0")
+    }
+
+    @Test("probe が false でも registry 空きが別にあれば返す")
+    func allocateReturnsFirstAvailableAfterLeaks() throws {
+        // 100〜105 がすべて probe 失敗(leak)、106 は使用可能
+        let result = try SubnetAllocator.allocate(
+            usedSubnets: [],
+            isAvailable: { candidate in
+                let leakedSuffixes = (100...105).map { "192.168.\($0).0" }
+                return !leakedSuffixes.contains(candidate)
+            }
+        )
+        #expect(result == "192.168.106.0")
+    }
+
+    @Test("registry + probe ですべて埋まった → SubnetExhaustedError を throw")
+    func allocateExhaustedByRegistryAndProbe() throws {
+        // registry で 100〜149、probe で 150〜199 をカバー → 全滅
+        let registryUsed = Set((100...149).map { "192.168.\($0).0" })
+        #expect(throws: SubnetExhaustedError.self) {
+            try SubnetAllocator.allocate(
+                usedSubnets: registryUsed,
+                isAvailable: { candidate in
+                    // 150〜199 は probe 失敗(leak)扱い
+                    let n = Int(candidate.split(separator: ".")[2]) ?? 0
+                    return n < 150
+                }
+            )
+        }
+    }
+
+    @Test("isAvailable が常に false → 1 件もなく SubnetExhaustedError を throw")
+    func allocateAllProbeUnavailableThrows() throws {
+        #expect(throws: SubnetExhaustedError.self) {
+            try SubnetAllocator.allocate(
+                usedSubnets: [],
+                isAvailable: { _ in false }
+            )
+        }
+    }
+}
+
 @Suite("KubeletPortAllocator")
 struct KubeletPortAllocatorTests {
 

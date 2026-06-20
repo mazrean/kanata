@@ -60,10 +60,9 @@
 #   本テストが途中で kill されると予約が残り、回復には reboot が要る場合がある。
 #   trap で delete cluster --force を確実に通すことでリークを最小化するが、SIGKILL は避けること。
 #
-# Makefile に追加すべきターゲット例 (リードが後で配線する — このスクリプトでは Makefile を編集しない):
-#   .PHONY: e2e-m23
-#   e2e-m23: build
-#   	KANATA_E2E_HARDWARE=1 bash e2e/e2e-m23-multicluster-vmnet.sh
+# Makefile ターゲット (配線済み):
+#   make e2e-m23           — build 前提 + KANATA_E2E_HARDWARE=1 で実行
+#   make e2e-m23-census    — spike-m23-census-build 込みで headroom 測定も可
 
 set -euo pipefail
 
@@ -180,22 +179,28 @@ assert_cluster_healthy() {
     echo "$pods" | sed 's/^/    /'
     local comp
     for comp in "${CP_COMPONENTS[@]}"; do
+        # pod 行が存在しない = CP コンポーネントが起動すらしていない → FAIL
+        if ! echo "$pods" | grep -qi -- "$comp"; then
+            fail "[$name] CP コンポーネント '$comp' に該当する pod 行が存在しない (起動していない可能性)"
+        fi
         # コンポーネント名を含む pod 行が Running であること (名前は kube-apiserver-... 等の派生を許容)
         if echo "$pods" | grep -i -- "$comp" | grep -qiv 'Running'; then
             # Running 以外の行があれば、その行が本当に該当 comp かを示して fail
             echo "$pods" | grep -i -- "$comp" | grep -iv 'Running' | sed 's/^/    NOT-RUNNING: /'
             fail "[$name] CP コンポーネント '$comp' に Running でない pod がある"
         fi
-        echo "$pods" | grep -qi -- "$comp" \
-            || log "  WARN: [$name] CP コンポーネント '$comp' に該当する pod 行が見当たらない (命名差異の可能性)"
     done
     pass "[$name] Node Ready + CP コンポーネント Running ($ctx)"
 }
 
 # census spike が指定されていれば現在の vmnet 残 headroom を測って表示 (任意・診断用)
+# 第2引数に最小 headroom 閾値を渡すと定量アサートも行う (例: assert_vmnet_headroom 20)
+VMNET_HEADROOM_MIN="${VMNET_HEADROOM_MIN:-20}"
 report_vmnet_headroom() {
     local phase="$1"
+    local min_headroom="${2:-}"   # 空なら表示のみ (アサートなし)
     if [ -z "$CENSUS_BIN" ] || [ ! -x "$CENSUS_BIN" ]; then
+        log "  (CENSUS_BIN 未指定) headroom 測定をスキップ ($phase) — 定量アサートなし"
         return 0
     fi
     log "  (任意) census cap で残 headroom を測定 ($phase)"
@@ -204,7 +209,21 @@ report_vmnet_headroom() {
     # これが「クラスタ数オーダーでしか減っていない (VM 数オーダーでない)」ことの補助証拠になる。
     # 注意: census 自身が予約を取り CFRelease で返すまでの間 headroom を一時消費するため、
     #       本番クラスタ稼働中の実行は残量に十分マージンがある時のみ。枯渇寸前では走らせないこと。
-    "$CENSUS_BIN" cap 2>&1 | tail -5 | sed 's/^/    /' || true
+    local cap_output
+    cap_output="$("$CENSUS_BIN" cap 2>&1)" || true
+    echo "$cap_output" | tail -5 | sed 's/^/    /'
+    if [ -n "$min_headroom" ]; then
+        # cap 出力の最終数値行を headroom として取り出す
+        local headroom
+        headroom="$(echo "$cap_output" | grep -oE '[0-9]+' | tail -1 || echo "")"
+        if [ -z "$headroom" ]; then
+            log "  WARN: headroom 数値を census 出力から取得できなかった ($phase) — アサートをスキップ"
+        elif [ "$headroom" -lt "$min_headroom" ]; then
+            fail "[$phase] vmnet headroom が不足: headroom=$headroom < min=$min_headroom (枯渇リスク)"
+        else
+            pass "[$phase] vmnet headroom=$headroom >= min=$min_headroom (枯渇していない)"
+        fi
+    fi
 }
 
 create_cluster() {
@@ -227,12 +246,19 @@ delete_cluster() {
         || fail "delete 後も stateDir が残っている: $CLUSTERS_ROOT/$name"
 }
 
+# ---------------------------------------------------------------------------
+# SIGKILL 厳禁: vmnet 予約はプロセスの graceful 終了でのみ解放される。
+# kill -9 / SIGKILL でプロセスを強制終了すると予約がシステムに残留し、
+# reboot するまで回収されない。このスクリプトでは SIGKILL を一切使わない。
+# EXIT / SIGINT / SIGTERM トラップで必ず "kanata delete cluster --force" (graceful) を通す。
+# ---------------------------------------------------------------------------
 cleanup() {
     log "クリーンアップ中..."
     for c in "$CLUSTER_DEV" "$CLUSTER_TEST"; do
         if [ -d "$CLUSTERS_ROOT/$c" ]; then
-            log "  クラスタ削除: $c"
-            # 失敗してもリークを残さないよう --force を確実に通す (戻り値は無視)
+            log "  クラスタ削除 (graceful): $c"
+            # --force は graceful 停止 + stateDir 削除を行う。SIGKILL は使わない。
+            # 失敗しても他クラスタのリークを最小化するため次のクラスタへ続ける。
             "$KANATA_BIN" delete cluster "$c" --force 2>/dev/null || true
         fi
     done
@@ -248,7 +274,9 @@ cleanup() {
     fi
     log "クリーンアップ完了"
 }
-trap cleanup EXIT
+# EXIT / SIGINT / SIGTERM で graceful cleanup を保証する。SIGKILL はトラップできないため、
+# このスクリプトを kill する際は SIGTERM (kill <pid>) のみ使うこと。
+trap cleanup EXIT INT TERM
 
 # ---------------------------------------------------------------------------
 # HARDWARE ゲート
@@ -330,7 +358,7 @@ echo "$GET_OUTPUT" | grep -q "$CLUSTER_TEST" || fail "T3: get clusters に $CLUS
 grep -q "kanata-$CLUSTER_DEV"  "$KUBE_CONFIG" || fail "T3: context kanata-$CLUSTER_DEV が無い"
 grep -q "kanata-$CLUSTER_TEST" "$KUBE_CONFIG" || fail "T3: context kanata-$CLUSTER_TEST が無い"
 
-report_vmnet_headroom "T3 (2 クラスタ稼働中)"
+report_vmnet_headroom "T3 (2 クラスタ稼働中)" "$VMNET_HEADROOM_MIN"
 pass "T3: get clusters に両クラスタ・両 context 共存・両 CP 健全"
 
 # ---------------------------------------------------------------------------
@@ -362,8 +390,27 @@ assert_no_vmnet_exhaustion "$CLUSTER_DEV" "T5 dev 再作成後 (リークなし)
 
 # 再作成後も test が健全 = 同時稼働がサイクル後も維持される
 assert_cluster_healthy "$CLUSTER_TEST"
-report_vmnet_headroom "T5 (再作成後 2 クラスタ稼働)"
-pass "T5: create→delete→create が reboot 無しで成功・vmnet リークなし"
+report_vmnet_headroom "T5 dev 再作成後 (2 クラスタ稼働)" "$VMNET_HEADROOM_MIN"
+pass "T5a: dev create→delete→create が reboot 無しで成功・vmnet リークなし"
+
+# T5b: test 側の対称サイクル — test を delete して再作成し、dev が落ちないことを確認
+log "T5b: test で create → delete → create を 1 サイクル (対称回帰)"
+
+delete_cluster "$CLUSTER_TEST"
+
+# delete 後、dev は引き続き健全であること (片方の delete が他方を巻き込まない)
+log "  test 削除後、dev がまだ健全であることを確認"
+assert_cluster_healthy "$CLUSTER_DEV"
+
+# 同名 test を再作成 — 予約が解放されていれば reboot 無しで通る
+create_cluster "$CLUSTER_TEST"
+assert_cluster_healthy "$CLUSTER_TEST"
+assert_no_vmnet_exhaustion "$CLUSTER_TEST" "T5b test 再作成後 (リークなし)"
+
+# 再作成後も dev が健全 = サイクル後も同時稼働が維持される
+assert_cluster_healthy "$CLUSTER_DEV"
+report_vmnet_headroom "T5b test 再作成後 (2 クラスタ稼働)" "$VMNET_HEADROOM_MIN"
+pass "T5: dev/test 両サイクル完了・reboot 無しで vmnet リークなし"
 
 # ---------------------------------------------------------------------------
 # T6: 後始末の検証 (明示削除 → context 消失)。最終クリーンアップは trap も担う
@@ -373,9 +420,12 @@ log "T6: 明示削除 → kubeconfig から context が消えること"
 delete_cluster "$CLUSTER_DEV"
 delete_cluster "$CLUSTER_TEST"
 
-# 両 context が消えていること (誤って部分一致しないよう境界を意識)
+# 両 context が消えていること
+# \b はツール・OS 間で動作が不安定なため、kubeconfig の name フィールド境界でマッチする。
+# YAML の context エントリは "  name: kanata-<name>" 形式なので、
+# "name: kanata-<clusterName>" の行が残っていないことを確認する (前後スペース・コロン付き)。
 for c in "$CLUSTER_DEV" "$CLUSTER_TEST"; do
-    if grep -q "kanata-${c}\b" "$KUBE_CONFIG" 2>/dev/null; then
+    if grep -E "(^|[[:space:]])name:[[:space:]]+kanata-${c}([[:space:]]|$)" "$KUBE_CONFIG" 2>/dev/null; then
         fail "T6: ~/.kube/config から context kanata-$c が消えていない"
     fi
 done

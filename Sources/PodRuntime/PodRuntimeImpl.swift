@@ -97,9 +97,12 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     public func loopbackEventLoopGroup() -> any EventLoopGroup {
         guard inProcessMode else { return .singletonMultiThreadedEventLoopGroup }
         if let g = loopbackELGBox { return g }
-        let g = MultiThreadedEventLoopGroup(numberOfThreads: 3)
+        // コア数連動でスレッド数を決定する。VM 数増加による ELG 飽和耐性を確保しつつ、
+        // 1-2 コア環境でも下限 4 を保証して最低限の並列度を維持する。
+        let threads = max(4, ProcessInfo.processInfo.activeProcessorCount)
+        let g = MultiThreadedEventLoopGroup(numberOfThreads: threads)
         loopbackELGBox = g
-        logger.info("PodRuntime: loopback 専用 ELG を生成 (threads=3)")
+        logger.info("PodRuntime: loopback 専用 ELG を生成", metadata: ["threads": .stringConvertible(threads)])
         return g
     }
 
