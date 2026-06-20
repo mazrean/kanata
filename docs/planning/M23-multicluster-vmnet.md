@@ -4,7 +4,7 @@
 
 ## あなたへの依頼(プロンプト本体)
 
-kanata の vmnet ネットワーク所有モデルを再設計し、**複数クラスタを同時に構築・稼働できる**ようにしてほしい。実装は Sonnet 5人程度のチームで分担し、リード(あなた)は自分では実装せず設計・統括・レビュー・検証に徹する。作業は git worktree `.claude/worktrees/formula-eng-f8`(または新規 worktree)で行い、ベースは `main`(M22 の修正一式 = shim per-cluster 名 / 制御ループ飢餓 / relay リーク / cm-scheduler kubeconfig / netd・shim・delete の vmnet 解放 が取り込まれた状態)。
+kanata の vmnet ネットワーク所有モデルを再設計し、**複数クラスタを同時に構築・稼働できる**ようにしてほしい。実装は Sonnet 20人程度のチームで分担し、リード(あなた)は自分では実装せず設計・統括・レビュー・検証に徹する。作業は git worktree `.claude/worktrees/formula-eng-f8`(または新規 worktree)で行い、ベースは `main`(M22 の修正一式 = shim per-cluster 名 / 制御ループ飢餓 / relay リーク / cm-scheduler kubeconfig / netd・shim・delete の vmnet 解放 が取り込まれた状態)。
 
 ### 解くべき問題
 
@@ -52,7 +52,7 @@ macOS 26 の「network はプロセス所有」制約に逆らわず、**network
 
 ### 制約・gotcha(必ず踏まえる)
 
-- **実装はチームメイト(Sonnet)に任せ、リードは実装しない。** 5人程度で分担(実測 / 設計・ADR / pod-host 実装 / 既存統合・移行 / e2e 検証)。
+- **実装はチームメイト(Sonnet)に任せ、リードは実装しない。** 20人程度で分担(役割カテゴリ: 実測 / 設計・ADR / pod-host 実装 / 既存統合・移行 / e2e 検証 を各複数人で)。
 - **vmnet 予約はプロセス死で解放されない**。集約プロセスも終了時に全 network/interface を `CFRelease` で graceful 解放すること(M22 で netd/shim に入れた `@_silgen_name("CFRelease")` + SIGTERM ハンドラ方式を踏襲)。SIGKILL は厳禁(リーク)。
 - **検証で vmnet が枯渇したら reboot が要る**(リーク予約は回収不可)。e2e は「create → delete → create」を reboot 無しで回せることも確認項目に含める(M22 で対応済みだが回帰を見る)。
 - `.build` に root 所有の残骸があり既定ビルドが落ちることがある。`swift build --scratch-path /tmp/...` で回避。
