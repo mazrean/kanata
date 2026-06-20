@@ -1,19 +1,18 @@
 // PodRuntimeImpl — PodRuntime プロトコルの本実装
 //
 // 責務:
-//   - kanata-pod-shim を spawn して CreatePod RPC を送信
-//   - run-dir (default ~/.kanata/run) に socket/pid/ip ファイルを永続化
-//   - kanata 再起動後に生存 shim を再接続 (recoverPods)
+//   - PodShimService をプロセス内で直接保持して VM を起動する (in-process モード)
+//   - run-dir (default ~/.kanata/run) に socket/ip ファイルを永続化
 //   - IP プールを podSubnet から管理 (.2 〜 .254)
 //
 // run-dir のデフォルトは ~/.kanata/run (非 root で書ける)。
 // M8 で launchd 化して root 運用する際は /var/run/kanata に変更すること。
 //
-// shim 起動フロー:
+// 起動フロー (in-process):
 //   1. IP を割り当て
-//   2. Process.run() で kanata-pod-shim を spawn
-//   3. stdout から "READY:<socketPath>:" を待つ (30s タイムアウト)
-//   4. CreatePod RPC を送信 → 応答で Running とみなす
+//   2. VmnetNetworkOwner から ref を取得し PodShimService を生成
+//   3. createPodCore を直接 await して VM をブート
+//   4. socketPath 上に Exec loopback gRPC server を立てる
 //   5. run-dir にメタデータを永続化
 
 import Containerization
@@ -36,13 +35,11 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     /// recoverPods / getPodStatus の status 報告から除外するために使う。
     public static let gatewayUID = "kanata-gateway"
 
-    private let shimBinary: String
     private let kernelPath: String
     private let artifactsDir: String
     /// kanata-probe バイナリを含む host 側ディレクトリ (例: .build/kanata-probe)。
-    /// shim が VM 内 /run/kanata/bin に ro virtiofs share でマウントする。
+    /// PodShimService が VM 内 /run/kanata/bin に ro virtiofs share でマウントする。
     private let probeBinDir: String
-    private let netdService: String
     private let runDir: String
     private let podSubnet: String   // e.g. "192.168.200.0"
     /// ClusterFirst 時に使用するクラスタ DNS サーバー IP (デフォルト: 10.96.0.10)
@@ -66,9 +63,6 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     // MARK: - M23 Stage B: in-process pod-host モード
 
-    /// in-process モードが有効か。vmnetSubnet/vmnetMask 指定時に true。
-    /// true のとき shim を spawn せず、PodShimService をプロセス内で直接保持して VM を起動する。
-    private let inProcessMode: Bool
     /// in-process モードで vmnet network を作るときの hint subnet (x.x.x.0)。
     private let vmnetSubnet: String
     /// in-process モードで vmnet network を作るときの mask。
@@ -82,20 +76,16 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     // MARK: - M23 CP 収束修正: loopback gRPC 専用 ELG
     //
-    // in-process モードでは 1 プロセス内に N 個の loopback Exec gRPC server と
-    // 全 probe/exec client が同居する。これらが grpc-swift の singleton ELG を
-    // 奪い合うと、N 個目の VM 起動で ELG が飽和し、probe と host→apiserver client が
-    // 同時 timeout して control plane が崩壊する。
-    // そこで loopback gRPC (server/exec/probe) を singleton から隔離した専用 ELG に
-    // 載せる。shim-spawn 経路は従来どおり singleton を使うため不変。
+    // 1 プロセス内に N 個の loopback Exec gRPC server と全 probe/exec client が同居する。
+    // これらが grpc-swift の singleton ELG を奪い合うと、N 個目の VM 起動で ELG が飽和し、
+    // probe と host→apiserver client が同時 timeout して control plane が崩壊する。
+    // そこで loopback gRPC (server/exec/probe) を singleton から隔離した専用 ELG に載せる。
     private var loopbackELGBox: MultiThreadedEventLoopGroup?
     private var loopbackELGShutdown: Bool = false
 
     /// loopback gRPC が使う EventLoopGroup を返す。
-    /// in-process のときだけ専用 MTELG (遅延生成)、それ以外は singleton を返す。
-    /// これによりレガシー shim-spawn 経路は不変のまま保たれる。
+    /// 専用 MTELG を遅延生成して返す (in-process 前提)。
     public func loopbackEventLoopGroup() -> any EventLoopGroup {
-        guard inProcessMode else { return .singletonMultiThreadedEventLoopGroup }
         if let g = loopbackELGBox { return g }
         // コア数連動でスレッド数を決定する。VM 数増加による ELG 飽和耐性を確保しつつ、
         // 1-2 コア環境でも下限 4 を保証して最低限の並列度を維持する。
@@ -108,7 +98,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     /// loopback 専用 ELG を 1 回だけ graceful shutdown する (二重 shutdown ガード)。
     private func shutdownLoopbackELG() {
-        guard inProcessMode, !loopbackELGShutdown else { return }
+        guard !loopbackELGShutdown else { return }
         loopbackELGShutdown = true
         if let g = loopbackELGBox {
             logger.info("PodRuntime: loopback 専用 ELG を解放")
@@ -122,36 +112,26 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     private var inProcessExitCodes: [String: Int32] = [:]
 
     public init(
-        shimBinary: String,
         kernelPath: String,
         artifactsDir: String = ".artifacts",
         probeBinDir: String = ".build/kanata-probe",
-        netdService: String = "io.kanata.netd",
         // デフォルトは ~/.kanata/run (非 root で書ける)。M8 launchd 化後は /var/run/kanata に変更。
         runDir: String = "\(NSHomeDirectory())/.kanata/run",
         podSubnet: String = "192.168.200.0",
         clusterDNS: String = "10.96.0.10",
         clusterDomain: String = "cluster.local",
-        // M23 Stage B: in-process pod-host モード。
-        //   - inProcessMode=true のとき shim を spawn せず PodShimService をプロセス内で直接保持する。
-        //     クラスタで vmnet network を 1 つ所有し全 pod で共有する (予約 1/クラスタ)。
-        //   - false (デフォルト) は従来の shim spawn 経路 (後方互換・既存テスト緑)。
-        // vmnetSubnet/vmnetMask は network 作成 hint。未指定なら podSubnet/  /24 を使う。
-        inProcessMode: Bool = false,
+        // vmnetSubnet/vmnetMask は network 作成 hint。未指定なら podSubnet / /24 を使う。
         vmnetSubnet: String? = nil,
         vmnetMask: String = "255.255.255.0",
         logger: Logger
     ) {
-        self.shimBinary = shimBinary
         self.kernelPath = kernelPath
         self.artifactsDir = artifactsDir
         self.probeBinDir = probeBinDir
-        self.netdService = netdService
         self.runDir = runDir
         self.podSubnet = podSubnet
         self.clusterDNS = clusterDNS
         self.clusterDomain = clusterDomain
-        self.inProcessMode = inProcessMode
         self.vmnetSubnet = vmnetSubnet ?? podSubnet
         self.vmnetMask = vmnetMask
         self.logger = logger
@@ -178,9 +158,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     /// vmnet が実際に割り当てた subnet (".0" 形式) を返す。
     /// Stage C / run-node が PKI (SAN/IP) 生成に使う surface。network 未生成なら生成してから返す。
-    /// in-process モード以外では nil。
     public func actualSubnet() async -> String? {
-        guard inProcessMode else { return nil }
         guard #available(macOS 26.0, *) else { return nil }
         do {
             return try ensureNetworkOwner().actualSubnet
@@ -192,7 +170,6 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     /// vmnet が実際に割り当てた gateway IP (".1") を返す。Stage C surface。
     public func actualGateway() async -> String? {
-        guard inProcessMode else { return nil }
         guard #available(macOS 26.0, *) else { return nil }
         do {
             return try ensureNetworkOwner().actualGateway
@@ -257,56 +234,6 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         allocatedIPs.insert(ip)
     }
 
-    /// recoverPods より先に GatewayVM.ensureRunning が呼ばれた場合に、
-    /// 生存中のゲートウェイ shim を runningShims に手動登録する。
-    /// IP 予約 + shim 再接続を行い、以後 gatewaySocketPath() が値を返す。
-    public func reattachGateway(socketPath: String, pidFilePath: String, gatewayIP: String) async {
-        guard let pidStr = try? String(contentsOfFile: pidFilePath, encoding: .utf8),
-              let pid = Int32(pidStr.trimmingCharacters(in: .whitespacesAndNewlines)),
-              kill(pid, 0) == 0
-        else {
-            logger.warning("PodRuntime: reattachGateway: pid file not found or shim dead")
-            return
-        }
-
-        allocatedIPs.insert(gatewayIP)
-
-        // Status RPC でブート時刻を取得
-        let bootTime: Date
-        if let statusResp = await callStatus(socketPath: socketPath) {
-            bootTime = Date(timeIntervalSince1970: TimeInterval(statusResp.bootTime))
-        } else {
-            bootTime = Date()
-        }
-
-        // CoreDNS は ADR-0016 により CP static pod へ移設済み。gw コンテナのみ。
-        let gwPod = PodSpec(
-            uid: Self.gatewayUID,
-            namespace: "kube-system",
-            name: "kanata-gateway",
-            containers: [
-                ContainerSpec(name: "gw", image: "docker.io/kanata/gateway:latest",
-                              command: ["sleep", "infinity"]),
-            ],
-            podIP: gatewayIP,
-            restartPolicy: .always
-        )
-
-        let entry = ShimEntry(
-            uid: Self.gatewayUID,
-            process: Process(),
-            socketPath: socketPath,
-            pidFilePath: pidFilePath,
-            assignedIP: gatewayIP,
-            bootTime: bootTime,
-            pod: gwPod,
-            recoveredPID: pid
-        )
-        runningShims[Self.gatewayUID] = entry
-        logger.info("PodRuntime: gateway shim reattached",
-                    metadata: ["pid": "\(pid)", "ip": .string(gatewayIP)])
-    }
-
     // MARK: - allocatePodIP / releasePodIP
 
     public func allocatePodIP(uid: String) async throws -> String {
@@ -344,113 +271,47 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             "uid": .string(pod.uid),
             "ip": .string(ip),
             "socket": .string(socketPath),
-            "mode": .string(inProcessMode ? "in-process" : "shim-spawn"),
+            "mode": .string("in-process"),
         ])
 
-        // --- M23 Stage B: in-process 経路 ---
-        if inProcessMode {
-            guard #available(macOS 26.0, *) else {
-                startingPods.remove(pod.uid)
-                releaseIP(ip)
-                throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "in-process mode requires macOS 26+")
-            }
-            let service: PodHost.PodShimService
-            let serverTask: Task<Void, Never>
-            let bootTime: Date
-            do {
-                (service, serverTask, bootTime) = try await bootInProcess(
-                    uid: pod.uid, pod: pod, assignedIP: ip, socketPath: socketPath
-                )
-            } catch {
-                startingPods.remove(pod.uid)
-                releaseIP(ip)
-                throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "in-process boot: \(error)")
-            }
-
-            // メタデータは in-process でも persist する (recoverPods が gateway IP 等を拾えるよう
-            // 後方互換。ただし VM はプロセス死で消えるため crash recovery 意味論は別: recoverPods 参照)。
-            persistMeta(uid: pod.uid, ip: ip, socketPath: socketPath, pidFilePath: pidFilePath, pod: pod)
-
-            let entry = ShimEntry(
-                uid: pod.uid,
-                process: Process(),
-                socketPath: socketPath,
-                pidFilePath: pidFilePath,
-                assignedIP: ip,
-                bootTime: bootTime,
-                pod: pod,
-                recoveredPID: nil,
-                inProcessService: InProcessServiceBox(service),
-                serverTask: serverTask
-            )
-            runningShims[pod.uid] = entry
-            startingPods.remove(pod.uid)
-
-            logger.info("PodRuntime: pod running (in-process)", metadata: [
-                "uid": .string(pod.uid),
-                "ip": .string(ip),
-            ])
-            return makeRunningStatus(pod: pod, ip: ip, bootTime: bootTime)
-        }
-
-        // shim spawn — 失敗時は必ず IP と startingPods を解放する
-        let proc: Process
-        do {
-            proc = try spawnShim(uid: pod.uid, socketPath: socketPath, pidFilePath: pidFilePath)
-        } catch {
+        guard #available(macOS 26.0, *) else {
             startingPods.remove(pod.uid)
             releaseIP(ip)
-            throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "spawn failed: \(error)")
+            throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "in-process mode requires macOS 26+")
         }
-
-        // READY 待ち (30s)
-        guard await waitForReady(process: proc, timeout: 30) else {
-            proc.terminate()
-            startingPods.remove(pod.uid)
-            releaseIP(ip)
-            throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "READY timeout")
-        }
-        logger.info("PodRuntime: shim READY", metadata: ["uid": .string(pod.uid)])
-
-        // CreatePod RPC
-        let createResp: ShimV1_CreatePodResponse
+        let service: PodHost.PodShimService
+        let serverTask: Task<Void, Never>
+        let bootTime: Date
         do {
-            createResp = try await callCreatePod(
-                socketPath: socketPath,
-                pod: pod,
-                assignedIP: ip
+            (service, serverTask, bootTime) = try await bootInProcess(
+                uid: pod.uid, pod: pod, assignedIP: ip, socketPath: socketPath
             )
         } catch {
-            proc.terminate()
             startingPods.remove(pod.uid)
             releaseIP(ip)
-            throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "CreatePod RPC: \(error)")
+            throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "in-process boot: \(error)")
         }
 
-        let bootTime = Date(timeIntervalSince1970: TimeInterval(createResp.bootTime))
-
-        // メタデータ永続化
+        // メタデータ永続化 (recoverPods が gateway IP 等を拾えるよう保持)
         persistMeta(uid: pod.uid, ip: ip, socketPath: socketPath, pidFilePath: pidFilePath, pod: pod)
 
         let entry = ShimEntry(
             uid: pod.uid,
-            process: proc,
             socketPath: socketPath,
             pidFilePath: pidFilePath,
             assignedIP: ip,
             bootTime: bootTime,
             pod: pod,
-            recoveredPID: nil
+            inProcessService: InProcessServiceBox(service),
+            serverTask: serverTask
         )
         runningShims[pod.uid] = entry
         startingPods.remove(pod.uid)
 
-        logger.info("PodRuntime: pod running", metadata: [
+        logger.info("PodRuntime: pod running (in-process)", metadata: [
             "uid": .string(pod.uid),
             "ip": .string(ip),
-            "boot_time": .string("\(createResp.bootTime)"),
         ])
-
         return makeRunningStatus(pod: pod, ip: ip, bootTime: bootTime)
     }
 
@@ -464,45 +325,21 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         logger.info("PodRuntime: stopping pod", metadata: [
             "uid": .string(uid),
             "grace": .string("\(gracePeriod)"),
-            "mode": .string(entry.isInProcess ? "in-process" : "shim-spawn"),
+            "mode": .string("in-process"),
         ])
 
         let graceSeconds = UInt32((gracePeriod.components.seconds).clamped(to: 0...3600))
 
-        // --- M23 Stage B: in-process 経路 ---
-        if entry.isInProcess {
-            // 明示停止フラグ: onPodExited による restart 誤発火を防ぐ。
-            stoppingPods.insert(uid)
-            defer { stoppingPods.remove(uid) }
+        // 明示停止フラグ: onPodExited による restart 誤発火を防ぐ。
+        stoppingPods.insert(uid)
+        defer { stoppingPods.remove(uid) }
 
-            if #available(macOS 26.0, *), let svc = entry.inProcessService?.serviceIfAvailable {
-                // VM → network の順序厳守。requestStop が VM を止める (注入経路なので ref は CFRelease しない)。
-                await svc.requestStop(gracePeriodSeconds: graceSeconds)
-            }
-            // Exec loopback server を停止する。
-            entry.serverTask?.cancel()
-            cleanup(entry: entry)
-            return
+        if #available(macOS 26.0, *), let svc = entry.inProcessService?.serviceIfAvailable {
+            // VM → network の順序厳守。requestStop が VM を止める (注入経路なので ref は CFRelease しない)。
+            await svc.requestStop(gracePeriodSeconds: graceSeconds)
         }
-
-        // StopPod RPC (best-effort)
-        do {
-            var req = ShimV1_StopPodRequest()
-            req.gracePeriodSeconds = graceSeconds
-            _ = try await callStopPod(socketPath: entry.socketPath, request: req)
-        } catch {
-            logger.warning("PodRuntime: StopPod RPC failed, falling back to SIGTERM",
-                           metadata: ["uid": .string(uid), "error": "\(error)"])
-        }
-
-        // grace 待ち → SIGKILL
-        let graceNanos = UInt64(graceSeconds) * 1_000_000_000
-        try? await Task.sleep(nanoseconds: graceNanos + 500_000_000)
-        if entry.isAlive {
-            logger.info("PodRuntime: grace expired, sending SIGKILL", metadata: ["uid": .string(uid)])
-            entry.process.terminate()
-        }
-
+        // Exec loopback server を停止する。
+        entry.serverTask?.cancel()
         cleanup(entry: entry)
 
         // blob GC: 起動中 Pod がない場合に best-effort で孤立 blob を一掃する。
@@ -522,8 +359,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         }
 
         guard let entry = runningShims[uid] else {
-            // run-dir からメタデータを読んで再接続を試みる
-            return try await tryRecover(uid: uid)
+            // in-process では再接続不可 — nil を返して PodController が再作成する
+            return nil
         }
 
         guard entry.isAlive else {
@@ -536,28 +373,18 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             if restartingPods.contains(uid) {
                 return makeBackoffStatus(entry: entry)
             }
-            // shim プロセスが終了した。exit code を取得する。
-            // シムは終了直前にコンテナ代表 exit code を <socket>.exit へ書く。
-            // シムプロセス自身の終了コードは常に 0 なのでファイルを優先して読む。
-            // (recoverPods 由来でも waitpid 不可だがファイルは残るので拾える)
+            // VM が終了した。exit code を取得する。
+            // in-process: onPodExited で受け取った代表 exit code をメモリから取る。
             let exitCode: Int32
-            if entry.isInProcess, let code = inProcessExitCodes[uid] {
-                // in-process: VM 終了時に onPodExited で受け取った代表 exit code をメモリから取る。
+            if let code = inProcessExitCodes[uid] {
                 exitCode = code
-            } else if let code = readShimExitCode(socketPath: entry.socketPath) {
-                exitCode = code
-            } else if entry.recoveredPID != nil {
-                // ファイルが無く再接続由来 → 不明なので正常終了扱い
-                exitCode = 0
-            } else if entry.isInProcess {
-                // in-process でファイルも無い → 不明なので正常終了扱い
-                exitCode = 0
             } else {
-                exitCode = entry.process.terminationStatus
+                // メモリに無い → 不明なので正常終了扱い
+                exitCode = 0
             }
             logger.info("PodRuntime: pod exited",
                         metadata: ["uid": .string(uid), "exit_code": "\(exitCode)",
-                                   "mode": .string(entry.isInProcess ? "in-process" : "shim-spawn")])
+                                   "mode": .string("in-process")])
 
             // restartPolicy に応じて再起動するか終端状態を返すか判断する
             let shouldRestart: Bool
@@ -594,16 +421,12 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             return finalStatus
         }
 
-        // 生存中の status 取得。in-process はサービス直呼び、shim-spawn は UDS gRPC。
+        // 生存中の status 取得。in-process はサービス直呼び。
         let statusResp: ShimV1_StatusResponse?
-        if entry.isInProcess {
-            if #available(macOS 26.0, *), let svc = entry.inProcessService?.serviceIfAvailable {
-                statusResp = svc.statusCore()
-            } else {
-                statusResp = nil
-            }
+        if #available(macOS 26.0, *), let svc = entry.inProcessService?.serviceIfAvailable {
+            statusResp = svc.statusCore()
         } else {
-            statusResp = await callStatus(socketPath: entry.socketPath)
+            statusResp = nil
         }
         guard let statusResp else { return nil }
 
@@ -650,7 +473,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     /// クラスタ所有 vmnet network を 1 回だけ解放する (二重解放ガード)。
     private func releaseClusterNetwork() {
-        guard inProcessMode, !networkReleased else { return }
+        guard !networkReleased else { return }
         networkReleased = true
         if #available(macOS 26.0, *), let owner = networkOwnerBox as? VmnetNetworkOwner {
             logger.info("PodRuntime: releasing cluster vmnet network (once)")
@@ -665,128 +488,19 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let fm = FileManager.default
         guard fm.fileExists(atPath: runDir) else { return [] }
 
-        // --- M23 Stage B: in-process モードの crash recovery 意味論 ---
         // in-process では pod VM が run-node プロセスと運命を共にするため、
-        // プロセス再起動後に生存 pod は存在しない (shim 再接続は無い)。
+        // プロセス再起動後に生存 pod は存在しない。
         // 残った *.meta / *.sock / *.exit は孤児なので一掃し、空を返す。
         // PodController は desired state (apiserver の Pod) から全 pod を作り直す。
-        if inProcessMode {
-            if let contents = try? fm.contentsOfDirectory(atPath: runDir) {
-                for file in contents
-                where file.hasSuffix(".meta") || file.hasSuffix(".sock") || file.hasSuffix(".exit")
-                    || file.hasSuffix(".pid") || file.hasSuffix(".ready") {
-                    try? fm.removeItem(atPath: "\(runDir)/\(file)")
-                }
+        if let contents = try? fm.contentsOfDirectory(atPath: runDir) {
+            for file in contents
+            where file.hasSuffix(".meta") || file.hasSuffix(".sock") || file.hasSuffix(".exit")
+                || file.hasSuffix(".pid") || file.hasSuffix(".ready") {
+                try? fm.removeItem(atPath: "\(runDir)/\(file)")
             }
-            logger.info("PodRuntime: in-process mode — no pod reattach; pods will be recreated from desired state")
-            return []
         }
-
-        var recovered: [PodRuntimeStatus] = []
-
-        // run-dir の *.meta ファイルを走査
-        guard let contents = try? fm.contentsOfDirectory(atPath: runDir) else { return [] }
-        for file in contents where file.hasSuffix(".meta") {
-            let metaPath = "\(runDir)/\(file)"
-            guard let meta = readMeta(path: metaPath) else { continue }
-
-            let uid = meta.uid
-
-            // PID が生存しているか確認
-            guard let pidStr = try? String(contentsOfFile: meta.pidFilePath, encoding: .utf8),
-                  let pid = Int32(pidStr.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  kill(pid, 0) == 0
-            else {
-                // シムが死んでいる。restartPolicy が再起動ありなら CrashLoopBackOff の
-                // backoff 待機中(シムは毎クラッシュで exit する)の可能性が高い。
-                // meta を消さず restartCount/backoff を保って entry を復元し、再起動ループに戻す。
-                // (消すと PodController が新規 startPod 扱いして restartCount が 0 に戻ってしまう。)
-                if meta.pod.restartPolicy != .never {
-                    allocatedIPs.insert(meta.ip)
-                    // process は never-run の Process() (isAlive=false)。直後に triggerRestart で
-                    // restartingPods に入るため、getPodStatus は makeBackoffStatus を返し
-                    // process.terminationStatus に触れない(performRestart も isAlive=false で skip)。
-                    let entry = ShimEntry(
-                        uid: uid,
-                        process: Process(),
-                        socketPath: meta.socketPath,
-                        pidFilePath: meta.pidFilePath,
-                        assignedIP: meta.ip,
-                        bootTime: Date(),
-                        pod: meta.pod,
-                        recoveredPID: nil,
-                        restartCount: meta.restartCount,
-                        backoffSeconds: meta.backoffSeconds,
-                        lastExitCode: meta.lastExitCode,
-                        lastFinishedAt: meta.lastFinishedAt
-                    )
-                    runningShims[uid] = entry
-                    logger.info("PodRuntime: recovered crash-looping pod (shim dead) — resuming restart",
-                                metadata: ["uid": .string(uid),
-                                           "restart_count": .stringConvertible(meta.restartCount)])
-                    // restartCount を保ったまま再起動をスケジュールする。
-                    await triggerRestart(uid: uid)
-                    // ゲートウェイ擬似 Pod は apiserver に status を報告しない。
-                    if uid != Self.gatewayUID {
-                        recovered.append(makeBackoffStatus(entry: runningShims[uid] ?? entry))
-                    }
-                    continue
-                }
-                logger.info("PodRuntime: stale shim (pid dead)", metadata: ["uid": .string(uid)])
-                try? fm.removeItem(atPath: metaPath)
-                continue
-            }
-
-            // Status RPC を試みる
-            guard let statusResp = await callStatus(socketPath: meta.socketPath) else {
-                logger.warning("PodRuntime: shim alive but Status RPC failed",
-                               metadata: ["uid": .string(uid)])
-                continue
-            }
-
-            // IP を再登録
-            allocatedIPs.insert(meta.ip)
-
-            let bootTime = Date(timeIntervalSince1970: TimeInterval(statusResp.bootTime))
-            // recoverPods では Process を再スポーンしない。
-            // dummyProc は isRunning=false なので isAlive では recoveredPID で確認する。
-            let dummyProc = Process()
-            let entry = ShimEntry(
-                uid: uid,
-                process: dummyProc,
-                socketPath: meta.socketPath,
-                pidFilePath: meta.pidFilePath,
-                assignedIP: meta.ip,
-                bootTime: bootTime,
-                pod: meta.pod,
-                recoveredPID: pid,
-                restartCount: meta.restartCount,
-                backoffSeconds: meta.backoffSeconds,
-                lastExitCode: meta.lastExitCode,
-                lastFinishedAt: meta.lastFinishedAt
-            )
-            runningShims[uid] = entry
-
-            // ゲートウェイ擬似 Pod は apiserver に status を報告しない。
-            // runningShims への登録は行い、GatewayVM が socketPath 経由で Exec RPC を使えるようにする。
-            guard uid != Self.gatewayUID else {
-                logger.info("PodRuntime: recovered gateway shim", metadata: ["ip": .string(meta.ip)])
-                continue
-            }
-
-            let status = statusFromResponse(
-                statusResp, pod: meta.pod, ip: meta.ip, bootTime: bootTime,
-                restartCount: Int32(meta.restartCount),
-                lastExitCode: meta.lastExitCode, lastFinishedAt: meta.lastFinishedAt)
-            recovered.append(status)
-
-            logger.info("PodRuntime: recovered pod", metadata: [
-                "uid": .string(uid),
-                "ip": .string(meta.ip),
-            ])
-        }
-
-        return recovered
+        logger.info("PodRuntime: in-process mode — no pod reattach; pods will be recreated from desired state")
+        return []
     }
 
     // MARK: - M23 Stage B: in-process pod 起動
@@ -884,97 +598,6 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         await exitCallback?(uid)
     }
 
-    // MARK: - Private: shim spawn
-
-    private func spawnShim(uid: String, socketPath: String, pidFilePath: String) throws -> Process {
-        try? FileManager.default.removeItem(atPath: socketPath)
-
-        // shim の stdout を Pipe でなくファイルに向ける。
-        // Pipe だと kanata kill -9 時に reader(kanata)が消えて Pipe 読み口が閉じ、
-        // shim が stdout に書くと SIGPIPE でプロセスが死ぬ。
-        // ファイルならその経路が断たれる。kanata 再起動後も同ファイルを読み直せる。
-        let readyFilePath = "\(runDir)/\(uid).ready"
-        try? FileManager.default.removeItem(atPath: readyFilePath)
-        FileManager.default.createFile(atPath: readyFilePath, contents: nil)
-        guard let readyFH = FileHandle(forWritingAtPath: readyFilePath) else {
-            throw PodRuntimeError.shimLaunchFailed(uid: uid, reason: "cannot open ready-file: \(readyFilePath)")
-        }
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: shimBinary)
-        proc.arguments = [
-            "--socket-path", socketPath,
-            "--pod-uid", uid,
-            "--pid-file", pidFilePath,
-        ]
-        proc.standardOutput = readyFH
-        proc.standardError = FileHandle.standardError
-
-        // shim が自然終了 (restartPolicy: Never で全コンテナ完了) したとき
-        // PodController に通知して Succeeded/Failed へ遷移させる。
-        // terminationHandler は任意スレッドから呼ばれるが Swift actor が serialization する。
-        let capturedCallback = exitCallback
-        proc.terminationHandler = { [capturedCallback] _ in
-            guard let cb = capturedCallback else { return }
-            Task { await cb(uid) }
-        }
-
-        try proc.run()
-        // readyFH を proc に関連付けて lifetime を保持(子が書き込み中に GC されないよう)
-        objc_setAssociatedObject(proc, &AssocKey.readyFile, readyFH, .OBJC_ASSOCIATION_RETAIN)
-        // パス文字列も保持して waitForReady がポーリングで参照できるようにする
-        objc_setAssociatedObject(proc, &AssocKey.readyFilePath, readyFilePath as NSString, .OBJC_ASSOCIATION_RETAIN)
-        logger.debug("shim spawned", metadata: [
-            "pid": "\(proc.processIdentifier)",
-            "uid": .string(uid),
-            "ready_file": .string(readyFilePath),
-        ])
-        return proc
-    }
-
-    private func waitForReady(process: Process, timeout: TimeInterval) async -> Bool {
-        // ready-file のパスを AssocKey から取得してポーリングする。
-        // Pipe と異なりファイルは kanata kill -9 後も kanata が死んでも読み続けられる。
-        guard let readyFilePath = objc_getAssociatedObject(process, &AssocKey.readyFilePath) as? NSString else {
-            return false
-        }
-        let path = readyFilePath as String
-        let deadline = Date().addingTimeInterval(timeout)
-        return await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                guard let readFH = FileHandle(forReadingAtPath: path) else { return false }
-                defer { try? readFH.close() }
-                var buf = ""
-                while true {
-                    let data = readFH.availableData
-                    if !data.isEmpty {
-                        buf += String(data: data, encoding: .utf8) ?? ""
-                        for line in buf.components(separatedBy: "\n") {
-                            if line.hasPrefix("READY:") { return true }
-                        }
-                    }
-                    try? await Task.sleep(nanoseconds: 50_000_000)
-                    if Task.isCancelled { return false }
-                    if !process.isRunning { return false }
-                }
-            }
-            group.addTask {
-                let remaining = deadline.timeIntervalSinceNow
-                if remaining > 0 {
-                    try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
-                }
-                return false
-            }
-            var result = false
-            for await value in group {
-                result = value
-                group.cancelAll()
-                break
-            }
-            return result
-        }
-    }
-
     // MARK: - Private: gRPC calls
 
     /// CreatePod RPC リクエストを構築する。shim spawn 経路と in-process 経路で共有する。
@@ -984,7 +607,6 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         req.podName = pod.name
         req.namespace = pod.namespace
         req.assignedIP = assignedIP
-        req.netdService = netdService
         req.kernelPath = pod.kernelPathOverride ?? kernelPath
         req.artifactsDir = artifactsDir
         req.probeBinDir = probeBinDir
@@ -1030,57 +652,6 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         return req
     }
 
-    private func callCreatePod(
-        socketPath: String,
-        pod: PodSpec,
-        assignedIP: String
-    ) async throws -> ShimV1_CreatePodResponse {
-        let req = makeCreatePodRequest(pod: pod, assignedIP: assignedIP)
-        return try await withGRPCClient(
-            transport: .http2NIOPosix(
-                target: .unixDomainSocket(path: socketPath),
-                transportSecurity: .plaintext
-            )
-        ) { grpcClient in
-            let client = PodShim.Client(wrapping: grpcClient)
-            var opts = GRPCCore.CallOptions.defaults
-            opts.timeout = .seconds(300)
-            return try await client.createPod(req, options: opts)
-        }
-    }
-
-    private func callStopPod(
-        socketPath: String,
-        request: ShimV1_StopPodRequest
-    ) async throws -> ShimV1_StopPodResponse {
-        try await withGRPCClient(
-            transport: .http2NIOPosix(
-                target: .unixDomainSocket(path: socketPath),
-                transportSecurity: .plaintext
-            )
-        ) { grpcClient in
-            let client = PodShim.Client(wrapping: grpcClient)
-            return try await client.stopPod(request)
-        }
-    }
-
-    private func callStatus(socketPath: String) async -> ShimV1_StatusResponse? {
-        do {
-            return try await withGRPCClient(
-                transport: .http2NIOPosix(
-                    target: .unixDomainSocket(path: socketPath),
-                    transportSecurity: .plaintext
-                )
-            ) { grpcClient in
-                let client = PodShim.Client(wrapping: grpcClient)
-                return try await client.status()
-            }
-        } catch {
-            logger.debug("Status RPC failed", metadata: ["socket": .string(socketPath), "error": "\(error)"])
-            return nil
-        }
-    }
-
     // MARK: - Internal: テスト用
 
     /// recoverPods 後に allocatedIPs が正しく再構築されているかテストで確認するためのアクセサ。
@@ -1091,13 +662,11 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     internal func cleanupForTesting(uid: String, pod: PodSpec, socketPath: String, pidFilePath: String) {
         let dummyEntry = ShimEntry(
             uid: uid,
-            process: Process(),
             socketPath: socketPath,
             pidFilePath: pidFilePath,
             assignedIP: "",
             bootTime: Date(),
-            pod: pod,
-            recoveredPID: nil
+            pod: pod
         )
         cleanup(entry: dummyEntry)
     }
@@ -1410,41 +979,6 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         )
     }
 
-    private func tryRecover(uid: String) async throws -> PodRuntimeStatus? {
-        let metaPath = "\(runDir)/\(uid).meta"
-        guard let meta = readMeta(path: metaPath) else { return nil }
-
-        guard let pidStr = try? String(contentsOfFile: meta.pidFilePath, encoding: .utf8),
-              let pid = Int32(pidStr.trimmingCharacters(in: .whitespacesAndNewlines)),
-              kill(pid, 0) == 0
-        else { return nil }
-
-        guard let statusResp = await callStatus(socketPath: meta.socketPath) else { return nil }
-
-        allocatedIPs.insert(meta.ip)
-        let bootTime = Date(timeIntervalSince1970: TimeInterval(statusResp.bootTime))
-        let dummyProc = Process()
-        let entry = ShimEntry(
-            uid: uid,
-            process: dummyProc,
-            socketPath: meta.socketPath,
-            pidFilePath: meta.pidFilePath,
-            assignedIP: meta.ip,
-            bootTime: bootTime,
-            pod: meta.pod,
-            recoveredPID: pid,
-            restartCount: meta.restartCount,
-            backoffSeconds: meta.backoffSeconds,
-            lastExitCode: meta.lastExitCode,
-            lastFinishedAt: meta.lastFinishedAt
-        )
-        runningShims[uid] = entry
-
-        return statusFromResponse(statusResp, pod: meta.pod, ip: meta.ip, bootTime: bootTime,
-                                  restartCount: Int32(meta.restartCount),
-                                  lastExitCode: meta.lastExitCode, lastFinishedAt: meta.lastFinishedAt)
-    }
-
     private func cleanup(entry: ShimEntry) {
         runningShims.removeValue(forKey: entry.uid)
         releaseIP(entry.assignedIP)
@@ -1510,50 +1044,14 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         }
     }
 
-    // MARK: - Statistics RPC helper
+    // MARK: - Statistics helper
 
-    /// entry のモードに応じて Statistics を取得する。in-process は直呼び、shim-spawn は UDS gRPC。
+    /// in-process サービスから Statistics を取得する。
     private func statisticsFor(entry: ShimEntry) async -> ShimV1_StatisticsResponse? {
-        if entry.isInProcess {
-            if #available(macOS 26.0, *), let svc = entry.inProcessService?.serviceIfAvailable {
-                return try? await svc.statisticsCore()
-            }
-            return nil
+        if #available(macOS 26.0, *), let svc = entry.inProcessService?.serviceIfAvailable {
+            return try? await svc.statisticsCore()
         }
-        return await callStatistics(socketPath: entry.socketPath)
-    }
-
-    private func callStatistics(socketPath: String) async -> ShimV1_StatisticsResponse? {
-        do {
-            return try await withGRPCClient(
-                transport: .http2NIOPosix(
-                    target: .unixDomainSocket(path: socketPath),
-                    transportSecurity: .plaintext
-                )
-            ) { grpcClient in
-                let client = PodShim.Client(wrapping: grpcClient)
-                var opts = GRPCCore.CallOptions.defaults
-                opts.timeout = .seconds(5)
-                return try await client.statistics(options: opts)
-            }
-        } catch {
-            logger.debug("PodRuntime: statistics RPC failed",
-                         metadata: ["socket": .string(socketPath), "error": .string("\(error)")])
-            return nil
-        }
-    }
-
-    /// シムが終了直前に書き出したコンテナ代表 exit code を読む。
-    /// 無ければ nil(シム未終了 or 書き出し前)。
-    private func readShimExitCode(socketPath: String) -> Int32? {
-        let path = "\(socketPath).exit"
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
-            logger.debug("PodRuntime: exit file not found or unreadable", metadata: ["path": .string(path)])
-            return nil
-        }
-        let code = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines))
-        logger.debug("PodRuntime: exit file read", metadata: ["path": .string(path), "code": "\(code as Any)"])
-        return code
+        return nil
     }
 
     // MARK: - ContainerRestarter
@@ -1592,14 +1090,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
         // exit code がわかる場合 OnFailure チェック
         if policy == .onFailure {
-            let exitCode: Int32
-            if let code = readShimExitCode(socketPath: entry.socketPath) {
-                exitCode = code
-            } else if entry.recoveredPID != nil {
-                exitCode = 0
-            } else {
-                exitCode = entry.isAlive ? 0 : entry.process.terminationStatus
-            }
+            let exitCode = inProcessExitCodes[uid] ?? 0
             guard exitCode != 0 else {
                 logger.info("PodRuntime: restart skipped (restartPolicy: OnFailure, exit 0)",
                             metadata: ["uid": .string(uid)])
@@ -1636,7 +1127,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         }
     }
 
-    /// 実際に shim を停止 → 再スポーンする。actor のコンテキストで実行される。
+    /// 実際に VM を停止 → 再起動する。actor のコンテキストで実行される。
     private func performRestart(uid: String) async {
         defer { restartingPods.remove(uid) }
 
@@ -1646,133 +1137,13 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             return
         }
 
-        let restartCount = entry.restartCount
-        let pod = entry.pod
-        let ip = entry.assignedIP
-
         logger.info("PodRuntime: performing VM restart",
                     metadata: ["uid": .string(uid),
-                               "restart_count": .stringConvertible(restartCount),
-                               "mode": .string(entry.isInProcess ? "in-process" : "shim-spawn")])
+                               "restart_count": .stringConvertible(entry.restartCount),
+                               "mode": .string("in-process")])
 
-        // --- M23 Stage B: in-process restart 経路 ---
-        // crash 後 VM はプロセス内サービスごと作り直す (PID reattach は無い)。
-        if entry.isInProcess {
-            await performRestartInProcess(uid: uid, entry: entry)
-            return
-        }
-
-        // 古い shim を停止: SIGTERM → 5s 待機 → SIGKILL
-        if entry.isAlive {
-            entry.process.terminate()
-            for _ in 0..<50 {
-                if !entry.isAlive { break }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-            if entry.isAlive {
-                kill(entry.process.processIdentifier, SIGKILL)
-            }
-        }
-
-        // 古い shim ファイルを掃除(IP は再利用するので解放しない)
-        // .exit は前インスタンスの exit code が残るので必ず消す(再クラッシュ時に新しい値で上書きされる)
-        try? FileManager.default.removeItem(atPath: entry.socketPath)
-        try? FileManager.default.removeItem(atPath: "\(entry.socketPath).exit")
-        try? FileManager.default.removeItem(atPath: entry.pidFilePath)
-        runningShims.removeValue(forKey: uid)
-
-        // 新しい shim をスポーン
-        let socketPath = entry.socketPath
-        let pidFilePath = entry.pidFilePath
-
-        let proc: Process
-        do {
-            proc = try spawnShim(uid: uid, socketPath: socketPath, pidFilePath: pidFilePath)
-        } catch {
-            logger.error("PodRuntime: restart spawnShim failed — will retry after backoff",
-                         metadata: ["uid": .string(uid), "error": "\(error)"])
-            // entry を backoff 状態で復元し、再度 triggerRestart がスケジュールされるよう
-            // exitCallback → reconcilePod → getPodStatus → triggerRestart の流れを維持する
-            let retryEntry = ShimEntry(
-                uid: uid, process: Process(), socketPath: socketPath, pidFilePath: pidFilePath,
-                assignedIP: ip, bootTime: entry.bootTime, pod: pod, recoveredPID: nil,
-                restartCount: restartCount, backoffSeconds: entry.backoffSeconds,
-                backoffDeadline: Date().addingTimeInterval(entry.backoffSeconds),
-                lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt
-            )
-            runningShims[uid] = retryEntry
-            await exitCallback?(uid)
-            return
-        }
-
-        guard await waitForReady(process: proc, timeout: 30) else {
-            proc.terminate()
-            logger.error("PodRuntime: restart READY timeout — will retry after backoff",
-                         metadata: ["uid": .string(uid)])
-            let retryEntry = ShimEntry(
-                uid: uid, process: Process(), socketPath: socketPath, pidFilePath: pidFilePath,
-                assignedIP: ip, bootTime: entry.bootTime, pod: pod, recoveredPID: nil,
-                restartCount: restartCount, backoffSeconds: entry.backoffSeconds,
-                backoffDeadline: Date().addingTimeInterval(entry.backoffSeconds),
-                lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt
-            )
-            runningShims[uid] = retryEntry
-            await exitCallback?(uid)
-            return
-        }
-
-        let createResp: ShimV1_CreatePodResponse
-        do {
-            createResp = try await callCreatePod(socketPath: socketPath, pod: pod, assignedIP: ip)
-        } catch {
-            proc.terminate()
-            logger.error("PodRuntime: restart CreatePod RPC failed — will retry after backoff",
-                         metadata: ["uid": .string(uid), "error": "\(error)"])
-            let retryEntry = ShimEntry(
-                uid: uid, process: Process(), socketPath: socketPath, pidFilePath: pidFilePath,
-                assignedIP: ip, bootTime: entry.bootTime, pod: pod, recoveredPID: nil,
-                restartCount: restartCount, backoffSeconds: entry.backoffSeconds,
-                backoffDeadline: Date().addingTimeInterval(entry.backoffSeconds),
-                lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt
-            )
-            runningShims[uid] = retryEntry
-            await exitCallback?(uid)
-            return
-        }
-
-        let bootTime = Date(timeIntervalSince1970: TimeInterval(createResp.bootTime))
-        persistMeta(uid: uid, ip: ip, socketPath: socketPath, pidFilePath: pidFilePath, pod: pod,
-                    restartCount: restartCount, backoffSeconds: entry.backoffSeconds,
-                    lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt)
-
-        // restartCount / backoff / lastState を前回の entry から引き継ぐ
-        // (runningShims は既に removeValue 済みなので entry の値を使う)
-        let newEntry = ShimEntry(
-            uid: uid,
-            process: proc,
-            socketPath: socketPath,
-            pidFilePath: pidFilePath,
-            assignedIP: ip,
-            bootTime: bootTime,
-            pod: pod,
-            recoveredPID: nil,
-            restartCount: restartCount,
-            backoffSeconds: entry.backoffSeconds,
-            // backoffDeadline を引き継がないと再起動成功のたびに nil リセットされ
-            // 次のクラッシュが必ず「即時再起動」パスに落ちて backoff が一切効かなくなる。
-            backoffDeadline: entry.backoffDeadline,
-            lastExitCode: entry.lastExitCode,
-            lastFinishedAt: entry.lastFinishedAt
-        )
-        runningShims[uid] = newEntry
-
-        logger.info("PodRuntime: VM restarted successfully",
-                    metadata: ["uid": .string(uid),
-                               "restart_count": .stringConvertible(restartCount),
-                               "ip": .string(ip)])
-
-        // PodController に再起動完了を通知 (status を Running に更新させる)
-        await exitCallback?(uid)
+        // crash 後 VM はプロセス内サービスごと作り直す。
+        await performRestartInProcess(uid: uid, entry: entry)
     }
 
     /// in-process pod を作り直して再起動する。VM はプロセス内サービスごと再生成する。
@@ -1801,8 +1172,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             logger.error("PodRuntime: in-process restart failed — will retry after backoff",
                          metadata: ["uid": .string(uid), "reason": .string(reason)])
             let retryEntry = ShimEntry(
-                uid: uid, process: Process(), socketPath: socketPath, pidFilePath: pidFilePath,
-                assignedIP: ip, bootTime: entry.bootTime, pod: pod, recoveredPID: nil,
+                uid: uid, socketPath: socketPath, pidFilePath: pidFilePath,
+                assignedIP: ip, bootTime: entry.bootTime, pod: pod,
                 restartCount: restartCount, backoffSeconds: entry.backoffSeconds,
                 backoffDeadline: Date().addingTimeInterval(entry.backoffSeconds),
                 lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt
@@ -1835,13 +1206,11 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
         let newEntry = ShimEntry(
             uid: uid,
-            process: Process(),
             socketPath: socketPath,
             pidFilePath: pidFilePath,
             assignedIP: ip,
             bootTime: bootTime,
             pod: pod,
-            recoveredPID: nil,
             inProcessService: InProcessServiceBox(service),
             serverTask: serverTask,
             restartCount: restartCount,
@@ -1864,17 +1233,12 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
 struct ShimEntry: Sendable {
     let uid: String
-    let process: Process
     let socketPath: String
     let pidFilePath: String
     let assignedIP: String
     let bootTime: Date
     let pod: PodSpec
-    /// recoverPods で再接続した場合のシム PID。
-    /// この場合 process は dummyProc (isRunning=false) なので PID で生存確認する。
-    let recoveredPID: Int32?
     /// in-process モード (M23 Stage B) の VM スーパバイザ参照。
-    /// 非 nil のとき外部 Process は使わず、このサービスを直接 await 呼びする。
     /// PodShimService は @unchecked Sendable。Sendable 境界を越えるためボックスで包む。
     let inProcessService: InProcessServiceBox?
     /// in-process モードの Exec loopback gRPC server を駆動する Task。
@@ -1893,13 +1257,11 @@ struct ShimEntry: Sendable {
 
     init(
         uid: String,
-        process: Process,
         socketPath: String,
         pidFilePath: String,
         assignedIP: String,
         bootTime: Date,
         pod: PodSpec,
-        recoveredPID: Int32?,
         inProcessService: InProcessServiceBox? = nil,
         serverTask: Task<Void, Never>? = nil,
         restartCount: Int = 0,
@@ -1909,13 +1271,11 @@ struct ShimEntry: Sendable {
         lastFinishedAt: Date? = nil
     ) {
         self.uid = uid
-        self.process = process
         self.socketPath = socketPath
         self.pidFilePath = pidFilePath
         self.assignedIP = assignedIP
         self.bootTime = bootTime
         self.pod = pod
-        self.recoveredPID = recoveredPID
         self.inProcessService = inProcessService
         self.serverTask = serverTask
         self.restartCount = restartCount
@@ -1925,13 +1285,7 @@ struct ShimEntry: Sendable {
         self.lastFinishedAt = lastFinishedAt
     }
 
-    /// in-process モードかどうか。inProcessService が非 nil なら true。
-    var isInProcess: Bool { inProcessService != nil }
-
-    /// シムが生存しているかを確認する。
-    /// - in-process: サービスが stopped 状態でなければ生存とみなす。
-    /// - 通常起動: process.isRunning。
-    /// - recoverPods 再接続: kill(recoveredPID, 0) == 0。
+    /// in-process サービスが生存しているかを確認する。サービスが stopped でなければ生存とみなす。
     var isAlive: Bool {
         if let box = inProcessService {
             if #available(macOS 26.0, *), let podSvc = box.serviceIfAvailable {
@@ -1939,10 +1293,8 @@ struct ShimEntry: Sendable {
             }
             return true
         }
-        if let pid = recoveredPID {
-            return kill(pid, 0) == 0
-        }
-        return process.isRunning
+        // inProcessService が nil = backoff 待機中の再起動エントリ (dead)
+        return false
     }
 }
 
@@ -2011,13 +1363,6 @@ extension PodRuntimeImpl: MetricsProvider {
             containers: allContainers
         )
     }
-}
-
-// MARK: - AssocKey
-
-private enum AssocKey {
-    nonisolated(unsafe) static var readyFile = 0
-    nonisolated(unsafe) static var readyFilePath = 0
 }
 
 // MARK: - Comparable extension for clamped

@@ -1,7 +1,6 @@
 // Sources/ClusterManager/ExecutableResolver.swift
 //
-// kanata 実行バイナリの絶対パスを堅牢に解決し、
-// 兄弟バイナリ kanata-netd / kanata-pod-shim のパスを検証して返す。
+// kanata 実行バイナリの絶対パスを堅牢に解決する。
 
 import Foundation
 
@@ -13,9 +12,6 @@ public enum ExecutableResolverError: Error, CustomStringConvertible {
     /// kanata バイナリが argv0 にも PATH にも見つからなかった。
     case notFound(argv0: String)
 
-    /// 兄弟バイナリが実在しない。
-    case siblingNotFound(name: String, dir: String)
-
     public var description: String {
         switch self {
         case .notFound(let argv0):
@@ -23,18 +19,13 @@ public enum ExecutableResolverError: Error, CustomStringConvertible {
             kanata バイナリが見つかりません (argv0="\(argv0)")。\
             PATH に kanata が含まれているか確認してください。
             """
-        case .siblingNotFound(let name, let dir):
-            return """
-            兄弟バイナリ "\(name)" が "\(dir)" に存在しません。\
-            kanata・kanata-netd・kanata-pod-shim が同じディレクトリに揃っているか確認してください。
-            """
         }
     }
 }
 
 // MARK: - ExecutableResolver
 
-/// kanata 実行バイナリのパス解決と兄弟バイナリ検証を行うユーティリティ。
+/// kanata 実行バイナリのパス解決を行うユーティリティ。
 ///
 /// 純粋関数的に設計されており、入力(argv0 / PATH / FileManager 相当)を
 /// 注入可能にすることでユニットテストを容易にしている。
@@ -93,28 +84,5 @@ public struct ExecutableResolver {
 
         // ④ 全滅
         throw ExecutableResolverError.notFound(argv0: argv0)
-    }
-
-    // MARK: - 兄弟バイナリのパス解決
-
-    /// kanata と同じディレクトリにある兄弟バイナリのパスを返す。
-    ///
-    /// - Parameters:
-    ///   - kanataPath: `resolveKanata` が返した kanata バイナリの絶対パス。
-    ///   - name: 兄弟バイナリ名 (例: "kanata-netd")。
-    ///   - fileExists: ファイル実在確認クロージャ。テスト時に差し替える。
-    /// - Returns: 実在が確認された兄弟バイナリの絶対パス。
-    /// - Throws: `ExecutableResolverError.siblingNotFound` — 兄弟バイナリが存在しない場合。
-    public static func resolveSibling(
-        kanataPath: String,
-        name: String,
-        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
-    ) throws -> String {
-        let dir = (kanataPath as NSString).deletingLastPathComponent
-        let siblingPath = (dir as NSString).appendingPathComponent(name)
-        guard fileExists(siblingPath) else {
-            throw ExecutableResolverError.siblingNotFound(name: name, dir: dir)
-        }
-        return siblingPath
     }
 }

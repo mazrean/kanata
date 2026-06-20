@@ -44,7 +44,6 @@ struct AdminKubeconfigTests {
 
         try AdminKubeconfig.generate(
             pkiDir: pkiDir,
-            apiserverIP: apiserverIP,
             outPath: outPath,
             clusterName: clusterName,
             contextName: contextName,
@@ -195,7 +194,6 @@ struct AdminKubeconfigTests {
         #expect(throws: Never.self) {
             try AdminKubeconfig.generate(
                 pkiDir: pkiDir,
-                apiserverIP: "192.168.210.2",
                 outPath: outPath,
                 clusterName: "kanata",
                 contextName: "kanata",

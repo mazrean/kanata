@@ -169,26 +169,8 @@ public actor GatewayVM: GatewayControl {
             return
         }
 
-        // 経路 2: recoverPods より前に ensureRunning が呼ばれた場合
-        // — ファイルベースで shim 生存確認して自前 reattach する
-        let socketPath = "\(runDir)/\(PodRuntimeImpl.gatewayUID).sock"
-        let pidFilePath = "\(runDir)/\(PodRuntimeImpl.gatewayUID).pid"
-        if let pidStr = try? String(contentsOfFile: pidFilePath, encoding: .utf8),
-           let pid = Int32(pidStr.trimmingCharacters(in: .whitespacesAndNewlines)),
-           kill(pid, 0) == 0 {
-            // shim が生きている。PodRuntime に再登録して Exec RPC を使えるようにする。
-            logger.info("GatewayVM: gateway shim alive, reattaching",
-                        metadata: ["pid": "\(pid)", "socket": .string(socketPath)])
-            await podRuntime.reattachGateway(
-                socketPath: socketPath,
-                pidFilePath: pidFilePath,
-                gatewayIP: gatewayIP
-            )
-            return
-        }
-
         logger.info("GatewayVM: starting gateway shim-pod",
-                    metadata: ["gateway_ip": .string(gatewayIP), "kernel": .string(natKernelPath)])
+                    metadata: ["kernel": .string(natKernelPath)])
 
         // gw イメージを ImageStore に import する (ローカル OCI Layout から)。
         // shim の CreatePod が store.get() でヒットするため network pull が不要になる。

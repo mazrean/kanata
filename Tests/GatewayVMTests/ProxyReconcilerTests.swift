@@ -112,7 +112,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -155,7 +154,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -198,7 +196,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -240,7 +237,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -275,7 +271,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -309,7 +304,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -341,7 +335,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -383,7 +376,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -416,7 +408,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -454,7 +445,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -489,7 +479,6 @@ struct ProxyReconcilerTests {
         stub.shouldThrow = true
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -510,7 +499,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -550,7 +538,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -580,7 +567,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -621,7 +607,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -670,7 +655,6 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             clusterDNS: "10.96.0.10",
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -765,7 +749,6 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -816,7 +799,6 @@ struct ProxyReconcilerTests {
         let reconciler = ProxyReconciler(
             gatewayControl: stub,
             clusterDNS: "10.96.0.10",
-            gatewayIP: "192.168.210.1",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )

@@ -9,25 +9,13 @@ let package = Package(
     products: [
         // Main executables
         .executable(name: "kanata", targets: ["kanata"]),
-        .executable(name: "kanata-pod-shim", targets: ["kanata-pod-shim"]),
-        .executable(name: "kanata-netd", targets: ["kanata-netd"]),
 
         // Spike executables (ADR-0007: removed after spike evaluation)
-        .executable(name: "spike-s1-pod", targets: ["spike-s1-pod"]),
-        .executable(name: "spike-s3-exec-server", targets: ["spike-s3-exec-server"]),
-        .executable(name: "spike-s4-parent", targets: ["spike-s4-parent"]),
-        .executable(name: "spike-s4-shim", targets: ["spike-s4-shim"]),
-        .executable(name: "spike-s5-proc-a", targets: ["spike-s5-proc-a"]),
-        .executable(name: "spike-s5-proc-b", targets: ["spike-s5-proc-b"]),
-        .executable(name: "spike-s5-proc-net", targets: ["spike-s5-proc-net"]),
-        .executable(name: "spike-xpc-gate", targets: ["spike-xpc-gate"]),
         .executable(name: "spike-two-shim", targets: ["spike-two-shim"]),
-        .executable(name: "spike-vmnet-bridge", targets: ["spike-vmnet-bridge"]),
         .executable(name: "spike-m23-vmnet-census", targets: ["spike-m23-vmnet-census"]),
 
         // Libraries
         .library(name: "KanataCore", targets: ["KanataCore"]),
-        .library(name: "NetdXPC", targets: ["NetdXPC"]),
         .library(name: "VmnetSupport", targets: ["VmnetSupport"]),
         .library(name: "PodHost", targets: ["PodHost"]),
     ],
@@ -105,14 +93,6 @@ let package = Package(
         // MARK: - Core library
 
         .target(
-            name: "NetdXPC",
-            dependencies: [
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/NetdXPC"
-        ),
-
-        .target(
             name: "KanataCore",
             dependencies: [
                 .product(name: "Containerization", package: "containerization"),
@@ -141,7 +121,6 @@ let package = Package(
             dependencies: [
                 "KanataCore",
                 "KanataShimAPI",
-                "NetdXPC",
                 "VmnetSupport",
                 .product(name: "Containerization", package: "containerization"),
                 .product(name: "ContainerizationOCI", package: "containerization"),
@@ -250,7 +229,6 @@ let package = Package(
         .target(
             name: "ClusterManager",
             dependencies: [
-                "NetdXPC",
                 "ControlPlane",
                 "KanataCore",
             ],
@@ -277,7 +255,6 @@ let package = Package(
             name: "kanata",
             dependencies: [
                 "KanataCore",
-                "NetdXPC",
                 "NodeController",
                 "PodController",
                 "PodRuntime",
@@ -291,40 +268,6 @@ let package = Package(
             ],
             path: "Sources/kanata"
         ),
-        .executableTarget(
-            name: "kanata-pod-shim",
-            dependencies: [
-                "KanataCore",
-                "KanataShimAPI",
-                "NetdXPC",
-                "PodHost",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationOCI", package: "containerization"),
-                .product(name: "ContainerizationExtras", package: "containerization"),
-                .product(name: "GRPCCore", package: "grpc-swift-2"),
-                .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/kanata-pod-shim",
-            linkerSettings: [
-                .linkedFramework("vmnet"),
-            ]
-        ),
-        .executableTarget(
-            name: "kanata-netd",
-            dependencies: [
-                "NetdXPC",
-                "VmnetSupport",
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/kanata-netd",
-            linkerSettings: [
-                .linkedFramework("vmnet"),
-            ]
-        ),
-
         // MARK: - Spikes (ADR-0007: delete targets after evaluation)
 
         .target(
@@ -333,120 +276,6 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/spikes/SpikeSupport"
-        ),
-        .executableTarget(
-            name: "spike-s1-pod",
-            dependencies: [
-                "KanataCore",
-                "SpikeSupport",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationOCI", package: "containerization"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-s1-pod"
-        ),
-        .executableTarget(
-            name: "spike-s3-exec-server",
-            dependencies: [
-                "KubeletServer",
-                "SpikeSupport",
-                .product(name: "Hummingbird", package: "hummingbird"),
-                .product(name: "HummingbirdTLS", package: "hummingbird"),
-                .product(name: "HummingbirdWebSocket", package: "hummingbird-websocket"),
-                .product(name: "SwiftkubeClient", package: "client"),
-                .product(name: "SwiftkubeModel", package: "model"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-s3-exec-server"
-        ),
-        .executableTarget(
-            name: "spike-s4-parent",
-            dependencies: [
-                "SpikeSupport",
-                "KanataShimAPI",
-                .product(name: "GRPCCore", package: "grpc-swift-2"),
-                .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-s4-parent"
-        ),
-        .executableTarget(
-            name: "spike-s4-shim",
-            dependencies: [
-                "KanataCore",
-                "SpikeSupport",
-                "KanataShimAPI",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationOCI", package: "containerization"),
-                .product(name: "GRPCCore", package: "grpc-swift-2"),
-                .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-s4-shim"
-        ),
-        .executableTarget(
-            name: "spike-s5-proc-a",
-            dependencies: [
-                "SpikeSupport",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationExtras", package: "containerization"),
-                .product(name: "ContainerizationOCI", package: "containerization"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-s5-proc-a",
-            linkerSettings: [
-                .linkedFramework("vmnet"),
-            ]
-        ),
-        .executableTarget(
-            name: "spike-s5-proc-b",
-            dependencies: [
-                "SpikeSupport",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationExtras", package: "containerization"),
-                .product(name: "ContainerizationOCI", package: "containerization"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-s5-proc-b",
-            linkerSettings: [
-                .linkedFramework("vmnet"),
-            ]
-        ),
-        .executableTarget(
-            name: "spike-s5-proc-net",
-            dependencies: [
-                "SpikeSupport",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationExtras", package: "containerization"),
-                .product(name: "ContainerizationOCI", package: "containerization"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-s5-proc-net",
-            linkerSettings: [
-                .linkedFramework("vmnet"),
-            ]
-        ),
-        .executableTarget(
-            name: "spike-xpc-gate",
-            dependencies: [
-                "NetdXPC",
-                "SpikeSupport",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationExtras", package: "containerization"),
-                .product(name: "ContainerizationOCI", package: "containerization"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-xpc-gate",
-            linkerSettings: [
-                .linkedFramework("vmnet"),
-            ]
         ),
         .executableTarget(
             name: "spike-two-shim",
@@ -458,21 +287,6 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/spikes/spike-two-shim"
-        ),
-        .executableTarget(
-            name: "spike-vmnet-bridge",
-            dependencies: [
-                "SpikeSupport",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationExtras", package: "containerization"),
-                .product(name: "ContainerizationOCI", package: "containerization"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-vmnet-bridge",
-            linkerSettings: [
-                .linkedFramework("vmnet"),
-            ]
         ),
         .executableTarget(
             name: "spike-m23-vmnet-census",

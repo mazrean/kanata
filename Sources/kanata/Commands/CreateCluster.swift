@@ -124,8 +124,6 @@ struct CreateCluster: AsyncParsableCommand {
             subnet: subnet,
             kubeletPort: resolvedKubeletPort,
             contextName: paths.contextName,
-            netdServiceName: paths.netdServiceName,
-            netdLabel: paths.netdLabel,
             nodeLabel: paths.nodeLabel,
             stateDir: paths.stateDir,
             createdAt: Date(),
@@ -147,8 +145,6 @@ struct CreateCluster: AsyncParsableCommand {
         //     read-back 値が割当 subnet と一致することを run-node 側で検証する (silent 不整合を防ぐ)。
         // argv[0] が実在しないパスに解決される場合があるため ExecutableResolver 経由で堅牢に解決する。
         let kanataBinaryPath = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
-        let shimBinaryPath = try ExecutableResolver.resolveSibling(
-            kanataPath: kanataBinaryPath, name: "kanata-pod-shim")
 
         // kernel/nat-kernel/artifacts-dir のデフォルトが相対パスのため、
         // kanata 起動時の cwd 基準で絶対化する(plist の WorkingDirectory はクラスタ状態ディレクトリなので
@@ -168,29 +164,15 @@ struct CreateCluster: AsyncParsableCommand {
         )
 
         // 8. node plist 書き出し (ADR-0022: netd plist は廃止、node 1 ジョブのみ)
-        // pod-host モードは既定で in-process (新モデル)。
-        // レガシー (shim spawn + netd) に戻す逃げ道として環境変数 KANATA_LEGACY_POD_HOST=1 を残す。
-        // ただし新モデルが netd ジョブを立てないため、レガシーを使う場合は別途 netd を手当てする必要がある
-        // (レガシー経路は shim 用に温存しているのみで、create cluster の標準フローではない)。
-        let podHostMode = (ProcessInfo.processInfo.environment["KANATA_LEGACY_POD_HOST"] == "1")
-            ? "off"
-            : LaunchdManager.defaultPodHostMode
-        if podHostMode == "off" {
-            logger.warning(
-                "CreateCluster: KANATA_LEGACY_POD_HOST=1 — レガシー shim 経路 (pod-host-mode=off)。新フローは netd ジョブを立てないため、レガシー経路は別途 netd 手当てが必要。"
-            )
-        }
         let nodePlist = LaunchdManager.nodePlistContent(
             paths: paths,
             descriptor: descriptor,
             kanataBinaryPath: kanataBinaryPath,
-            shimBinaryPath: shimBinaryPath,
             probeBinDir: resolvedProbeDir,
             kernelPath: resolvedArtifacts.kernelPath,
             natKernelPath: resolvedArtifacts.natKernelPath,
             artifactsDir: resolvedArtifacts.artifactsDir,
-            homeDir: NSHomeDirectory(),
-            podHostMode: podHostMode
+            homeDir: NSHomeDirectory()
         )
         guard let nodePlistData = nodePlist.data(using: .utf8) else {
             throw ValidationError("failed to encode node plist")
@@ -218,7 +200,6 @@ struct CreateCluster: AsyncParsableCommand {
         // 12. admin.kubeconfig 生成(server は 127.0.0.1 固定: AdminKubeconfig.swift で解決)
         try AdminKubeconfig.generate(
             pkiDir: paths.pkiDir,
-            apiserverIP: apiserverIP,
             outPath: paths.adminKubeconfigPath,
             clusterName: paths.kubeClusterName,
             contextName: paths.contextName,

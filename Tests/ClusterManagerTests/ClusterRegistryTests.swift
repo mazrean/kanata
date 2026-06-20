@@ -17,8 +17,6 @@ private func makeDescriptor(
         subnet: subnet,
         kubeletPort: kubeletPort,
         contextName: paths.contextName,
-        netdServiceName: paths.netdServiceName,
-        netdLabel: paths.netdLabel,
         nodeLabel: paths.nodeLabel,
         stateDir: paths.stateDir,
         createdAt: Date(timeIntervalSince1970: 0),

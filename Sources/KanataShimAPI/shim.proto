@@ -41,7 +41,8 @@ message CreatePodRequest {
     string pod_name       = 2;
     string namespace      = 3;
     string assigned_ip    = 4;   // 192.168.x.y — kanata が割り当てた IP
-    string netd_service   = 5;   // io.kanata.netd (XPC Mach service 名)
+    // field 5: netd_service — 削除済み(ADR-0022: netd 経路廃止)
+    reserved 5;
     string rootfs_path    = 6;   // 未使用(後方互換のため残す)
     string kernel_path    = 7;   // vmlinux のパス
     string artifacts_dir  = 8;   // .artifacts ディレクトリ

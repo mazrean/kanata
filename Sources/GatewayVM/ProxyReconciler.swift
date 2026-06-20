@@ -37,7 +37,6 @@ public actor ProxyReconciler {
 
     private let gatewayControl: any GatewayControl
     private let clusterDNS: String   // e.g. "10.96.0.10"
-    private let gatewayIP: String    // e.g. "192.168.210.1"
     private let coreDNSIP: String    // e.g. "192.168.210.4" (podSubnet.4)
     private let logger: Logger
 
@@ -55,21 +54,17 @@ public actor ProxyReconciler {
     ///   - clusterDNS: クラスタ DNS の ClusterIP (デフォルト: `10.96.0.10`)。
     ///     この IP を clusterIP とする Service には endpoint ベース DNAT を生成せず、
     ///     `coreDNSIP:53` への固定 DNAT を生成する。
-    ///   - gatewayIP: ゲートウェイ VM の IP (podSubnet の .1、例: `192.168.210.1`)。
-    ///     他の ClusterIP Service のプロキシに使う。
     ///   - coreDNSIP: CoreDNS static pod の固定 IP (podSubnet の .4、例: `192.168.210.4`)。
     ///     clusterDNS 向けの DNAT 先として使う。
     ///   - logger: ロガー
     public init(
         gatewayControl: any GatewayControl,
         clusterDNS: String = "10.96.0.10",
-        gatewayIP: String,
         coreDNSIP: String,
         logger: Logger
     ) {
         self.gatewayControl = gatewayControl
         self.clusterDNS = clusterDNS
-        self.gatewayIP = gatewayIP
         self.coreDNSIP = coreDNSIP
         self.logger = logger
     }

@@ -17,8 +17,6 @@ private func makeDescriptor(name: String = "dev", subnet: String = "192.168.100.
         subnet: subnet,
         kubeletPort: 10250,
         contextName: paths.contextName,
-        netdServiceName: paths.netdServiceName,
-        netdLabel: paths.netdLabel,
         nodeLabel: paths.nodeLabel,
         stateDir: paths.stateDir,
         createdAt: Date(timeIntervalSince1970: 0),
@@ -28,90 +26,6 @@ private func makeDescriptor(name: String = "dev", subnet: String = "192.168.100.
 
 @Suite("LaunchdManager plist 生成")
 struct LaunchdManagerTests {
-
-    // MARK: - netdPlistContent
-
-    @Test("netdPlistContent に Label が含まれる")
-    func netdPlistLabel() throws {
-        let paths = try makePaths()
-        let descriptor = try makeDescriptor()
-        let plist = LaunchdManager.netdPlistContent(
-            paths: paths,
-            descriptor: descriptor,
-            netdBinaryPath: "/usr/local/bin/kanata-netd",
-            kernelPath: "/usr/local/share/kanata/vmlinux",
-            natKernelPath: "/usr/local/share/kanata/vmlinux-nat",
-            artifactsDir: "/usr/local/var/kanata/artifacts",
-            homeDir: "/home/user"
-        )
-        #expect(plist.contains("<string>io.kanata.netd.dev</string>"))
-    }
-
-    @Test("netdPlistContent の Label キーは io.kanata.netd.<name>")
-    func netdPlistLabelKey() throws {
-        let paths = try makePaths(name: "staging")
-        let descriptor = try makeDescriptor(name: "staging")
-        let plist = LaunchdManager.netdPlistContent(
-            paths: paths,
-            descriptor: descriptor,
-            netdBinaryPath: "/usr/local/bin/kanata-netd",
-            kernelPath: "/k",
-            natKernelPath: "/knat",
-            artifactsDir: "/artifacts",
-            homeDir: "/home/user"
-        )
-        #expect(plist.contains("<string>io.kanata.netd.staging</string>"))
-    }
-
-    @Test("netdPlistContent に MachServices が含まれる")
-    func netdPlistMachServices() throws {
-        let paths = try makePaths()
-        let descriptor = try makeDescriptor()
-        let plist = LaunchdManager.netdPlistContent(
-            paths: paths,
-            descriptor: descriptor,
-            netdBinaryPath: "/usr/local/bin/kanata-netd",
-            kernelPath: "/k",
-            natKernelPath: "/knat",
-            artifactsDir: "/a",
-            homeDir: "/home/user"
-        )
-        #expect(plist.contains("<key>MachServices</key>"))
-        // サービス名は netdLabel と同一
-        #expect(plist.contains("io.kanata.netd.dev"))
-    }
-
-    @Test("netdPlistContent に --netd-service フラグが含まれる")
-    func netdPlistNetdServiceArg() throws {
-        let paths = try makePaths()
-        let descriptor = try makeDescriptor()
-        let plist = LaunchdManager.netdPlistContent(
-            paths: paths,
-            descriptor: descriptor,
-            netdBinaryPath: "/usr/local/bin/kanata-netd",
-            kernelPath: "/k",
-            natKernelPath: "/knat",
-            artifactsDir: "/a",
-            homeDir: "/home/user"
-        )
-        #expect(plist.contains("<string>--netd-service</string>"))
-    }
-
-    @Test("netdPlistContent にバイナリパスが含まれる")
-    func netdPlistBinaryPath() throws {
-        let paths = try makePaths()
-        let descriptor = try makeDescriptor()
-        let plist = LaunchdManager.netdPlistContent(
-            paths: paths,
-            descriptor: descriptor,
-            netdBinaryPath: "/usr/local/bin/kanata-netd",
-            kernelPath: "/k",
-            natKernelPath: "/knat",
-            artifactsDir: "/a",
-            homeDir: "/home/user"
-        )
-        #expect(plist.contains("<string>/usr/local/bin/kanata-netd</string>"))
-    }
 
     // MARK: - nodePlistContent
 
@@ -123,7 +37,6 @@ struct LaunchdManagerTests {
             paths: paths,
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
-            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
             probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/usr/local/share/kanata/vmlinux",
             natKernelPath: "/usr/local/share/kanata/vmlinux-nat",
@@ -141,7 +54,6 @@ struct LaunchdManagerTests {
             paths: paths,
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
-            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
             probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/k",
             natKernelPath: "/knat",
@@ -161,7 +73,6 @@ struct LaunchdManagerTests {
             paths: paths,
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
-            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
             probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/k",
             natKernelPath: "/knat",
@@ -181,7 +92,6 @@ struct LaunchdManagerTests {
             paths: paths,
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
-            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
             probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/k",
             natKernelPath: "/knat",
@@ -200,7 +110,6 @@ struct LaunchdManagerTests {
             paths: paths,
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
-            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
             probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/usr/local/share/kanata/vmlinux",
             natKernelPath: "/usr/local/share/kanata/vmlinux-nat",
@@ -219,7 +128,6 @@ struct LaunchdManagerTests {
             paths: paths,
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
-            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
             probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/k",
             natKernelPath: "/knat",
@@ -237,7 +145,6 @@ struct LaunchdManagerTests {
             paths: paths,
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
-            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
             probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/k",
             natKernelPath: "/knat",
@@ -246,26 +153,6 @@ struct LaunchdManagerTests {
         )
         #expect(plist.contains("<string>--probe-bin-dir</string>"))
         #expect(plist.contains("<string>/usr/local/share/kanata/probe</string>"))
-    }
-
-    // ADR-0022 (M23 Stage C): in-process pod-host を既定にする。
-    @Test("nodePlistContent は既定で --pod-host-mode on を含む")
-    func nodePlistPodHostModeDefault() throws {
-        let paths = try makePaths()
-        let descriptor = try makeDescriptor()
-        let plist = LaunchdManager.nodePlistContent(
-            paths: paths,
-            descriptor: descriptor,
-            kanataBinaryPath: "/usr/local/bin/kanata",
-            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
-            probeBinDir: "/usr/local/share/kanata/probe",
-            kernelPath: "/k",
-            natKernelPath: "/knat",
-            artifactsDir: "/a",
-            homeDir: "/home/user"
-        )
-        #expect(plist.contains("<string>--pod-host-mode</string>"))
-        #expect(plist.contains("<string>on</string>"))
     }
 
     // pod 数に比例した graceful 停止のため ExitTimeout を十分大きく取る (SIGKILL 回避)。
@@ -277,7 +164,6 @@ struct LaunchdManagerTests {
             paths: paths,
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
-            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
             probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/k",
             natKernelPath: "/knat",
@@ -297,7 +183,6 @@ struct LaunchdManagerTests {
             paths: paths,
             descriptor: descriptor,
             kanataBinaryPath: "/usr/local/bin/kanata",
-            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
             probeBinDir: "/usr/local/share/kanata/probe",
             kernelPath: "/k",
             natKernelPath: "/knat",
@@ -308,24 +193,4 @@ struct LaunchdManagerTests {
         #expect(plist.contains("<integer>30</integer>"))
     }
 
-    // レガシー逃げ道: pod-host-mode=off を明示できる。
-    @Test("nodePlistContent は podHostMode=off を反映する")
-    func nodePlistPodHostModeOff() throws {
-        let paths = try makePaths()
-        let descriptor = try makeDescriptor()
-        let plist = LaunchdManager.nodePlistContent(
-            paths: paths,
-            descriptor: descriptor,
-            kanataBinaryPath: "/usr/local/bin/kanata",
-            shimBinaryPath: "/usr/local/bin/kanata-pod-shim",
-            probeBinDir: "/usr/local/share/kanata/probe",
-            kernelPath: "/k",
-            natKernelPath: "/knat",
-            artifactsDir: "/a",
-            homeDir: "/home/user",
-            podHostMode: "off"
-        )
-        #expect(plist.contains("<string>--pod-host-mode</string>"))
-        #expect(plist.contains("<string>off</string>"))
-    }
 }

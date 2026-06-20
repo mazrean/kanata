@@ -6,7 +6,6 @@ import GatewayVM
 import KanataCore
 import KubeletServer
 import Logging
-import NetdXPC
 import NodeController
 import PodController
 import PodRuntime
@@ -97,16 +96,11 @@ struct RunNode: AsyncParsableCommand {
     // このデフォルト値が変わるならば判定ロジックも連動して変わる。
     static let defaultKubeconfigPath: String = "\(NSHomeDirectory())/.kube/config"
 
-    // self-host モードで kanata 自身が使う admin kubeconfig のパス (legacy: --cluster 未指定時のみ)。
-    // PKIBootstrapper が生成した PKI を使い AdminKubeconfig.generate() が書き出す先。
-    static let adminKubeconfigPath: String =
-        "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/admin.kubeconfig"
-
     // MARK: - Cluster-aware flag (ADR §C-6, §G-1)
 
-    /// per-cluster 名。空のとき外部クラスタ参加モード (M1〜M20 互換経路)。
+    /// per-cluster 名。launchd から起動される内部コマンドのため必須。
     @Option(help: "Cluster name (required when launched by launchd).")
-    var cluster: String = ""
+    var cluster: String
 
     // MARK: - Existing flags (すべて既存フラグを維持; 後方互換)
 
@@ -125,9 +119,6 @@ struct RunNode: AsyncParsableCommand {
     @Option(help: "Kubernetes context name (empty = current context).")
     var kubeContext: String = ""
 
-    @Option(help: "Path to kanata-pod-shim binary (default: same dir as kanata).")
-    var shimBinary: String = ""
-
     @Option(help: "Directory for OCI image cache and rootfs images.")
     var artifactsDir: String = ".artifacts"
 
@@ -140,16 +131,6 @@ struct RunNode: AsyncParsableCommand {
 
     @Option(help: "vmnet subnet base address for Pod IPs (e.g. 192.168.200.0).")
     var podSubnet: String = "192.168.200.0"
-
-    @Option(help: "Launchd Mach service name for kanata-netd.")
-    var netdService: String = "io.kanata.netd"
-
-    // M23 Stage B: pod-host mode。
-    //   off (デフォルト) = 従来の shim spawn + netd 経路 (後方互換)。
-    //   on               = in-process pod-host (run-node が vmnet network を 1 つ所有し
-    //                      全 pod VM をプロセス内で起動。予約 1/クラスタ)。Stage C で既定化予定。
-    @Option(help: "Pod host mode: off (default, shim spawn + netd) or on (in-process pod-host, vmnet reservation 1/cluster).")
-    var podHostMode: String = "off"
 
     @Option(help: "Path to the NAT-enabled kernel image for the gateway VM (default: .artifacts/nat-kernel/vmlinux).")
     var natKernelPath: String = ".artifacts/nat-kernel/vmlinux"
@@ -237,7 +218,6 @@ struct RunNode: AsyncParsableCommand {
     private static let defaultCpManifestDir: String =
         "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/static-pods"
     private static let defaultCpDnsConfigDir: String = ""
-    private static let defaultNetdService: String = "io.kanata.netd"
     private static let defaultPodSubnet: String = "192.168.200.0"
     private static let defaultKubeletPort: Int = 10250
 
@@ -251,43 +231,29 @@ struct RunNode: AsyncParsableCommand {
         // --cluster が空の場合:
         //   外部クラスタ参加モード。今日の Kanata.run() と完全同一の経路を維持する (ADR §G-1)。
 
-        // per-cluster PKI/kubeconfig 生成で使うパス (cluster 指定時に差し替える)。
-        // legacy self-host 経路では RunNode.adminKubeconfigPath / "kanata"/"kanata"/"kanata-admin" を使う。
-        var effectiveAdminKubeconfigPath = RunNode.adminKubeconfigPath
-        var effectiveContextName = "kanata"
-        var effectiveKubeClusterName = "kanata"
-        var effectiveKubeUserName = "kanata-admin"
-        // cluster 指定時は常に self-host モード (ADR §G-4)。
-        var clusterDrivenSelfHost = false
-
-        if !cluster.isEmpty {
-            // ClusterPaths バリデーション + パス導出
-            let paths = try ClusterPaths(name: cluster)
-            // ClusterDescriptor をロード (存在しなければ明確なエラー)
-            guard let desc = try await ClusterRegistry().get(name: cluster) else {
-                throw ValidationError(
-                    "cluster '\(cluster)' not found — run `kanata create cluster \(cluster)` first"
-                )
-            }
-
-            // デフォルト値のままであれば per-cluster 値で上書きする (明示指定は維持)
-            if runDir == RunNode.defaultRunDir { runDir = paths.runDir }
-            if cpPkiDir == RunNode.defaultCpPkiDir { cpPkiDir = paths.pkiDir }
-            if cpManifestDir == RunNode.defaultCpManifestDir { cpManifestDir = paths.staticPodsDir }
-            if cpDnsConfigDir == RunNode.defaultCpDnsConfigDir { cpDnsConfigDir = paths.coreDNSConfigDir }
-            if netdService == RunNode.defaultNetdService { netdService = paths.netdServiceName }
-            if podSubnet == RunNode.defaultPodSubnet { podSubnet = desc.subnet }
-            if kubeletPort == RunNode.defaultKubeletPort { kubeletPort = desc.kubeletPort }
-
-            // per-cluster admin kubeconfig / kubeconfig 名前 (ADR §E-2)
-            effectiveAdminKubeconfigPath = paths.adminKubeconfigPath
-            effectiveContextName = paths.contextName
-            effectiveKubeClusterName = paths.kubeClusterName
-            effectiveKubeUserName = paths.kubeUserName
-
-            // cluster 指定時は常に self-host モード (ADR §G-4)
-            clusterDrivenSelfHost = true
+        // per-cluster PKI/kubeconfig 生成で使うパス。
+        // ClusterPaths バリデーション + パス導出
+        let paths = try ClusterPaths(name: cluster)
+        // ClusterDescriptor をロード (存在しなければ明確なエラー)
+        guard let desc = try await ClusterRegistry().get(name: cluster) else {
+            throw ValidationError(
+                "cluster '\(cluster)' not found — run `kanata create cluster \(cluster)` first"
+            )
         }
+
+        // デフォルト値のままであれば per-cluster 値で上書きする (明示指定は維持)
+        if runDir == RunNode.defaultRunDir { runDir = paths.runDir }
+        if cpPkiDir == RunNode.defaultCpPkiDir { cpPkiDir = paths.pkiDir }
+        if cpManifestDir == RunNode.defaultCpManifestDir { cpManifestDir = paths.staticPodsDir }
+        if cpDnsConfigDir == RunNode.defaultCpDnsConfigDir { cpDnsConfigDir = paths.coreDNSConfigDir }
+        if podSubnet == RunNode.defaultPodSubnet { podSubnet = desc.subnet }
+        if kubeletPort == RunNode.defaultKubeletPort { kubeletPort = desc.kubeletPort }
+
+        // per-cluster admin kubeconfig / kubeconfig 名前 (ADR §E-2)
+        let effectiveAdminKubeconfigPath = paths.adminKubeconfigPath
+        let effectiveContextName = paths.contextName
+        let effectiveKubeClusterName = paths.kubeClusterName
+        let effectiveKubeUserName = paths.kubeUserName
 
         // launchd / 手動 / e2e 全経路で run-dir を保証する(e2e スクリプトの mkdir に頼らない)。
         try? FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
@@ -296,15 +262,8 @@ struct RunNode: AsyncParsableCommand {
         let logger = Logger(label: "kanata")
         logger.info("kanata \(KanataVersion.current) starting", metadata: ["node": .string(nodeName)])
 
-        // M20 self-host 判定 (ADR §G-4):
-        //   cluster 指定あり → 常に self-host モード。
-        //   cluster 指定なし → controlPlane == "on" かつ --kubeconfig がデフォルト(センチネル定数)のまま
-        //                   → self-host モード。PKI/admin kubeconfig を自動生成し kanata 自身もそれを使う。
-        //                   → それ以外(--kubeconfig 明示, controlPlane=off)
-        //                   → 外部クラスタ参加モード。生成は一切行わず M1〜M19 互換経路を維持する。
-        //   e2e は --kubeconfig を明示渡しするため必ず外部クラスタ参加モードに落ちる(回帰防止)。
-        let isSelfHostMode =
-            clusterDrivenSelfHost || (controlPlane == "on" && kubeconfig == RunNode.defaultKubeconfigPath)
+        // ADR-0022 (M23 Stage C): --cluster は必須。常に self-host モード (ADR §G-4)。
+        let isSelfHostMode = true
 
         // M20 self-host 時は KubeConfig.from(...) より前に PKI/kubeconfig を生成し、
         // kanata 自身が読む kubeconfig パスを admin.kubeconfig に差し替える。
@@ -340,7 +299,6 @@ struct RunNode: AsyncParsableCommand {
 
                 try AdminKubeconfig.generate(
                     pkiDir: cpPkiDir,
-                    apiserverIP: apiserverIP,
                     outPath: effectiveAdminKubeconfigPath,
                     clusterName: effectiveKubeClusterName,
                     contextName: effectiveContextName,
@@ -456,22 +414,8 @@ struct RunNode: AsyncParsableCommand {
             logger.info("kanata: bootstrap-mode=off, using admin kubeconfig")
         }
 
-        // shimBinary が空の場合は kanata と同ディレクトリの kanata-pod-shim を使う
-        let resolvedShimBinary: String
-        if shimBinary.isEmpty {
-            let execDir = URL(fileURLWithPath: CommandLine.arguments[0])
-                .deletingLastPathComponent().path
-            resolvedShimBinary = "\(execDir)/kanata-pod-shim"
-        } else {
-            resolvedShimBinary = shimBinary
-        }
-        logger.info("PodRuntime: shim binary", metadata: ["path": .string(resolvedShimBinary)])
-
-        // M23 Stage C: pod-host モード判定。on のとき in-process で vmnet network を 1 つ所有する。
-        let inProcessPodHost = (podHostMode == "on")
-
-        // PodRuntime を構築する。PKI/CP 起動より前に作るのは、in-process モードで vmnet network を
-        // 早期に生成し read-back 値を割当 subnet と照合する (ADR-0022 §subnet/PKI 再配線) ため。
+        // PodRuntime を構築する。PKI/CP 起動より前に作るのは、vmnet network を早期に生成し
+        // read-back 値を割当 subnet と照合する (ADR-0022 §subnet/PKI 再配線) ため。
         // 同一 PodRuntimeImpl を後段でもそのまま使うので network 予約は 1 つに保たれる。
         let resolvedKanataBin = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
         let resolvedProbeDirEarly = try ProbePathResolver.resolve(
@@ -479,74 +423,49 @@ struct RunNode: AsyncParsableCommand {
             kanataBinaryPath: resolvedKanataBin,
             baseDir: FileManager.default.currentDirectoryPath
         )
-        if inProcessPodHost {
-            logger.info("kanata: pod-host-mode=on — in-process pod-host (vmnet reservation 1/cluster)")
-        }
         let podRuntime = PodRuntimeImpl(
-            shimBinary: resolvedShimBinary,
             kernelPath: kernelPath,
             artifactsDir: artifactsDir,
             probeBinDir: resolvedProbeDirEarly,
-            netdService: netdService,
             runDir: runDir,
             podSubnet: podSubnet,
-            inProcessMode: inProcessPodHost,
             vmnetSubnet: podSubnet,
             logger: Logger(label: "kanata.runtime")
         )
 
-        // subnet 整合 / read-back 検証。
-        //   - pod-host-mode=on (ADR-0022): run-node が所有する vmnet network の read-back subnet を
-        //     割当 subnet (podSubnet = descriptor.subnet) と照合する。一致しなければ証明書 IP が
-        //     ズレるため fail-fast する (silent 不整合は厳禁)。netd XPC は使わない。
-        //   - pod-host-mode=off (レガシー): 従来どおり netd XPC で実 subnet を取得し podSubnet に整合する。
-        if inProcessPodHost {
-            guard let actualSubnet = await podRuntime.actualSubnet() else {
-                logger.error(
-                    "kanata: pod-host-mode=on だが vmnet network の作成に失敗しました — 起動を中止します。真因は VmnetNetworkOwner.create の throw です (どの vmnet API がどの status で失敗したかは直前の \"PodRuntime: vmnet network create failed\" ログ行の message / status_raw を参照)。確認: macOS 26 / vm.entitlements 署名 / vmnet 予約枯渇"
-                )
-                // vmnet network 作成失敗時: ネットワークが確立していないため解放不要。
-                // throw ExitCode は Darwin.exit に変換されるため ARC deinit を保証しない。
-                // ただし network が未確立なので stopAllPods の呼び出しは不要。
-                throw ExitCode(1)
-            }
-            if actualSubnet != podSubnet {
-                // 割当 subnet と read-back が不一致。PKI は割当 subnet で生成済みのため証明書 IP がズレる。
-                // 黙って続行せず fail-fast する (ADR-0022: hint==actual 前提が崩れたら気づける)。
-                logger.error(
-                    "kanata: vmnet read-back subnet が割当 subnet と不一致 — PKI 証明書 IP がズレるため起動を中止します",
-                    metadata: [
-                        "assigned": .string(podSubnet),
-                        "actual": .string(actualSubnet),
-                    ]
-                )
-                // vmnet network は作成済み(actualSubnet が non-nil)なので CFRelease のために解放が必要。
-                // throw ExitCode は Darwin.exit に変換されるため ARC deinit を保証しない。
-                // stopAllPods(gracePeriodSeconds: 0) が vmnet network を解放する唯一の安全経路。
-                await podRuntime.stopAllPods(gracePeriodSeconds: 0)
-                logger.info("kanata: early-exit — vmnet network を解放しました (subnet 不一致)")
-                throw ExitCode(1)
-            }
-            logger.info(
-                "kanata: vmnet read-back subnet は割当 subnet と一致 (pod-host)",
-                metadata: ["subnet": .string(actualSubnet)]
+        // subnet 整合 / read-back 検証 (ADR-0022):
+        // run-node が所有する vmnet network の read-back subnet を割当 subnet と照合する。
+        // 一致しなければ証明書 IP がズレるため fail-fast する (silent 不整合は厳禁)。
+        guard let actualSubnet = await podRuntime.actualSubnet() else {
+            logger.error(
+                "kanata: vmnet network の作成に失敗しました — 起動を中止します。真因は VmnetNetworkOwner.create の throw です (どの vmnet API がどの status で失敗したかは直前の \"PodRuntime: vmnet network create failed\" ログ行の message / status_raw を参照)。確認: macOS 26 / vm.entitlements 署名 / vmnet 予約枯渇"
             )
-        } else if let actualSubnet = await queryNetdSubnet(
-            serviceName: netdService, timeoutSeconds: 5, logger: logger
-        ) {
-            // レガシー: netd が vmnet から実際に割り当てた subnet を取得し podSubnet に整合する。
-            if actualSubnet != podSubnet {
-                logger.warning("kanata: podSubnet を netd の実 subnet に整合する", metadata: [
-                    "requested": .string(podSubnet),
-                    "actual": .string(actualSubnet),
-                ])
-                podSubnet = actualSubnet
-            } else {
-                logger.info("kanata: podSubnet は netd 実 subnet と一致", metadata: ["subnet": .string(actualSubnet)])
-            }
-        } else {
-            logger.info("kanata: netd subnet 未取得 — CLI podSubnet を使用", metadata: ["podSubnet": .string(podSubnet)])
+            // vmnet network 作成失敗時: ネットワークが確立していないため解放不要。
+            // throw ExitCode は Darwin.exit に変換されるため ARC deinit を保証しない。
+            // ただし network が未確立なので stopAllPods の呼び出しは不要。
+            throw ExitCode(1)
         }
+        if actualSubnet != podSubnet {
+            // 割当 subnet と read-back が不一致。PKI は割当 subnet で生成済みのため証明書 IP がズレる。
+            // 黙って続行せず fail-fast する (ADR-0022: hint==actual 前提が崩れたら気づける)。
+            logger.error(
+                "kanata: vmnet read-back subnet が割当 subnet と不一致 — PKI 証明書 IP がズレるため起動を中止します",
+                metadata: [
+                    "assigned": .string(podSubnet),
+                    "actual": .string(actualSubnet),
+                ]
+            )
+            // vmnet network は作成済み(actualSubnet が non-nil)なので CFRelease のために解放が必要。
+            // throw ExitCode は Darwin.exit に変換されるため ARC deinit を保証しない。
+            // stopAllPods(gracePeriodSeconds: 0) が vmnet network を解放する唯一の安全経路。
+            await podRuntime.stopAllPods(gracePeriodSeconds: 0)
+            logger.info("kanata: early-exit — vmnet network を解放しました (subnet 不一致)")
+            throw ExitCode(1)
+        }
+        logger.info(
+            "kanata: vmnet read-back subnet は割当 subnet と一致 (pod-host)",
+            metadata: ["subnet": .string(actualSubnet)]
+        )
 
         // Z: host TCP proxy 起動 — podSubnet 確定後に apiserverIP (.2) を導出し、
         // 127.0.0.1:6443 → apiserverIP:6443 の raw TCP proxy を非同期で起動する。
@@ -795,21 +714,15 @@ struct RunNode: AsyncParsableCommand {
                              metadata: ["error": .string("\(error)")])
                 return  // gateway 不在なら制御ループは起動しない
             }
-            // .5 を gateway VM IP に割り当てる (.1=host bridge 衝突回避, Z: IPスキーム)
-            let subnetParts = capturedPodSubnet.components(separatedBy: ".")
-            let gatewayIP = subnetParts.count == 4
-                ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2]).5"
-                : "192.168.210.5"
             let serviceProxyController = ServiceProxyController(
                 serviceClient: kubeClient,
                 endpointSliceClient: RawEndpointSliceClient(rawRestClient: rawRestClient),
                 gatewayControl: gatewayVM,
                 clusterDNS: "10.96.0.10",
-                gatewayIP: gatewayIP,
                 coreDNSIP: capturedCoreDNSIP,
                 logger: Logger(label: "kanata.proxy")
             )
-            logger.info("kanata: ServiceProxyController started", metadata: ["gatewayIP": .string(gatewayIP)])
+            logger.info("kanata: ServiceProxyController started")
             await serviceProxyController.run()
         }
 
@@ -937,29 +850,3 @@ private func prepareCoreDNSConfigDir(at configDir: String, logger: Logger) throw
     logger.debug("kanata: CoreDNS config dir prepared", metadata: ["dir": .string(configDir)])
 }
 
-// MARK: - netd subnet 問い合わせ (M14: subnet 自動整合; §G-5: per-cluster service 名)
-
-/// netd (launchd Mach service) に問い合わせて vmnet が実際に割り当てた subnet を取得する。
-/// `timeoutSeconds` 以内に応答がない、netd 未起動、旧 netd (subnet 未返却) の場合は nil を返す。
-/// `serviceName` は per-cluster `ClusterPaths.netdServiceName` を渡す (ADR §G-5)。
-/// best-effort: 失敗しても起動を止めないこと。
-@available(macOS 26.0, *)
-private func queryNetdSubnet(serviceName: String, timeoutSeconds: Int, logger: Logger) async -> String? {
-    await withTaskGroup(of: String?.self) { group in
-        group.addTask {
-            do {
-                return try await NetdClient(serviceName: serviceName).getNetworkBlob().subnet
-            } catch {
-                logger.warning("kanata: netd subnet 問い合わせ失敗", metadata: ["error": .string("\(error)")])
-                return nil
-            }
-        }
-        group.addTask {
-            try? await Task.sleep(for: .seconds(timeoutSeconds))
-            return nil
-        }
-        let first = await group.next() ?? nil
-        group.cancelAll()
-        return first.flatMap { $0.isEmpty ? nil : $0 }
-    }
-}

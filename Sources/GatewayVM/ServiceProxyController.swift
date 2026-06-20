@@ -37,7 +37,6 @@ public actor ServiceProxyController {
     ///   - endpointSliceClient: K8s EndpointSlice API クライアント
     ///   - gatewayControl: nft / DNS ゾーン適用先(GatewayVM)
     ///   - clusterDNS: クラスタ DNS の ClusterIP (デフォルト: `10.96.0.10`)
-    ///   - gatewayIP: ゲートウェイ VM の IP (podSubnet の .1)
     ///   - coreDNSIP: CoreDNS static pod の固定 IP (podSubnet の .4)
     ///   - clusterDomain: DNS ドメイン (デフォルト: `cluster.local`)
     ///   - logger: ロガー
@@ -46,7 +45,6 @@ public actor ServiceProxyController {
         endpointSliceClient: any K8sEndpointSliceClient,
         gatewayControl: any GatewayControl,
         clusterDNS: String = "10.96.0.10",
-        gatewayIP: String,
         coreDNSIP: String,
         clusterDomain: String = "cluster.local",
         logger: Logger
@@ -73,7 +71,6 @@ public actor ServiceProxyController {
         self.proxyReconciler = ProxyReconciler(
             gatewayControl: gatewayControl,
             clusterDNS: clusterDNS,
-            gatewayIP: gatewayIP,
             coreDNSIP: coreDNSIP,
             logger: logger
         )

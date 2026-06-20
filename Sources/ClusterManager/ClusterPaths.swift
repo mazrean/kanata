@@ -23,14 +23,8 @@ public struct ClusterPaths: Sendable {
 
     // MARK: - launchd / Mach service
 
-    /// launchd netd ラベル (= "io.kanata.netd.<name>")
-    public var netdLabel: String       { "io.kanata.netd.\(name)" }
-
     /// launchd node ラベル (= "io.kanata.kanata.<name>")
     public var nodeLabel: String       { "io.kanata.kanata.\(name)" }
-
-    /// netd Mach service 名 (= "io.kanata.netd.<name>")
-    public var netdServiceName: String { "io.kanata.netd.\(name)" }
 
     // MARK: - ディレクトリ / ファイルパス
 
@@ -57,9 +51,6 @@ public struct ClusterPaths: Sendable {
 
     /// クラスタメタデータ JSON パス (= "~/.kanata/clusters/<name>/cluster.json")
     public var clusterMetadataPath: String { "\(stateDir)/cluster.json" }
-
-    /// netd launchd plist パス (= "~/.kanata/clusters/<name>/io.kanata.netd.<name>.plist")
-    public var netdPlistPath: String    { "\(stateDir)/io.kanata.netd.\(name).plist" }
 
     /// node launchd plist パス (= "~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist")
     public var nodePlistPath: String    { "\(stateDir)/io.kanata.kanata.\(name).plist" }

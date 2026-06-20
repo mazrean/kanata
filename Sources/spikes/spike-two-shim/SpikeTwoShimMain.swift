@@ -292,7 +292,6 @@ func callCreatePod(
     req.podName = podUID
     req.namespace = "default"
     req.assignedIP = assignedIP
-    req.netdService = "io.kanata.netd"
     req.kernelPath = kernelPath
     req.artifactsDir = artifactsDir
 

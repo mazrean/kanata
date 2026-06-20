@@ -19,12 +19,6 @@ public struct ClusterDescriptor: Codable, Sendable {
     /// kubeconfig context 名 (= "kanata-<name>")
     public var contextName: String
 
-    /// netd Mach service 名 (= "io.kanata.netd.<name>")
-    public var netdServiceName: String
-
-    /// launchd netd ラベル (= "io.kanata.netd.<name>")
-    public var netdLabel: String
-
     /// launchd node ラベル (= "io.kanata.kanata.<name>")
     public var nodeLabel: String
 
@@ -53,8 +47,6 @@ public struct ClusterDescriptor: Codable, Sendable {
         subnet: String,
         kubeletPort: Int,
         contextName: String,
-        netdServiceName: String,
-        netdLabel: String,
         nodeLabel: String,
         stateDir: String,
         createdAt: Date,
@@ -67,8 +59,6 @@ public struct ClusterDescriptor: Codable, Sendable {
         self.subnet = subnet
         self.kubeletPort = kubeletPort
         self.contextName = contextName
-        self.netdServiceName = netdServiceName
-        self.netdLabel = netdLabel
         self.nodeLabel = nodeLabel
         self.stateDir = stateDir
         self.createdAt = createdAt

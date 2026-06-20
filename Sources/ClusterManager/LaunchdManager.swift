@@ -11,66 +11,6 @@ public struct LaunchdManager: Sendable {
 
     // MARK: - Plist 生成
 
-    /// netd plist の XML 文字列を生成して返す。
-    ///
-    /// - Parameters:
-    ///   - paths: `ClusterPaths` — ラベル・サービス名・plist パスの導出元。
-    ///   - descriptor: `ClusterDescriptor` — サブネット等のクラスタ固有値。
-    ///   - netdBinaryPath: kanata-netd バイナリの絶対パス。
-    ///   - kernelPath: Linux カーネルイメージの絶対パス (将来の拡張用; 現 netd は未使用)。
-    ///   - natKernelPath: NAT カーネルイメージの絶対パス (同上)。
-    ///   - artifactsDir: OCI イメージキャッシュディレクトリ (同上)。
-    ///   - homeDir: ホームディレクトリ (環境変数 HOME に設定)。
-    /// - Returns: plist XML 文字列。呼び出し元が `ClusterPaths.netdPlistPath` に書き出す。
-    public static func netdPlistContent(
-        paths: ClusterPaths,
-        descriptor: ClusterDescriptor,
-        netdBinaryPath: String,
-        kernelPath: String,
-        natKernelPath: String,
-        artifactsDir: String,
-        homeDir: String
-    ) -> String {
-        let name = paths.name
-        let label = paths.netdLabel               // "io.kanata.netd.<name>"
-        let serviceName = paths.netdServiceName   // "io.kanata.netd.<name>"
-        let subnet = descriptor.subnet
-
-        return """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key>
-            <string>\(label)</string>
-            <key>ProgramArguments</key>
-            <array>
-                <string>\(netdBinaryPath)</string>
-                <string>--subnet</string>
-                <string>\(subnet)</string>
-                <string>--mask</string>
-                <string>255.255.255.0</string>
-                <string>--netd-service</string>
-                <string>\(serviceName)</string>
-            </array>
-            <key>MachServices</key>
-            <dict>
-                <key>\(serviceName)</key>
-                <true/>
-            </dict>
-            <key>RunAtLoad</key>
-            <true/>
-            <key>KeepAlive</key>
-            <true/>
-            <key>StandardOutPath</key>
-            <string>/tmp/kanata-netd-\(name).log</string>
-            <key>StandardErrorPath</key>
-            <string>/tmp/kanata-netd-\(name).log</string>
-        </dict>
-        </plist>
-        """
-    }
-
     /// node (kanata run-node) plist の XML 文字列を生成して返す。
     ///
     /// `--pod-subnet` / `--kubelet-port` / `--run-dir` 等の per-cluster 値は
@@ -81,7 +21,6 @@ public struct LaunchdManager: Sendable {
     ///   - paths: `ClusterPaths` — ラベル・stateDir の導出元。
     ///   - descriptor: `ClusterDescriptor` — クラスタ固有値 (WorkingDirectory に stateDir を使用)。
     ///   - kanataBinaryPath: kanata バイナリの絶対パス。
-    ///   - shimBinaryPath: kanata-pod-shim バイナリの絶対パス。
     ///   - probeBinDir: kanata-probe バイナリを含むディレクトリの絶対パス。
     ///     `ProbePathResolver.resolve(...)` で導出した値を渡す。virtiofs 経由で VM 内に注入される。
     ///   - kernelPath: Linux カーネルイメージの絶対パス。
@@ -89,11 +28,6 @@ public struct LaunchdManager: Sendable {
     ///   - artifactsDir: OCI イメージキャッシュディレクトリ。
     ///   - homeDir: ホームディレクトリ (環境変数 HOME に設定)。
     /// - Returns: plist XML 文字列。呼び出し元が `ClusterPaths.nodePlistPath` に書き出す。
-    /// run-node の pod-host モード既定値。
-    /// ADR-0022 (M23 Stage C): in-process pod-host を既定にする。run-node が vmnet network を
-    /// 1 つ所有し全 pod VM をプロセス内で起動する (予約 1/クラスタ、netd 不要)。
-    /// レガシー (shim spawn + netd) に戻す場合は CreateCluster 側で `podHostMode: "off"` を渡す。
-    public static let defaultPodHostMode: String = "on"
 
     /// node (run-node) が SIGTERM 受信から全 pod VM stop + vmnet network 解放までに使える猶予秒数。
     /// pod-host 統合により 1 プロセスが多数の pod VM を抱えるため、graceful 停止時間が
@@ -105,14 +39,11 @@ public struct LaunchdManager: Sendable {
         paths: ClusterPaths,
         descriptor: ClusterDescriptor,
         kanataBinaryPath: String,
-        shimBinaryPath: String,
         probeBinDir: String,
         kernelPath: String,
         natKernelPath: String,
         artifactsDir: String,
-        homeDir: String,
-        // ADR-0022: in-process pod-host を既定。"off" でレガシー (shim+netd) に戻せる逃げ道。
-        podHostMode: String = LaunchdManager.defaultPodHostMode
+        homeDir: String
     ) -> String {
         let name = paths.name
         let label = paths.nodeLabel   // "io.kanata.kanata.<name>"
@@ -135,14 +66,10 @@ public struct LaunchdManager: Sendable {
                 <string>\(kernelPath)</string>
                 <string>--nat-kernel-path</string>
                 <string>\(natKernelPath)</string>
-                <string>--shim-binary</string>
-                <string>\(shimBinaryPath)</string>
                 <string>--probe-bin-dir</string>
                 <string>\(probeBinDir)</string>
                 <string>--artifacts-dir</string>
                 <string>\(artifactsDir)</string>
-                <string>--pod-host-mode</string>
-                <string>\(podHostMode)</string>
             </array>
             <key>RunAtLoad</key>
             <true/>
@@ -170,21 +97,6 @@ public struct LaunchdManager: Sendable {
 
     // MARK: - launchd 操作
 
-    /// netd を bootstrap する。事前に bootout を試みることで冪等性を確保する。
-    ///
-    /// `launchctl bootout gui/<uid> <plist>` (失敗を無視) の後
-    /// `launchctl bootstrap gui/<uid> <plist>` を実行する。
-    ///
-    /// - Parameters:
-    ///   - paths: `ClusterPaths` — `netdPlistPath` の導出元。
-    ///   - userID: 対象ユーザーの UID。
-    /// - Throws: `launchctl bootstrap` が非ゼロ終了した場合 `LaunchdError`。
-    public static func bootstrapNetd(paths: ClusterPaths, userID: uid_t) throws {
-        let domain = "gui/\(userID)"
-        try launchctlBootout(domain: domain, plistPath: paths.netdPlistPath)
-        try launchctlBootstrap(domain: domain, plistPath: paths.netdPlistPath)
-    }
-
     /// node を bootstrap する。事前に bootout を試みることで冪等性を確保する。
     ///
     /// - Parameters:
@@ -195,16 +107,6 @@ public struct LaunchdManager: Sendable {
         let domain = "gui/\(userID)"
         try launchctlBootout(domain: domain, plistPath: paths.nodePlistPath)
         try launchctlBootstrap(domain: domain, plistPath: paths.nodePlistPath)
-    }
-
-    /// netd を bootout する。未登録の場合は何もしない。
-    ///
-    /// - Parameters:
-    ///   - paths: `ClusterPaths` — `netdPlistPath` の導出元。
-    ///   - userID: 対象ユーザーの UID。
-    /// - Throws: `launchctl bootout` が plist 未登録以外の理由で失敗した場合 `LaunchdError`。
-    public static func bootoutNetd(paths: ClusterPaths, userID: uid_t) throws {
-        try launchctlBootout(domain: "gui/\(userID)", plistPath: paths.netdPlistPath)
     }
 
     /// node を bootout する。未登録の場合は何もしない。

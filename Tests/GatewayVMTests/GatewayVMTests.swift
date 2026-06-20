@@ -15,7 +15,6 @@ struct GatewayVMTests {
     func gatewayVMConformsToGatewayControl() async throws {
         // コンパイル時型チェック: GatewayVM が GatewayControl プロトコルを実装していること
         let runtime = PodRuntimeImpl(
-            shimBinary: "/nonexistent/shim",
             kernelPath: "/nonexistent/kernel",
             logger: Logger(label: "test.runtime")
         )

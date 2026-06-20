@@ -236,7 +236,7 @@ public struct ShimV1_CreatePodRequest: Sendable {
     public var podName: String = ""
     public var namespace: String = ""
     public var assignedIP: String = ""
-    public var netdService: String = ""
+    // field 5: netdService — 削除済み(ADR-0022: netd 経路廃止)
     // field 6: rootfsPath — 未使用(後方互換のため残す)
     public var kernelPath: String = ""
     public var artifactsDir: String = ""
@@ -260,7 +260,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
 {
     public static let protoMessageName: String = "kanata.shim.v1.CreatePodRequest"
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\0\u{04}assigned_ip\0\0\u{05}netd_service\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\0\u{0A}init_containers\0\0\u{0B}containers\0\0\u{0C}volumes\0\0\u{0D}run_dir\0\0\u{0E}dns_config\0\0\u{0F}probe_bin_dir\0"
+        bytecode: "\0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\0\u{04}assigned_ip\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\0\u{0A}init_containers\0\0\u{0B}containers\0\0\u{0C}volumes\0\0\u{0D}run_dir\0\0\u{0E}dns_config\0\0\u{0F}probe_bin_dir\0"
     )
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -270,7 +270,7 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
             case 2: try { try decoder.decodeSingularStringField(value: &self.podName) }()
             case 3: try { try decoder.decodeSingularStringField(value: &self.namespace) }()
             case 4: try { try decoder.decodeSingularStringField(value: &self.assignedIP) }()
-            case 5: try { try decoder.decodeSingularStringField(value: &self.netdService) }()
+            // field 5 (netdService) — 削除済み(ADR-0022)。受信しても無視してスキップ。
             // field 6 (rootfsPath) と field 9 (旧 container) は無視してスキップ
             case 7: try { try decoder.decodeSingularStringField(value: &self.kernelPath) }()
             case 8: try { try decoder.decodeSingularStringField(value: &self.artifactsDir) }()
@@ -294,7 +294,6 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
         if !self.podName.isEmpty { try visitor.visitSingularStringField(value: self.podName, fieldNumber: 2) }
         if !self.namespace.isEmpty { try visitor.visitSingularStringField(value: self.namespace, fieldNumber: 3) }
         if !self.assignedIP.isEmpty { try visitor.visitSingularStringField(value: self.assignedIP, fieldNumber: 4) }
-        if !self.netdService.isEmpty { try visitor.visitSingularStringField(value: self.netdService, fieldNumber: 5) }
         if !self.kernelPath.isEmpty { try visitor.visitSingularStringField(value: self.kernelPath, fieldNumber: 7) }
         if !self.artifactsDir.isEmpty { try visitor.visitSingularStringField(value: self.artifactsDir, fieldNumber: 8) }
         if !self.initContainers.isEmpty { try visitor.visitRepeatedMessageField(value: self.initContainers, fieldNumber: 10) }
@@ -311,7 +310,6 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
         if lhs.podName != rhs.podName { return false }
         if lhs.namespace != rhs.namespace { return false }
         if lhs.assignedIP != rhs.assignedIP { return false }
-        if lhs.netdService != rhs.netdService { return false }
         if lhs.kernelPath != rhs.kernelPath { return false }
         if lhs.artifactsDir != rhs.artifactsDir { return false }
         if lhs.initContainers != rhs.initContainers { return false }
@@ -560,45 +558,6 @@ extension ShimV1_StopPodResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageI
 
     public static func == (lhs: ShimV1_StopPodResponse, rhs: ShimV1_StopPodResponse) -> Bool {
         lhs.unknownFields == rhs.unknownFields
-    }
-}
-
-// MARK: - StopVMRequest (後方互換: S4 スパイクが使用; ShimV1_StopPodRequest を使うこと)
-
-public struct ShimV1_StopVMRequest: Sendable {
-    public var timeoutSeconds: UInt32 = 0
-    public var unknownFields = SwiftProtobuf.UnknownStorage()
-    public init() {}
-}
-
-extension ShimV1_StopVMRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
-    SwiftProtobuf._ProtoNameProviding
-{
-    public static let protoMessageName: String = "kanata.shim.v1.StopVMRequest"
-    public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}timeout_seconds\0"
-    )
-
-    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-        while let fieldNumber = try decoder.nextFieldNumber() {
-            switch fieldNumber {
-            case 1: try { try decoder.decodeSingularUInt32Field(value: &self.timeoutSeconds) }()
-            default: break
-            }
-        }
-    }
-
-    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-        if self.timeoutSeconds != 0 {
-            try visitor.visitSingularUInt32Field(value: self.timeoutSeconds, fieldNumber: 1)
-        }
-        try unknownFields.traverse(visitor: &visitor)
-    }
-
-    public static func == (lhs: ShimV1_StopVMRequest, rhs: ShimV1_StopVMRequest) -> Bool {
-        if lhs.timeoutSeconds != rhs.timeoutSeconds { return false }
-        if lhs.unknownFields != rhs.unknownFields { return false }
-        return true
     }
 }
 
@@ -878,32 +837,6 @@ extension ShimV1_ExecServerMessage: SwiftProtobuf.Message, SwiftProtobuf._Messag
         if lhs.payload != rhs.payload { return false }
         if lhs.unknownFields != rhs.unknownFields { return false }
         return true
-    }
-}
-
-// MARK: - StopVMResponse
-
-public struct ShimV1_StopVMResponse: Sendable {
-    public var unknownFields = SwiftProtobuf.UnknownStorage()
-    public init() {}
-}
-
-extension ShimV1_StopVMResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase,
-    SwiftProtobuf._ProtoNameProviding
-{
-    public static let protoMessageName: String = "kanata.shim.v1.StopVMResponse"
-    public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
-
-    public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-        while let _ = try decoder.nextFieldNumber() {}
-    }
-
-    public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-        try unknownFields.traverse(visitor: &visitor)
-    }
-
-    public static func == (lhs: ShimV1_StopVMResponse, rhs: ShimV1_StopVMResponse) -> Bool {
-        lhs.unknownFields == rhs.unknownFields
     }
 }
 

@@ -11,15 +11,6 @@ extension NodeController {
         try await ensureNode()
     }
 
-    /// buildNodeStatusBody の internal ラッパー (テスト用)
-    func buildNodeStatusBodyForTest(
-        ready: Bool,
-        node: core.v1.Node,
-        resourceVersion: String
-    ) throws -> Data {
-        try buildNodeStatusBody(ready: ready, node: node, resourceVersion: resourceVersion)
-    }
-
     /// ensureLease の internal ラッパー (テスト用)
     func ensureLeaseForTest() async throws {
         try await ensureLease()

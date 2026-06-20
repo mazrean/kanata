@@ -84,22 +84,10 @@ struct ClusterPathsTests {
 
     // MARK: - 導出プロパティ
 
-    @Test("netdLabel は io.kanata.netd.<name> 形式")
-    func netdLabel() throws {
-        let paths = try ClusterPaths(name: "dev", home: "/home/user")
-        #expect(paths.netdLabel == "io.kanata.netd.dev")
-    }
-
     @Test("nodeLabel は io.kanata.kanata.<name> 形式")
     func nodeLabel() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.nodeLabel == "io.kanata.kanata.dev")
-    }
-
-    @Test("netdServiceName は io.kanata.netd.<name> 形式")
-    func netdServiceName() throws {
-        let paths = try ClusterPaths(name: "dev", home: "/home/user")
-        #expect(paths.netdServiceName == "io.kanata.netd.dev")
     }
 
     @Test("stateDir は ~/.kanata/clusters/<name> 形式")
@@ -142,12 +130,6 @@ struct ClusterPathsTests {
     func clusterMetadataPath() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.clusterMetadataPath == "/home/user/.kanata/clusters/dev/cluster.json")
-    }
-
-    @Test("netdPlistPath は stateDir/io.kanata.netd.<name>.plist")
-    func netdPlistPath() throws {
-        let paths = try ClusterPaths(name: "dev", home: "/home/user")
-        #expect(paths.netdPlistPath == "/home/user/.kanata/clusters/dev/io.kanata.netd.dev.plist")
     }
 
     @Test("nodePlistPath は stateDir/io.kanata.kanata.<name>.plist")

@@ -6,9 +6,8 @@
 //
 // CreatePod のフロー:
 //   1. vmnet network の入手 (VmnetSource):
-//      - .netd(serviceName): netd XPC → blob → create_with_serialization (shim-process 後方互換)
 //      - .injected(ref:subnet:gateway:): 呼び出し側所有の vmnet_network_ref を直接使う
-//        (統合案: クラスタあたり予約 1 の鍵。pod 個別では CFRelease しない)
+//        (ADR-0022: クラスタあたり予約 1。pod 個別では CFRelease しない)
 //   2. NATNetworkInterface(reference:) → LinuxPod ブート
 //   3. Status / StopPod / Statistics / Exec RPC を提供
 
@@ -21,35 +20,21 @@ import GRPCCore
 import KanataCore
 import KanataShimAPI
 import Logging
-import NetdXPC
 import VmnetSupport
 import XPC
 import struct ContainerizationOS.Terminal
 import vmnet
 
-// vmnet_network_ref は CF_BRIDGED_TYPE アノテーション無しの struct vmnet_network * なので
-// Swift の ARC 管理外。vmnet.h "Use CFRelease() to release the network object" に従い
-// C シンボルを直接引き出して解放する。注入経路 (.injected) では呼び出し側 (host) が
-// 一括解放するためここでは解放しない。netd 経路 (自分で deserialize した ref) のみ解放する。
-@_silgen_name("CFRelease")
-private func _cfRelease(_ cf: UnsafeRawPointer)
-
 // MARK: - VmnetSource
 
 /// CreatePod 時に vmnet network をどう入手するかを表す注入式の分岐 (M23 Stage A)。
 ///
-/// - `.netd`: 旧経路。netd XPC から blob を受けて自プロセス内で
-///   `vmnet_network_create_with_serialization` で復元する。ref の所有は shim 側にあり、
-///   pod 終了時に CFRelease する (`ownsRef == true`)。shim-process モードの後方互換。
-/// - `.injected`: 新経路。呼び出し側 (将来の run-node/PodRuntime) が所有する
-///   `vmnet_network_ref` を受け取り、`create_with_serialization` も netd 接続もせず
-///   その ref で直接 `NATNetworkInterface(reference:)` を作る。ref の所有は呼び出し側に
-///   あり、pod 個別では CFRelease しない (`ownsRef == false`)。host が一括解放する。
+/// - `.injected`: 呼び出し側 (run-node/PodRuntime) が所有する `vmnet_network_ref` を
+///   受け取り、その ref で直接 `NATNetworkInterface(reference:)` を作る。
+///   ref の所有は呼び出し側にあり、pod 個別では CFRelease しない。host が一括解放する。
 @available(macOS 26.0, *)
 public enum VmnetSource: Sendable {
-    /// netd XPC service 名を渡して blob を取得し deserialize する (旧経路)。
-    case netd(serviceName: String)
-    /// 呼び出し側所有の vmnet_network_ref と確定済み subnet/gateway を渡す (新経路)。
+    /// 呼び出し側所有の vmnet_network_ref と確定済み subnet/gateway を渡す。
     /// subnet は "x.x.x.0" 形式、gateway は host bridge IP (".1")。
     case injected(ref: VmnetRefBox, subnet: String, gateway: String)
 }
@@ -65,9 +50,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     /// シムプロセスの終了コードは常に 0 なので、PodRuntime がここを読んで
     /// lastState.terminated.exitCode / restartPolicy 判定に使う。
     private let exitFilePath: String
-    /// 注入経路 (.injected) のとき、in-process API から渡された vmnet ソースを
-    /// CreatePod 時に使う。request.netdService より優先する。nil なら netd 経路。
-    private let injectedVmnetSource: VmnetSource?
+    /// in-process API から渡された vmnet ソース。CreatePod 時にこの ref で VM を起動する。
+    private let injectedVmnetSource: VmnetSource
 
     /// in-process モード (M23 Stage B): PodRuntime がこのサービスをプロセス内で直接保持する。
     /// true のとき requestStop は `exit(0)` を呼ばず、代わりに停止/終了を callback で通知する。
@@ -90,13 +74,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     private var assignedIP: String = ""
     // containerStatuses: id → (state, exitCode, reason)
     private var containerStatuses: [String: ContainerStatusEntry] = [:]
-    // vmnet_network_ref を生存させる + 終了時に CFRelease するための保持
+    // vmnet_network_ref を生存させるための保持 (ref の所有は呼び出し側 host にある)
     private var vmnetRef: VmnetRefBox?
-    // この ref を pod 終了時に CFRelease するか。
-    // netd 経路 (自分で deserialize した ref) は true、注入経路 (host 所有) は false。
-    private var ownsVmnetRef: Bool = false
-    // vmnet 二重解放防止フラグ (lock で保護)
-    private var vmnetReleased: Bool = false
     // createPod の完了を待つ continuation
     private var createPodContinuation: CheckedContinuation<ShimV1_CreatePodResponse, Error>?
 
@@ -115,11 +94,10 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     }
 
     /// - Parameters:
-    ///   - injectedVmnetSource: `.injected` を渡すと CreatePod が netd 接続を一切せず
+    ///   - injectedVmnetSource: 呼び出し側所有の vmnet ソース。CreatePod が netd 接続を一切せず
     ///     その ref で VM を起動する (Stage B の in-process 経路)。
-    ///     nil または `.netd` のときは request.netdService 経由の旧経路で動く。
     public init(podUID: String, socketPath: String, logger: Logger,
-                injectedVmnetSource: VmnetSource? = nil,
+                injectedVmnetSource: VmnetSource,
                 inProcess: Bool = false,
                 onPodExited: (@Sendable (Int32) -> Void)? = nil) {
         self.podUID = podUID
@@ -151,7 +129,6 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         logger.info("CreatePod RPC", metadata: [
             "pod_uid": .string(request.podUID),
             "assigned_ip": .string(request.assignedIP),
-            "netd_service": .string(request.netdService),
             "kernel": .string(request.kernelPath),
             "init_containers": "\(request.initContainers.count)",
             "containers": "\(request.containers.count)",
@@ -457,19 +434,11 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         guard let pod else {
             // vmState が .stopping/.stopped/.idle のとき: VM は未起動または既に停止処理中。
             // ここではコンテナ exit code だけ記録してから exit する。
-            let (repExitCode, refToRelease): (Int32, VmnetRefBox?) = lock.withLock {
+            let repExitCode: Int32 = lock.withLock {
                 vmState = .stopped
-                let code = containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
-                // once ガード: 二重解放防止。
-                // 注入経路 (ownsVmnetRef == false) では host が一括解放するため解放しない。
-                let ref: VmnetRefBox? = (vmnetReleased || !ownsVmnetRef) ? nil : vmnetRef
-                if ref != nil { vmnetReleased = true }
-                return (code, ref)
+                return containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
             }
-            if let ref = refToRelease {
-                logger.info("graceful stop (early): releasing vmnet_network_ref")
-                _cfRelease(UnsafeRawPointer(ref.ref))
-            }
+            // 注入経路では ref の所有は host にあり、pod 個別では CFRelease しない。
             writeExitFile(repExitCode, context: "early exit")
             if inProcess {
                 // in-process: プロセスを終わらせず PodRuntime に通知して return する。
@@ -534,7 +503,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         // Step 4: VM を停止する
         logger.info("graceful stop: stopping VM")
         try? await pod.stop()
-        let (repExitCode, refToRelease): (Int32, VmnetRefBox?) = lock.withLock {
+        let repExitCode: Int32 = lock.withLock {
             vmState = .stopped
             for key in containerStatuses.keys {
                 if containerStatuses[key]?.state == "running" {
@@ -543,17 +512,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             }
             // 代表 exit code: 最初の非ゼロ。全て 0 なら 0。
             // 単一コンテナ Pod ではそのコンテナの exit code そのもの。
-            let code = containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
-            // once ガード: 二重解放防止。VM stop 後に解放するため ref を取り出す。
-            // 注入経路 (ownsVmnetRef == false) では host が一括解放するため解放しない。
-            let ref: VmnetRefBox? = (vmnetReleased || !ownsVmnetRef) ? nil : vmnetRef
-            if ref != nil { vmnetReleased = true }
-            return (code, ref)
-        }
-        // VM stop 完了後に vmnet_network_ref を解放する (VM → network の順序を保証)
-        if let ref = refToRelease {
-            logger.info("graceful stop: releasing vmnet_network_ref")
-            _cfRelease(UnsafeRawPointer(ref.ref))
+            // 注入経路では ref の所有は host にあり、pod 個別では CFRelease しない。
+            return containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
         }
         // シム終了コードは常に 0 のため、コンテナ exit code をファイルに残して
         // PodRuntime が lastState / restartPolicy 判定に使えるようにする。
@@ -585,15 +545,14 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 
     @available(macOS 26.0, *)
     private func bootVM(request: ShimV1_CreatePodRequest) async throws -> ShimV1_CreatePodResponse {
-        // --- vmnet network の入手 (注入式 2 分岐: ADR-0022 / M23 Stage A) ---
-        // injectedVmnetSource が .injected ならその ref を直接使い、netd 接続も
-        // deserialize もしない。それ以外 (.netd / nil) は request.netdService 経由の旧経路。
+        // --- vmnet network の入手 (注入経路のみ: ADR-0022 / M23 Stage A) ---
+        // 呼び出し側 (run-node/PodRuntime) が所有する vmnet_network_ref を直接使う。
+        // netd 接続も deserialize も行わない。ref の解放は host 側が一括で行う。
         let refBox: VmnetRefBox
-        let ownsRef: Bool
-        // 実効 subnet (".0" 形式)。netd 経路では netd 報告値、注入経路では呼び出し側指定値。
+        // 実効 subnet (".0" 形式)。呼び出し側指定値。
         let resolvedSubnet: String?
 
-        let source: VmnetSource = injectedVmnetSource ?? .netd(serviceName: request.netdService)
+        let source: VmnetSource = injectedVmnetSource
         switch source {
         case .injected(let injectedRef, let subnet, let gateway):
             logger.info("vmnet (injected): using host-owned vmnet_network_ref", metadata: [
@@ -601,32 +560,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "gateway": .string(gateway),
             ])
             refBox = injectedRef
-            ownsRef = false  // host が一括解放する。pod 個別では CFRelease しない。
             resolvedSubnet = subnet.isEmpty ? nil : subnet
-
-        case .netd(let serviceName):
-            // --- netd XPC: blob 取得 ---
-            logger.info("connecting to netd", metadata: ["service": .string(serviceName)])
-            let client = NetdClient(serviceName: serviceName)
-            let netInfo = try await client.getNetworkBlob()
-            let blobObj = netInfo.blob.value
-            logger.info("netd blob received", metadata: [
-                "netd_subnet": .string(netInfo.subnet ?? "(legacy/none)"),
-                "netd_mask": .string(netInfo.mask ?? "(legacy/none)"),
-            ])
-
-            // --- vmnet 復元 ---
-            var deserStatus: vmnet_return_t = .VMNET_FAILURE
-            guard let vmRef = vmnet_network_create_with_serialization(blobObj, &deserStatus),
-                  deserStatus == .VMNET_SUCCESS
-            else {
-                logger.error("vmnet_network_create_with_serialization failed: \(deserStatus)")
-                throw ShimError("vmnet deserialization failed: \(deserStatus)")
-            }
-            refBox = VmnetRefBox(vmRef)
-            ownsRef = true  // 自分で deserialize した ref。pod 終了時に CFRelease する。
-            resolvedSubnet = netInfo.subnet
-            logger.info("vmnet_network_ref restored")
         }
 
         // --- アーティファクト準備 ---
@@ -858,7 +792,6 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             vmState = .running
             vmPod = pod
             vmnetRef = refBox
-            ownsVmnetRef = ownsRef
             bootTime = now
         }
 
