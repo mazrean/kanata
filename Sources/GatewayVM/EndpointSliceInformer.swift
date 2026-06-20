@@ -85,17 +85,25 @@ actor EndpointSliceInformer {
     // MARK: - Public API
 
     func run() async {
+        let baseDelay: Double = 5
+        let maxDelay: Double = 30
+        var failures = 0
         while !Task.isCancelled {
             do {
                 try await poll()
+                // list 成功 → 連続失敗カウントをリセットし、通常の pollInterval で待機
+                failures = 0
+                try? await Task.sleep(for: pollInterval)
             } catch {
                 if Task.isCancelled { break }
-                logger.warning("EndpointSliceInformer error; retrying in 5s",
-                               metadata: ["error": .string("\(error)")])
-                try? await Task.sleep(for: .seconds(5))
-                continue
+                // list 連続エラー時のみ backoff を適用。正常ポーリング間隔(pollInterval)は変えない
+                failures += 1
+                let delay = min(baseDelay * pow(2.0, Double(failures - 1)), maxDelay)
+                let delayInt = Int(delay)
+                logger.warning("EndpointSliceInformer error; retrying in \(delayInt)s",
+                               metadata: ["error": .string("\(error)"), "failures": .stringConvertible(failures)])
+                try? await Task.sleep(for: .seconds(delayInt))
             }
-            try? await Task.sleep(for: pollInterval)
         }
         logger.debug("EndpointSliceInformer stopped")
     }

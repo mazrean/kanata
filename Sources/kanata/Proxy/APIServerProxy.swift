@@ -34,6 +34,15 @@ public final class APIServerProxy: Sendable {
     private let retryDelaySeconds: Double
     private let logger: Logger
 
+    /// 全 relay I/O を高 QoS の専用レーンで走らせるためのプロセス共有ターゲットキュー。
+    /// concurrent なので複数接続を並列処理でき、各接続の serial queue のターゲットに設定することで
+    /// グローバル default プールの輻輳から隔離される。
+    private static let relayTargetQueue = DispatchQueue(
+        label: "io.kanata.proxy.relay.pool",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
     public init(
         apiserverIP: String,
         listenPort: Int32 = 6443,
@@ -279,7 +288,13 @@ public final class APIServerProxy: Sendable {
         }
 
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            let queue = DispatchQueue(label: "io.kanata.proxy.relay")
+            // per-connection serial queue を高 QoS の専用 concurrent ターゲットキューにぶら下げる。
+            // グローバル default プール(VM I/O 等)と競合せず、接続内の双方向順序は serial で維持する。
+            let queue = DispatchQueue(
+                label: "io.kanata.proxy.relay.conn",
+                qos: .userInitiated,
+                target: Self.relayTargetQueue
+            )
             let finished = Mutex(false)
 
             // src1/src2 を teardown から参照できるよう Optional で保持する
@@ -314,8 +329,8 @@ public final class APIServerProxy: Sendable {
                 cont.resume()
             }
 
-            // bufSize は page size 相当
-            let bufSize = 4096
+            // bufSize を 64 KiB に拡大し、大きめレスポンス(listPods 等)の read/write/queue-hop 回数を削減する
+            let bufSize = 65536
 
             // fd1 → fd2 方向: fd1 が readable になったら fd2 へ書く
             let s1 = DispatchSource.makeReadSource(fileDescriptor: fd1, queue: queue)

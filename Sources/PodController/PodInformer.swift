@@ -146,13 +146,23 @@ actor PodInformer {
 
     /// informer を起動する。タスクキャンセルで停止。
     func run() async {
+        let baseDelay: Double = 5
+        let maxDelay: Double = 30
+        var failures = 0
         while !Task.isCancelled {
             do {
                 try await runOnce()
+                // runOnce が正常終了(watch が切れて relist が必要な場合でも
+                // runOnce はエラーなしで終わることがある)したら連続失敗をリセット
+                failures = 0
             } catch {
                 if Task.isCancelled { break }
-                logger.warning("PodInformer error; restarting in 5s", metadata: ["error": .string("\(error)")])
-                try? await Task.sleep(for: .seconds(5))
+                failures += 1
+                let delay = min(baseDelay * pow(2.0, Double(failures - 1)), maxDelay)
+                let delayInt = Int(delay)
+                logger.warning("PodInformer error; restarting in \(delayInt)s",
+                               metadata: ["error": .string("\(error)"), "failures": .stringConvertible(failures)])
+                try? await Task.sleep(for: .seconds(delayInt))
             }
         }
         logger.debug("PodInformer stopped")
