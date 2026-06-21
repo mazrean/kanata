@@ -9,8 +9,8 @@ import Testing
 
 // MARK: - FakeNodeClient
 
-/// テスト用のインメモリ Node ストア。
-/// K8sNodeClient は getNode / createNode のみ。NodeStatus PUT は FakeRawRestClient を使う。
+/// In-memory Node store for tests.
+/// K8sNodeClient covers getNode / createNode only; NodeStatus PUT uses FakeRawRestClient.
 final class FakeNodeClient: K8sNodeClient, @unchecked Sendable {
     private var nodes: [String: core.v1.Node] = [:]
 
@@ -39,7 +39,7 @@ final class FakeLeaseClient: K8sLeaseClient, @unchecked Sendable {
 
     private func key(_ namespace: String, _ name: String) -> String { "\(namespace)/\(name)" }
 
-    /// テスト事前投入。GET が成功するよう Lease をセットする。
+    /// Pre-inject a Lease so that GET succeeds.
     func injectLease(_ lease: coordination.v1.Lease) {
         let ns = lease.metadata?.namespace ?? "kube-node-lease"
         let name = lease.metadata?.name ?? ""
@@ -78,21 +78,21 @@ final class FakeLeaseClient: K8sLeaseClient, @unchecked Sendable {
 
 // MARK: - FakeRawRestClient
 
-/// PUT/POST を記録するテスト用 RawRestClient。
-/// NodeStatus PUT の conflict を注入できる。
+/// Test RawRestClient that records PUT/POST calls.
+/// Allows injecting conflicts into NodeStatus PUT.
 final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
     var putCount = 0
     var postCount = 0
-    /// NodeStatus PUT(/api/v1/nodes/.../status)に対して残り N 回 409 を返す。
+    /// Returns 409 for the next N NodeStatus PUT(/api/v1/nodes/.../status) calls.
     var nodeStatusPutConflictsRemaining = 0
-    /// Lease PUT(/apis/coordination...) に対して常に返すステータス。
+    /// Status code returned unconditionally for Lease PUT(/apis/coordination...).
     var leasePutStatusCode: Int = 200
 
     func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
         RawRestResponse(statusCode: 200, body: nil)
     }
 
-    /// NodeStatus PUT のリクエストボディを記録する(退行テスト用)。
+    /// Records the request body of NodeStatus PUT (for regression tests).
     var lastNodeStatusPutBody: Data? = nil
 
     func put(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
@@ -144,32 +144,32 @@ private func makeController(
 @Suite("NodeController")
 struct NodeControllerTests {
 
-    // MARK: 初回登録
+    // MARK: First registration
 
-    @Test("初回登録: Node 作成・NodeStatus PUT・Lease POST が呼ばれる")
+    @Test("First registration: Node create, NodeStatus PUT, and Lease POST are called")
     func testFirstRegistration() async throws {
         let nodeClient = FakeNodeClient()
         let leaseClient = FakeLeaseClient()
         let rawRestClient = FakeRawRestClient()
         let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
 
-        // ensureNode は raw POST(FakeRawRestClient)で Node を作成し、その後 nodeClient.getNode を呼ぶ。
-        // getNode が成功するよう Node を事前投入する。
+        // ensureNode creates a Node via raw POST (FakeRawRestClient) and then calls nodeClient.getNode.
+        // Pre-inject a Node so that getNode succeeds.
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
         _ = try await controller.ensureNodeForTest()
-        // updateNodeStatus は raw PUT(FakeRawRestClient)を使う
+        // updateNodeStatus uses raw PUT (FakeRawRestClient)
         try await controller.updateNodeStatus()
-        // ensureLease は raw POST(FakeRawRestClient)を使う
+        // ensureLease uses raw POST (FakeRawRestClient)
         try await controller.ensureLeaseForTest()
 
-        // raw POST(Node 作成): postCount に 1 カウントされているはず
-        // raw PUT(NodeStatus): putCount == 1
-        // raw POST(Lease): postCount == 2
-        #expect(rawRestClient.putCount == 1, "NodeStatus raw PUT が 1 回呼ばれること")
-        #expect(rawRestClient.postCount == 1, "Lease の raw POST が 1 回呼ばれること")
+        // raw POST (Node create): postCount should be 1
+        // raw PUT (NodeStatus): putCount == 1
+        // raw POST (Lease): postCount == 2
+        #expect(rawRestClient.putCount == 1, "NodeStatus raw PUT must be called once")
+        #expect(rawRestClient.postCount == 1, "Lease raw POST must be called once")
     }
 
-    @Test("既存 Node 再利用: Node が既に存在する場合、既存 Node が返る")
+    @Test("Existing Node reuse: existing Node is returned when it already exists")
     func testExistingNodeReuse() async throws {
         let nodeClient = FakeNodeClient()
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
@@ -181,26 +181,26 @@ struct NodeControllerTests {
         #expect(node.metadata?.resourceVersion == "1")
     }
 
-    // MARK: NodeStatus conflict リトライ
+    // MARK: NodeStatus conflict retry
 
-    @Test("NodeStatus conflict リトライ: 2 回 409 が返っても 3 回目で成功する")
+    @Test("NodeStatus conflict retry: succeeds on the 3rd attempt after 2 × 409 responses")
     func testNodeStatusConflictRetry() async throws {
         let nodeClient = FakeNodeClient()
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
 
         let leaseClient = FakeLeaseClient()
         let rawRestClient = FakeRawRestClient()
-        // 最初の 2 回の NodeStatus PUT を 409 にする
+        // Make the first 2 NodeStatus PUT calls return 409
         rawRestClient.nodeStatusPutConflictsRemaining = 2
         let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
 
-        // 3 回目で成功するはず
+        // Should succeed on the 3rd attempt
         try await controller.updateNodeStatus()
-        // 計 3 回 PUT が呼ばれた
+        // A total of 3 PUT calls should have been made
         #expect(rawRestClient.putCount == 3)
     }
 
-    @Test("NodeStatus conflict リトライ: 5 回とも 409 が返ったらエラーをスローする")
+    @Test("NodeStatus conflict retry: throws an error when all 5 attempts return 409")
     func testNodeStatusConflictExhausted() async throws {
         let nodeClient = FakeNodeClient()
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
@@ -217,13 +217,13 @@ struct NodeControllerTests {
 
     // MARK: Lease renew
 
-    @Test("Lease renew: renewLease を呼ぶと raw REST PUT が発行される")
+    @Test("Lease renew: calling renewLease issues a raw REST PUT")
     func testLeaseRenew() async throws {
         let nodeClient = FakeNodeClient()
         let leaseClient = FakeLeaseClient()
         let rawRestClient = FakeRawRestClient()
-        // renewLease は GET(FakeLeaseClient) → PUT(FakeRawRestClient) の流れ。
-        // GET が成功するよう Lease を事前投入する。
+        // renewLease follows GET (FakeLeaseClient) → PUT (FakeRawRestClient).
+        // Pre-inject a Lease so that GET succeeds.
         leaseClient.injectLease(coordination.v1.Lease(
             metadata: .init(name: "kanata-test", namespace: "kube-node-lease", resourceVersion: "1"),
             spec: .init(acquireTime: Date(), holderIdentity: "kanata-test", leaseDurationSeconds: 40, renewTime: Date())
@@ -236,12 +236,12 @@ struct NodeControllerTests {
         #expect(rawRestClient.putCount == 1)
     }
 
-    @Test("Lease renew conflict リトライ: PUT 409 後に成功する")
+    @Test("Lease renew conflict retry: succeeds after PUT 409")
     func testLeaseRenewConflictRetry() async throws {
         let nodeClient = FakeNodeClient()
         let leaseClient = FakeLeaseClient()
         let rawRestClient = FakeRawRestClient()
-        // Lease の PUT を常に 409 にする
+        // Make all Lease PUT calls return 409
         rawRestClient.leasePutStatusCode = 409
         leaseClient.injectLease(coordination.v1.Lease(
             metadata: .init(name: "kanata-test", namespace: "kube-node-lease", resourceVersion: "1"),
@@ -250,15 +250,15 @@ struct NodeControllerTests {
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
         let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
 
-        // 409 が続くとエラーが throw される
+        // Continued 409 responses should result in a thrown error
         await #expect(throws: NodeControllerError.self) {
             try await controller.renewLeaseForTest()
         }
     }
 
-    // MARK: Node status conditions 完全化 (Task #43)
+    // MARK: Node status conditions completeness (Task #43)
 
-    @Test("NodeStatus PUT body に全 conditions が含まれる(MemoryPressure/DiskPressure/PIDPressure/NetworkUnavailable/Ready)")
+    @Test("NodeStatus PUT body contains all conditions (MemoryPressure/DiskPressure/PIDPressure/NetworkUnavailable/Ready)")
     func testNodeStatusConditionsComplete() async throws {
         let nodeClient = FakeNodeClient()
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
@@ -273,7 +273,7 @@ struct NodeControllerTests {
         let status = try #require(json["status"] as? [String: Any])
         let conditions = try #require(status["conditions"] as? [[String: Any]])
 
-        // 必須条件タイプと期待ステータスの対応
+        // Required condition types and their expected status values
         let required: [(type: String, status: String)] = [
             ("MemoryPressure", "False"),
             ("DiskPressure", "False"),
@@ -284,16 +284,16 @@ struct NodeControllerTests {
 
         for req in required {
             let found = conditions.first { ($0["type"] as? String) == req.type }
-            #expect(found != nil, "conditions に \(req.type) が存在すること")
+            #expect(found != nil, "conditions must contain \(req.type)")
             if let c = found {
                 #expect((c["status"] as? String) == req.status,
                         "\(req.type).status == \(req.status)")
-                #expect(c["reason"] != nil, "\(req.type).reason が存在すること")
-                #expect(c["message"] != nil, "\(req.type).message が存在すること")
+                #expect(c["reason"] != nil, "\(req.type).reason must be present")
+                #expect(c["message"] != nil, "\(req.type).message must be present")
             }
         }
 
-        // shutdown(ready=false)では Ready.status が False
+        // On shutdown (ready=false), Ready.status must be False
         try await controller.updateNodeStatus(ready: false)
         let body2 = try #require(rawRestClient.lastNodeStatusPutBody)
         let json2 = try #require(JSONSerialization.jsonObject(with: body2) as? [String: Any])
@@ -301,10 +301,10 @@ struct NodeControllerTests {
         let conditions2 = try #require(status2["conditions"] as? [[String: Any]])
         let readyCond = conditions2.first { ($0["type"] as? String) == "Ready" }
         #expect((readyCond?["status"] as? String) == "False",
-                "shutdown 時は Ready.status == False")
+                "Ready.status must be False on shutdown")
     }
 
-    @Test("NodeStatus PUT body に capacity/allocatable/addresses/nodeInfo が含まれる")
+    @Test("NodeStatus PUT body contains capacity/allocatable/addresses/nodeInfo")
     func testNodeStatusFieldsComplete() async throws {
         let nodeClient = FakeNodeClient()
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
@@ -320,36 +320,36 @@ struct NodeControllerTests {
 
         // capacity
         let capacity = try #require(status["capacity"] as? [String: Any])
-        #expect(capacity["cpu"] != nil, "capacity.cpu が存在すること")
-        #expect(capacity["memory"] != nil, "capacity.memory が存在すること")
-        #expect(capacity["pods"] != nil, "capacity.pods が存在すること")
+        #expect(capacity["cpu"] != nil, "capacity.cpu must be present")
+        #expect(capacity["memory"] != nil, "capacity.memory must be present")
+        #expect(capacity["pods"] != nil, "capacity.pods must be present")
 
         // allocatable
         let allocatable = try #require(status["allocatable"] as? [String: Any])
-        #expect(allocatable["cpu"] != nil, "allocatable.cpu が存在すること")
-        #expect(allocatable["memory"] != nil, "allocatable.memory が存在すること")
+        #expect(allocatable["cpu"] != nil, "allocatable.cpu must be present")
+        #expect(allocatable["memory"] != nil, "allocatable.memory must be present")
         #expect((allocatable["pods"] as? String) == "110", "allocatable.pods == 110")
 
         // addresses
         let addresses = try #require(status["addresses"] as? [[String: Any]])
         let hasInternalIP = addresses.contains { ($0["type"] as? String) == "InternalIP" }
         let hasHostname  = addresses.contains { ($0["type"] as? String) == "Hostname" }
-        #expect(hasInternalIP, "addresses に InternalIP が存在すること")
-        #expect(hasHostname,   "addresses に Hostname が存在すること")
+        #expect(hasInternalIP, "addresses must contain InternalIP")
+        #expect(hasHostname,   "addresses must contain Hostname")
 
         // nodeInfo
         let nodeInfo = try #require(status["nodeInfo"] as? [String: Any])
         #expect((nodeInfo["architecture"] as? String) == "arm64", "nodeInfo.architecture == arm64")
         #expect((nodeInfo["operatingSystem"] as? String) == "linux", "nodeInfo.operatingSystem == linux")
-        #expect(nodeInfo["kubeletVersion"] != nil, "nodeInfo.kubeletVersion が存在すること")
+        #expect(nodeInfo["kubeletVersion"] != nil, "nodeInfo.kubeletVersion must be present")
     }
 
-    // MARK: spec.taints 保持 (M12 NodeRestriction 対応)
+    // MARK: spec.taints preservation (M12 NodeRestriction support)
 
-    @Test("NodeStatus PUT body に spec.taints が含まれる(NodeRestriction 403 回避)")
+    @Test("NodeStatus PUT body contains spec.taints (avoids NodeRestriction 403)")
     func testNodeStatusBodyIncludesTaints() async throws {
         let nodeClient = FakeNodeClient()
-        // taint を持つ Node を投入
+        // Inject a Node with taints
         var node = core.v1.Node(metadata: .init(name: "kanata-test", resourceVersion: "42"))
         node.spec = core.v1.NodeSpec(
             taints: [
@@ -367,26 +367,26 @@ struct NodeControllerTests {
         let body = try #require(rawRestClient.lastNodeStatusPutBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
 
-        // spec.taints が body に含まれること
-        let spec = try #require(json["spec"] as? [String: Any], "spec が body に含まれること")
-        let taints = try #require(spec["taints"] as? [[String: Any]], "spec.taints が含まれること")
+        // spec.taints must be present in the body
+        let spec = try #require(json["spec"] as? [String: Any], "spec must be present in body")
+        let taints = try #require(spec["taints"] as? [[String: Any]], "spec.taints must be present")
 
-        // 2 本の taint が両方含まれること
-        #expect(taints.count == 2, "taints の数が一致すること")
+        // Both taints must be included
+        #expect(taints.count == 2, "taint count must match")
 
         let keys = Set(taints.compactMap { $0["key"] as? String })
-        #expect(keys.contains("virtual-kubelet.io/provider"), "provider taint が保持されること")
-        #expect(keys.contains("node.kubernetes.io/not-ready"), "not-ready taint が保持されること")
+        #expect(keys.contains("virtual-kubelet.io/provider"), "provider taint must be preserved")
+        #expect(keys.contains("node.kubernetes.io/not-ready"), "not-ready taint must be preserved")
 
-        // effect も一致すること
+        // effect must also match
         let provider = taints.first { ($0["key"] as? String) == "virtual-kubelet.io/provider" }
-        #expect((provider?["effect"] as? String) == "NoSchedule", "provider taint の effect が一致すること")
+        #expect((provider?["effect"] as? String) == "NoSchedule", "provider taint effect must match")
     }
 
-    @Test("NodeStatus PUT body: taints が nil の場合 spec を含めない")
+    @Test("NodeStatus PUT body: spec is not included when taints is nil")
     func testNodeStatusBodyNoSpecWhenTaintsNil() async throws {
         let nodeClient = FakeNodeClient()
-        // taints を持たない Node
+        // Node with no taints
         let node = core.v1.Node(metadata: .init(name: "kanata-test", resourceVersion: "1"))
         _ = try await nodeClient.createNode(node)
 
@@ -398,13 +398,13 @@ struct NodeControllerTests {
         let body = try #require(rawRestClient.lastNodeStatusPutBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
 
-        // taints がない場合 spec キーは body に不在
-        #expect(json["spec"] == nil, "taints がない場合 spec は body に含まれないこと")
+        // spec key must be absent from body when there are no taints
+        #expect(json["spec"] == nil, "spec must not be present in body when taints is absent")
     }
 
-    // MARK: control-plane ロールラベル (ADR-0023 D-3)
+    // MARK: control-plane role label (ADR-0023 D-3)
 
-    @Test("isControlPlane=true のとき Node 作成 POST body に control-plane ラベルが含まれる")
+    @Test("When isControlPlane=true, Node create POST body contains the control-plane label")
     func testControlPlaneLabelOnCreate() async throws {
         let nodeClient = FakeNodeClient()
         let leaseClient = FakeLeaseClient()
@@ -417,13 +417,13 @@ struct NodeControllerTests {
             isControlPlane: true
         )
 
-        // createNode が通るよう FakeNodeClient に Node を投入し ensureNodeForTest を呼ぶ
+        // Pre-inject a Node into FakeNodeClient so that createNode succeeds, then call ensureNodeForTest
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
         _ = try await controller.ensureNodeForTest()
 
-        // ensureNode は raw POST(FakeRawRestClient)で Node を作成する前に getNode を試みるが、
-        // Node が投入済みなので createNode raw POST は呼ばれない。
-        // ラベルは NodeStatus PUT 側で検証する。
+        // ensureNode tries getNode before creating via raw POST (FakeRawRestClient),
+        // but since the Node is already injected, the raw POST is not called.
+        // Verify labels on the NodeStatus PUT side.
         try await controller.updateNodeStatus()
         let body = try #require(rawRestClient.lastNodeStatusPutBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -431,15 +431,15 @@ struct NodeControllerTests {
         let labels = try #require(metadata["labels"] as? [String: String])
 
         #expect(labels["node-role.kubernetes.io/control-plane"] == "",
-                "control-plane ラベルが NodeStatus PUT body に含まれること")
+                "control-plane label must be present in NodeStatus PUT body")
     }
 
-    @Test("isControlPlane=false のとき Node 作成 POST body に control-plane ラベルが含まれない(worker)")
+    @Test("When isControlPlane=false, Node create POST body does not contain the control-plane label (worker)")
     func testWorkerNodeNoControlPlaneLabel() async throws {
         let nodeClient = FakeNodeClient()
         let leaseClient = FakeLeaseClient()
         let rawRestClient = FakeRawRestClient()
-        // isControlPlane のデフォルトは false
+        // isControlPlane defaults to false
         let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
 
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
@@ -450,12 +450,12 @@ struct NodeControllerTests {
         let labels = try #require(metadata["labels"] as? [String: String])
 
         #expect(labels["node-role.kubernetes.io/control-plane"] == nil,
-                "worker ノードには control-plane ラベルが含まれないこと")
+                "worker node must not carry the control-plane label")
     }
 
-    // MARK: control-plane taint (kind 準拠の条件付与)
+    // MARK: control-plane taint (kind-compatible conditional application)
 
-    @Test("applyControlPlaneTaint=true のとき create body に control-plane taint が付与される")
+    @Test("When applyControlPlaneTaint=true, create body contains the control-plane taint")
     func testControlPlaneTaintOnCreate() async throws {
         let nodeClient = FakeNodeClient()
         let leaseClient = FakeLeaseClient()
@@ -473,15 +473,15 @@ struct NodeControllerTests {
         let taints = try #require(spec["taints"] as? [[String: Any]])
 
         let cp = taints.first { ($0["key"] as? String) == "node-role.kubernetes.io/control-plane" }
-        #expect(cp != nil, "control-plane taint が付与されること")
-        #expect((cp?["effect"] as? String) == "NoSchedule", "effect が NoSchedule であること")
+        #expect(cp != nil, "control-plane taint must be applied")
+        #expect((cp?["effect"] as? String) == "NoSchedule", "effect must be NoSchedule")
     }
 
-    @Test("applyControlPlaneTaint=false のとき create body の taints は空(通常 pod がスケジュール可能)")
+    @Test("When applyControlPlaneTaint=false, create body taints are empty (regular pods can be scheduled)")
     func testNoTaintOnCreateWhenNotApplied() async throws {
         let nodeClient = FakeNodeClient()
         let leaseClient = FakeLeaseClient()
-        // worker / single-node CP 相当(applyControlPlaneTaint=false がデフォルト)
+        // worker / single-node CP equivalent (applyControlPlaneTaint=false is the default)
         let controller = makeNodeControllerForTest(
             config: KanataConfig(nodeName: "kanata-test", kubeconfigPath: "/dev/null"),
             nodeClient: nodeClient,
@@ -493,20 +493,20 @@ struct NodeControllerTests {
         let spec = try #require(json["spec"] as? [String: Any])
         let taints = try #require(spec["taints"] as? [[String: Any]])
 
-        #expect(taints.isEmpty, "taint が付与されないこと(通常 pod がそのまま乗る)")
-        // 旧実装の無条件 virtual-kubelet.io/provider:NoSchedule 退行ガード
+        #expect(taints.isEmpty, "no taint must be applied (regular pods should schedule directly)")
+        // Regression guard against the old unconditional virtual-kubelet.io/provider:NoSchedule
         let keys = Set(taints.compactMap { $0["key"] as? String })
         #expect(!keys.contains("virtual-kubelet.io/provider"),
-                "旧 provider taint が復活していないこと")
+                "old provider taint must not be reinstated")
     }
 
-    // MARK: declaredFeatures 退行防止
+    // MARK: declaredFeatures regression guard
 
-    // MARK: マルチノード: kubelet ポート分離 (ADR-0023 N-14)
+    // MARK: Multi-node: kubelet port isolation (ADR-0023 N-14)
 
-    @Test("2 インスタンスが異なる kubelet ポートで NodeStatus PUT を発行する")
+    @Test("Two instances issue NodeStatus PUT with distinct kubelet ports")
     func testTwoInstancesHaveDistinctKubeletPorts() async throws {
-        // control-plane ノード (base ポート)
+        // control-plane node (base port)
         let cpNodeClient = FakeNodeClient()
         _ = try await cpNodeClient.createNode(core.v1.Node(metadata: .init(name: "host")))
         let cpLeaseClient = FakeLeaseClient()
@@ -519,7 +519,7 @@ struct NodeControllerTests {
             isControlPlane: true
         )
 
-        // worker ノード (base+1 ポート)
+        // worker node (base+1 port)
         let workerNodeClient = FakeNodeClient()
         _ = try await workerNodeClient.createNode(core.v1.Node(metadata: .init(name: "dev-worker")))
         let workerLeaseClient = FakeLeaseClient()
@@ -532,41 +532,41 @@ struct NodeControllerTests {
             isControlPlane: false
         )
 
-        // 両インスタンスが NodeStatus PUT を独立して発行する
+        // Both instances issue NodeStatus PUT independently
         try await cpController.updateNodeStatus()
         try await workerController.updateNodeStatus()
 
         let cpBody = try #require(cpRawClient.lastNodeStatusPutBody)
         let workerBody = try #require(workerRawClient.lastNodeStatusPutBody)
 
-        // CP ノードの kubelet ポートが body に含まれる
+        // CP node kubelet port must be present in the body
         let cpJSON = try #require(JSONSerialization.jsonObject(with: cpBody) as? [String: Any])
         let cpStatus = try #require(cpJSON["status"] as? [String: Any])
         let cpDaemonEndpoints = cpStatus["daemonEndpoints"] as? [String: Any]
         let cpKubeletEndpoint = cpDaemonEndpoints?["kubeletEndpoint"] as? [String: Any]
         let cpPort = cpKubeletEndpoint?["Port"] as? Int ?? cpKubeletEndpoint?["port"] as? Int
         if let port = cpPort {
-            #expect(port == 10250, "CP ノードの kubelet ポートが 10250 であること")
+            #expect(port == 10250, "CP node kubelet port must be 10250")
         }
 
-        // worker ノードの kubelet ポートが body に含まれる
+        // worker node kubelet port must be present in the body
         let workerJSON = try #require(JSONSerialization.jsonObject(with: workerBody) as? [String: Any])
         let workerStatus = try #require(workerJSON["status"] as? [String: Any])
         let workerDaemonEndpoints = workerStatus["daemonEndpoints"] as? [String: Any]
         let workerKubeletEndpoint = workerDaemonEndpoints?["kubeletEndpoint"] as? [String: Any]
         let workerPort = workerKubeletEndpoint?["Port"] as? Int ?? workerKubeletEndpoint?["port"] as? Int
         if let port = workerPort {
-            #expect(port == 10251, "worker ノードの kubelet ポートが 10251 であること")
+            #expect(port == 10251, "worker node kubelet port must be 10251")
         }
 
-        // 2 インスタンスが独立して PUT を 1 回ずつ発行していること
-        #expect(cpRawClient.putCount >= 1, "CP ノードの PUT が発行されること")
-        #expect(workerRawClient.putCount >= 1, "worker ノードの PUT が発行されること")
+        // Each instance must issue exactly one PUT independently
+        #expect(cpRawClient.putCount >= 1, "CP node PUT must be issued")
+        #expect(workerRawClient.putCount >= 1, "worker node PUT must be issued")
     }
 
-    @Test("control-plane と worker で NodeStatus PUT の control-plane ラベルが分かれる")
+    @Test("control-plane and worker have independent control-plane labels in NodeStatus PUT")
     func testControlPlaneAndWorkerLabelsAreIndependent() async throws {
-        // control-plane インスタンス
+        // control-plane instance
         let cpNodeClient = FakeNodeClient()
         _ = try await cpNodeClient.createNode(core.v1.Node(metadata: .init(name: "host")))
         let cpRawClient = FakeRawRestClient()
@@ -578,7 +578,7 @@ struct NodeControllerTests {
             isControlPlane: true
         )
 
-        // worker インスタンス
+        // worker instance
         let workerNodeClient = FakeNodeClient()
         _ = try await workerNodeClient.createNode(core.v1.Node(metadata: .init(name: "dev-worker")))
         let workerRawClient = FakeRawRestClient()
@@ -593,24 +593,24 @@ struct NodeControllerTests {
         try await cpController.updateNodeStatus()
         try await workerController.updateNodeStatus()
 
-        // CP: control-plane ラベルあり
+        // CP: must have control-plane label
         let cpBody = try #require(cpRawClient.lastNodeStatusPutBody)
         let cpJSON = try #require(JSONSerialization.jsonObject(with: cpBody) as? [String: Any])
         let cpMeta = try #require(cpJSON["metadata"] as? [String: Any])
         let cpLabels = cpMeta["labels"] as? [String: String] ?? [:]
         #expect(cpLabels["node-role.kubernetes.io/control-plane"] == "",
-                "CP ノードは control-plane ラベルを持つこと")
+                "CP node must carry the control-plane label")
 
-        // worker: control-plane ラベルなし
+        // worker: must not have control-plane label
         let workerBody = try #require(workerRawClient.lastNodeStatusPutBody)
         let workerJSON = try #require(JSONSerialization.jsonObject(with: workerBody) as? [String: Any])
         let workerMeta = try #require(workerJSON["metadata"] as? [String: Any])
         let workerLabels = workerMeta["labels"] as? [String: String] ?? [:]
         #expect(workerLabels["node-role.kubernetes.io/control-plane"] == nil,
-                "worker ノードは control-plane ラベルを持たないこと")
+                "worker node must not carry the control-plane label")
     }
 
-    @Test("NodeStatus PUT のボディに常に declaredFeatures が含まれる")
+    @Test("NodeStatus PUT body always contains declaredFeatures")
     func testNodeStatusPutAlwaysIncludesDeclaredFeatures() async throws {
         let nodeClient = FakeNodeClient()
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
@@ -619,31 +619,31 @@ struct NodeControllerTests {
         let rawRestClient = FakeRawRestClient()
         let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
 
-        // 1 回目: ready=true
+        // First call: ready=true
         try await controller.updateNodeStatus()
         let body1 = try #require(rawRestClient.lastNodeStatusPutBody)
         let json1 = try JSONSerialization.jsonObject(with: body1) as? [String: Any]
         let status1 = json1?["status"] as? [String: Any]
         let features1 = status1?["declaredFeatures"] as? [String]
         #expect(features1 == ["ExtendWebSocketsToKubelet"],
-                "1 回目の updateNodeStatus で declaredFeatures が含まれること")
+                "declaredFeatures must be present on the 1st updateNodeStatus call")
 
-        // 2 回目: 追加 PUT 後も含まれる(M2 ハートビート相当)
+        // Second call: must still be present after an additional PUT (equivalent to M2 heartbeat)
         try await controller.updateNodeStatus()
         let body2 = try #require(rawRestClient.lastNodeStatusPutBody)
         let json2 = try JSONSerialization.jsonObject(with: body2) as? [String: Any]
         let status2 = json2?["status"] as? [String: Any]
         let features2 = status2?["declaredFeatures"] as? [String]
         #expect(features2 == ["ExtendWebSocketsToKubelet"],
-                "2 回目の updateNodeStatus でも declaredFeatures が消えないこと")
+                "declaredFeatures must not disappear on the 2nd updateNodeStatus call")
 
-        // shutdown(ready=false)でも含まれる
+        // Must also be present on shutdown (ready=false)
         try await controller.updateNodeStatus(ready: false)
         let body3 = try #require(rawRestClient.lastNodeStatusPutBody)
         let json3 = try JSONSerialization.jsonObject(with: body3) as? [String: Any]
         let status3 = json3?["status"] as? [String: Any]
         let features3 = status3?["declaredFeatures"] as? [String]
         #expect(features3 == ["ExtendWebSocketsToKubelet"],
-                "NotReady PUT でも declaredFeatures が含まれること")
+                "declaredFeatures must be present even in a NotReady PUT")
     }
 }

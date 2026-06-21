@@ -1,8 +1,8 @@
-// ProxyReconcilerTests — ProxyReconciler のユニットテスト
+// ProxyReconcilerTests — Unit tests for ProxyReconciler
 //
-// GatewayControl はスタブ実装 (StubGatewayControl) を使い、
-// nft ルールセット文字列の内容を assert する。
-// VM ブートや実際の nft 適用は行わない。
+// GatewayControl uses a stub implementation (StubGatewayControl) to
+// assert the contents of nft ruleset strings.
+// VM boot and actual nft application are not performed.
 
 import Foundation
 import GatewayVM
@@ -12,7 +12,7 @@ import Testing
 
 // MARK: - StubGatewayControl
 
-/// テスト用の GatewayControl スタブ。applyNftRuleset / applyDNSZone の呼び出しを記録する。
+/// Test stub for GatewayControl. Records calls to applyNftRuleset / applyDNSZone.
 final class StubGatewayControl: GatewayControl, @unchecked Sendable {
     var appliedRulesets: [String] = []
     var appliedZones: [String] = []
@@ -32,7 +32,7 @@ final class StubGatewayControl: GatewayControl, @unchecked Sendable {
         appliedZones.append(zoneData)
     }
 
-    // GatewayControl プロトコルに別担当が追加した VIP 付与 API — テストでは空実装。
+    // VIP assignment API added to the GatewayControl protocol by another contributor — no-op in tests.
     func applyVirtualIPs(_ vips: [String]) async throws {
         appliedVIPs.append(vips)
     }
@@ -60,7 +60,7 @@ private func makeService(
             targetPort: IntOrString(integerLiteral: Int(p.targetPort))
         )
     }
-    // LoadBalancer VIP を status に設定する
+    // Set LoadBalancer VIPs in status
     let status: core.v1.ServiceStatus? = loadBalancerVIPs.isEmpty ? nil : core.v1.ServiceStatus(
         loadBalancer: core.v1.LoadBalancerStatus(
             ingress: loadBalancerVIPs.map { ip in
@@ -124,7 +124,7 @@ struct ProxyReconcilerTests {
 
     // MARK: buildNftRuleset
 
-    @Test("buildNftRuleset: ClusterIP Service + 1 endpoint → DNAT ルール生成")
+    @Test("buildNftRuleset: ClusterIP Service + 1 endpoint → DNAT rule generated")
     func testSingleEndpoint() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -152,21 +152,21 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-1": slice]
         )
 
-        // table と chain の存在確認
+        // Verify table and chain presence
         #expect(ruleset.contains("table ip kanata_proxy"))
         #expect(ruleset.contains("chain prerouting"))
         #expect(ruleset.contains("chain postrouting"))
         #expect(ruleset.contains("masquerade"))
 
-        // DNAT ルール確認: 1 endpoint なので numgen なし。ct state new でゲート。
+        // Verify DNAT rule: single endpoint so no numgen. Gated by ct state new.
         #expect(ruleset.contains("ip daddr 10.96.1.1 tcp dport 80 ct state new dnat to 10.0.0.2:8080"))
-        // numgen は不要
+        // numgen is not needed
         #expect(!ruleset.contains("numgen"))
-        // ct state new が含まれること(新規コネクションのみ評価)
+        // ct state new must be present (evaluate new connections only)
         #expect(ruleset.contains("ct state new"))
     }
 
-    @Test("buildNftRuleset: 複数 endpoint → mark ベース round-robin(N+1 ルール)")
+    @Test("buildNftRuleset: multiple endpoints → mark-based round-robin (N+1 rules)")
     func testMultipleEndpoints() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -194,21 +194,21 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-2": slice]
         )
 
-        // mark ベース round-robin: N+1 ルール(mark set 1 行 + mark 別 dnat N 行)
-        // 1 行目: numgen inc で mark を 0..1 に設定(ct state new = 新規接続のみ)
+        // mark-based round-robin: N+1 rules (1 mark set line + N mark-specific dnat lines)
+        // Line 1: sets mark to 0..1 via numgen inc (ct state new = new connections only)
         #expect(ruleset.contains("ip daddr 10.96.1.2 tcp dport 80 ct state new meta mark set numgen inc mod 2"))
-        // 2 行目以降: mark 値ごとに対応 backend へ DNAT
+        // Subsequent lines: DNAT to the corresponding backend per mark value
         #expect(ruleset.contains("ip daddr 10.96.1.2 tcp dport 80 ct state new meta mark 0 dnat to 10.0.0.2:8080"))
         #expect(ruleset.contains("ip daddr 10.96.1.2 tcp dport 80 ct state new meta mark 1 dnat to 10.0.0.3:8080"))
-        // mark set 行が mark dnat 行より前に出力されること(順序保証)
+        // mark set line must appear before mark dnat lines (ordering guarantee)
         let markSetIdx  = ruleset.range(of: "meta mark set numgen inc mod 2").map { ruleset.distance(from: ruleset.startIndex, to: $0.lowerBound) }
         let mark0DnatIdx = ruleset.range(of: "meta mark 0 dnat").map { ruleset.distance(from: ruleset.startIndex, to: $0.lowerBound) }
         if let setIdx = markSetIdx, let dnatIdx = mark0DnatIdx {
-            #expect(setIdx < dnatIdx, "mark set ルールが mark dnat ルールより前に出力されること")
+            #expect(setIdx < dnatIdx, "mark set rule must appear before mark dnat rule")
         }
     }
 
-    @Test("buildNftRuleset: not-ready endpoint は除外される")
+    @Test("buildNftRuleset: not-ready endpoints are excluded")
     func testNotReadyEndpointExcluded() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -223,7 +223,7 @@ struct ProxyReconcilerTests {
             clusterIP: "10.96.1.3",
             ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
-        // 2 endpoint のうち 1 つだけ ready
+        // Only 1 of 2 endpoints is ready
         let endpoints = [
             RawEndpoint(addresses: ["10.0.0.2"], conditions: RawEndpointConditions(ready: true)),
             RawEndpoint(addresses: ["10.0.0.3"], conditions: RawEndpointConditions(ready: false)),
@@ -244,12 +244,12 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-3": slice]
         )
 
-        // ready な endpoint のみ: numgen なし、10.0.0.2 のみ。ct state new でゲート。
+        // Only the ready endpoint: no numgen, 10.0.0.2 only. Gated by ct state new.
         #expect(ruleset.contains("ip daddr 10.96.1.3 tcp dport 80 ct state new dnat to 10.0.0.2:8080"))
         #expect(!ruleset.contains("10.0.0.3"))
     }
 
-    @Test("buildNftRuleset: ready endpoint がゼロ → ルール生成なし")
+    @Test("buildNftRuleset: zero ready endpoints → no rules generated")
     func testNoReadyEndpoints() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -278,12 +278,12 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-4": slice]
         )
 
-        // DNAT ルールがないこと (table/chain 骨格は残る)
+        // No DNAT rules (table/chain skeleton remains)
         #expect(!ruleset.contains("dnat to"))
         #expect(ruleset.contains("table ip kanata_proxy"))
     }
 
-    @Test("buildNftRuleset: ExternalName Service (clusterIP 空) は除外")
+    @Test("buildNftRuleset: ExternalName Service (empty clusterIP) is excluded")
     func testExternalNameExcluded() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -292,7 +292,7 @@ struct ProxyReconcilerTests {
             logger: Logger(label: "test.proxy")
         )
 
-        // ExternalName は clusterIP が "" になる
+        // ExternalName has clusterIP == ""
         let svc = makeService(
             name: "my-svc",
             uid: "svc-uid-5",
@@ -313,11 +313,11 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-5": slice]
         )
 
-        // ExternalName は clusterIP が空 → guard で除外される: DNAT ルールなし
+        // ExternalName clusterIP is empty → excluded by guard: no DNAT rule
         #expect(!ruleset.contains("dnat to"))
     }
 
-    @Test("buildNftRuleset: headless Service (clusterIP=None) は除外")
+    @Test("buildNftRuleset: headless Service (clusterIP=None) is excluded")
     func testHeadlessExcluded() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -348,7 +348,7 @@ struct ProxyReconcilerTests {
         #expect(!ruleset.contains("dnat to"))
     }
 
-    @Test("buildNftRuleset: multi-port Service → ポートごとにルール生成")
+    @Test("buildNftRuleset: multi-port Service → rule generated per port")
     func testMultiPort() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -382,14 +382,14 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-7": slice]
         )
 
-        // 2 つのポートそれぞれにルールが生成されること
+        // A rule must be generated for each of the 2 ports
         #expect(ruleset.contains("tcp dport 80"))
         #expect(ruleset.contains("10.0.0.2:8080"))
         #expect(ruleset.contains("tcp dport 9090"))
         #expect(ruleset.contains("10.0.0.2:9090"))
     }
 
-    @Test("buildNftRuleset: UDP ポートも対応")
+    @Test("buildNftRuleset: UDP ports are also supported")
     func testUDPPort() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -398,7 +398,7 @@ struct ProxyReconcilerTests {
             logger: Logger(label: "test.proxy")
         )
 
-        // UDP ポートのサポート確認。clusterDNS (10.96.0.10) 以外の IP を使う。
+        // Verify UDP port support. Use an IP other than clusterDNS (10.96.0.10).
         let svc = makeService(
             name: "dns-svc",
             uid: "svc-uid-8",
@@ -421,7 +421,7 @@ struct ProxyReconcilerTests {
         #expect(ruleset.contains("udp dport 53 ct state new dnat to 10.0.0.5:5353"))
     }
 
-    @Test("buildNftRuleset: Service と namespace が異なる EndpointSlice は参照されない")
+    @Test("buildNftRuleset: EndpointSlice in a different namespace than the Service is not referenced")
     func testNamespaceisolation() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -437,7 +437,7 @@ struct ProxyReconcilerTests {
             clusterIP: "10.96.1.9",
             ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
-        // ns-b の EndpointSlice — my-svc という名前だが namespace が違う
+        // EndpointSlice in ns-b — named my-svc but in a different namespace
         let slice = makeEndpointSlice(
             namespace: "ns-b",
             name: "my-svc-slice",
@@ -452,13 +452,13 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-9": slice]
         )
 
-        // 別の namespace の EndpointSlice は無視 → DNAT ルールなし
+        // EndpointSlice in a different namespace is ignored → no DNAT rule
         #expect(!ruleset.contains("dnat to"))
     }
 
     // MARK: reconcile → applyNftRuleset
 
-    @Test("reconcile: applyNftRuleset が呼ばれる")
+    @Test("reconcile: applyNftRuleset is called")
     func testReconcileCallsApply() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -491,7 +491,7 @@ struct ProxyReconcilerTests {
         #expect(stub.appliedRulesets[0].contains("10.0.0.2:8080"))
     }
 
-    @Test("reconcile: GatewayControl が throw しても crash しない")
+    @Test("reconcile: does not crash when GatewayControl throws")
     func testReconcileHandlesError() async throws {
         let stub = StubGatewayControl()
         stub.shouldThrow = true
@@ -501,18 +501,18 @@ struct ProxyReconcilerTests {
             logger: Logger(label: "test.proxy")
         )
 
-        // throw してもクラッシュしないことを確認
+        // Confirm no crash even when throwing
         await reconciler.reconcile(
             services: [:],
             endpointSlices: [:]
         )
-        // appliedRulesets は空のまま
+        // appliedRulesets remains empty
         #expect(stub.appliedRulesets.isEmpty)
     }
 
-    // MARK: アトミック自己完結ルールセット
+    // MARK: Atomic self-contained ruleset
 
-    @Test("buildNftRuleset: アトミックイディオム — create/delete/recreate が先頭に含まれる")
+    @Test("buildNftRuleset: atomic idiom — create/delete/recreate appears at the top")
     func testAtomicRulesetFormat() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -542,16 +542,16 @@ struct ProxyReconcilerTests {
 
         let lines = ruleset.components(separatedBy: "\n")
 
-        // 先頭 3 行がアトミックイディオムの形式であること
+        // The first 3 lines must follow the atomic idiom format
         #expect(lines.count >= 3)
         #expect(lines[0] == "table ip kanata_proxy")
         #expect(lines[1] == "delete table ip kanata_proxy")
         #expect(lines[2] == "table ip kanata_proxy {")
-        // 本体に DNAT ルールが含まれること(ct state new でゲート)
+        // Body must contain the DNAT rule (gated by ct state new)
         #expect(ruleset.contains("ip daddr 10.96.1.11 tcp dport 80 ct state new dnat to 10.0.0.2:8080"))
     }
 
-    @Test("buildNftRuleset: Service 0 件でも完全な table/chain 骨格を生成する")
+    @Test("buildNftRuleset: generates complete table/chain skeleton even with 0 Services")
     func testEmptyServicesProducesValidTable() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -567,20 +567,20 @@ struct ProxyReconcilerTests {
 
         let lines = ruleset.components(separatedBy: "\n")
 
-        // アトミックイディオム先頭 3 行
+        // Atomic idiom first 3 lines
         #expect(lines.count >= 3)
         #expect(lines[0] == "table ip kanata_proxy")
         #expect(lines[1] == "delete table ip kanata_proxy")
         #expect(lines[2] == "table ip kanata_proxy {")
-        // prerouting / postrouting chain は必ず含まれること
+        // prerouting / postrouting chains must always be present
         #expect(ruleset.contains("chain prerouting"))
         #expect(ruleset.contains("chain postrouting"))
         #expect(ruleset.contains("masquerade"))
-        // DNAT ルールはないこと
+        // No DNAT rules
         #expect(!ruleset.contains("dnat to"))
     }
 
-    @Test("reconcile: 同一スナップショットで 2 回呼ばれた場合、apply は 1 回だけ(冪等スキップ)")
+    @Test("reconcile: called twice with the same snapshot, apply is invoked only once (idempotent skip)")
     func testIdempotentReconcile() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -606,21 +606,21 @@ struct ProxyReconcilerTests {
         let services = ["svc-uid-13": svc]
         let slices = ["slice-uid-13": slice]
 
-        // 1 回目: 初回なので必ず apply が呼ばれる
+        // 1st call: first time, apply must be invoked
         await reconciler.reconcile(services: services, endpointSlices: slices)
         #expect(stub.appliedRulesets.count == 1)
         #expect(stub.appliedRulesets[0].contains("10.96.1.13"))
 
-        // 2 回目: 同一スナップショット → 生成 ruleset も同一 → apply はスキップ
+        // 2nd call: same snapshot → same generated ruleset → apply is skipped
         await reconciler.reconcile(services: services, endpointSlices: slices)
-        #expect(stub.appliedRulesets.count == 1, "同一 ruleset は 2 回目の apply をスキップすること")
+        #expect(stub.appliedRulesets.count == 1, "identical ruleset must skip the 2nd apply")
 
-        // アトミックイディオムが 1 回目の apply に含まれること
+        // The atomic idiom must be present in the 1st apply
         #expect(stub.appliedRulesets[0].components(separatedBy: "\n")[0] == "table ip kanata_proxy")
         #expect(stub.appliedRulesets[0].components(separatedBy: "\n")[1] == "delete table ip kanata_proxy")
     }
 
-    @Test("reconcile: スナップショットが変化したら再 apply される(スキップは同一時のみ)")
+    @Test("reconcile: re-apply is triggered when snapshot changes (skip only when identical)")
     func testIdempotentSkipClearsOnChange() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -646,28 +646,28 @@ struct ProxyReconcilerTests {
             name: "my-svc-slice",
             uid: "slice-uid-14",
             serviceName: "my-svc",
-            addresses: [["10.0.0.3"]],  // endpoint が変化
+            addresses: [["10.0.0.3"]],  // endpoint changed
             ports: [(name: "http", port: 8080, proto: "TCP")]
         )
 
-        // 1 回目: 初回適用
+        // 1st call: initial apply
         await reconciler.reconcile(services: ["svc-uid-14": svc], endpointSlices: ["slice-uid-14": slice1])
         #expect(stub.appliedRulesets.count == 1)
 
-        // 2 回目: 同一 → スキップ
+        // 2nd call: identical → skipped
         await reconciler.reconcile(services: ["svc-uid-14": svc], endpointSlices: ["slice-uid-14": slice1])
         #expect(stub.appliedRulesets.count == 1)
 
-        // 3 回目: endpoint 変化 → 再 apply
+        // 3rd call: endpoint changed → re-apply
         await reconciler.reconcile(services: ["svc-uid-14": svc], endpointSlices: ["slice-uid-14": slice2])
         #expect(stub.appliedRulesets.count == 2)
         #expect(stub.appliedRulesets[1].contains("10.0.0.3:8080"))
         #expect(!stub.appliedRulesets[1].contains("10.0.0.2:8080"))
     }
 
-    // MARK: clusterDNS 特別扱い
+    // MARK: clusterDNS special handling
 
-    @Test("buildNftRuleset: clusterDNS の Service は coreDNSIP:53 へ固定 DNAT (endpoint DNAT なし)")
+    @Test("buildNftRuleset: clusterDNS Service gets fixed DNAT to coreDNSIP:53 (no endpoint DNAT)")
     func testClusterDNSFixedDNAT() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -688,13 +688,13 @@ struct ProxyReconcilerTests {
                 (name: "dns-tcp", port: 53, targetPort: 53, proto: "TCP", nodePort: nil),
             ]
         )
-        // kind 側 CoreDNS の EndpointSlice (vmnet 非到達、使われないことを確認)
+        // kind-side CoreDNS EndpointSlice (not reachable via vmnet; verify it is not used)
         let kindCoreDNSSlice = makeEndpointSlice(
             namespace: "kube-system",
             name: "kube-dns-slice",
             uid: "slice-uid-dns",
             serviceName: "kube-dns",
-            addresses: [["172.18.0.5"]],   // kind ノード側 IP
+            addresses: [["172.18.0.5"]],   // kind node-side IP
             ports: [(name: "dns", port: 53, proto: "UDP")]
         )
 
@@ -703,21 +703,21 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-dns": kindCoreDNSSlice]
         )
 
-        // coreDNSIP:53 への固定 DNAT が UDP/TCP 両方生成されること(ct state new でゲート)
-        // ADR-0016: clusterDNS 宛クエリは gatewayIP ではなく CoreDNS static pod (podSubnet.4) に転送する
+        // Fixed DNAT to coreDNSIP:53 must be generated for both UDP and TCP (gated by ct state new)
+        // ADR-0016: queries to clusterDNS are forwarded to the CoreDNS static pod (podSubnet.4), not gatewayIP
         #expect(ruleset.contains("ip daddr 10.96.0.10 udp dport 53 ct state new dnat to 192.168.210.4:53"))
         #expect(ruleset.contains("ip daddr 10.96.0.10 tcp dport 53 ct state new dnat to 192.168.210.4:53"))
-        // gatewayIP:53 へは転送しないこと
+        // Must not forward to gatewayIP:53
         #expect(!ruleset.contains("192.168.210.1:53"))
-        // kind 側 endpoint IP (172.18.0.5) には DNAT しないこと
+        // Must not DNAT to kind-side endpoint IP (172.18.0.5)
         #expect(!ruleset.contains("172.18.0.5"))
-        // numgen も使わないこと
+        // numgen must not be used
         #expect(!ruleset.contains("numgen"))
     }
 
     // MARK: RawEndpointSlice JSON decode
 
-    @Test("RawEndpointSlice: endpoints=null の JSON でも decode できる (空配列として扱う)")
+    @Test("RawEndpointSlice: can decode JSON with endpoints=null (treated as empty array)")
     func testDecodeEndpointsNull() throws {
         let json = """
         {
@@ -731,7 +731,7 @@ struct ProxyReconcilerTests {
         #expect(slice.addressType == "IPv4")
     }
 
-    @Test("RawEndpointSlice: endpoints フィールド省略でも decode できる (空配列として扱う)")
+    @Test("RawEndpointSlice: can decode JSON with endpoints field omitted (treated as empty array)")
     func testDecodeEndpointsMissing() throws {
         let json = """
         {
@@ -743,7 +743,7 @@ struct ProxyReconcilerTests {
         #expect(slice.endpoints.isEmpty)
     }
 
-    @Test("RawEndpointSlice: addresses=null の endpoint を含むリストでも decode できる")
+    @Test("RawEndpointSlice: can decode a list containing an endpoint with addresses=null")
     func testDecodeAddressesNull() throws {
         let json = """
         {
@@ -757,12 +757,12 @@ struct ProxyReconcilerTests {
         """.data(using: .utf8)!
         let slice = try JSONDecoder().decode(RawEndpointSlice.self, from: json)
         #expect(slice.endpoints.count == 2)
-        // null addresses は空配列になること
+        // null addresses must become an empty array
         #expect(slice.endpoints[0].addresses.isEmpty)
         #expect(slice.endpoints[1].addresses == ["10.0.0.5"])
     }
 
-    @Test("buildNftRuleset: endpoints=null の EndpointSlice を含む map でも crash せず DNAT 生成できる")
+    @Test("buildNftRuleset: does not crash and generates DNAT even when map contains EndpointSlice with endpoints=null")
     func testNullEndpointSliceInMap() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -777,7 +777,7 @@ struct ProxyReconcilerTests {
             clusterIP: "10.96.1.50",
             ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
-        // endpoints が空の slice (null から decode された状態を再現)
+        // Slice with empty endpoints (reproduces state decoded from null)
         let emptySlice = RawEndpointSlice(
             metadata: RawEndpointSliceMeta(
                 namespace: "default",
@@ -787,7 +787,7 @@ struct ProxyReconcilerTests {
             addressType: "IPv4",
             endpoints: []  // null→[]
         )
-        // ready endpoint がある正常 slice
+        // Normal slice with a ready endpoint
         let normalSlice = RawEndpointSlice(
             metadata: RawEndpointSliceMeta(
                 namespace: "default",
@@ -807,11 +807,11 @@ struct ProxyReconcilerTests {
             ]
         )
 
-        // 正常 slice の endpoint で DNAT が生成されること(ct state new でゲート)
+        // DNAT must be generated using the endpoint from the normal slice (gated by ct state new)
         #expect(ruleset.contains("ip daddr 10.96.1.50 tcp dport 80 ct state new dnat to 10.0.0.9:8080"))
     }
 
-    @Test("buildNftRuleset: clusterDNS 以外の通常 Service は従来通り endpoint DNAT")
+    @Test("buildNftRuleset: regular Service (not clusterDNS) uses endpoint DNAT as usual")
     func testNonClusterDNSUsesEndpointDNAT() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -821,7 +821,7 @@ struct ProxyReconcilerTests {
             logger: Logger(label: "test.proxy")
         )
 
-        // 通常 Service (clusterIP != clusterDNS)
+        // Regular Service (clusterIP != clusterDNS)
         let normalSvc = makeService(
             name: "my-svc",
             uid: "svc-uid-normal",
@@ -841,15 +841,15 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-normal": slice]
         )
 
-        // 通常の endpoint DNAT が生成されること(ct state new でゲート)
+        // Normal endpoint DNAT must be generated (gated by ct state new)
         #expect(ruleset.contains("ip daddr 10.96.1.99 tcp dport 80 ct state new dnat to 10.0.0.7:8080"))
-        // gatewayIP:53 は含まれないこと
+        // gatewayIP:53 must not be present
         #expect(!ruleset.contains("192.168.210.1:53"))
     }
 
     // MARK: NodePort / LoadBalancer
 
-    @Test("buildNftRuleset: NodePort Service → clusterIP DNAT + nodePort DNAT 両方生成")
+    @Test("buildNftRuleset: NodePort Service → both clusterIP DNAT and nodePort DNAT are generated")
     func testNodePortService() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -878,21 +878,21 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-np1": slice]
         )
 
-        // clusterIP DNAT: 既存 ClusterIP ロジックと同様
+        // clusterIP DNAT: same as the existing ClusterIP logic
         #expect(ruleset.contains("ip daddr 10.96.2.1 tcp dport 80 ct state new dnat to 10.0.0.10:8080"))
-        // nodePort DNAT: fib daddr type local 条件付き(gateway VM 自身宛のみ DNAT)
+        // nodePort DNAT: conditioned on fib daddr type local (DNAT only for packets addressed to the gateway VM itself)
         #expect(ruleset.contains("fib daddr type local tcp dport 30080 ct state new dnat to 10.0.0.10:8080"))
-        // nodePort ルールに ip daddr が含まれないこと(gateway IP を固定しない)
-        // fib daddr type local で各 gateway が自身の IP を動的に解決する
+        // nodePort rule must not contain ip daddr (do not hard-code gateway IP)
+        // fib daddr type local lets each gateway dynamically resolve its own IP
         let lines = ruleset.components(separatedBy: "\n")
         let nodePortLine = lines.first { $0.contains("dport 30080") }
         if let line = nodePortLine {
-            #expect(!line.contains("ip daddr"), "nodePort ルールに ip daddr を含まないこと: \(line)")
-            #expect(line.contains("fib daddr type local"), "nodePort ルールに fib daddr type local が含まれること: \(line)")
+            #expect(!line.contains("ip daddr"), "nodePort rule must not contain ip daddr: \(line)")
+            #expect(line.contains("fib daddr type local"), "nodePort rule must contain fib daddr type local: \(line)")
         }
     }
 
-    @Test("buildNftRuleset: NodePort Service の nodePort が nil → nodePort ルールなし")
+    @Test("buildNftRuleset: NodePort Service with nil nodePort → no nodePort rule")
     func testNodePortNilSkipped() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -901,7 +901,7 @@ struct ProxyReconcilerTests {
             logger: Logger(label: "test.proxy")
         )
 
-        // nodePort: nil の NodePort Service (apiserver による採番前の状態を模擬)
+        // NodePort Service with nodePort: nil (simulates state before apiserver assigns a port number)
         let svc = makeService(
             name: "np-svc",
             uid: "svc-uid-np2",
@@ -922,13 +922,13 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-np2": slice]
         )
 
-        // clusterIP DNAT は生成される
+        // clusterIP DNAT is generated
         #expect(ruleset.contains("ip daddr 10.96.2.2 tcp dport 80 ct state new dnat to 10.0.0.11:8080"))
-        // nodePort ルールは生成されない(nodePort: nil → スキップ)
+        // nodePort rule is not generated (nodePort: nil → skipped)
         #expect(!ruleset.contains("dport 0"))
     }
 
-    @Test("buildNftRuleset: NodePort Service, 複数 endpoint → nodePort ルールも mark ベース round-robin")
+    @Test("buildNftRuleset: NodePort Service, multiple endpoints → nodePort rule also uses mark-based round-robin")
     func testNodePortMultipleEndpoints() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -957,13 +957,13 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-np3": slice]
         )
 
-        // nodePort mark ベース round-robin: N+1 ルール(fib daddr type local 条件付き)
+        // nodePort mark-based round-robin: N+1 rules (conditioned on fib daddr type local)
         #expect(ruleset.contains("fib daddr type local tcp dport 30083 ct state new meta mark set numgen inc mod 2"))
         #expect(ruleset.contains("fib daddr type local tcp dport 30083 ct state new meta mark 0 dnat to 10.0.0.12:8080"))
         #expect(ruleset.contains("fib daddr type local tcp dport 30083 ct state new meta mark 1 dnat to 10.0.0.13:8080"))
     }
 
-    @Test("buildNftRuleset: LoadBalancer Service → clusterIP + nodePort + VIP DNAT すべて生成")
+    @Test("buildNftRuleset: LoadBalancer Service → all of clusterIP + nodePort + VIP DNAT are generated")
     func testLoadBalancerServiceAllRules() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -995,19 +995,19 @@ struct ProxyReconcilerTests {
 
         // 1. clusterIP DNAT
         #expect(ruleset.contains("ip daddr 10.96.3.1 tcp dport 80 ct state new dnat to 10.0.0.20:8080"))
-        // 2. nodePort DNAT (fib daddr type local 条件付き)
+        // 2. nodePort DNAT (conditioned on fib daddr type local)
         #expect(ruleset.contains("fib daddr type local tcp dport 31080 ct state new dnat to 10.0.0.20:8080"))
         let lines = ruleset.components(separatedBy: "\n")
         let nodePortLine = lines.first { $0.contains("dport 31080") }
         if let line = nodePortLine {
-            #expect(!line.contains("ip daddr"), "nodePort ルールに ip daddr を含まないこと: \(line)")
-            #expect(line.contains("fib daddr type local"), "nodePort ルールに fib daddr type local が含まれること: \(line)")
+            #expect(!line.contains("ip daddr"), "nodePort rule must not contain ip daddr: \(line)")
+            #expect(line.contains("fib daddr type local"), "nodePort rule must contain fib daddr type local: \(line)")
         }
         // 3. VIP DNAT
         #expect(ruleset.contains("ip daddr 192.168.210.200 tcp dport 80 ct state new dnat to 10.0.0.20:8080"))
     }
 
-    @Test("buildNftRuleset: LoadBalancer Service で VIP status 未設定 → VIP DNAT なし(clusterIP + nodePort のみ)")
+    @Test("buildNftRuleset: LoadBalancer Service with no VIP status → no VIP DNAT (clusterIP + nodePort only)")
     func testLoadBalancerVIPStatusMissing() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -1016,14 +1016,14 @@ struct ProxyReconcilerTests {
             logger: Logger(label: "test.proxy")
         )
 
-        // loadBalancerVIPs を省略 → status に VIP なし
+        // loadBalancerVIPs omitted → no VIP in status
         let svc = makeService(
             name: "lb-svc",
             uid: "svc-uid-lb2",
             clusterIP: "10.96.3.2",
             ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31082)],
             type: "LoadBalancer"
-            // loadBalancerVIPs: [] がデフォルト → status に VIP セットされない
+            // loadBalancerVIPs: [] is the default → no VIP set in status
         )
         let slice = makeEndpointSlice(
             name: "lb-svc-slice",
@@ -1038,19 +1038,19 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-lb2": slice]
         )
 
-        // clusterIP DNAT は生成される
+        // clusterIP DNAT is generated
         #expect(ruleset.contains("ip daddr 10.96.3.2 tcp dport 80 ct state new dnat to 10.0.0.21:8080"))
-        // nodePort DNAT は生成される(fib daddr type local 条件付き)
+        // nodePort DNAT is generated (conditioned on fib daddr type local)
         #expect(ruleset.contains("fib daddr type local tcp dport 31082 ct state new dnat to 10.0.0.21:8080"))
-        // VIP DNAT は生成されない(status 未設定 → スキップ、別担当が後から書き戻す)
-        // LoadBalancerVIP プール(192.168.210.200-250)に合致する IP が含まれないことで確認
+        // VIP DNAT is not generated (status not set → skipped; another contributor writes it back later)
+        // Verified by confirming no IP in the LoadBalancerVIP pool (192.168.210.200-250) appears
         let hasVIPDNAT = ruleset.components(separatedBy: "\n").contains { line in
             line.contains("ip daddr 192.168.210.2") && line.contains("dnat to")
         }
-        #expect(!hasVIPDNAT, "VIP status 未設定時は VIP DNAT ルールが生成されないこと")
+        #expect(!hasVIPDNAT, "VIP DNAT rule must not be generated when VIP status is not set")
     }
 
-    @Test("buildNftRuleset: LoadBalancer Service で VIP 複数 → 各 VIP にルール生成")
+    @Test("buildNftRuleset: LoadBalancer Service with multiple VIPs → rule generated per VIP")
     func testLoadBalancerMultipleVIPs() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -1080,18 +1080,20 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-lb3": slice]
         )
 
-        // 各 VIP に DNAT ルールが生成されること
+        // A DNAT rule must be generated for each VIP
         #expect(ruleset.contains("ip daddr 192.168.210.201 tcp dport 80 ct state new dnat to 10.0.0.22:8080"))
         #expect(ruleset.contains("ip daddr 192.168.210.202 tcp dport 80 ct state new dnat to 10.0.0.22:8080"))
     }
 
-    // MARK: fib daddr type local 回帰テスト
+    // MARK: fib daddr type local regression tests
 
-    @Test("buildNftRuleset: NodePort nodePort ルールに fib daddr type local が含まれる(Pod 外部接続横取り防止)")
+    @Test("buildNftRuleset: NodePort nodePort rule contains fib daddr type local (prevents hijacking of Pod external connections)")
     func testNodePortFibDaddrTypeLocal() async throws {
-        // このテストは M24 レビューで発覚した「Pod が外部 IP の nodePort 帯ポートへ出ると
-        // gateway VM がデフォルト GW であるため prerouting にヒットし endpoint に横取りされる」
-        // バグの回帰テスト。fib daddr type local を外した場合に検知できる。
+        // Regression test for the bug found during M24 review:
+        // when a Pod connects to a nodePort-range port on an external IP,
+        // the gateway VM (acting as the default GW) hits prerouting and the
+        // endpoint hijacks the connection.
+        // This test detects the regression when fib daddr type local is removed.
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControls: [stub],
@@ -1119,19 +1121,19 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-fib1": slice]
         )
 
-        // nodePort ルールに fib daddr type local が含まれること
+        // nodePort rule must contain fib daddr type local
         let lines = ruleset.components(separatedBy: "\n")
         let nodePortLine = lines.first { $0.contains("dport 30999") }
-        #expect(nodePortLine != nil, "nodePort ルールが存在すること")
+        #expect(nodePortLine != nil, "nodePort rule must exist")
         if let line = nodePortLine {
-            #expect(line.contains("fib daddr type local"), "外部接続横取り防止のため fib daddr type local が必要: \(line)")
-            #expect(!line.contains("ip daddr"), "特定 IP に固定されていないこと(全 gateway で同一ルール): \(line)")
+            #expect(line.contains("fib daddr type local"), "fib daddr type local is required to prevent hijacking of external connections: \(line)")
+            #expect(!line.contains("ip daddr"), "must not be fixed to a specific IP (same rule applies across all gateways): \(line)")
         }
-        // clusterIP DNAT は fib 条件なし(変更対象外)
+        // clusterIP DNAT has no fib condition (unchanged)
         #expect(ruleset.contains("ip daddr 10.96.4.1 tcp dport 80 ct state new dnat to 10.0.1.1:8080"))
     }
 
-    @Test("buildNftRuleset: LoadBalancer nodePort ルールにも fib daddr type local が含まれる")
+    @Test("buildNftRuleset: LoadBalancer nodePort rule also contains fib daddr type local")
     func testLoadBalancerNodePortFibDaddrTypeLocal() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
@@ -1161,22 +1163,22 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-fib2": slice]
         )
 
-        // nodePort ルールに fib daddr type local が含まれること
+        // nodePort rule must contain fib daddr type local
         let lines = ruleset.components(separatedBy: "\n")
         let nodePortLine = lines.first { $0.contains("dport 31999") }
         if let line = nodePortLine {
-            #expect(line.contains("fib daddr type local"), "LoadBalancer の nodePort ルールにも fib daddr type local が必要: \(line)")
+            #expect(line.contains("fib daddr type local"), "LoadBalancer nodePort rule also requires fib daddr type local: \(line)")
         }
-        // clusterIP DNAT と VIP DNAT は ip daddr 指定あり(変更対象外)
+        // clusterIP DNAT and VIP DNAT have ip daddr specified (unchanged)
         #expect(ruleset.contains("ip daddr 10.96.4.2 tcp dport 80 ct state new dnat to 10.0.1.2:8080"))
         #expect(ruleset.contains("ip daddr 192.168.210.210 tcp dport 80 ct state new dnat to 10.0.1.2:8080"))
     }
 
-    @Test("buildNftRuleset: ClusterIP + NodePort 同居で mark 番号が干渉しないこと")
+    @Test("buildNftRuleset: ClusterIP and NodePort coexist without mark number conflicts")
     func testClusterIPAndNodePortMarkNoConflict() async throws {
-        // ClusterIP Service と NodePort Service が同時に存在するとき、
-        // それぞれの mark ベース round-robin ルールが互いの mark 値を参照しないことを確認する。
-        // (mark は prerouting 内で per-rule に発行されるため、異なる daddr/dport 条件で分離される)
+        // When a ClusterIP Service and a NodePort Service exist simultaneously, verify that
+        // their respective mark-based round-robin rules do not reference each other's mark values.
+        // (marks are issued per-rule within prerouting and are isolated by different daddr/dport conditions)
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControls: [stub],
@@ -1184,7 +1186,7 @@ struct ProxyReconcilerTests {
             logger: Logger(label: "test.proxy")
         )
 
-        // ClusterIP Service: 2 endpoint → mark ベース round-robin
+        // ClusterIP Service: 2 endpoints → mark-based round-robin
         let clusterSvc = makeService(
             name: "cluster-svc",
             uid: "svc-uid-mark1",
@@ -1200,7 +1202,7 @@ struct ProxyReconcilerTests {
             ports: [(name: "http", port: 8080, proto: "TCP")]
         )
 
-        // NodePort Service: 2 endpoint → mark ベース round-robin
+        // NodePort Service: 2 endpoints → mark-based round-robin
         let nodeSvc = makeService(
             name: "node-svc",
             uid: "svc-uid-mark2",
@@ -1221,31 +1223,31 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-mark1": clusterSlice, "slice-uid-mark2": nodeSlice]
         )
 
-        // ClusterIP の mark ルール: ip daddr 条件付き
+        // ClusterIP mark rules: conditioned on ip daddr
         #expect(ruleset.contains("ip daddr 10.96.5.1 tcp dport 80 ct state new meta mark set numgen inc mod 2"))
         #expect(ruleset.contains("ip daddr 10.96.5.1 tcp dport 80 ct state new meta mark 0 dnat to 10.0.2.1:8080"))
         #expect(ruleset.contains("ip daddr 10.96.5.1 tcp dport 80 ct state new meta mark 1 dnat to 10.0.2.2:8080"))
 
-        // NodePort の clusterIP 側 mark ルール: ip daddr 条件付き
+        // NodePort clusterIP-side mark rules: conditioned on ip daddr
         #expect(ruleset.contains("ip daddr 10.96.5.2 tcp dport 80 ct state new meta mark set numgen inc mod 2"))
-        // NodePort の nodePort 側 mark ルール: fib daddr type local 条件付き
+        // NodePort nodePort-side mark rules: conditioned on fib daddr type local
         #expect(ruleset.contains("fib daddr type local tcp dport 30500 ct state new meta mark set numgen inc mod 2"))
         #expect(ruleset.contains("fib daddr type local tcp dport 30500 ct state new meta mark 0 dnat to 10.0.2.3:9090"))
         #expect(ruleset.contains("fib daddr type local tcp dport 30500 ct state new meta mark 1 dnat to 10.0.2.4:9090"))
 
-        // 各ルールが適切に daddr/dport で分離されており、互いの mark 値が独立していること:
-        // clusterIP ルールに fib が混入しないこと
+        // Each rule is properly isolated by daddr/dport, and mark values are independent:
+        // fib must not appear in clusterIP rules
         let clusterMarkLine = ruleset.components(separatedBy: "\n").first { $0.contains("10.96.5.1") && $0.contains("mark 0 dnat") }
         if let line = clusterMarkLine {
-            #expect(!line.contains("fib daddr type local"), "clusterIP ルールに fib が含まれないこと: \(line)")
+            #expect(!line.contains("fib daddr type local"), "fib must not appear in clusterIP rule: \(line)")
         }
     }
 
-    @Test("buildNftRuleset: targetPort named + EndpointSlice ports 無し → ルールが生成されない")
+    @Test("buildNftRuleset: named targetPort + no EndpointSlice ports → no rule generated")
     func testNamedTargetPortWithNoSlicePorts() async throws {
-        // targetPort が named string のとき、EndpointSlice に ports が無いと
-        // resolveTargetPort は nil を返し、ルールがスキップされることを確認する。
-        // (warning ログは検証しない。挙動の確認に留める)
+        // When targetPort is a named string and the EndpointSlice has no ports,
+        // resolveTargetPort returns nil and the rule is skipped.
+        // (warning log is not verified; only the behavior is checked)
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControls: [stub],
@@ -1253,8 +1255,8 @@ struct ProxyReconcilerTests {
             logger: Logger(label: "test.proxy")
         )
 
-        // targetPort を named string "http" として Service を作成する。
-        // makeService は IntOrString(integerLiteral:) を使うため、ここでは直接構築する。
+        // Create a Service with targetPort as the named string "http".
+        // Since makeService uses IntOrString(integerLiteral:), construct it directly here.
         let svcPorts = [
             core.v1.ServicePort(
                 name: "http",
@@ -1277,7 +1279,7 @@ struct ProxyReconcilerTests {
             )
         )
 
-        // EndpointSlice に ports を持たせない(ports: nil)
+        // EndpointSlice without ports (ports: nil)
         let slice = RawEndpointSlice(
             metadata: RawEndpointSliceMeta(
                 namespace: "default",
@@ -1286,7 +1288,7 @@ struct ProxyReconcilerTests {
             ),
             addressType: "IPv4",
             endpoints: [RawEndpoint(addresses: ["10.0.3.1"], conditions: RawEndpointConditions(ready: true))],
-            ports: nil   // ports 無し → resolveTargetPort が nil を返す
+            ports: nil   // no ports → resolveTargetPort returns nil
         )
 
         let ruleset = await reconciler.buildNftRuleset(
@@ -1294,10 +1296,10 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-named1": slice]
         )
 
-        // targetPort が解決できないため DNAT ルールが生成されないこと
-        // (10.0.3.1 の endpoint は存在するが targetPort 不明でスキップ)
-        #expect(!ruleset.contains("dnat to 10.0.3.1"), "named targetPort + ports 無し → ルールが生成されないこと")
-        // table 骨格は残ること
+        // No DNAT rule must be generated because targetPort cannot be resolved
+        // (the endpoint at 10.0.3.1 exists but is skipped due to unknown targetPort)
+        #expect(!ruleset.contains("dnat to 10.0.3.1"), "named targetPort + no ports → no rule generated")
+        // table skeleton must remain
         #expect(ruleset.contains("table ip kanata_proxy"))
     }
 }

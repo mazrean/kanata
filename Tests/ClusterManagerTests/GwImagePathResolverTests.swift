@@ -7,7 +7,7 @@ import Foundation
 @Suite("GwImagePathResolver")
 struct GwImagePathResolverTests {
 
-    /// ディレクトリのみを実在扱いする FileManager モック。
+    /// FileManager mock that treats only registered directories as existing.
     private final class MockFileManager: FileManager {
         var directories: Set<String> = []
 
@@ -22,7 +22,7 @@ struct GwImagePathResolverTests {
 
     private static let kanataBin = "/opt/kanata/bin/kanata"
 
-    @Test("explicit 指定が実在すれば baseDir 基準で絶対化して返す")
+    @Test("explicit path is absolutized relative to baseDir and returned when it exists")
     func explicitResolved() throws {
         let fm = MockFileManager()
         fm.directories = ["/base/custom/gw"]
@@ -36,7 +36,7 @@ struct GwImagePathResolverTests {
         #expect(dir == "/base/custom/gw")
     }
 
-    @Test("explicit が絶対パスならそのまま検証して返す")
+    @Test("absolute explicit path is validated and returned as-is")
     func explicitAbsolute() throws {
         let fm = MockFileManager()
         fm.directories = ["/abs/gw-image"]
@@ -50,7 +50,7 @@ struct GwImagePathResolverTests {
         #expect(dir == "/abs/gw-image")
     }
 
-    @Test("explicit が存在しなければ notFound を throw する")
+    @Test("throws notFound when explicit path does not exist")
     func explicitMissingThrows() throws {
         let fm = MockFileManager()
         #expect(throws: GwImagePathError.self) {
@@ -63,7 +63,7 @@ struct GwImagePathResolverTests {
         }
     }
 
-    @Test("自動検出で brew レイアウトが優先される")
+    @Test("brew layout takes priority during auto-detection")
     func autoBrewWins() throws {
         let fm = MockFileManager()
         fm.directories = [
@@ -80,7 +80,7 @@ struct GwImagePathResolverTests {
         #expect(dir == "/opt/kanata/share/kanata/gw-image")
     }
 
-    @Test("brew が無ければ dev レイアウトへフォールバックする")
+    @Test("falls back to dev layout when brew is not present")
     func autoDevFallback() throws {
         let fm = MockFileManager()
         fm.directories = ["/base/.artifacts/gw-image"]
@@ -94,7 +94,7 @@ struct GwImagePathResolverTests {
         #expect(dir == "/base/.artifacts/gw-image")
     }
 
-    @Test("どちらにも無ければ notFound に両候補を含む")
+    @Test("notFound contains both candidates when neither is present")
     func autoMissingThrowsSearched() throws {
         let fm = MockFileManager()
         do {
@@ -104,7 +104,7 @@ struct GwImagePathResolverTests {
                 baseDir: "/base",
                 fileManager: fm
             )
-            Issue.record("notFound が throw されるべき")
+            Issue.record("notFound should have been thrown")
         } catch GwImagePathError.notFound(let searched) {
             #expect(searched.contains("/opt/kanata/share/kanata/gw-image"))
             #expect(searched.contains("/base/.artifacts/gw-image"))

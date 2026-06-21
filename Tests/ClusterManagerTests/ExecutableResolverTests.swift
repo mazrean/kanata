@@ -7,9 +7,9 @@ import Foundation
 @Suite("ExecutableResolver")
 struct ExecutableResolverTests {
 
-    // MARK: - resolveKanata: 絶対パス系
+    // MARK: - resolveKanata: Absolute path cases
 
-    @Test("resolveKanata: 絶対パスが実在する場合はそのまま返す")
+    @Test("resolveKanata: returns the path as-is when the absolute path exists")
     func resolveKanataAbsoluteExists() throws {
         let result = try ExecutableResolver.resolveKanata(
             argv0: "/usr/local/bin/kanata",
@@ -20,9 +20,9 @@ struct ExecutableResolverTests {
         #expect(result == "/usr/local/bin/kanata")
     }
 
-    @Test("resolveKanata: 絶対パスだが実在しない場合は PATH 探索に落ちる")
+    @Test("resolveKanata: falls back to PATH search when absolute path does not exist")
     func resolveKanataAbsoluteNotExists() throws {
-        // argv0 は絶対パスだが存在しない → PATH 探索で見つかるはず
+        // argv0 is an absolute path but does not exist → should be found via PATH search
         let result = try ExecutableResolver.resolveKanata(
             argv0: "/nonexistent/kanata",
             path: "/usr/local/bin:/usr/bin",
@@ -32,9 +32,9 @@ struct ExecutableResolverTests {
         #expect(result == "/usr/local/bin/kanata")
     }
 
-    // MARK: - resolveKanata: 相対パス系
+    // MARK: - resolveKanata: Relative path cases
 
-    @Test("resolveKanata: 相対パスは currentDirectory 基準で絶対化する")
+    @Test("resolveKanata: relative path is absolutized relative to currentDirectory")
     func resolveKanataRelative() throws {
         let result = try ExecutableResolver.resolveKanata(
             argv0: "./bin/kanata",
@@ -45,7 +45,7 @@ struct ExecutableResolverTests {
         #expect(result == "/home/user/bin/kanata")
     }
 
-    @Test("resolveKanata: 相対パスが実在しない場合は PATH 探索に落ちる")
+    @Test("resolveKanata: falls back to PATH search when relative path does not exist")
     func resolveKanataRelativeNotExists() throws {
         let result = try ExecutableResolver.resolveKanata(
             argv0: "./missing/kanata",
@@ -56,11 +56,11 @@ struct ExecutableResolverTests {
         #expect(result == "/opt/homebrew/bin/kanata")
     }
 
-    // MARK: - resolveKanata: PATH 探索系
+    // MARK: - resolveKanata: PATH search cases
 
-    @Test("resolveKanata: 名前のみ指定時は PATH を先頭から探索する")
+    @Test("resolveKanata: searches PATH from the beginning when only a name is given")
     func resolveKanataNameOnly() throws {
-        // PATH の最初のディレクトリで見つかる
+        // found in the first directory of PATH
         let result = try ExecutableResolver.resolveKanata(
             argv0: "kanata",
             path: "/usr/local/bin:/usr/bin",
@@ -70,7 +70,7 @@ struct ExecutableResolverTests {
         #expect(result == "/usr/local/bin/kanata")
     }
 
-    @Test("resolveKanata: PATH の後続ディレクトリで見つかる")
+    @Test("resolveKanata: found in a subsequent PATH directory")
     func resolveKanataNameOnlySecondDir() throws {
         let result = try ExecutableResolver.resolveKanata(
             argv0: "kanata",
@@ -81,9 +81,9 @@ struct ExecutableResolverTests {
         #expect(result == "/usr/bin/kanata")
     }
 
-    // MARK: - resolveKanata: 欠損エラー系
+    // MARK: - resolveKanata: Not found error cases
 
-    @Test("resolveKanata: どこにも見つからない場合は notFound を throw する")
+    @Test("resolveKanata: throws notFound when not found anywhere")
     func resolveKanataNotFound() throws {
         #expect(throws: ExecutableResolverError.self) {
             try ExecutableResolver.resolveKanata(
@@ -95,7 +95,7 @@ struct ExecutableResolverTests {
         }
     }
 
-    @Test("resolveKanata: PATH が nil のとき絶対パスも実在しなければ notFound")
+    @Test("resolveKanata: notFound when PATH is nil and absolute path does not exist")
     func resolveKanataNoPath() throws {
         #expect(throws: ExecutableResolverError.self) {
             try ExecutableResolver.resolveKanata(

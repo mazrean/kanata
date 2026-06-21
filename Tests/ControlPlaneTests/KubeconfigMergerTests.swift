@@ -1,15 +1,15 @@
-// KubeconfigMergerTests — KubeconfigMerger ユニットテスト
+// KubeconfigMergerTests — KubeconfigMerger unit tests
 //
-// 対象:
-//   - 既存 context を含む kubeconfig へのマージ後:
-//     (a) 既存 entry が温存される
-//     (b) current-context が不変
-//     (c) kanata の cluster/user/context が追加される
-//     (d) 2 回マージしても重複しない（冪等）
-//   - エッジケース: 空ファイル / ファイル不在 / current-context 無し
+// Coverage:
+//   - After merging into a kubeconfig that contains existing contexts:
+//     (a) existing entries are preserved
+//     (b) current-context is unchanged
+//     (c) kanata cluster/user/context are added
+//     (d) merging twice does not produce duplicates (idempotent)
+//   - Edge cases: empty file / missing file / absent current-context
 //
-// テストフレームワーク: Swift Testing (import Testing, @Suite/@Test/#expect)
-// スタイル: Tests/ControlPlaneTests/ControlPlaneStaticPodsTests.swift に準拠
+// Test framework: Swift Testing (import Testing, @Suite/@Test/#expect)
+// Style: follows Tests/ControlPlaneTests/ControlPlaneStaticPodsTests.swift
 
 import ControlPlane
 import Foundation
@@ -17,7 +17,7 @@ import Logging
 import Testing
 import Yams
 
-// MARK: - ヘルパー
+// MARK: - Helpers
 
 private func tmpFile(suffix: String = "") -> String {
     FileManager.default.temporaryDirectory
@@ -35,7 +35,7 @@ private func loadYAML(_ path: String) throws -> [String: Any] {
     return (try Yams.load(yaml: content) as? [String: Any]) ?? [:]
 }
 
-/// minimal kubeconfig オブジェクト（テスト用）
+/// Minimal kubeconfig object for tests.
 private func makeKubeconfig(
     clusters: [[String: Any]] = [],
     users: [[String: Any]] = [],
@@ -68,13 +68,13 @@ private func contextEntry(name: String, cluster: String, user: String) -> [Strin
     ["name": name, "context": ["cluster": cluster, "user": user]]
 }
 
-// MARK: - 基本マージテスト
+// MARK: - Basic merge tests
 
-@Suite("KubeconfigMerger.mergeNonDestructive — 基本マージ")
+@Suite("KubeconfigMerger.mergeNonDestructive — basic merge")
 struct KubeconfigMergerBasicTests {
     private let logger = Logger(label: "test.kubeconfig.merge")
 
-    @Test("(a) 既存 entry が温存される")
+    @Test("(a) existing entries are preserved")
     func existingEntriesPreserved() throws {
         let userKubeconfig = tmpFile()
         let adminKubeconfig = tmpFile()
@@ -83,7 +83,7 @@ struct KubeconfigMergerBasicTests {
             try? FileManager.default.removeItem(atPath: adminKubeconfig)
         }
 
-        // 既存 kubeconfig (kind クラスタ)
+        // Existing kubeconfig (kind cluster)
         let existing = makeKubeconfig(
             clusters: [clusterEntry(name: "kind", server: "https://127.0.0.1:6443")],
             users: [userEntry(name: "kind-admin")],
@@ -92,7 +92,7 @@ struct KubeconfigMergerBasicTests {
         )
         try writeYAML(existing, to: userKubeconfig)
 
-        // admin kubeconfig (kanata クラスタ)
+        // Admin kubeconfig (kanata cluster)
         let admin = makeKubeconfig(
             clusters: [clusterEntry(name: "kanata", server: "https://192.168.210.2:6443")],
             users: [userEntry(name: "kanata-admin")],
@@ -110,21 +110,21 @@ struct KubeconfigMergerBasicTests {
         let result = try loadYAML(userKubeconfig)
         let clusters = result["clusters"] as? [[String: Any]] ?? []
         let clusterNames = clusters.compactMap { $0["name"] as? String }
-        #expect(clusterNames.contains("kind"), "既存の kind cluster が消えた")
-        #expect(clusterNames.contains("kanata"), "kanata cluster が追加されていない")
+        #expect(clusterNames.contains("kind"), "Existing kind cluster was removed")
+        #expect(clusterNames.contains("kanata"), "kanata cluster was not added")
 
         let users = result["users"] as? [[String: Any]] ?? []
         let userNames = users.compactMap { $0["name"] as? String }
-        #expect(userNames.contains("kind-admin"), "既存の kind-admin が消えた")
-        #expect(userNames.contains("kanata-admin"), "kanata-admin が追加されていない")
+        #expect(userNames.contains("kind-admin"), "Existing kind-admin was removed")
+        #expect(userNames.contains("kanata-admin"), "kanata-admin was not added")
 
         let contexts = result["contexts"] as? [[String: Any]] ?? []
         let contextNames = contexts.compactMap { $0["name"] as? String }
-        #expect(contextNames.contains("kind-kind"), "既存の kind-kind context が消えた")
-        #expect(contextNames.contains("kanata"), "kanata context が追加されていない")
+        #expect(contextNames.contains("kind-kind"), "Existing kind-kind context was removed")
+        #expect(contextNames.contains("kanata"), "kanata context was not added")
     }
 
-    @Test("(b) current-context が不変")
+    @Test("(b) current-context is unchanged")
     func currentContextUnchanged() throws {
         let userKubeconfig = tmpFile()
         let adminKubeconfig = tmpFile()
@@ -157,10 +157,10 @@ struct KubeconfigMergerBasicTests {
 
         let result = try loadYAML(userKubeconfig)
         let cc = result["current-context"] as? String
-        #expect(cc == "kind-kind", "current-context が変わった: \(String(describing: cc))")
+        #expect(cc == "kind-kind", "current-context changed: \(String(describing: cc))")
     }
 
-    @Test("(c) kanata の cluster/user/context が追加される")
+    @Test("(c) kanata cluster/user/context are added")
     func kanataEntriesAdded() throws {
         let userKubeconfig = tmpFile()
         let adminKubeconfig = tmpFile()
@@ -191,12 +191,12 @@ struct KubeconfigMergerBasicTests {
         let userNames    = (result["users"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
         let contextNames = (result["contexts"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
 
-        #expect(clusterNames.contains("kanata"), "kanata cluster が追加されていない")
-        #expect(userNames.contains("kanata-admin"), "kanata-admin が追加されていない")
-        #expect(contextNames.contains("kanata"), "kanata context が追加されていない")
+        #expect(clusterNames.contains("kanata"), "kanata cluster was not added")
+        #expect(userNames.contains("kanata-admin"), "kanata-admin was not added")
+        #expect(contextNames.contains("kanata"), "kanata context was not added")
     }
 
-    @Test("(d) 2 回マージしても重複しない（冪等）")
+    @Test("(d) merging twice does not produce duplicates (idempotent)")
     func idempotentOnSecondMerge() throws {
         let userKubeconfig = tmpFile()
         let adminKubeconfig = tmpFile()
@@ -221,14 +221,14 @@ struct KubeconfigMergerBasicTests {
         )
         try writeYAML(admin, to: adminKubeconfig)
 
-        // 1 回目
+        // First merge
         try KubeconfigMerger.mergeNonDestructive(
             adminKubeconfigPath: adminKubeconfig,
             into: userKubeconfig,
             logger: logger
         )
 
-        // 2 回目
+        // Second merge
         try KubeconfigMerger.mergeNonDestructive(
             adminKubeconfigPath: adminKubeconfig,
             into: userKubeconfig,
@@ -238,25 +238,25 @@ struct KubeconfigMergerBasicTests {
         let result = try loadYAML(userKubeconfig)
         let clusters = result["clusters"] as? [[String: Any]] ?? []
         let kanataCount = clusters.filter { ($0["name"] as? String) == "kanata" }.count
-        #expect(kanataCount == 1, "kanata cluster が重複している: \(kanataCount) 件")
+        #expect(kanataCount == 1, "kanata cluster is duplicated: \(kanataCount) entries")
 
         let users = result["users"] as? [[String: Any]] ?? []
         let kanataAdminCount = users.filter { ($0["name"] as? String) == "kanata-admin" }.count
-        #expect(kanataAdminCount == 1, "kanata-admin が重複している: \(kanataAdminCount) 件")
+        #expect(kanataAdminCount == 1, "kanata-admin is duplicated: \(kanataAdminCount) entries")
 
         let contexts = result["contexts"] as? [[String: Any]] ?? []
         let kanataCtxCount = contexts.filter { ($0["name"] as? String) == "kanata" }.count
-        #expect(kanataCtxCount == 1, "kanata context が重複している: \(kanataCtxCount) 件")
+        #expect(kanataCtxCount == 1, "kanata context is duplicated: \(kanataCtxCount) entries")
     }
 }
 
-// MARK: - エッジケーステスト
+// MARK: - Edge case tests
 
-@Suite("KubeconfigMerger.mergeNonDestructive — エッジケース")
+@Suite("KubeconfigMerger.mergeNonDestructive — edge cases")
 struct KubeconfigMergerEdgeCaseTests {
     private let logger = Logger(label: "test.kubeconfig.edge")
 
-    @Test("ファイル不在: userKubeconfigPath が存在しない場合、新規作成される")
+    @Test("Missing file: userKubeconfigPath is created when it does not exist")
     func createsFileWhenAbsent() throws {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("kube-absent-\(UUID().uuidString)")
@@ -282,13 +282,13 @@ struct KubeconfigMergerEdgeCaseTests {
             logger: logger
         )
 
-        #expect(FileManager.default.fileExists(atPath: userKubeconfig), "userKubeconfigPath が作成されていない")
+        #expect(FileManager.default.fileExists(atPath: userKubeconfig), "userKubeconfigPath was not created")
         let result = try loadYAML(userKubeconfig)
         let clusterNames = (result["clusters"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        #expect(clusterNames.contains("kanata"), "新規作成ファイルに kanata cluster が入っていない")
+        #expect(clusterNames.contains("kanata"), "Newly created file does not contain kanata cluster")
     }
 
-    @Test("空ファイル: userKubeconfigPath が空の場合でもエラーにならない")
+    @Test("Empty file: no error when userKubeconfigPath is empty")
     func emptyFileHandled() throws {
         let userKubeconfig = tmpFile()
         let adminKubeconfig = tmpFile(suffix: "-admin")
@@ -297,7 +297,7 @@ struct KubeconfigMergerEdgeCaseTests {
             try? FileManager.default.removeItem(atPath: adminKubeconfig)
         }
 
-        // 空ファイルを作成
+        // Create an empty file
         try "".write(toFile: userKubeconfig, atomically: true, encoding: .utf8)
 
         let admin = makeKubeconfig(
@@ -318,10 +318,10 @@ struct KubeconfigMergerEdgeCaseTests {
 
         let result = try loadYAML(userKubeconfig)
         let clusterNames = (result["clusters"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        #expect(clusterNames.contains("kanata"), "空ファイルへのマージ後に kanata cluster がない")
+        #expect(clusterNames.contains("kanata"), "kanata cluster is missing after merging into an empty file")
     }
 
-    @Test("current-context 無し: userKubeconfig に current-context がない場合、マージ後も current-context 未設定")
+    @Test("No current-context: current-context remains absent after merge when userKubeconfig has none")
     func currentContextAbsentRemainsAbsent() throws {
         let userKubeconfig = tmpFile()
         let adminKubeconfig = tmpFile(suffix: "-admin")
@@ -330,12 +330,12 @@ struct KubeconfigMergerEdgeCaseTests {
             try? FileManager.default.removeItem(atPath: adminKubeconfig)
         }
 
-        // current-context キーを持たない kubeconfig
+        // kubeconfig with no current-context key
         let existing = makeKubeconfig(
             clusters: [clusterEntry(name: "other", server: "https://1.2.3.4:6443")],
             users: [userEntry(name: "other-admin")],
             contexts: [contextEntry(name: "other", cluster: "other", user: "other-admin")]
-            // currentContext: nil — キーを設定しない
+            // currentContext: nil — key is intentionally omitted
         )
         try writeYAML(existing, to: userKubeconfig)
 
@@ -354,13 +354,13 @@ struct KubeconfigMergerEdgeCaseTests {
         )
 
         let result = try loadYAML(userKubeconfig)
-        // current-context は未設定のままかどうか（nil または "other" の前の状態）
-        // 設計契約: current-context は変更しない。既存が nil なら nil のまま。
+        // current-context should remain unset (nil)
+        // Design contract: current-context is never modified; if it was nil, it stays nil.
         let cc = result["current-context"]
-        #expect(cc == nil, "current-context が無い状態でマージしたのに current-context が設定された: \(String(describing: cc))")
+        #expect(cc == nil, "current-context was set after merging without an existing current-context: \(String(describing: cc))")
     }
 
-    @Test("パーミッション: マージ後の userKubeconfigPath が 0600")
+    @Test("Permission: userKubeconfigPath is 0600 after merge")
     func mergeOutputPermission() throws {
         let userKubeconfig = tmpFile()
         let adminKubeconfig = tmpFile(suffix: "-admin")
@@ -388,6 +388,6 @@ struct KubeconfigMergerEdgeCaseTests {
 
         let attrs = try FileManager.default.attributesOfItem(atPath: userKubeconfig)
         let perm = attrs[.posixPermissions] as? Int
-        #expect(perm == 0o600, "マージ後のパーミッションが 0600 でない: \(String(format: "%04o", perm ?? 0))")
+        #expect(perm == 0o600, "Permission after merge is not 0600: \(String(format: "%04o", perm ?? 0))")
     }
 }

@@ -5,7 +5,7 @@ import Testing
 @Suite("WebSocketCodec")
 struct WebSocketCodecTests {
 
-    // MARK: encode / decode ラウンドトリップ
+    // MARK: encode / decode roundtrip
 
     @Test("encode/decode roundtrip: stdout")
     func roundtripStdout() throws {
@@ -51,12 +51,12 @@ struct WebSocketCodecTests {
 
     @Test("decode returns nil for unknown channel ID")
     func decodeUnknownChannel() {
-        // チャネル 5 は未定義
+        // channel 5 is undefined
         let frame = Data([5, 0x41])
         #expect(WebSocketCodec.decode(frame: frame) == nil)
     }
 
-    // MARK: StreamClose フレーム
+    // MARK: StreamClose frame
 
     @Test("StreamClose frame format")
     func streamCloseFrame() {
@@ -74,7 +74,7 @@ struct WebSocketCodecTests {
         #expect(result.payload.first == K8sChannel.stdin.rawValue)
     }
 
-    // MARK: ch3 ステータスフレーム
+    // MARK: ch3 status frame
 
     @Test("status frame: success")
     func statusFrameSuccess() throws {
@@ -99,7 +99,7 @@ struct WebSocketCodecTests {
         #expect(causes.first?["message"] as? String == "3")
     }
 
-    // M11-A: ch3 metav1.Status 認可エラーフレーム
+    // M11-A: ch3 metav1.Status authorization error frame
 
     @Test("status frame: unauthorized — code=401 reason=Unauthorized")
     func statusFrameUnauthorized() throws {
@@ -127,7 +127,7 @@ struct WebSocketCodecTests {
         #expect(json["code"] as? Int == 403)
     }
 
-    // MARK: ch4 リサイズフレーム
+    // MARK: ch4 resize frame
 
     @Test("resize frame encode/decode")
     func resizeFrame() throws {
@@ -140,7 +140,7 @@ struct WebSocketCodecTests {
         #expect(decoded.Height == 24)
     }
 
-    // MARK: チャネル ID の境界値
+    // MARK: channel ID boundary values
 
     @Test("channel rawValue: stdin=0 stdout=1 stderr=2 error=3 resize=4 streamClose=255")
     func channelRawValues() {

@@ -5,18 +5,19 @@ import Testing
 
 // MARK: - CSRManagerTests
 //
-// `CSRManager.buildCSRBody(csrName:csrPEM:signerName:expirationSeconds:usages:)` の
-// JSON body 構造を検証する。
+// Verifies the JSON body structure of
+// `CSRManager.buildCSRBody(csrName:csrPEM:signerName:expirationSeconds:usages:)`.
 //
-// openssl Process を使った CSR 生成(generateCSR)と実際の提出(submitCSR)は
-// e2e-m10 T3 で実機カバー済みのため、ここでは body 構築の正しさに絞る。
+// CSR generation (generateCSR, which uses an openssl Process) and actual submission
+// (submitCSR) are covered on real hardware by e2e-m10 T3, so here we focus solely
+// on the correctness of body construction.
 
 @Suite("CSRManager body builder")
 struct CSRManagerTests {
 
     // MARK: - Helpers
 
-    /// buildCSRBody を呼び出して JSON を辞書にデシリアライズして返す。
+    /// Calls buildCSRBody and deserializes the resulting JSON into a dictionary.
     private func decodedBody(
         csrName: String = "test-csr",
         csrPEM: String = "FAKE-CSR-PEM",
@@ -39,7 +40,7 @@ struct CSRManagerTests {
 
     // MARK: - Tests
 
-    /// apiVersion が `certificates.k8s.io/v1` であること。
+    /// Verify that apiVersion is `certificates.k8s.io/v1`.
     @Test("apiVersion is certificates.k8s.io/v1")
     func apiVersion() throws {
         let json = try decodedBody()
@@ -47,7 +48,7 @@ struct CSRManagerTests {
         #expect(apiVersion == "certificates.k8s.io/v1")
     }
 
-    /// kind が `CertificateSigningRequest` であること。
+    /// Verify that kind is `CertificateSigningRequest`.
     @Test("kind is CertificateSigningRequest")
     func kind() throws {
         let json = try decodedBody()
@@ -55,7 +56,7 @@ struct CSRManagerTests {
         #expect(kind == "CertificateSigningRequest")
     }
 
-    /// metadata.name が指定した csrName であること。
+    /// Verify that metadata.name equals the given csrName.
     @Test("metadata.name equals csrName")
     func metadataName() throws {
         let name = "kanata-mynode-1234567890"
@@ -65,7 +66,7 @@ struct CSRManagerTests {
         #expect(got == name)
     }
 
-    /// spec.signerName が `kubernetes.io/kubelet-serving` であること。
+    /// Verify that spec.signerName is `kubernetes.io/kubelet-serving`.
     @Test("spec.signerName is kubernetes.io/kubelet-serving")
     func specSignerName() throws {
         let json = try decodedBody()
@@ -74,7 +75,7 @@ struct CSRManagerTests {
         #expect(signer == "kubernetes.io/kubelet-serving")
     }
 
-    /// spec.usages が ["digital signature", "server auth"] であること。
+    /// Verify that spec.usages is ["digital signature", "server auth"].
     @Test("spec.usages contains required usages")
     func specUsages() throws {
         let json = try decodedBody()
@@ -85,7 +86,7 @@ struct CSRManagerTests {
         #expect(usages.count == 2)
     }
 
-    /// spec.expirationSeconds が渡した値と一致すること。
+    /// Verify that spec.expirationSeconds matches the argument passed in.
     @Test("spec.expirationSeconds matches argument")
     func specExpirationSeconds() throws {
         let exp = 3600
@@ -95,7 +96,7 @@ struct CSRManagerTests {
         #expect(got == exp)
     }
 
-    /// spec.request が csrPEM を base64 エンコードした値であること。
+    /// Verify that spec.request is the base64-encoded value of csrPEM.
     @Test("spec.request is base64-encoded csrPEM")
     func specRequestIsBase64OfCsrPEM() throws {
         let pem = "-----BEGIN CERTIFICATE REQUEST-----\nFAKEDATA\n-----END CERTIFICATE REQUEST-----\n"
@@ -103,13 +104,13 @@ struct CSRManagerTests {
         let spec = try #require(json["spec"] as? [String: Any])
         let requestBase64 = try #require(spec["request"] as? String)
 
-        // デコードして元の PEM と一致すること
+        // Decode and verify it matches the original PEM
         let decoded = try #require(Data(base64Encoded: requestBase64))
         let decodedStr = try #require(String(data: decoded, encoding: .utf8))
         #expect(decodedStr == pem)
     }
 
-    /// 異なる csrPEM を渡すと spec.request も異なること。
+    /// Verify that spec.request differs when a different csrPEM is passed.
     @Test("spec.request differs for different csrPEM")
     func specRequestDiffersForDifferentPEM() throws {
         let pem1 = "PEM-DATA-1"
@@ -123,7 +124,7 @@ struct CSRManagerTests {
         #expect(req1 != req2)
     }
 
-    /// カスタム usages を渡したとき spec.usages に反映されること。
+    /// Verify that custom usages are reflected in spec.usages.
     @Test("custom usages are preserved")
     func customUsages() throws {
         let customUsages = ["digital signature", "server auth", "key encipherment"]
@@ -133,7 +134,7 @@ struct CSRManagerTests {
         #expect(Set(got) == Set(customUsages))
     }
 
-    /// 結果の Data が有効な JSON でデシリアライズ可能なこと。
+    /// Verify that the resulting Data is deserializable as valid JSON.
     @Test("output is valid JSON")
     func outputIsValidJSON() throws {
         let data = try CSRManager.buildCSRBody(
@@ -144,7 +145,7 @@ struct CSRManagerTests {
             usages: ["digital signature", "server auth"]
         )
         #expect(!data.isEmpty)
-        // デシリアライズ可能かつ必須フィールドが揃っていること
+        // Verify deserializable and all required fields are present
         let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(json["apiVersion"] != nil)
         #expect(json["kind"] != nil)

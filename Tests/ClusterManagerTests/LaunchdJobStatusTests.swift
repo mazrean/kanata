@@ -7,9 +7,9 @@ import Foundation
 @Suite("LaunchdJobStatus.parse")
 struct LaunchdJobStatusTests {
 
-    // MARK: - 稼働中サンプル
+    // MARK: - Running samples
 
-    @Test("pid 行ありなら isRunning=true")
+    @Test("isRunning=true when pid line is present")
     func runningJobIsRunning() {
         let output = """
         gui/501/io.kanata.kanata.dev = {
@@ -28,7 +28,7 @@ struct LaunchdJobStatusTests {
         #expect(status.pid == 12345)
     }
 
-    @Test("稼働中ジョブで last exit code = (never exited) → lastExitCode=nil")
+    @Test("running job with last exit code = (never exited) → lastExitCode=nil")
     func runningJobNeverExited() {
         let output = """
         gui/501/io.kanata.kanata.dev = {
@@ -41,7 +41,7 @@ struct LaunchdJobStatusTests {
         #expect(status.lastExitCode == nil)
     }
 
-    @Test("稼働中で last exit code = 0 → hasFailed=false")
+    @Test("running with last exit code = 0 → hasFailed=false")
     func runningJobHasNotFailed() {
         let output = """
         gui/501/io.kanata.kanata.dev = {
@@ -56,9 +56,9 @@ struct LaunchdJobStatusTests {
         #expect(status.hasFailed == false)
     }
 
-    // MARK: - 落ちたサンプル
+    // MARK: - Failed samples
 
-    @Test("pid 行なし・last exit code = 78 → isRunning=false, hasFailed=true")
+    @Test("no pid line, last exit code = 78 → isRunning=false, hasFailed=true")
     func failedJobExitCode78() {
         let output = """
         gui/501/io.kanata.kanata.dev = {
@@ -78,7 +78,7 @@ struct LaunchdJobStatusTests {
         #expect(status.hasFailed == true)
     }
 
-    @Test("pid 行なし・last exit code = 1 → hasFailed=true")
+    @Test("no pid line, last exit code = 1 → hasFailed=true")
     func failedJobExitCode1() {
         let output = """
         gui/501/io.kanata.kanata.dev = {
@@ -92,9 +92,9 @@ struct LaunchdJobStatusTests {
         #expect(status.hasFailed == true)
     }
 
-    // MARK: - last exit code 行なし
+    // MARK: - No last exit code line
 
-    @Test("last exit code 行なし → lastExitCode=nil, hasFailed=false")
+    @Test("no last exit code line → lastExitCode=nil, hasFailed=false")
     func noExitCodeLine() {
         let output = """
         gui/501/io.kanata.kanata.dev = {
@@ -105,24 +105,24 @@ struct LaunchdJobStatusTests {
         let status = LaunchdJobStatus.parse(output)
         #expect(status.isRunning == false)
         #expect(status.lastExitCode == nil)
-        // lastExitCode が nil のとき hasFailed は false(安全側)
+        // hasFailed is false when lastExitCode is nil (safe default)
         #expect(status.hasFailed == false)
     }
 
-    // MARK: - raw 保持
+    // MARK: - raw preservation
 
-    @Test("raw に元の出力文字列が保持される")
+    @Test("raw preserves the original output string")
     func rawOutputPreserved() {
         let output = "pid = 99\nlast exit code = 0"
         let status = LaunchdJobStatus.parse(output)
         #expect(status.raw == output)
     }
 
-    // MARK: - インデント・空白の揺れ
+    // MARK: - Indent and whitespace variation
 
-    @Test("行頭インデントがあっても正しくパースできる")
+    @Test("correctly parsed even with leading indentation on lines")
     func indentedLines() {
-        // launchctl 出力は通常インデントされた行で返る
+        // launchctl output normally returns indented lines
         let output = """
             pid = 42
             last exit code = 0

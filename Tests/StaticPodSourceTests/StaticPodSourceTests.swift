@@ -1,16 +1,16 @@
-// StaticPodSourceTests — StaticPodSource ユニットテスト
+// StaticPodSourceTests — StaticPodSource unit tests
 //
-// 対象:
-//   - stableUID(for:) の決定論性 (同一バイト列 → 同一 UID、異なるバイト列 → 異なる UID)
-//   - stableUID(for:) の形式 (UUID 形式 8-4-4-4-12)
-//   - manifestHash(_:) の決定論性と長さ (SHA-256 hex = 64 chars)
-//   - mirrorPodName(staticPodName:nodeName:) の命名規則
-//   - MirrorAnnotation 定数の値
-//   - StaticPodManifestParser.parse(_:logger:) の YAML/JSON パース
+// Coverage:
+//   - stableUID(for:) determinism (same bytes → same UID, different bytes → different UID)
+//   - stableUID(for:) format (UUID format 8-4-4-4-12)
+//   - manifestHash(_:) determinism and length (SHA-256 hex = 64 chars)
+//   - mirrorPodName(staticPodName:nodeName:) naming convention
+//   - MirrorAnnotation constant values
+//   - StaticPodManifestParser.parse(_:logger:) YAML/JSON parsing
 //
-// 注意: StaticPodSource.run() および FSEvents 依存の監視ロジックは
-//       M13-a 担当が実装完了後に結線する。
-//       それまでは fatalError の関数を呼ぶテストはコメントアウト。
+// Note: StaticPodSource.run() and FSEvents-dependent monitoring logic will be wired up
+//       after the M13-a owner completes the implementation.
+//       Until then, tests that call fatalError functions are commented out.
 
 import CryptoKit
 import Foundation
@@ -25,71 +25,71 @@ import Testing
 @Suite("StaticPodSource.stableUID")
 struct StableUIDTests {
 
-    @Test("同一バイト列から同一 UID が生成される (決定論性)")
+    @Test("Same byte sequence produces the same UID (determinism)")
     func deterministicForSameInput() {
         let data = Data("hello-static-pod".utf8)
         let uid1 = StaticPodSource.stableUID(for: data)
         let uid2 = StaticPodSource.stableUID(for: data)
-        #expect(uid1 == uid2, "同じ入力から異なる UID が生成された: \(uid1) vs \(uid2)")
+        #expect(uid1 == uid2, "Different UIDs were generated from the same input: \(uid1) vs \(uid2)")
     }
 
-    @Test("異なるバイト列から異なる UID が生成される")
+    @Test("Different byte sequences produce different UIDs")
     func differentInputProducesDifferentUID() {
         let dataA = Data("manifest-a".utf8)
         let dataB = Data("manifest-b".utf8)
         let uidA = StaticPodSource.stableUID(for: dataA)
         let uidB = StaticPodSource.stableUID(for: dataB)
-        #expect(uidA != uidB, "異なる入力から同一 UID が生成された")
+        #expect(uidA != uidB, "Same UID was generated from different inputs")
     }
 
-    @Test("UID が UUID 形式 (8-4-4-4-12) に準拠する")
+    @Test("UID conforms to UUID format (8-4-4-4-12)")
     func uidHasUUIDFormat() {
         let data = Data("format-check".utf8)
         let uid = StaticPodSource.stableUID(for: data)
-        // UUID フォーマット: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+        // UUID format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
         let uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
         #expect(uid.wholeMatch(of: uuidRegex) != nil,
-                "UID が UUID フォーマットでない: '\(uid)'")
+                "UID does not conform to UUID format: '\(uid)'")
     }
 
-    @Test("空バイト列でも UID が生成される")
+    @Test("A UID is generated even from an empty byte sequence")
     func emptyDataProducesUID() {
         let uid = StaticPodSource.stableUID(for: Data())
-        #expect(!uid.isEmpty, "空データから空 UID が生成された")
-        // UUID フォーマット確認
+        #expect(!uid.isEmpty, "Empty data produced an empty UID")
+        // UUID format check
         let uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
         #expect(uid.wholeMatch(of: uuidRegex) != nil,
-                "空データから不正 UID: '\(uid)'")
+                "Invalid UID produced from empty data: '\(uid)'")
     }
 
-    @Test("version nibble が '5' (UUIDv5 相当)")
+    @Test("version nibble is '5' (UUIDv5-equivalent)")
     func versionNibbleIsV5() {
-        // UUID 文字列 "xxxxxxxx-xxxx-Vxxx-xxxx-xxxxxxxxxxxx" の V 位置 = 14 文字目 (0 始まり)
+        // Position of V in "xxxxxxxx-xxxx-Vxxx-xxxx-xxxxxxxxxxxx" = index 14 (0-based)
         let uid = StaticPodSource.stableUID(for: Data("version-nibble-check".utf8))
         let versionIdx = uid.index(uid.startIndex, offsetBy: 14)
         #expect(uid[versionIdx] == "5",
-                "version nibble が '5' でない: '\(uid)'")
+                "version nibble is not '5': '\(uid)'")
     }
 
-    @Test("variant bits が RFC 4122 準拠 (0x8x〜0xbx)")
+    @Test("variant bits conform to RFC 4122 (0x8x-0xbx)")
     func variantBitsAreRFC4122() {
-        // UUID 文字列 "xxxxxxxx-xxxx-xxxx-Vxxx-xxxxxxxxxxxx" の V 位置 = 19 文字目 (0 始まり)
-        // RFC 4122 variant: 上位 2 ビットが '10' → 値は 8/9/a/b
+        // Position of V in "xxxxxxxx-xxxx-xxxx-Vxxx-xxxxxxxxxxxx" = index 19 (0-based)
+        // RFC 4122 variant: top 2 bits are '10' → value is 8/9/a/b
         let uid = StaticPodSource.stableUID(for: Data("variant-bits-check".utf8))
         let variantIdx = uid.index(uid.startIndex, offsetBy: 19)
         let variantChar = uid[variantIdx]
         #expect(["8", "9", "a", "b"].contains(String(variantChar)),
-                "variant nibble が RFC 4122 (8/9/a/b) でない: '\(uid)'")
+                "variant nibble does not conform to RFC 4122 (8/9/a/b): '\(uid)'")
     }
 
-    @Test("既知入力に対して固定 UID を返す (golden vector)")
+    @Test("Returns a fixed UID for a known input (golden vector)")
     func goldenVector() {
-        // このテストは実装のアルゴリズム(SHA-256 先頭 16B + RFC 4122 ビット)が
-        // 変更されたときに検出するための退行防止。
-        // 値は swift -e で実際に計算した結果を貼り付けている。
+        // This test is a regression guard that detects changes to the implementation
+        // algorithm (SHA-256 leading 16 bytes + RFC 4122 bits).
+        // The expected value was computed with `swift -e` and pasted here.
         let uid = StaticPodSource.stableUID(for: Data("golden-vector-m13".utf8))
         #expect(uid == "bb1fce4e-4bd8-5834-b9b6-91b6944b5778",
-                "golden vector が変化した — アルゴリズムが変更された可能性: '\(uid)'")
+                "golden vector changed — algorithm may have been modified: '\(uid)'")
     }
 }
 
@@ -98,17 +98,17 @@ struct StableUIDTests {
 @Suite("StaticPodSource.manifestHash")
 struct ManifestHashTests {
 
-    @Test("manifestHash は 64 文字の hex 文字列を返す (SHA-256)")
+    @Test("manifestHash returns a 64-character hex string (SHA-256)")
     func hashIs64Chars() {
         let data = Data("manifest-content".utf8)
         let hash = StaticPodSource.manifestHash(data)
-        #expect(hash.count == 64, "SHA-256 hex が 64 文字でない: \(hash.count) 文字")
+        #expect(hash.count == 64, "SHA-256 hex is not 64 characters: \(hash.count) characters")
         let hexRegex = /^[0-9a-f]{64}$/
         #expect(hash.wholeMatch(of: hexRegex) != nil,
-                "manifestHash が hex でない: '\(hash)'")
+                "manifestHash is not hex: '\(hash)'")
     }
 
-    @Test("manifestHash の決定論性 — 同じバイト列から同じ hash")
+    @Test("manifestHash determinism — same byte sequence produces the same hash")
     func deterministicHash() {
         let data = Data("same-content".utf8)
         let h1 = StaticPodSource.manifestHash(data)
@@ -116,19 +116,19 @@ struct ManifestHashTests {
         #expect(h1 == h2)
     }
 
-    @Test("manifestHash: 異なるバイト列から異なる hash")
+    @Test("manifestHash: different byte sequences produce different hashes")
     func differentDataDifferentHash() {
         let h1 = StaticPodSource.manifestHash(Data("aaa".utf8))
         let h2 = StaticPodSource.manifestHash(Data("bbb".utf8))
         #expect(h1 != h2)
     }
 
-    @Test("manifestHash は CryptoKit SHA256 と一致する")
+    @Test("manifestHash matches CryptoKit SHA256")
     func hashMatchesCryptoKit() {
         let data = Data("crypto-kit-check".utf8)
         let hash = StaticPodSource.manifestHash(data)
         let expected = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        #expect(hash == expected, "manifestHash が CryptoKit SHA256 と異なる")
+        #expect(hash == expected, "manifestHash differs from CryptoKit SHA256")
     }
 }
 
@@ -137,13 +137,13 @@ struct ManifestHashTests {
 @Suite("StaticPodSource.mirrorPodName")
 struct MirrorPodNameTests {
 
-    @Test("mirrorPodName は '<name>-<nodeName>' の形式")
+    @Test("mirrorPodName follows the '<name>-<nodeName>' format")
     func namingConvention() {
         let result = StaticPodSource.mirrorPodName(staticPodName: "etcd", nodeName: "mac-mini")
-        #expect(result == "etcd-mac-mini", "mirrorPodName が不正: '\(result)'")
+        #expect(result == "etcd-mac-mini", "mirrorPodName is invalid: '\(result)'")
     }
 
-    @Test("mirrorPodName: kube-apiserver + 長い nodeName")
+    @Test("mirrorPodName: kube-apiserver with a long nodeName")
     func longNodeName() {
         let result = StaticPodSource.mirrorPodName(
             staticPodName: "kube-apiserver",
@@ -153,22 +153,22 @@ struct MirrorPodNameTests {
     }
 }
 
-// MARK: - MirrorAnnotation 定数
+// MARK: - MirrorAnnotation constants
 
 @Suite("StaticPodSource.MirrorAnnotation")
 struct MirrorAnnotationTests {
 
-    @Test("MirrorAnnotation.mirror は kubernetes.io/config.mirror")
+    @Test("MirrorAnnotation.mirror is kubernetes.io/config.mirror")
     func mirrorAnnotationKey() {
         #expect(StaticPodSource.MirrorAnnotation.mirror == "kubernetes.io/config.mirror")
     }
 
-    @Test("MirrorAnnotation.source は kubernetes.io/config.source")
+    @Test("MirrorAnnotation.source is kubernetes.io/config.source")
     func sourceAnnotationKey() {
         #expect(StaticPodSource.MirrorAnnotation.source == "kubernetes.io/config.source")
     }
 
-    @Test("MirrorAnnotation.hash は kubernetes.io/config.hash")
+    @Test("MirrorAnnotation.hash is kubernetes.io/config.hash")
     func hashAnnotationKey() {
         #expect(StaticPodSource.MirrorAnnotation.hash == "kubernetes.io/config.hash")
     }
@@ -180,7 +180,7 @@ struct MirrorAnnotationTests {
 struct StaticPodManifestParserTests {
     private let logger = Logger(label: "test.staticpod.parser")
 
-    @Test("YAML manifest → core.v1.Pod にパースできる")
+    @Test("YAML manifest → parseable into core.v1.Pod")
     func parseValidYAML() throws {
         let yaml = """
         apiVersion: v1
@@ -194,12 +194,12 @@ struct StaticPodManifestParserTests {
               image: registry.k8s.io/etcd:3.5.10-0
         """
         guard let data = yaml.data(using: .utf8) else {
-            Issue.record("YAML を Data に変換できなかった")
+            Issue.record("Failed to convert YAML to Data")
             return
         }
         let pod = try #require(
             StaticPodManifestParser.parse(data, logger: logger),
-            "YAML manifest のパースが nil を返した"
+            "Parsing YAML manifest returned nil"
         )
         #expect(pod.metadata?.name == "etcd")
         #expect(pod.metadata?.namespace == "kube-system")
@@ -207,7 +207,7 @@ struct StaticPodManifestParserTests {
         #expect(pod.spec?.containers.first?.image == "registry.k8s.io/etcd:3.5.10-0")
     }
 
-    @Test("JSON manifest → core.v1.Pod にパースできる")
+    @Test("JSON manifest → parseable into core.v1.Pod")
     func parseValidJSON() throws {
         let json = """
         {
@@ -228,25 +228,25 @@ struct StaticPodManifestParserTests {
         }
         """
         guard let data = json.data(using: .utf8) else {
-            Issue.record("JSON を Data に変換できなかった")
+            Issue.record("Failed to convert JSON to Data")
             return
         }
         let pod = try #require(
             StaticPodManifestParser.parse(data, logger: logger),
-            "JSON manifest のパースが nil を返した"
+            "Parsing JSON manifest returned nil"
         )
         #expect(pod.metadata?.name == "kube-apiserver")
         #expect(pod.spec?.containers.first?.image == "registry.k8s.io/kube-apiserver:v1.32.0")
     }
 
-    @Test("不正な YAML → nil を返す(クラッシュしない)")
+    @Test("Invalid YAML → returns nil (does not crash)")
     func invalidYAMLReturnsNil() {
         let garbage = Data("not a valid yaml or json {{{{".utf8)
         let pod = StaticPodManifestParser.parse(garbage, logger: logger)
-        #expect(pod == nil, "不正入力で nil でなく値が返った")
+        #expect(pod == nil, "A non-nil value was returned for invalid input")
     }
 
-    @Test("kind が Pod でない manifest → nil を返す")
+    @Test("Manifest with kind other than Pod → returns nil")
     func nonPodKindReturnsNil() {
         let yaml = """
         apiVersion: v1
@@ -259,16 +259,16 @@ struct StaticPodManifestParserTests {
             app: my-app
         """
         guard let data = yaml.data(using: .utf8) else { return }
-        // kind=Service の manifest は Pod としてパースできないため nil が期待される。
-        // 実装依存: SwiftkubeModel のデコードが kind ミスマッチを無視する場合は通る可能性もある。
-        // 実装後に挙動を確認してこのテストを調整すること。
+        // A kind=Service manifest cannot be parsed as a Pod, so nil is expected.
+        // Implementation note: if SwiftkubeModel ignores kind mismatches during decoding, the test may pass anyway.
+        // Verify actual behaviour after implementation and adjust this test accordingly.
         let pod = StaticPodManifestParser.parse(data, logger: logger)
-        // NOTE: 実装後に nil であることを確認する。
-        // 現時点では「クラッシュしないこと」のみ保証する。
+        // NOTE: Confirm that nil is returned after implementation.
+        // For now, only the absence of a crash is guaranteed.
         _ = pod
     }
 
-    @Test("静的 Pod の kanata.io/static-pod アノテーション付き YAML → パースできる")
+    @Test("YAML with kanata.io/static-pod annotation → parseable")
     func parseStaticPodAnnotation() throws {
         let yaml = """
         apiVersion: v1
@@ -287,7 +287,7 @@ struct StaticPodManifestParserTests {
         guard let data = yaml.data(using: .utf8) else { return }
         let pod = try #require(
             StaticPodManifestParser.parse(data, logger: logger),
-            "アノテーション付き YAML のパースが nil を返した"
+            "Parsing annotated YAML returned nil"
         )
         #expect(pod.metadata?.annotations?["kanata.io/static-pod"] == "true")
         #expect(pod.metadata?.annotations?["kanata.io/static-pod-ip"] == "192.168.200.4")

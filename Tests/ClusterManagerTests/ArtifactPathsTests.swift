@@ -7,14 +7,14 @@ import Foundation
 @Suite("ArtifactPaths")
 struct ArtifactPathsTests {
 
-    // MARK: - ヘルパー
+    // MARK: - Helpers
 
-    /// テスト用の仮想ファイルシステムを持つ FileManager モック。
-    /// 実ファイルを作らずにテストする。
+    /// FileManager mock with a virtual filesystem for testing.
+    /// Tests run without creating real files.
     private final class MockFileManager: FileManager {
-        /// isReadableFile が true を返すパスの集合
+        /// paths for which isReadableFile returns true
         var readableFiles: Set<String> = []
-        /// fileExists(isDirectory:) が (true, true) を返すパスの集合
+        /// paths for which fileExists(isDirectory:) returns (true, true)
         var directories: Set<String> = []
 
         override func isReadableFile(atPath path: String) -> Bool {
@@ -34,13 +34,13 @@ struct ArtifactPathsTests {
         }
     }
 
-    /// brew レイアウト検出に使う架空の kanata バイナリパス。
-    /// `<binDir>/../share/kanata/...` = `/opt/kanata/share/kanata/...` に解決される。
+    /// Imaginary kanata binary path used for brew layout detection.
+    /// Resolves `<binDir>/../share/kanata/...` = `/opt/kanata/share/kanata/...`.
     private static let kanataBin = "/opt/kanata/bin/kanata"
 
-    // MARK: - 相対パス → 絶対化
+    // MARK: - Relative paths → absolutization
 
-    @Test("相対パスは baseDir を基準に絶対化される")
+    @Test("relative paths are absolutized relative to baseDir")
     func relativePathsAreAbsolutized() throws {
         let fm = MockFileManager()
         fm.readableFiles = ["/base/kernel", "/base/nat-kernel"]
@@ -60,9 +60,9 @@ struct ArtifactPathsTests {
         #expect(result.artifactsDir  == "/base/artifacts")
     }
 
-    // MARK: - 絶対パスのパススルー
+    // MARK: - Absolute path pass-through
 
-    @Test("既に絶対パスなら baseDir を付けない")
+    @Test("already-absolute paths are not prefixed with baseDir")
     func absolutePathsPassThrough() throws {
         let fm = MockFileManager()
         fm.readableFiles = ["/abs/kernel", "/abs/nat-kernel"]
@@ -82,7 +82,7 @@ struct ArtifactPathsTests {
         #expect(result.artifactsDir  == "/abs/artifacts")
     }
 
-    @Test("相対パスと絶対パスが混在しても正しく処理される")
+    @Test("mixed relative and absolute paths are each handled correctly")
     func mixedPaths() throws {
         let fm = MockFileManager()
         fm.readableFiles = ["/base/kernel", "/abs/nat-kernel"]
@@ -102,12 +102,12 @@ struct ArtifactPathsTests {
         #expect(result.artifactsDir  == "/base/artifacts")
     }
 
-    // MARK: - brew レイアウトフォールバック
+    // MARK: - Brew layout fallback
 
-    @Test("kernel/nat-kernel が cwd で見つからなければ brew レイアウトへフォールバックする")
+    @Test("falls back to brew layout when kernel/nat-kernel are not found in cwd")
     func relativeKernelFallsBackToBrewLayout() throws {
         let fm = MockFileManager()
-        // cwd (/base) には存在しない。brew レイアウトのみに存在する。
+        // not present in cwd (/base); only present under the brew layout
         fm.readableFiles = [
             "/opt/kanata/share/kanata/kernel/vmlinux",
             "/opt/kanata/share/kanata/nat-kernel/vmlinux",
@@ -127,7 +127,7 @@ struct ArtifactPathsTests {
         #expect(result.natKernelPath == "/opt/kanata/share/kanata/nat-kernel/vmlinux")
     }
 
-    @Test("cwd と brew の両方にあれば cwd (dev) が優先される")
+    @Test("cwd (dev) takes priority when present in both cwd and brew")
     func devLayoutWinsOverBrew() throws {
         let fm = MockFileManager()
         fm.readableFiles = [
@@ -151,12 +151,12 @@ struct ArtifactPathsTests {
         #expect(result.natKernelPath == "/base/.artifacts/nat-kernel/vmlinux")
     }
 
-    // MARK: - 欠損エラー
+    // MARK: - Missing path errors
 
-    @Test("kernelPath が存在しない場合は throw する")
+    @Test("throws when kernelPath does not exist")
     func missingKernelThrows() throws {
         let fm = MockFileManager()
-        // kernelPath を登録しない
+        // do not register kernelPath
         fm.readableFiles = ["/base/nat-kernel"]
         fm.directories   = ["/base/artifacts"]
 
@@ -172,11 +172,11 @@ struct ArtifactPathsTests {
         }
     }
 
-    @Test("natKernelPath が存在しない場合は throw する")
+    @Test("throws when natKernelPath does not exist")
     func missingNatKernelThrows() throws {
         let fm = MockFileManager()
         fm.readableFiles = ["/base/kernel"]
-        // natKernelPath を登録しない
+        // do not register natKernelPath
         fm.directories   = ["/base/artifacts"]
 
         #expect(throws: ArtifactPathError.self) {
@@ -191,11 +191,11 @@ struct ArtifactPathsTests {
         }
     }
 
-    @Test("artifactsDir が存在しない場合は notFound を throw する")
+    @Test("throws notFound when artifactsDir does not exist")
     func missingArtifactsDirThrows() throws {
         let fm = MockFileManager()
         fm.readableFiles = ["/base/kernel", "/base/nat-kernel"]
-        // artifactsDir を登録しない
+        // do not register artifactsDir
 
         #expect(throws: ArtifactPathError.self) {
             try ArtifactPaths.resolve(
@@ -209,12 +209,12 @@ struct ArtifactPathsTests {
         }
     }
 
-    @Test("artifactsDir がファイルの場合は notFound を throw する")
+    @Test("throws notFound when artifactsDir is a file")
     func artifactsDirIsFileThrows() throws {
         let fm = MockFileManager()
-        // artifactsDir をファイルとして登録(ディレクトリではない)
+        // register artifactsDir as a file (not a directory)
         fm.readableFiles = ["/base/kernel", "/base/nat-kernel", "/base/artifacts"]
-        // directories には登録しない
+        // do not register in directories
 
         #expect(throws: ArtifactPathError.self) {
             try ArtifactPaths.resolve(
@@ -228,7 +228,7 @@ struct ArtifactPathsTests {
         }
     }
 
-    @Test("絶対指定の欠損は notFound(path:) を返す")
+    @Test("missing absolute path throws notFound(path:)")
     func absoluteMissingThrowsNotFoundPath() throws {
         let fm = MockFileManager()
         fm.readableFiles = []
@@ -243,13 +243,13 @@ struct ArtifactPathsTests {
                 kanataBinaryPath: Self.kanataBin,
                 fileManager:   fm
             )
-            Issue.record("notFound が throw されるべき")
+            Issue.record("notFound should have been thrown")
         } catch ArtifactPathError.notFound(let path) {
             #expect(path == "/missing/kernel")
         }
     }
 
-    @Test("相対指定の欠損は notFoundSearched に dev/brew 両候補を含む")
+    @Test("missing relative path throws notFoundSearched containing both dev/brew candidates")
     func relativeMissingThrowsNotFoundSearched() throws {
         let fm = MockFileManager()
         fm.readableFiles = []
@@ -264,7 +264,7 @@ struct ArtifactPathsTests {
                 kanataBinaryPath: Self.kanataBin,
                 fileManager:   fm
             )
-            Issue.record("notFoundSearched が throw されるべき")
+            Issue.record("notFoundSearched should have been thrown")
         } catch ArtifactPathError.notFoundSearched(let searched) {
             #expect(searched.contains("/base/.artifacts/kernel/vmlinux"))
             #expect(searched.contains("/opt/kanata/share/kanata/kernel/vmlinux"))

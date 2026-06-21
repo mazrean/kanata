@@ -1,8 +1,8 @@
-// ServiceStatusReconcilerTests — ServiceStatusReconciler と VIPAllocator のユニットテスト
+// ServiceStatusReconcilerTests — Unit tests for ServiceStatusReconciler and VIPAllocator
 //
-// K8sServiceClient と RawRestClient をスタブ化し、
-// VIP 採番・status PATCH・解放の動作を assert する。
-// VM ブートや実際の API サーバへのアクセスは行わない。
+// K8sServiceClient and RawRestClient are stubbed out to assert
+// VIP allocation, status PATCH, and release behavior.
+// VM boot and actual API server access are not performed.
 
 import Foundation
 import GatewayVM
@@ -11,10 +11,10 @@ import Logging
 import SwiftkubeModel
 import Testing
 
-// MARK: - スタブ: FakeK8sServiceClient
+// MARK: - Stub: FakeK8sServiceClient
 
-/// ServiceInformer が使う K8sServiceClient の最小スタブ。
-/// 外から注入したイベントを1回だけ yield して終了する。
+/// Minimal stub for the K8sServiceClient used by ServiceInformer.
+/// Yields externally injected events once then finishes.
 private final class FakeK8sServiceClient: K8sServiceClient, @unchecked Sendable {
     let services: [core.v1.Service]
     var resourceVersion: String
@@ -29,18 +29,18 @@ private final class FakeK8sServiceClient: K8sServiceClient, @unchecked Sendable 
     }
 
     func watchServices(resourceVersion: String) async throws -> AsyncThrowingStream<ServiceClientWatchEvent, Error> {
-        // watch は即終了させる (relist だけでテストする)
+        // Terminate watch immediately (test relist only)
         AsyncThrowingStream { continuation in
             continuation.finish()
         }
     }
 }
 
-// MARK: - スタブ: FakeRawRestClient
+// MARK: - Stub: FakeRawRestClient
 
-/// status PATCH の呼び出しを記録するスタブ。
-/// GET は resourceVersion "42" を持つダミー JSON を返す。
-/// PATCH は呼び出しを記録して 200 を返す。
+/// Stub that records status PATCH calls.
+/// GET returns dummy JSON with resourceVersion "42".
+/// PATCH records the call and returns 200.
 final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
     struct PatchCall {
         let path: String
@@ -73,7 +73,7 @@ final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
     }
 }
 
-// MARK: - ヘルパ
+// MARK: - Helpers
 
 private func makeService(
     namespace: String = "default",
@@ -112,14 +112,14 @@ private func makeLogger() -> Logger {
 @Suite("VIPAllocator")
 struct VIPAllocatorTests {
 
-    @Test("基本採番: 最初の VIP が .200 になる")
+    @Test("basic allocation: first VIP is .200")
     func firstAllocation() {
         var allocator = VIPAllocator(subnet: "192.168.100.0", start: 200, end: 250)
         let vip = allocator.allocate()
         #expect(vip == "192.168.100.200")
     }
 
-    @Test("連続採番: 2番目は .201")
+    @Test("sequential allocation: second VIP is .201")
     func sequentialAllocation() {
         var allocator = VIPAllocator(subnet: "192.168.100.0", start: 200, end: 250)
         _ = allocator.allocate()
@@ -127,7 +127,7 @@ struct VIPAllocatorTests {
         #expect(second == "192.168.100.201")
     }
 
-    @Test("解放後は再採番される")
+    @Test("released VIP is re-allocated")
     func releaseAndReallocate() {
         var allocator = VIPAllocator(subnet: "192.168.100.0", start: 200, end: 200)
         let vip = allocator.allocate()
@@ -138,15 +138,15 @@ struct VIPAllocatorTests {
         #expect(reallocated == "192.168.100.200")
     }
 
-    @Test("プール枯渇: nil が返る")
+    @Test("pool exhaustion: returns nil")
     func exhaustion() {
         var allocator = VIPAllocator(subnet: "192.168.100.0", start: 200, end: 200)
-        _ = allocator.allocate()            // .200 採番済み
-        let overflow = allocator.allocate() // 枯渇
+        _ = allocator.allocate()            // .200 already allocated
+        let overflow = allocator.allocate() // pool exhausted
         #expect(overflow == nil)
     }
 
-    @Test("isAllocated が採番状態を正しく返す")
+    @Test("isAllocated correctly returns allocation state")
     func isAllocatedCheck() {
         var allocator = VIPAllocator(subnet: "192.168.100.0", start: 200, end: 250)
         #expect(!allocator.isAllocated("192.168.100.200"))
@@ -156,28 +156,28 @@ struct VIPAllocatorTests {
         #expect(!allocator.isAllocated("192.168.100.200"))
     }
 
-    @Test("不正サブネットは空プールになる")
+    @Test("invalid subnet results in an empty pool")
     func invalidSubnet() {
         var allocator = VIPAllocator(subnet: "invalid", start: 200, end: 250)
         #expect(allocator.allocate() == nil)
     }
 
-    @Test("start > end は空プールになる")
+    @Test("start > end results in an empty pool")
     func invertedRange() {
         var allocator = VIPAllocator(subnet: "192.168.100.0", start: 250, end: 200)
         #expect(allocator.allocate() == nil)
     }
 }
 
-// MARK: - スタブ: ControlledFakeK8sServiceClient
+// MARK: - Stub: ControlledFakeK8sServiceClient
 
-/// list で初期サービスを返し、watch ストリームに任意のイベントを注入できるスタブ。
-/// onVIPsChanged テスト用: 削除・type 変更イベントを watch 経由で送る。
+/// Stub that returns initial services from list and allows injecting arbitrary events into the watch stream.
+/// Used to test onVIPsChanged: sends deletion and type-change events via watch.
 private final class ControlledFakeK8sServiceClient: K8sServiceClient, @unchecked Sendable {
     let initialServices: [core.v1.Service]
     var resourceVersion: String
 
-    // list 完了後に watch ストリームへ追加イベントを注入するためのコンティニュエーション
+    // Continuation for injecting additional events into the watch stream after list completes
     var watchContinuation: AsyncThrowingStream<ServiceClientWatchEvent, Error>.Continuation?
 
     init(services: [core.v1.Service] = [], resourceVersion: String = "1") {
@@ -192,19 +192,19 @@ private final class ControlledFakeK8sServiceClient: K8sServiceClient, @unchecked
     func watchServices(resourceVersion: String) async throws -> AsyncThrowingStream<ServiceClientWatchEvent, Error> {
         AsyncThrowingStream { continuation in
             self.watchContinuation = continuation
-            // finish しない: テストが明示的に終了させる
+            // Do not finish: the test terminates it explicitly
         }
     }
 
-    /// watch ストリームにイベントを注入する。
+    /// Inject an event into the watch stream.
     func sendWatchEvent(_ event: ServiceClientWatchEvent) {
         watchContinuation?.yield(event)
     }
 }
 
-// MARK: - スタブ: VIPCallbackRecorder
+// MARK: - Stub: VIPCallbackRecorder
 
-/// onVIPsChanged に渡された VIP 集合を記録するレコーダ。
+/// Recorder that captures the VIP sets passed to onVIPsChanged.
 private final class VIPCallbackRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var _calls: [[String]] = []
@@ -223,8 +223,8 @@ private final class VIPCallbackRecorder: @unchecked Sendable {
 @Suite("ServiceStatusReconciler")
 struct ServiceStatusReconcilerTests {
 
-    /// relist で type=LoadBalancer のサービスを検知し、PATCH が飛ぶことを確認。
-    @Test("type=LoadBalancer の Service に VIP を採番して PATCH する")
+    /// Verify that a type=LoadBalancer Service detected during relist triggers a PATCH.
+    @Test("allocates a VIP and PATCHes a type=LoadBalancer Service")
     func patchesLoadBalancerService() async throws {
         let svc = makeService(name: "my-lb", uid: "uid-1", type: "LoadBalancer")
         let fakeClient = FakeK8sServiceClient(services: [svc], resourceVersion: "1")
@@ -240,28 +240,28 @@ struct ServiceStatusReconcilerTests {
             logger: logger
         )
 
-        // タイムアウト付きで run() を実行し、relist が終わったら cancel する
+        // Run run() with a timeout; cancel after relist completes
         let task = Task {
             await reconciler.run()
         }
-        // relist 完了まで少し待つ
+        // Wait briefly for relist to complete
         try await Task.sleep(for: .milliseconds(200))
         task.cancel()
 
-        // PATCH が1回呼ばれていることを確認
+        // Verify PATCH was called once
         #expect(fakeRest.patchCalls.count == 1)
         let call = fakeRest.patchCalls[0]
         #expect(call.path == "/api/v1/namespaces/default/services/my-lb/status")
 
-        // body に VIP が設定されていることを確認
+        // Verify the body contains the VIP
         let status = call.body["status"] as? [String: Any]
         let lb     = status?["loadBalancer"] as? [String: Any]
         let ingress = lb?["ingress"] as? [[String: Any]]
         #expect(ingress?.first?["ip"] as? String == "192.168.100.200")
     }
 
-    /// type=ClusterIP の Service は PATCH されない。
-    @Test("type=ClusterIP の Service はスキップされる")
+    /// Verify that a type=ClusterIP Service is not PATCHed.
+    @Test("type=ClusterIP Service is skipped")
     func skipsClusterIPService() async throws {
         let svc = makeService(name: "my-clusterip", uid: "uid-2", type: "ClusterIP")
         let fakeClient = FakeK8sServiceClient(services: [svc], resourceVersion: "1")
@@ -279,12 +279,12 @@ struct ServiceStatusReconcilerTests {
         try await Task.sleep(for: .milliseconds(200))
         task.cancel()
 
-        // PATCH が呼ばれていないことを確認
+        // Verify PATCH was not called
         #expect(fakeRest.patchCalls.isEmpty)
     }
 
-    /// status 設定済みの Service は再採番しない (冪等)。
-    @Test("status.loadBalancer.ingress 設定済みの Service は PATCH しない")
+    /// A Service that already has status set is not re-allocated (idempotent).
+    @Test("does not PATCH a Service that already has status.loadBalancer.ingress set")
     func idempotentWhenStatusAlreadySet() async throws {
         let svc = makeService(
             name: "already-set",
@@ -307,12 +307,12 @@ struct ServiceStatusReconcilerTests {
         try await Task.sleep(for: .milliseconds(200))
         task.cancel()
 
-        // 既に status 設定済みなので追加 PATCH は不要
+        // Status already set, so no additional PATCH is needed
         #expect(fakeRest.patchCalls.isEmpty)
     }
 
-    /// 複数 Service に対し、それぞれ異なる VIP が採番されることを確認。
-    @Test("複数 Service に対し異なる VIP が採番される")
+    /// Verify that different VIPs are allocated for multiple Services.
+    @Test("different VIPs are allocated for multiple Services")
     func multiplePatchesWithDifferentVIPs() async throws {
         let svc1 = makeService(name: "svc-1", uid: "uid-a", type: "LoadBalancer")
         let svc2 = makeService(name: "svc-2", uid: "uid-b", type: "LoadBalancer")
@@ -333,7 +333,7 @@ struct ServiceStatusReconcilerTests {
 
         #expect(fakeRest.patchCalls.count == 2)
 
-        // 採番された VIP が2つとも異なることを確認
+        // Verify the two allocated VIPs are distinct
         let vips = fakeRest.patchCalls.compactMap { call -> String? in
             let status  = call.body["status"] as? [String: Any]
             let lb      = status?["loadBalancer"] as? [String: Any]
@@ -341,13 +341,13 @@ struct ServiceStatusReconcilerTests {
             return ingress?.first?["ip"] as? String
         }
         #expect(vips.count == 2)
-        #expect(Set(vips).count == 2, "2つの VIP が重複していない")
+        #expect(Set(vips).count == 2, "the 2 VIPs must not be duplicates")
     }
 
-    // MARK: - onVIPsChanged 通知テスト
+    // MARK: - onVIPsChanged notification tests
 
-    /// VIP 採番後に onVIPsChanged が新 VIP を含む集合で呼ばれること。
-    @Test("VIP 採番後に onVIPsChanged が新 VIP を含む集合で呼ばれる")
+    /// Verify that onVIPsChanged is called with the new VIP after allocation.
+    @Test("onVIPsChanged is called with a set containing the new VIP after allocation")
     func onVIPsChangedCalledAfterAllocation() async throws {
         let svc = makeService(name: "lb-svc", uid: "uid-alloc", type: "LoadBalancer")
         let fakeClient = FakeK8sServiceClient(services: [svc], resourceVersion: "1")
@@ -369,14 +369,14 @@ struct ServiceStatusReconcilerTests {
         try await Task.sleep(for: .milliseconds(300))
         task.cancel()
 
-        // 採番後に少なくとも1回コールバックが呼ばれ、新 VIP が含まれていること
-        #expect(!recorder.calls.isEmpty, "onVIPsChanged が呼ばれていない")
+        // Callback must be invoked at least once after allocation and must contain the new VIP
+        #expect(!recorder.calls.isEmpty, "onVIPsChanged was not called")
         let lastCall = recorder.calls.last ?? []
-        #expect(lastCall.contains("192.168.100.200"), "採番した VIP がコールバックに含まれていない")
+        #expect(lastCall.contains("192.168.100.200"), "allocated VIP is missing from the callback")
     }
 
-    /// Service 削除後に onVIPsChanged が縮んだ VIP 集合(空)で呼ばれること。
-    @Test("Service 削除後に onVIPsChanged が解放後の VIP 集合で呼ばれる")
+    /// Verify that onVIPsChanged is called with the shrunken (empty) VIP set after Service deletion.
+    @Test("onVIPsChanged is called with the released VIP set after Service deletion")
     func onVIPsChangedCalledAfterDeletion() async throws {
         let svc = makeService(name: "lb-del", uid: "uid-del", type: "LoadBalancer")
         let fakeClient = ControlledFakeK8sServiceClient(services: [svc], resourceVersion: "1")
@@ -396,25 +396,25 @@ struct ServiceStatusReconcilerTests {
 
         let task = Task { await reconciler.run() }
 
-        // relist + PATCH 完了まで待つ
+        // Wait for relist + PATCH to complete
         try await Task.sleep(for: .milliseconds(300))
 
-        // watch 経由で削除イベントを送る
+        // Send a deletion event via watch
         fakeClient.sendWatchEvent(.deleted(svc))
 
-        // 削除通知の処理完了まで待つ
+        // Wait for deletion notification to be processed
         try await Task.sleep(for: .milliseconds(200))
         task.cancel()
 
-        // 採番コールバック + 削除コールバックの2回以上呼ばれていること
-        #expect(recorder.calls.count >= 2, "削除後のコールバックが呼ばれていない (呼ばれた回数: \(recorder.calls.count))")
-        // 最後のコールバックは VIP が空のはず (唯一の Service が削除された)
+        // Allocation callback + deletion callback must have been called at least twice
+        #expect(recorder.calls.count >= 2, "callback after deletion was not called (call count: \(recorder.calls.count))")
+        // The last callback should have an empty VIP set (the only Service was deleted)
         let lastCall = recorder.calls.last ?? []
-        #expect(lastCall.isEmpty, "削除後の VIP 集合が空でない: \(lastCall)")
+        #expect(lastCall.isEmpty, "VIP set after deletion is not empty: \(lastCall)")
     }
 
-    /// LoadBalancer → 非 LoadBalancer 変更で VIP が解放され onVIPsChanged が呼ばれること。
-    @Test("LoadBalancer から ClusterIP へ変更すると onVIPsChanged が解放後の VIP 集合で呼ばれる")
+    /// Verify that changing LoadBalancer to non-LoadBalancer releases the VIP and calls onVIPsChanged.
+    @Test("onVIPsChanged is called with the released VIP set when changing from LoadBalancer to ClusterIP")
     func onVIPsChangedCalledAfterTypeChange() async throws {
         let lbSvc = makeService(name: "lb-type", uid: "uid-type", type: "LoadBalancer")
         let fakeClient = ControlledFakeK8sServiceClient(services: [lbSvc], resourceVersion: "1")
@@ -434,26 +434,26 @@ struct ServiceStatusReconcilerTests {
 
         let task = Task { await reconciler.run() }
 
-        // relist + PATCH 完了まで待つ
+        // Wait for relist + PATCH to complete
         try await Task.sleep(for: .milliseconds(300))
 
-        // watch 経由で type=ClusterIP に変わった modified イベントを送る
+        // Send a modified event via watch with type changed to ClusterIP
         let clusterIPSvc = makeService(name: "lb-type", uid: "uid-type", type: "ClusterIP")
         fakeClient.sendWatchEvent(.modified(clusterIPSvc))
 
         try await Task.sleep(for: .milliseconds(200))
         task.cancel()
 
-        // type 変更後のコールバックで VIP が空のはず
-        #expect(recorder.calls.count >= 2, "type 変更後のコールバックが呼ばれていない (呼ばれた回数: \(recorder.calls.count))")
+        // The callback after the type change should have an empty VIP set
+        #expect(recorder.calls.count >= 2, "callback after type change was not called (call count: \(recorder.calls.count))")
         let lastCall = recorder.calls.last ?? []
-        #expect(lastCall.isEmpty, "type 変更後の VIP 集合が空でない: \(lastCall)")
+        #expect(lastCall.isEmpty, "VIP set after type change is not empty: \(lastCall)")
     }
 
-    /// PATCH 409 リトライ上限超過で VIP がプールに返り、次の採番で再利用されること。
-    @Test("PATCH 409 リトライ上限超過で VIP がプールへ返る")
+    /// Verify that VIP is returned to the pool when PATCH 409 retry limit is exceeded.
+    @Test("VIP is returned to the pool when PATCH 409 retry limit is exceeded")
     func vipReturnedToPoolOnPatchRetryExhausted() async throws {
-        // maxRetries(5) 回以上 409 を返すスタブ
+        // Stub that returns 409 more than maxRetries(5) times
         let fakeRest   = FakeRawRestClient()
         fakeRest.patchStatusCode = 409
 
@@ -467,19 +467,19 @@ struct ServiceStatusReconcilerTests {
             rawRestClient: fakeRest,
             subnet: "192.168.100.0",
             vipStart: 200,
-            vipEnd: 200, // プールに1つしかない
+            vipEnd: 200, // only one VIP in the pool
             onVIPsChanged: { vips in await recorder.callback(vips) },
             logger: logger
         )
 
         let task = Task { await reconciler.run() }
-        // maxRetries(5) 回 GET+PATCH する時間を確保する
+        // Allow enough time to perform GET+PATCH maxRetries(5) times
         try await Task.sleep(for: .milliseconds(500))
         task.cancel()
 
-        // リトライ上限超過後に onVIPsChanged が呼ばれ、VIP が空(解放済み)のはず
-        #expect(!recorder.calls.isEmpty, "onVIPsChanged が1度も呼ばれていない")
+        // After retry limit exhaustion, onVIPsChanged must be called with an empty VIP set (released)
+        #expect(!recorder.calls.isEmpty, "onVIPsChanged was never called")
         let lastCall = recorder.calls.last ?? []
-        #expect(lastCall.isEmpty, "リトライ超過後も VIP が解放されていない: \(lastCall)")
+        #expect(lastCall.isEmpty, "VIP was not released after retry exhaustion: \(lastCall)")
     }
 }

@@ -1,12 +1,12 @@
 // PodRuntimeTests — placeholder
-// 実際のテストは PodRuntime 統合テスト(e2e-m2)で行う。
-// 単体テストは vm-track が #17 で追加する予定。
+// Actual tests are covered by PodRuntime integration tests (e2e-m2).
+// Unit tests will be added by vm-track in #17.
 import Testing
 
 @Suite("PodRuntime")
 struct PodRuntimeTests {
     @Test("placeholder")
     func placeholder() {
-        // 空テスト — e2e-m2 が統合検証を担う
+        // empty test — e2e-m2 handles integration verification
     }
 }

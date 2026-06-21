@@ -1,20 +1,20 @@
-// ControlPlaneReadinessTests — ControlPlaneReadiness ユニットテスト
+// ControlPlaneReadinessTests — ControlPlaneReadiness unit tests
 //
-// 対象:
-//   - Phase A (apiserver /readyz) ポーリング
-//     * unreachable → reachable-not-ready → ready のフェーズ遷移
-//     * タイムアウト → success=false、全コンポーネント notReady
-//   - Phase B (mirror pod Ready 待機)
-//     * コンポーネントが 1 つずつ Ready になるシナリオ
-//     * 全 5 コンポーネントが揃ったら success=true
-//     * タイムアウト → success=false、未 Ready コンポーネント一覧
-//   - onProgress コールバックが期待する順序で呼ばれること
+// Coverage:
+//   - Phase A (apiserver /readyz) polling
+//     * phase transitions: unreachable → reachable-not-ready → ready
+//     * timeout → success=false, all components notReady
+//   - Phase B (mirror pod Ready wait)
+//     * scenario where components become Ready one by one
+//     * success=true when all 5 components are Ready
+//     * timeout → success=false, list of not-yet-Ready components
+//   - onProgress callback is called in the expected order
 //
-// テストフレームワーク: Swift Testing (import Testing, @Suite/@Test/#expect)
-// スタイル: Tests/PodControllerTests/ProbeRunnerTests.swift に準拠
+// Test framework: Swift Testing (import Testing, @Suite/@Test/#expect)
+// Style: follows Tests/PodControllerTests/ProbeRunnerTests.swift
 //
-// 注意: Task.sleep に依存する実装のためタイムアウトは短く (< 2s) 設定し、
-//       テスト全体が 30s 以内に完了するようにする。
+// Note: because the implementation depends on Task.sleep, timeouts are set short (< 2s)
+//       so the entire test suite completes within 30s.
 
 import Foundation
 import Logging
@@ -24,15 +24,15 @@ import Testing
 
 // MARK: - ScriptedHealthClient
 
-/// 各 get(path:) 呼び出しに対してプリセットした応答シーケンスを返すクライアント。
+/// Client that returns a preset response sequence for each get(path:) call.
 ///
-/// responses が尽きたら末尾要素を繰り返す。
-/// スレッドセーフ: NSLock で保護。
+/// When responses are exhausted the last element is repeated.
+/// Thread-safe: protected with NSLock.
 final class ScriptedHealthClient: RawRestClient, @unchecked Sendable {
     enum Response: Sendable {
-        /// 正常な HTTP レスポンス。
+        /// A successful HTTP response.
         case http(statusCode: Int, body: Data?)
-        /// 例外をスロー (接続拒否 / TLS エラーなどをシミュレート)。
+        /// Throws an exception (simulates connection refused / TLS errors, etc.).
         case error(String)
     }
 
@@ -80,31 +80,31 @@ final class ScriptedHealthClient: RawRestClient, @unchecked Sendable {
 
 // MARK: - PathRoutedHealthClient
 
-/// パスによって応答を切り替えるクライアント。
+/// Client that routes responses based on path.
 ///
-/// /readyz および /livez は ScriptedHealthClient 同様のシーケンス応答。
-/// /api/v1/namespaces/kube-system/pods/<name> は podResponders テーブルで解決。
-/// podResponders に登録されていないパスは 404 を返す。
-/// スレッドセーフ: NSLock で保護。
+/// /readyz and /livez use sequential responses like ScriptedHealthClient.
+/// /api/v1/namespaces/kube-system/pods/<name> is resolved via the podResponders table.
+/// Paths not registered in podResponders return 404.
+/// Thread-safe: protected with NSLock.
 final class PathRoutedHealthClient: RawRestClient, @unchecked Sendable {
     enum Response: Sendable {
         case http(statusCode: Int, body: Data?)
         case error(String)
     }
 
-    /// /readyz・/livez 用シーケンス応答。
+    /// Sequential responses for /readyz and /livez.
     private let lock = NSLock()
     private var healthResponses: [Response]
 
-    /// pod 名 → シーケンス応答。呼び出しごとに先頭を消費し末尾を繰り返す。
+    /// pod name → sequential responses. Consumes from the front on each call and repeats the last.
     private var podResponders: [String: [Response]]
 
-    /// listPods (/api/v1/namespaces/kube-system/pods) 用シーケンス応答。
-    /// nil の場合は常に error をスロー(大 LIST 失敗シミュレーション)。
+    /// Sequential responses for listPods (/api/v1/namespaces/kube-system/pods).
+    /// When nil, always throws an error (simulates large LIST failure).
     private var listPodsResponses: [Response]?
 
-    /// /serviceaccounts/ GET 用シーケンス応答(Phase C)。
-    /// デフォルトは常に 200(default SA は既存)で、既存の happy-path テストを通す。
+    /// Sequential responses for /serviceaccounts/ GET (Phase C).
+    /// Default is always 200 (default SA already exists) to pass existing happy-path tests.
     private var serviceAccountResponses: [Response]
 
     init(
@@ -213,7 +213,7 @@ final class PathRoutedHealthClient: RawRestClient, @unchecked Sendable {
 
 private enum PodFixtures {
 
-    /// 単一 pod が Running+Ready な JSON。
+    /// JSON for a single pod that is Running+Ready.
     static func readyPodJSON(name: String) -> Data {
         """
         {
@@ -227,7 +227,7 @@ private enum PodFixtures {
         """.data(using: .utf8)!
     }
 
-    /// 単一 pod が Pending な JSON。
+    /// JSON for a single pod that is Pending.
     static func pendingPodJSON(name: String) -> Data {
         """
         {
@@ -239,7 +239,7 @@ private enum PodFixtures {
         """.data(using: .utf8)!
     }
 
-    /// per-pod GET が全コンポーネント Ready を返す podResponders テーブルを生成。
+    /// Generates a podResponders table where per-pod GET returns Ready for all components.
     static func allReadyResponders(nodeName: String) -> [String: [PathRoutedHealthClient.Response]] {
         var table: [String: [PathRoutedHealthClient.Response]] = [:]
         for component in ControlPlaneComponent.allCases {
@@ -249,7 +249,7 @@ private enum PodFixtures {
         return table
     }
 
-    /// 指定コンポーネントだけ Ready、残りは Pending の podResponders テーブル。
+    /// podResponders table where only the specified components are Ready; the rest are Pending.
     static func onlyReadyResponders(
         ready: Set<ControlPlaneComponent>,
         nodeName: String
@@ -267,7 +267,7 @@ private enum PodFixtures {
     }
 }
 
-// MARK: - ControlPlaneReadiness テスト
+// MARK: - ControlPlaneReadiness Tests
 
 @Suite("ControlPlaneReadiness")
 struct ControlPlaneReadinessTests {
@@ -275,16 +275,16 @@ struct ControlPlaneReadinessTests {
     private let logger = Logger(label: "test.cp-readiness")
     private let nodeName = "kanata-test"
 
-    // MARK: - Phase A: apiserver 待機
+    // MARK: - Phase A: apiserver wait
 
-    @Test("Phase A: unreachable → notReady → ready のフェーズ遷移")
+    @Test("Phase A: phase transitions unreachable → notReady → ready")
     func phaseATransitions() async {
-        // Phase A: 3回でok。Phase B: 全コンポーネント即 Ready。
+        // Phase A: succeeds on the 3rd attempt. Phase B: all components immediately Ready.
         let client = PathRoutedHealthClient(
             healthResponses: [
-                .error("connection refused"),           // /readyz 1回目
-                .http(statusCode: 503, body: nil),      // /readyz 2回目
-                .http(statusCode: 200, body: nil),      // /readyz 3回目 → Phase A 完了
+                .error("connection refused"),           // /readyz attempt 1
+                .http(statusCode: 503, body: nil),      // /readyz attempt 2
+                .http(statusCode: 200, body: nil),      // /readyz attempt 3 → Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -302,31 +302,31 @@ struct ControlPlaneReadinessTests {
             progressEvents.append(event)
         }
 
-        #expect(result.success, "全コンポーネントが Ready になり success=true であること")
+        #expect(result.success, "all components became Ready so success should be true")
 
-        // apiserverWaiting が少なくとも 3 回呼ばれた
+        // apiserverWaiting called at least 3 times
         let waitingEvents = progressEvents.compactMap {
             if case .apiserverWaiting(let a) = $0 { return a } else { return nil }
         }
-        #expect(waitingEvents.count >= 3, "apiserverWaiting が 3 回以上呼ばれること")
+        #expect(waitingEvents.count >= 3, "apiserverWaiting should be called 3 or more times")
 
-        // apiserverReady が呼ばれた
+        // apiserverReady was called
         let hasApiserverReady = progressEvents.contains {
             if case .apiserverReady = $0 { return true } else { return false }
         }
-        #expect(hasApiserverReady, "apiserverReady イベントが発生すること")
+        #expect(hasApiserverReady, "apiserverReady event should fire")
     }
 
-    @Test("Phase A タイムアウト: apiserver が一度も応答しない → success=false")
+    @Test("Phase A timeout: apiserver never responds → success=false")
     func phaseATimeout() async {
-        // 常に接続拒否
+        // always connection refused
         let client = ScriptedHealthClient([.error("connection refused")])
         nonisolated(unsafe) var progressEvents: [ReadinessProgress] = []
 
         let waiter = ControlPlaneReadiness(
             client: client,
             nodeName: nodeName,
-            timeout: .milliseconds(100),   // 100ms で即タイムアウト
+            timeout: .milliseconds(100),   // timeout immediately after 100ms
             pollInterval: .milliseconds(10),
             logger: logger
         )
@@ -335,43 +335,43 @@ struct ControlPlaneReadinessTests {
             progressEvents.append(event)
         }
 
-        #expect(!result.success, "タイムアウト時は success=false")
+        #expect(!result.success, "success should be false on timeout")
         #expect(result.notReady.count == ControlPlaneComponent.allCases.count,
-                "タイムアウト時は全コンポーネントが notReady")
+                "all components should be notReady on timeout")
 
-        // apiserverReady は呼ばれない
+        // apiserverReady is not called
         let hasApiserverReady = progressEvents.contains {
             if case .apiserverReady = $0 { return true } else { return false }
         }
-        #expect(!hasApiserverReady, "タイムアウト時 apiserverReady は呼ばれない")
+        #expect(!hasApiserverReady, "apiserverReady should not be called on timeout")
     }
 
-    // MARK: - Phase B: コンポーネント Ready 待機
+    // MARK: - Phase B: component Ready wait
 
-    @Test("Phase B: コンポーネントが 1 つずつ Ready になる")
+    @Test("Phase B: components become Ready one by one")
     func phaseBComponentsAppearOneByOne() async {
-        // Phase A: 即成功
+        // Phase A: succeeds immediately
         // Phase B:
-        //   1回目: etcd のみ Ready、残りは Pending
-        //   2回目: etcd は latch 済みでスキップ。apiserver が Ready に。残りは Pending。
-        //   3回目以降: 全コンポーネント Ready に。
+        //   attempt 1: only etcd is Ready; the rest are Pending
+        //   attempt 2: etcd is already latched and skipped; apiserver becomes Ready; rest remain Pending
+        //   attempt 3+: all components become Ready
         //
-        // 各 pod の応答シーケンスを設定する。
+        // Set up the response sequence for each pod.
         let nodeName = nodeName
         var podResponders: [String: [PathRoutedHealthClient.Response]] = [:]
 
-        // etcd: 1回目から Ready
+        // etcd: Ready from attempt 1
         let etcdName = "etcd-\(nodeName)"
         podResponders[etcdName] = [.http(statusCode: 200, body: PodFixtures.readyPodJSON(name: etcdName))]
 
-        // kube-apiserver: 1回目 Pending → 2回目以降 Ready
+        // kube-apiserver: Pending on attempt 1 → Ready from attempt 2
         let apiName = "kube-apiserver-\(nodeName)"
         podResponders[apiName] = [
             .http(statusCode: 200, body: PodFixtures.pendingPodJSON(name: apiName)),
             .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: apiName)),
         ]
 
-        // 残りのコンポーネント: 1回目・2回目 Pending → 3回目以降 Ready
+        // remaining components: Pending on attempts 1 and 2 → Ready from attempt 3
         for component in [ControlPlaneComponent.kubeControllerManager, .kubeScheduler, .coredns] {
             let name = "\(component.staticPodName)-\(nodeName)"
             podResponders[name] = [
@@ -404,23 +404,23 @@ struct ControlPlaneReadinessTests {
             }
         }
 
-        #expect(result.success, "全コンポーネントが Ready になり success=true")
+        #expect(result.success, "all components became Ready so success should be true")
         #expect(componentReadyEvents.count == ControlPlaneComponent.allCases.count,
-                "componentReady が 5 回呼ばれること")
+                "componentReady should be called 5 times")
 
-        // etcd が最初に Ready になっているはず
-        #expect(componentReadyEvents.first == .etcd, "etcd が最初に Ready になること")
+        // etcd should be the first to become Ready
+        #expect(componentReadyEvents.first == .etcd, "etcd should become Ready first")
 
-        // 各コンポーネントの componentReady は 1 回ずつ
+        // componentReady for each component fires exactly once
         for component in ControlPlaneComponent.allCases {
             let count = componentReadyEvents.filter { $0 == component }.count
-            #expect(count == 1, "\(component) の componentReady は 1 回だけ呼ばれること")
+            #expect(count == 1, "componentReady for \(component) should be called exactly once")
         }
     }
 
-    @Test("Phase B タイムアウト: 一部コンポーネントが Ready にならない → structured result")
+    @Test("Phase B timeout: some components never become Ready → structured result")
     func phaseBTimeout() async {
-        // Phase A: 即成功、Phase B: etcd のみ Ready のまま永続。他は Pending。
+        // Phase A: succeeds immediately; Phase B: only etcd stays Ready forever; others remain Pending.
         let nodeName = nodeName
         var podResponders: [String: [PathRoutedHealthClient.Response]] = [:]
 
@@ -453,21 +453,21 @@ struct ControlPlaneReadinessTests {
             }
         }
 
-        #expect(!result.success, "タイムアウト時は success=false")
+        #expect(!result.success, "success should be false on timeout")
 
-        // notReady に etcd 以外が含まれる
+        // notReady contains all components except etcd
         let notReadyComponents = Set(result.notReady)
-        #expect(!notReadyComponents.contains(.etcd), "etcd は Ready なので notReady に含まれない")
+        #expect(!notReadyComponents.contains(.etcd), "etcd is Ready so it should not be in notReady")
         #expect(notReadyComponents.contains(.kubeApiserver))
         #expect(notReadyComponents.contains(.kubeControllerManager))
         #expect(notReadyComponents.contains(.kubeScheduler))
         #expect(notReadyComponents.contains(.coredns))
 
-        // components の count は全コンポーネント数
+        // components count equals the total number of components
         #expect(result.components.count == ControlPlaneComponent.allCases.count)
     }
 
-    @Test("Phase B: 全コンポーネントが最初から Ready → 即 success=true")
+    @Test("Phase B: all components are Ready from the start → immediate success=true")
     func phaseBAllReadyImmediately() async {
         let client = PathRoutedHealthClient(
             healthResponses: [.http(statusCode: 200, body: nil)],
@@ -485,17 +485,17 @@ struct ControlPlaneReadinessTests {
         let result = await waiter.wait { _ in }
 
         #expect(result.success)
-        #expect(result.notReady.isEmpty, "全コンポーネントが Ready なので notReady は空")
+        #expect(result.notReady.isEmpty, "notReady should be empty since all components are Ready")
     }
 
-    // MARK: - progress コールバックの順序
+    // MARK: - progress callback ordering
 
-    @Test("progress コールバックが apiserverWaiting → apiserverReady → componentReady の順で呼ばれる")
+    @Test("progress callbacks are called in the order: apiserverWaiting → apiserverReady → componentReady")
     func progressCallbackOrder() async {
         let client = PathRoutedHealthClient(
             healthResponses: [
-                .error("not yet"),                   // /readyz 1回目 → unreachable
-                .http(statusCode: 200, body: nil),   // /readyz 2回目 → Phase A 完了
+                .error("not yet"),                   // /readyz attempt 1 → unreachable
+                .http(statusCode: 200, body: nil),   // /readyz attempt 2 → Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -514,18 +514,18 @@ struct ControlPlaneReadinessTests {
             events.append(event)
         }
 
-        // 最初のイベントは apiserverWaiting
+        // first event is apiserverWaiting
         if let first = events.first {
             if case .apiserverWaiting = first {
                 // ok
             } else {
-                Issue.record("最初のイベントは apiserverWaiting であること。実際: \(first)")
+                Issue.record("the first event should be apiserverWaiting; actual: \(first)")
             }
         } else {
-            Issue.record("progress イベントが 1 つも呼ばれなかった")
+            Issue.record("no progress events were fired at all")
         }
 
-        // apiserverReady は apiserverWaiting の後
+        // apiserverReady comes after apiserverWaiting
         let apiserverReadyIdx = events.firstIndex {
             if case .apiserverReady = $0 { return true } else { return false }
         }
@@ -535,28 +535,28 @@ struct ControlPlaneReadinessTests {
 
         if let waitingIdx = lastWaitingIdx, let readyIdx = apiserverReadyIdx {
             #expect(waitingIdx < readyIdx,
-                    "apiserverWaiting は apiserverReady の前に来ること")
+                    "apiserverWaiting should come before apiserverReady")
         }
 
-        // componentReady は apiserverReady の後
+        // componentReady comes after apiserverReady
         let firstComponentReadyIdx = events.firstIndex {
             if case .componentReady = $0 { return true } else { return false }
         }
         if let readyIdx = apiserverReadyIdx, let componentIdx = firstComponentReadyIdx {
             #expect(readyIdx < componentIdx,
-                    "apiserverReady は componentReady の前に来ること")
+                    "apiserverReady should come before componentReady")
         }
     }
 
-    @Test("progress: apiserverWaiting の attempt は 1 起算で単調増加する")
+    @Test("progress: apiserverWaiting attempt starts at 1 and increases monotonically")
     func progressAttemptMonotonicallyIncreasing() async {
-        // 3 回失敗してから成功
+        // 3 failures then success
         let client = PathRoutedHealthClient(
             healthResponses: [
                 .error("refused"),
                 .http(statusCode: 503, body: nil),
                 .error("refused again"),
-                .http(statusCode: 200, body: nil),   // Phase A 完了
+                .http(statusCode: 200, body: nil),   // Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -577,38 +577,38 @@ struct ControlPlaneReadinessTests {
             }
         }
 
-        #expect(attempts.count >= 3, "少なくとも 3 回 apiserverWaiting が呼ばれること")
-        // 1 起算で連続
-        #expect(attempts.first == 1, "attempt は 1 から始まること")
+        #expect(attempts.count >= 3, "apiserverWaiting should be called at least 3 times")
+        // starts at 1 and is consecutive
+        #expect(attempts.first == 1, "attempt should start at 1")
         for i in 1..<attempts.count {
             #expect(attempts[i] == attempts[i - 1] + 1,
-                    "attempt は単調増加: \(attempts[i-1]) → \(attempts[i])")
+                    "attempt should increase monotonically: \(attempts[i-1]) → \(attempts[i])")
         }
     }
 
-    // MARK: - ReadinessResult の補助プロパティ
+    // MARK: - ReadinessResult auxiliary properties
 
-    @Test("ReadinessResult.notReady: 未 Ready コンポーネントが返る")
+    @Test("ReadinessResult.notReady: returns not-yet-Ready components")
     func readinessResultNotReadyProp() {
         let statuses = ControlPlaneComponent.allCases.map { c in
             ComponentStatus(
                 component: c,
-                isReady: c == .etcd,  // etcd だけ Ready
+                isReady: c == .etcd,  // only etcd is Ready
                 podName: "\(c.rawValue)-node"
             )
         }
         let result = ReadinessResult(success: false, components: statuses, elapsed: .seconds(1))
 
         #expect(result.notReady.count == ControlPlaneComponent.allCases.count - 1,
-                "etcd 以外が notReady に含まれること")
-        #expect(!result.notReady.contains(.etcd), "etcd は notReady に含まれない")
+                "all components except etcd should be in notReady")
+        #expect(!result.notReady.contains(.etcd), "etcd should not be in notReady")
         #expect(result.notReady.contains(.kubeApiserver))
         #expect(result.notReady.contains(.kubeControllerManager))
         #expect(result.notReady.contains(.kubeScheduler))
         #expect(result.notReady.contains(.coredns))
     }
 
-    @Test("ReadinessResult: success=true のとき notReady は空")
+    @Test("ReadinessResult: notReady is empty when success=true")
     func readinessResultSuccessNotReadyEmpty() {
         let statuses = ControlPlaneComponent.allCases.map { c in
             ComponentStatus(component: c, isReady: true, podName: "\(c.rawValue)-node")
@@ -619,12 +619,12 @@ struct ControlPlaneReadinessTests {
         #expect(result.notReady.isEmpty)
     }
 
-    // MARK: - Phase B: per-pod GET エラー (transient) は継続として扱う
+    // MARK: - Phase B: transient per-pod GET errors are treated as continuations
 
-    @Test("Phase B: per-pod GET が一時的に失敗しても待ち続ける")
+    @Test("Phase B: continues waiting even when per-pod GET temporarily fails")
     func phaseBGetPodTransientError() async {
-        // Phase A: 即成功
-        // 各 pod: 1回目はエラー → 2回目以降は Ready
+        // Phase A: succeeds immediately
+        // each pod: error on attempt 1 → Ready from attempt 2
         let nodeName = nodeName
         var podResponders: [String: [PathRoutedHealthClient.Response]] = [:]
         for component in ControlPlaneComponent.allCases {
@@ -650,21 +650,21 @@ struct ControlPlaneReadinessTests {
 
         let result = await waiter.wait { _ in }
 
-        #expect(result.success, "一時的な getPod エラーがあっても最終的に成功すること")
+        #expect(result.success, "should eventually succeed even with transient getPod errors")
     }
 
-    // MARK: - 回帰防止: 大 listPods が常に失敗しても小 getPod で全コンポーネント確定
+    // MARK: - Regression guard: large listPods always failing, small getPod succeeds
 
-    @Test("大 listPods が常に失敗しても小 getPod が成功すれば全コンポーネント確定して success になる")
+    @Test("all components are confirmed and success=true when small getPod succeeds even though large listPods always fails")
     func largeListFailsButSmallGetSucceeds() async {
-        // 実機で直したかった核心の回帰防止テスト。
-        // listPodsResponses = nil → 全 listPods 呼び出しが error をスローする設定。
-        // per-pod GET は全コンポーネント Ready を返す。
-        // → waitForComponents が success=true を返せることを確認する。
+        // Core regression-guard test for the fix applied on real hardware.
+        // listPodsResponses = nil → all listPods calls throw an error.
+        // per-pod GET returns all components Ready.
+        // → verify that waitForComponents can return success=true.
         let client = PathRoutedHealthClient(
-            healthResponses: [.http(statusCode: 200, body: nil)],   // Phase A: 即成功
+            healthResponses: [.http(statusCode: 200, body: nil)],   // Phase A: succeeds immediately
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName),
-            listPodsResponses: nil  // listPods は常に失敗
+            listPodsResponses: nil  // listPods always fails
         )
 
         let waiter = ControlPlaneReadiness(
@@ -678,22 +678,22 @@ struct ControlPlaneReadinessTests {
         let result = await waiter.wait { _ in }
 
         #expect(result.success,
-                "大 listPods が常に失敗しても、小 getPod が成功すれば success=true になること")
-        #expect(result.notReady.isEmpty, "全コンポーネントが Ready なので notReady は空")
+                "should be success=true when small getPod succeeds even though large listPods always fails")
+        #expect(result.notReady.isEmpty, "notReady should be empty since all components are Ready")
     }
 
-    // MARK: - Phase C: default ServiceAccount 待機
+    // MARK: - Phase C: default ServiceAccount wait
 
-    @Test("Phase C: SA が遅れて作成される(404→404→200)→ success=true")
+    @Test("Phase C: SA is created after a delay (404→404→200) → success=true")
     func phaseCServiceAccountDelayed() async {
-        // Phase A/B 即成功。default SA は 2 回 404 のあと 200 になる。
+        // Phase A/B succeed immediately. default SA returns 404 twice then 200.
         let client = PathRoutedHealthClient(
             healthResponses: [.http(statusCode: 200, body: nil)],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName),
             serviceAccountResponses: [
-                .http(statusCode: 404, body: nil),   // 1回目: まだ未作成
-                .http(statusCode: 404, body: nil),   // 2回目: まだ未作成
-                .http(statusCode: 200, body: nil),   // 3回目: 作成された
+                .http(statusCode: 404, body: nil),   // attempt 1: not yet created
+                .http(statusCode: 404, body: nil),   // attempt 2: not yet created
+                .http(statusCode: 200, body: nil),   // attempt 3: created
             ]
         )
 
@@ -708,9 +708,9 @@ struct ControlPlaneReadinessTests {
 
         let result = await waiter.wait { events.append($0) }
 
-        #expect(result.success, "SA が最終的に作成されれば success=true")
+        #expect(result.success, "should be success=true when SA is eventually created")
 
-        // serviceAccountWaiting が componentReady の後に来ること
+        // serviceAccountWaiting comes after componentReady
         let firstSAWaitIdx = events.firstIndex {
             if case .serviceAccountWaiting = $0 { return true } else { return false }
         }
@@ -718,21 +718,21 @@ struct ControlPlaneReadinessTests {
             if case .componentReady = events[$0] { return true } else { return false }
         }
         if let saIdx = firstSAWaitIdx, let compIdx = lastComponentIdx {
-            #expect(compIdx < saIdx, "serviceAccountWaiting は componentReady の後に来ること")
+            #expect(compIdx < saIdx, "serviceAccountWaiting should come after componentReady")
         } else {
-            Issue.record("serviceAccountWaiting / componentReady イベントが揃わなかった")
+            Issue.record("serviceAccountWaiting / componentReady events were not both present")
         }
 
-        // defaultServiceAccountReady が最後に発火すること
+        // defaultServiceAccountReady fires last
         let hasSAReady = events.contains {
             if case .defaultServiceAccountReady = $0 { return true } else { return false }
         }
-        #expect(hasSAReady, "defaultServiceAccountReady イベントが発火すること")
+        #expect(hasSAReady, "defaultServiceAccountReady event should fire")
     }
 
-    @Test("Phase C タイムアウト: SA が作成されない → success=false(CP は Ready)")
+    @Test("Phase C timeout: SA is never created → success=false (CP is Ready)")
     func phaseCServiceAccountTimeout() async {
-        // Phase A/B 即成功だが default SA は永遠に 404。
+        // Phase A/B succeed immediately but default SA returns 404 forever.
         let client = PathRoutedHealthClient(
             healthResponses: [.http(statusCode: 200, body: nil)],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName),
@@ -749,37 +749,37 @@ struct ControlPlaneReadinessTests {
 
         let result = await waiter.wait { _ in }
 
-        #expect(!result.success, "SA が作成されなければ success=false")
-        // CP コンポーネント自体は Ready だったので notReady は空のまま
-        #expect(result.notReady.isEmpty, "Phase B は通過しているので CP コンポーネントは全 Ready")
+        #expect(!result.success, "should be success=false when SA is never created")
+        // CP components themselves were Ready so notReady remains empty
+        #expect(result.notReady.isEmpty, "CP components are all Ready because Phase B was passed")
     }
 }
 
-// MARK: - ControlPlaneComponent テスト
+// MARK: - ControlPlaneComponent Tests
 
 @Suite("ControlPlaneComponent")
 struct ControlPlaneComponentTests {
 
-    @Test("allCases が 5 コンポーネントを含む")
+    @Test("allCases contains 5 components")
     func allCasesCount() {
         #expect(ControlPlaneComponent.allCases.count == 5)
     }
 
-    @Test("staticPodName が rawValue と一致する")
+    @Test("staticPodName matches rawValue")
     func staticPodName() {
         for component in ControlPlaneComponent.allCases {
             #expect(component.staticPodName == component.rawValue)
         }
     }
 
-    @Test("description が rawValue と一致する")
+    @Test("description matches rawValue")
     func description() {
         for component in ControlPlaneComponent.allCases {
             #expect(component.description == component.rawValue)
         }
     }
 
-    @Test("mirror pod 名が <component>-<nodeName> の形式")
+    @Test("mirror pod name has the format <component>-<nodeName>")
     func mirrorPodName() {
         let nodeName = "my-node"
         for component in ControlPlaneComponent.allCases {

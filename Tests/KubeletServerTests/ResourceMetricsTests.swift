@@ -7,9 +7,9 @@ import Testing
 @Suite("ResourceMetrics")
 struct ResourceMetricsTests {
 
-    // MARK: - 固定スナップショット
+    // MARK: - Fixed snapshot
 
-    /// 固定スナップショット: コンテナ 2 件
+    /// Fixed snapshot: 2 containers
     private func makeSnapshot() -> NodeMetricsSnapshot {
         let ts = Date(timeIntervalSince1970: 1_700_000_000)
         let start1 = Date(timeIntervalSince1970: 1_699_999_000)
@@ -41,9 +41,9 @@ struct ResourceMetricsTests {
         )
     }
 
-    // MARK: - HELP / TYPE ヘッダ
+    // MARK: - HELP / TYPE headers
 
-    @Test("5 メトリクスの HELP 行がすべて含まれる")
+    @Test("all HELP lines for 5 metrics are present")
     func helpLines() {
         let out = ResourceMetrics.render(snapshot: makeSnapshot())
         #expect(out.contains("# HELP node_cpu_usage_seconds_total"))
@@ -53,7 +53,7 @@ struct ResourceMetricsTests {
         #expect(out.contains("# HELP container_start_time_seconds"))
     }
 
-    @Test("5 メトリクスの TYPE 行がすべて含まれる")
+    @Test("all TYPE lines for 5 metrics are present")
     func typeLines() {
         let out = ResourceMetrics.render(snapshot: makeSnapshot())
         #expect(out.contains("# TYPE node_cpu_usage_seconds_total counter"))
@@ -63,9 +63,9 @@ struct ResourceMetricsTests {
         #expect(out.contains("# TYPE container_start_time_seconds gauge"))
     }
 
-    // MARK: - タイムスタンプ (ms)
+    // MARK: - Timestamp (ms)
 
-    @Test("各行末尾に Unix ミリ秒タイムスタンプが付く")
+    @Test("each line ends with a Unix millisecond timestamp")
     func millisecondTimestamp() {
         let ts = Date(timeIntervalSince1970: 1_700_000_000)
         let snapshot = NodeMetricsSnapshot(
@@ -80,38 +80,38 @@ struct ResourceMetricsTests {
         #expect(out.contains("node_memory_working_set_bytes 1024 1700000000000"))
     }
 
-    // MARK: - ノードメトリクス値
+    // MARK: - Node metric values
 
-    @Test("node_cpu_usage_seconds_total の値が正しい")
+    @Test("node_cpu_usage_seconds_total value is correct")
     func nodeCPUValue() {
         let out = ResourceMetrics.render(snapshot: makeSnapshot())
-        // 123.456 → "123.456000000" の末尾ゼロ除去後 "123.456"
+        // 123.456 → trailing zeros stripped from "123.456000000" → "123.456"
         #expect(out.contains("node_cpu_usage_seconds_total 123.456 "))
     }
 
-    @Test("node_memory_working_set_bytes の値が正しい")
+    @Test("node_memory_working_set_bytes value is correct")
     func nodeMemoryValue() {
         let out = ResourceMetrics.render(snapshot: makeSnapshot())
         #expect(out.contains("node_memory_working_set_bytes 2048000000 "))
     }
 
-    // MARK: - コンテナラベル
+    // MARK: - Container labels
 
-    @Test("container_cpu_usage_seconds_total にラベルが付く")
+    @Test("container_cpu_usage_seconds_total has labels")
     func containerCPULabels() {
         let out = ResourceMetrics.render(snapshot: makeSnapshot())
         #expect(out.contains("container_cpu_usage_seconds_total{namespace=\"default\",pod=\"web-abc\",container=\"nginx\"}"))
         #expect(out.contains("container_cpu_usage_seconds_total{namespace=\"kube-system\",pod=\"coredns-xyz\",container=\"coredns\"}"))
     }
 
-    @Test("container_memory_working_set_bytes にラベルと値が付く")
+    @Test("container_memory_working_set_bytes has labels and value")
     func containerMemoryValue() {
         let out = ResourceMetrics.render(snapshot: makeSnapshot())
         #expect(out.contains("container_memory_working_set_bytes{namespace=\"default\",pod=\"web-abc\",container=\"nginx\"} 134217728 "))
         #expect(out.contains("container_memory_working_set_bytes{namespace=\"kube-system\",pod=\"coredns-xyz\",container=\"coredns\"} 67108864 "))
     }
 
-    @Test("container_start_time_seconds にラベルと値が付く")
+    @Test("container_start_time_seconds has labels and value")
     func containerStartTime() {
         let out = ResourceMetrics.render(snapshot: makeSnapshot())
         // start1 = 1_699_999_000.0 → "1699999000.0"
@@ -120,18 +120,18 @@ struct ResourceMetricsTests {
         #expect(out.contains("container_start_time_seconds{namespace=\"kube-system\",pod=\"coredns-xyz\",container=\"coredns\"} 1699999500.0 "))
     }
 
-    // MARK: - CPU 秒換算 (小数値)
+    // MARK: - CPU seconds conversion (fractional values)
 
-    @Test("container_cpu の小数値が正しく変換される")
+    @Test("fractional value of container_cpu is correctly converted")
     func containerCPUDecimal() {
         let out = ResourceMetrics.render(snapshot: makeSnapshot())
         // 0.123_456_789 → "0.123456789"
         #expect(out.contains("container_cpu_usage_seconds_total{namespace=\"kube-system\",pod=\"coredns-xyz\",container=\"coredns\"} 0.123456789 "))
     }
 
-    // MARK: - 空スナップショット (コンテナなし)
+    // MARK: - Empty snapshot (no containers)
 
-    @Test("コンテナなしのとき container 行が出力されない")
+    @Test("no container lines are output when there are no containers")
     func emptyContainers() {
         let ts = Date(timeIntervalSince1970: 1_700_000_000)
         let snapshot = NodeMetricsSnapshot(
@@ -142,37 +142,37 @@ struct ResourceMetricsTests {
         )
         let out = ResourceMetrics.render(snapshot: snapshot)
 
-        // node 行は出力される
+        // node lines are output
         #expect(out.contains("node_cpu_usage_seconds_total 50.0 "))
         #expect(out.contains("node_memory_working_set_bytes 512000000 "))
 
-        // container 行は出力されない
+        // container lines are not output
         #expect(!out.contains("container_cpu_usage_seconds_total{"))
         #expect(!out.contains("container_memory_working_set_bytes{"))
         #expect(!out.contains("container_start_time_seconds{"))
     }
 
-    // MARK: - ラベルエスケープ
+    // MARK: - Label escaping
 
-    @Test("ラベル値の二重引用符がエスケープされる")
+    @Test("double quotes in label values are escaped")
     func escapeLabelDoubleQuote() {
         let escaped = ResourceMetrics.escapeLabel("pod\"name")
         #expect(escaped == "pod\\\"name")
     }
 
-    @Test("ラベル値のバックスラッシュがエスケープされる")
+    @Test("backslashes in label values are escaped")
     func escapeLabelBackslash() {
         let escaped = ResourceMetrics.escapeLabel("path\\to")
         #expect(escaped == "path\\\\to")
     }
 
-    @Test("ラベル値の改行がエスケープされる")
+    @Test("newlines in label values are escaped")
     func escapeLabelNewline() {
         let escaped = ResourceMetrics.escapeLabel("line1\nline2")
         #expect(escaped == "line1\\nline2")
     }
 
-    @Test("エスケープが必要な名前を持つコンテナのラベルが正しく出力される")
+    @Test("labels for a container with names requiring escaping are correctly output")
     func containerWithSpecialCharsInName() {
         let ts = Date(timeIntervalSince1970: 1_700_000_000)
         let start = Date(timeIntervalSince1970: 1_699_999_000)

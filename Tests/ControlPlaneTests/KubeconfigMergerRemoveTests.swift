@@ -1,14 +1,14 @@
-// KubeconfigMergerRemoveTests — KubeconfigMerger.removeCluster ユニットテスト
+// KubeconfigMergerRemoveTests — KubeconfigMerger.removeCluster unit tests
 //
-// 対象:
-//   (a) 既存 cluster/user/context trio を削除しても他エントリが温存される（非破壊）
-//   (b) current-context が削除対象と一致する場合だけ "" に設定される
-//       — 一致しない場合は current-context は変わらない
-//   (c) エントリが存在しない場合は no-op（冪等）
-//   (d) ファイルが存在しない場合は no-op（ファイルは作成されない）
+// Coverage:
+//   (a) removing a cluster/user/context trio preserves other entries (non-destructive)
+//   (b) current-context is set to "" only when it matches the removed entry
+//       — current-context is unchanged when there is no match
+//   (c) no-op when the entry does not exist (idempotent)
+//   (d) no-op when the file does not exist (file is not created)
 //
-// テストフレームワーク: Swift Testing (import Testing, @Suite/@Test/#expect)
-// スタイル: KubeconfigMergerTests.swift に準拠
+// Test framework: Swift Testing (import Testing, @Suite/@Test/#expect)
+// Style: follows KubeconfigMergerTests.swift
 
 import ControlPlane
 import Foundation
@@ -16,7 +16,7 @@ import Logging
 import Testing
 import Yams
 
-// MARK: - ヘルパー (remove テスト専用; KubeconfigMergerTests.swift の private ヘルパーと独立)
+// MARK: - Helpers (remove tests only; independent from the private helpers in KubeconfigMergerTests.swift)
 
 private func rmTmpFile(suffix: String = "") -> String {
     FileManager.default.temporaryDirectory
@@ -66,20 +66,20 @@ private func rmContextEntry(name: String, cluster: String, user: String) -> [Str
     ["name": name, "context": ["cluster": cluster, "user": user]]
 }
 
-// MARK: - KubeconfigMerger.removeCluster テスト
+// MARK: - KubeconfigMerger.removeCluster tests
 
 @Suite("KubeconfigMerger.removeCluster")
 struct KubeconfigMergerRemoveTests {
     private let logger = Logger(label: "test.kubeconfig.remove")
 
-    // MARK: - (a) 非破壊: 他エントリが温存される
+    // MARK: - (a) Non-destructive: other entries are preserved
 
-    @Test("(a) 削除対象以外の cluster/user/context が温存される")
+    @Test("(a) cluster/user/context not targeted for removal are preserved")
     func otherEntriesPreservedAfterRemove() throws {
         let kubeconfigPath = rmTmpFile(suffix: "-remove-a")
         defer { try? FileManager.default.removeItem(atPath: kubeconfigPath) }
 
-        // kind と kanata-dev の 2 クラスタを持つ kubeconfig
+        // kubeconfig with 2 clusters: kind and kanata-dev
         let initial = rmMakeKubeconfig(
             clusters: [
                 rmClusterEntry(name: "kind", server: "https://127.0.0.1:6443"),
@@ -97,7 +97,7 @@ struct KubeconfigMergerRemoveTests {
         )
         try rmWriteYAML(initial, to: kubeconfigPath)
 
-        // kanata-dev だけ削除
+        // Remove only kanata-dev
         try KubeconfigMerger.removeCluster(
             contextName: "kanata-dev",
             clusterName: "kanata-dev",
@@ -109,21 +109,21 @@ struct KubeconfigMergerRemoveTests {
         let result = try rmLoadYAML(kubeconfigPath)
 
         let clusterNames = (result["clusters"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        #expect(clusterNames.contains("kind"), "kind cluster が消えた")
-        #expect(!clusterNames.contains("kanata-dev"), "kanata-dev cluster が残っている")
+        #expect(clusterNames.contains("kind"), "kind cluster was removed")
+        #expect(!clusterNames.contains("kanata-dev"), "kanata-dev cluster still exists")
 
         let userNames = (result["users"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        #expect(userNames.contains("kind-admin"), "kind-admin が消えた")
-        #expect(!userNames.contains("kanata-dev-admin"), "kanata-dev-admin が残っている")
+        #expect(userNames.contains("kind-admin"), "kind-admin was removed")
+        #expect(!userNames.contains("kanata-dev-admin"), "kanata-dev-admin still exists")
 
         let contextNames = (result["contexts"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        #expect(contextNames.contains("kind-kind"), "kind-kind context が消えた")
-        #expect(!contextNames.contains("kanata-dev"), "kanata-dev context が残っている")
+        #expect(contextNames.contains("kind-kind"), "kind-kind context was removed")
+        #expect(!contextNames.contains("kanata-dev"), "kanata-dev context still exists")
     }
 
-    // MARK: - (b) current-context — 一致する場合は "" に
+    // MARK: - (b) current-context — cleared to "" when it matches
 
-    @Test("(b-1) current-context が削除対象と一致する場合は \"\" に設定される")
+    @Test("(b-1) current-context is set to \"\" when it matches the removed entry")
     func currentContextClearedWhenMatches() throws {
         let kubeconfigPath = rmTmpFile(suffix: "-remove-b1")
         defer { try? FileManager.default.removeItem(atPath: kubeconfigPath) }
@@ -132,7 +132,7 @@ struct KubeconfigMergerRemoveTests {
             clusters: [rmClusterEntry(name: "kanata-dev", server: "https://192.168.100.2:6443")],
             users: [rmUserEntry(name: "kanata-dev-admin")],
             contexts: [rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin")],
-            currentContext: "kanata-dev"   // 削除対象と一致
+            currentContext: "kanata-dev"   // matches the removed entry
         )
         try rmWriteYAML(initial, to: kubeconfigPath)
 
@@ -146,10 +146,10 @@ struct KubeconfigMergerRemoveTests {
 
         let result = try rmLoadYAML(kubeconfigPath)
         let cc = result["current-context"] as? String
-        #expect(cc == "", "current-context が削除対象と一致したのに \"\" になっていない: \(String(describing: cc))")
+        #expect(cc == "", "current-context was not set to \"\" even though it matched the removed entry: \(String(describing: cc))")
     }
 
-    @Test("(b-2) current-context が削除対象と一致しない場合は変わらない")
+    @Test("(b-2) current-context is unchanged when it does not match the removed entry")
     func currentContextUnchangedWhenNoMatch() throws {
         let kubeconfigPath = rmTmpFile(suffix: "-remove-b2")
         defer { try? FileManager.default.removeItem(atPath: kubeconfigPath) }
@@ -167,7 +167,7 @@ struct KubeconfigMergerRemoveTests {
                 rmContextEntry(name: "kind-kind", cluster: "kind", user: "kind-admin"),
                 rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin"),
             ],
-            currentContext: "kind-kind"   // 削除対象と不一致
+            currentContext: "kind-kind"   // does not match the removed entry
         )
         try rmWriteYAML(initial, to: kubeconfigPath)
 
@@ -181,17 +181,17 @@ struct KubeconfigMergerRemoveTests {
 
         let result = try rmLoadYAML(kubeconfigPath)
         let cc = result["current-context"] as? String
-        #expect(cc == "kind-kind", "current-context が変わった: \(String(describing: cc))")
+        #expect(cc == "kind-kind", "current-context changed: \(String(describing: cc))")
     }
 
-    // MARK: - (c) 冪等: エントリが存在しない場合は no-op
+    // MARK: - (c) Idempotent: no-op when the entry does not exist
 
-    @Test("(c-1) 指定エントリが存在しない場合は kubeconfig が変わらない（冪等）")
+    @Test("(c-1) kubeconfig is unchanged when the specified entry does not exist (idempotent)")
     func idempotentWhenEntryAbsent() throws {
         let kubeconfigPath = rmTmpFile(suffix: "-remove-c1")
         defer { try? FileManager.default.removeItem(atPath: kubeconfigPath) }
 
-        // kanata-dev を持たない kubeconfig
+        // kubeconfig without kanata-dev
         let initial = rmMakeKubeconfig(
             clusters: [rmClusterEntry(name: "kind", server: "https://127.0.0.1:6443")],
             users: [rmUserEntry(name: "kind-admin")],
@@ -200,7 +200,7 @@ struct KubeconfigMergerRemoveTests {
         )
         try rmWriteYAML(initial, to: kubeconfigPath)
 
-        // 存在しないエントリへの削除操作
+        // Remove operation targeting a non-existent entry
         try KubeconfigMerger.removeCluster(
             contextName: "kanata-dev",
             clusterName: "kanata-dev",
@@ -211,21 +211,21 @@ struct KubeconfigMergerRemoveTests {
 
         let result = try rmLoadYAML(kubeconfigPath)
 
-        // kind エントリが温存されている
+        // kind entries are preserved
         let clusterNames = (result["clusters"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        #expect(clusterNames == ["kind"], "kind cluster が変化した: \(clusterNames)")
+        #expect(clusterNames == ["kind"], "kind cluster changed: \(clusterNames)")
 
         let userNames = (result["users"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        #expect(userNames == ["kind-admin"], "kind-admin が変化した: \(userNames)")
+        #expect(userNames == ["kind-admin"], "kind-admin changed: \(userNames)")
 
         let contextNames = (result["contexts"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        #expect(contextNames == ["kind-kind"], "kind-kind context が変化した: \(contextNames)")
+        #expect(contextNames == ["kind-kind"], "kind-kind context changed: \(contextNames)")
 
         let cc = result["current-context"] as? String
-        #expect(cc == "kind-kind", "current-context が変化した: \(String(describing: cc))")
+        #expect(cc == "kind-kind", "current-context changed: \(String(describing: cc))")
     }
 
-    @Test("(c-2) 同じ removeCluster を 2 回呼んでもエラーにならない（冪等）")
+    @Test("(c-2) calling removeCluster twice with the same arguments does not error (idempotent)")
     func idempotentOnSecondRemove() throws {
         let kubeconfigPath = rmTmpFile(suffix: "-remove-c2")
         defer { try? FileManager.default.removeItem(atPath: kubeconfigPath) }
@@ -247,7 +247,7 @@ struct KubeconfigMergerRemoveTests {
         )
         try rmWriteYAML(initial, to: kubeconfigPath)
 
-        // 1 回目
+        // First remove
         try KubeconfigMerger.removeCluster(
             contextName: "kanata-dev",
             clusterName: "kanata-dev",
@@ -256,7 +256,7 @@ struct KubeconfigMergerRemoveTests {
             logger: logger
         )
 
-        // 2 回目: エントリはもう存在しない → no-op
+        // Second remove: entry no longer exists → no-op
         #expect(throws: Never.self) {
             try KubeconfigMerger.removeCluster(
                 contextName: "kanata-dev",
@@ -269,15 +269,15 @@ struct KubeconfigMergerRemoveTests {
 
         let result = try rmLoadYAML(kubeconfigPath)
         let clusterNames = (result["clusters"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        #expect(clusterNames == ["kind"], "2 回目削除後に kind cluster が変化した: \(clusterNames)")
+        #expect(clusterNames == ["kind"], "kind cluster changed after second remove: \(clusterNames)")
     }
 
-    // MARK: - (d) ファイルが存在しない場合は no-op
+    // MARK: - (d) No-op when the file does not exist
 
-    @Test("(d) ファイルが存在しない場合はエラーにならず、ファイルも作成されない")
+    @Test("(d) no error and no file creation when the file does not exist")
     func noopWhenFileAbsent() throws {
         let kubeconfigPath = rmTmpFile(suffix: "-remove-d-missing")
-        // ファイルは作成しない
+        // File is intentionally not created
 
         #expect(throws: Never.self) {
             try KubeconfigMerger.removeCluster(
@@ -289,16 +289,16 @@ struct KubeconfigMergerRemoveTests {
             )
         }
 
-        // ファイルが作成されていないことを確認
+        // Verify no file was created
         #expect(
             !FileManager.default.fileExists(atPath: kubeconfigPath),
-            "ファイルが存在しないのに removeCluster がファイルを作成した"
+            "removeCluster created a file even though none existed"
         )
     }
 
-    // MARK: - パーミッション確認
+    // MARK: - Permission check
 
-    @Test("削除後のファイルのパーミッションが 0600")
+    @Test("File permission is 0600 after removal")
     func removeOutputPermission() throws {
         let kubeconfigPath = rmTmpFile(suffix: "-remove-perm")
         defer { try? FileManager.default.removeItem(atPath: kubeconfigPath) }
@@ -330,6 +330,6 @@ struct KubeconfigMergerRemoveTests {
 
         let attrs = try FileManager.default.attributesOfItem(atPath: kubeconfigPath)
         let perm = attrs[.posixPermissions] as? Int
-        #expect(perm == 0o600, "削除後のパーミッションが 0600 でない: \(String(format: "%04o", perm ?? 0))")
+        #expect(perm == 0o600, "Permission after removal is not 0600: \(String(format: "%04o", perm ?? 0))")
     }
 }

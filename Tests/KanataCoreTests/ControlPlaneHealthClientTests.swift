@@ -1,19 +1,19 @@
-// ControlPlaneHealthClientTests — ControlPlaneHealthClient ユニットテスト
+// ControlPlaneHealthClientTests — ControlPlaneHealthClient unit tests
 //
-// 対象:
+// Coverage:
 //   - ControlPlaneHealthClient.probeReadyz() / probeLivez()
 //     * 200 → .ok
-//     * 非200 → .notReady(statusCode:)
-//     * 例外スロー → .unreachable(reason:)
-//   - ControlPlaneHealthClient.listPods(namespace:) のデコード
+//     * non-200 → .notReady(statusCode:)
+//     * exception thrown → .unreachable(reason:)
+//   - ControlPlaneHealthClient.listPods(namespace:) decoding
 //     * Running+Ready Pod → isReady == true
 //     * Pending Pod → isReady == false
-//     * コンポーネント欠損 (items が空) → [] を返す
-//     * 非2xx → ControlPlaneHealthError.podListFailed
-//     * 本文が nil → [] を返す
+//     * missing component (empty items) → returns []
+//     * non-2xx → ControlPlaneHealthError.podListFailed
+//     * body is nil → returns []
 //
-// テストフレームワーク: Swift Testing (import Testing, @Suite/@Test/#expect)
-// スタイル: Tests/KanataCoreTests/RawRestClientTests.swift に準拠
+// Test framework: Swift Testing (import Testing, @Suite/@Test/#expect)
+// Style: follows Tests/KanataCoreTests/RawRestClientTests.swift
 
 import Foundation
 import Logging
@@ -23,10 +23,10 @@ import Testing
 
 // MARK: - ScriptedRawRestClient
 
-/// 連続した呼び出しに対して順番にプリセットしたレスポンスを返す RawRestClient。
-/// responses が尽きたら最後のレスポンスを繰り返す。
+/// RawRestClient that returns preset responses in sequence for consecutive calls.
+/// When responses are exhausted the last response is repeated.
 final class ScriptedRawRestClient: RawRestClient, @unchecked Sendable {
-    /// 各呼び出しに対する結果 (レスポンスまたはエラー)。
+    /// Result for each call (a response or an error).
     enum Outcome: Sendable {
         case response(RawRestResponse)
         case failure(any Error)
@@ -39,12 +39,12 @@ final class ScriptedRawRestClient: RawRestClient, @unchecked Sendable {
         self.outcomes = outcomes
     }
 
-    /// 便利イニシャライザ: 固定レスポンスを返す。
+    /// Convenience initializer: always returns a fixed response.
     convenience init(fixed: RawRestResponse) {
         self.init(outcomes: [.response(fixed)])
     }
 
-    /// 便利イニシャライザ: 常にエラーをスローする。
+    /// Convenience initializer: always throws an error.
     convenience init(error: any Error) {
         self.init(outcomes: [.failure(error)])
     }
@@ -86,7 +86,7 @@ final class ScriptedRawRestClient: RawRestClient, @unchecked Sendable {
     }
 }
 
-// MARK: - HealthProbeResult テスト
+// MARK: - HealthProbeResult Tests
 
 @Suite("ControlPlaneHealthClient.probe")
 struct ControlPlaneHealthClientProbeTests {
@@ -101,8 +101,8 @@ struct ControlPlaneHealthClientProbeTests {
 
         let result = await healthClient.probeReadyz()
 
-        #expect(result == .ok, "200 は .ok であること")
-        #expect(result.isReady, "isReady が true であること")
+        #expect(result == .ok, "200 should be .ok")
+        #expect(result.isReady, "isReady should be true")
     }
 
     @Test("probeReadyz: 503 → .notReady(statusCode: 503)")
@@ -113,14 +113,14 @@ struct ControlPlaneHealthClientProbeTests {
         let result = await healthClient.probeReadyz()
 
         if case .notReady(let code) = result {
-            #expect(code == 503, "statusCode が 503 であること")
+            #expect(code == 503, "statusCode should be 503")
         } else {
-            Issue.record("期待値: .notReady(503)、実際: \(result)")
+            Issue.record("expected .notReady(503); actual: \(result)")
         }
-        #expect(!result.isReady, "isReady が false であること")
+        #expect(!result.isReady, "isReady should be false")
     }
 
-    @Test("probeReadyz: 例外スロー → .unreachable")
+    @Test("probeReadyz: exception thrown → .unreachable")
     func probeReadyzUnreachable() async {
         struct ConnRefused: Error {}
         let client = ScriptedRawRestClient(error: ConnRefused())
@@ -131,7 +131,7 @@ struct ControlPlaneHealthClientProbeTests {
         if case .unreachable = result {
             // expected
         } else {
-            Issue.record("期待値: .unreachable、実際: \(result)")
+            Issue.record("expected .unreachable; actual: \(result)")
         }
         #expect(!result.isReady)
     }
@@ -158,11 +158,11 @@ struct ControlPlaneHealthClientProbeTests {
         if case .notReady(let code) = result {
             #expect(code == 500)
         } else {
-            Issue.record("期待値: .notReady(500)、実際: \(result)")
+            Issue.record("expected .notReady(500); actual: \(result)")
         }
     }
 
-    @Test("probeLivez: TLS エラー相当の例外 → .unreachable")
+    @Test("probeLivez: TLS-equivalent exception → .unreachable")
     func probeLivezTLSError() async {
         struct TLSError: Error {}
         let client = ScriptedRawRestClient(error: TLSError())
@@ -171,23 +171,23 @@ struct ControlPlaneHealthClientProbeTests {
         let result = await healthClient.probeLivez()
 
         if case .unreachable(let reason) = result {
-            // reason には何らかの文字列が入る
-            #expect(!reason.isEmpty, "unreachable.reason が空でないこと")
+            // reason should contain some string
+            #expect(!reason.isEmpty, "unreachable.reason should not be empty")
         } else {
-            Issue.record("期待値: .unreachable、実際: \(result)")
+            Issue.record("expected .unreachable; actual: \(result)")
         }
     }
 }
 
-// MARK: - listPods テスト
+// MARK: - listPods Tests
 
 @Suite("ControlPlaneHealthClient.listPods")
 struct ControlPlaneHealthClientListPodsTests {
     private let logger = Logger(label: "test.health.pods")
 
-    // MARK: フィクスチャ
+    // MARK: Fixtures
 
-    /// Running + Ready な CP コンポーネント Pod 2 個を含む kube-system pods レスポンス。
+    /// kube-system pods response containing 2 Running+Ready CP component pods.
     private static let runningReadyPodsJSON = """
     {
         "apiVersion": "v1",
@@ -234,7 +234,7 @@ struct ControlPlaneHealthClientListPodsTests {
     }
     """.data(using: .utf8)!
 
-    /// Pending Pod を含む (未スケジュール / コンテナ未起動) レスポンス。
+    /// Response containing a Pending Pod (unscheduled / container not started).
     private static let pendingPodJSON = """
     {
         "apiVersion": "v1",
@@ -253,7 +253,7 @@ struct ControlPlaneHealthClientListPodsTests {
     }
     """.data(using: .utf8)!
 
-    /// Pod がないレスポンス (items 空配列)。
+    /// Response with no pods (empty items array).
     private static let emptyPodsJSON = """
     {
         "apiVersion": "v1",
@@ -262,7 +262,7 @@ struct ControlPlaneHealthClientListPodsTests {
     }
     """.data(using: .utf8)!
 
-    /// コンテナが複数あり一部未 Ready なレスポンス。
+    /// Response where a pod has multiple containers but some are not Ready.
     private static let partiallyReadyJSON = """
     {
         "apiVersion": "v1",
@@ -288,7 +288,7 @@ struct ControlPlaneHealthClientListPodsTests {
     }
     """.data(using: .utf8)!
 
-    // MARK: テスト
+    // MARK: Tests
 
     @Test("Running+Ready Pod → isReady == true")
     func runningReadyPodsAreReady() async throws {
@@ -299,9 +299,9 @@ struct ControlPlaneHealthClientListPodsTests {
 
         let pods = try await healthClient.listPods(namespace: "kube-system")
 
-        #expect(pods.count == 2, "Pod が 2 個返ること")
+        #expect(pods.count == 2, "should return 2 pods")
         for pod in pods {
-            #expect(pod.isReady, "\(pod.name) が Ready であること")
+            #expect(pod.isReady, "\(pod.name) should be Ready")
             #expect(pod.phase == "Running")
             #expect(pod.readyConditionStatus == "True")
             #expect(pod.allContainersReady)
@@ -321,10 +321,10 @@ struct ControlPlaneHealthClientListPodsTests {
         let pod = try #require(pods.first)
         #expect(pod.name == "kube-scheduler-kanata-test")
         #expect(pod.phase == "Pending")
-        #expect(!pod.isReady, "Pending Pod は Ready でないこと")
+        #expect(!pod.isReady, "Pending Pod should not be Ready")
     }
 
-    @Test("items が空 → 空配列を返す")
+    @Test("empty items → returns empty array")
     func emptyItemsReturnsEmpty() async throws {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 200, body: Self.emptyPodsJSON)
@@ -333,10 +333,10 @@ struct ControlPlaneHealthClientListPodsTests {
 
         let pods = try await healthClient.listPods(namespace: "kube-system")
 
-        #expect(pods.isEmpty, "空の items に対して空配列を返すこと")
+        #expect(pods.isEmpty, "should return an empty array for empty items")
     }
 
-    @Test("body が nil → 空配列を返す")
+    @Test("body is nil → returns empty array")
     func nilBodyReturnsEmpty() async throws {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 200, body: nil)
@@ -345,10 +345,10 @@ struct ControlPlaneHealthClientListPodsTests {
 
         let pods = try await healthClient.listPods(namespace: "kube-system")
 
-        #expect(pods.isEmpty, "nil body に対して空配列を返すこと")
+        #expect(pods.isEmpty, "should return an empty array for nil body")
     }
 
-    @Test("コンテナが一部 Ready でない → isReady == false")
+    @Test("some containers not Ready → isReady == false")
     func partialContainerReadiness() async throws {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 200, body: Self.partiallyReadyJSON)
@@ -359,11 +359,11 @@ struct ControlPlaneHealthClientListPodsTests {
 
         #expect(pods.count == 1)
         let pod = try #require(pods.first)
-        #expect(!pod.allContainersReady, "一部 Ready でないコンテナがある Pod は allContainersReady == false")
+        #expect(!pod.allContainersReady, "a pod with some containers not Ready should have allContainersReady == false")
         #expect(!pod.isReady)
     }
 
-    @Test("503 レスポンス → ControlPlaneHealthError.podListFailed をスロー")
+    @Test("503 response → throws ControlPlaneHealthError.podListFailed")
     func nonOKStatusThrows() async {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 503, body: "Service Unavailable".data(using: .utf8))
@@ -375,7 +375,7 @@ struct ControlPlaneHealthClientListPodsTests {
         }
     }
 
-    @Test("404 レスポンス → ControlPlaneHealthError.podListFailed(statusCode: 404) をスロー")
+    @Test("404 response → throws ControlPlaneHealthError.podListFailed(statusCode: 404)")
     func notFoundStatusThrows() async throws {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 404, body: nil)
@@ -384,19 +384,19 @@ struct ControlPlaneHealthClientListPodsTests {
 
         do {
             _ = try await healthClient.listPods(namespace: "kube-system")
-            Issue.record("エラーがスローされるべき")
+            Issue.record("an error should have been thrown")
         } catch let err as ControlPlaneHealthError {
             if case .podListFailed(let code, _) = err {
                 #expect(code == 404)
             } else {
-                Issue.record("想定外の ControlPlaneHealthError: \(err)")
+                Issue.record("unexpected ControlPlaneHealthError: \(err)")
             }
         } catch {
-            Issue.record("想定外のエラー型: \(error)")
+            Issue.record("unexpected error type: \(error)")
         }
     }
 
-    @Test("annotations が mirror アノテーションを持つ Pod → annotations に反映される")
+    @Test("pod with mirror annotation → annotation is reflected in annotations")
     func podAnnotationsPreserved() async throws {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 200, body: Self.runningReadyPodsJSON)
@@ -407,10 +407,10 @@ struct ControlPlaneHealthClientListPodsTests {
 
         let apiserver = try #require(pods.first { $0.name.hasPrefix("kube-apiserver") })
         #expect(apiserver.annotations["kubernetes.io/config.mirror"] != nil,
-                "mirror アノテーションが保持されること")
+                "mirror annotation should be preserved")
     }
 
-    @Test("annotations がない Pod → annotations は空辞書")
+    @Test("pod without annotations → annotations is an empty dictionary")
     func podWithoutAnnotationsHasEmptyDict() async throws {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 200, body: Self.pendingPodJSON)
@@ -420,17 +420,17 @@ struct ControlPlaneHealthClientListPodsTests {
         let pods = try await healthClient.listPods(namespace: "kube-system")
 
         let pod = try #require(pods.first)
-        #expect(pod.annotations.isEmpty, "アノテーションなしの Pod は空辞書")
+        #expect(pod.annotations.isEmpty, "a pod without annotations should have an empty dictionary")
     }
 }
 
-// MARK: - getPod テスト
+// MARK: - getPod Tests
 
 @Suite("ControlPlaneHealthClient.getPod")
 struct ControlPlaneHealthClientGetPodTests {
     private let logger = Logger(label: "test.health.getpod")
 
-    /// Running+Ready な単一 pod JSON。
+    /// JSON for a single Running+Ready pod.
     private static let readyPodJSON = """
     {
         "metadata": {"name": "etcd-kanata-test", "namespace": "kube-system"},
@@ -442,7 +442,7 @@ struct ControlPlaneHealthClientGetPodTests {
     }
     """.data(using: .utf8)!
 
-    /// Pending な単一 pod JSON。
+    /// JSON for a single Pending pod.
     private static let pendingPodJSON = """
     {
         "metadata": {"name": "kube-scheduler-kanata-test", "namespace": "kube-system"},
@@ -452,7 +452,7 @@ struct ControlPlaneHealthClientGetPodTests {
     }
     """.data(using: .utf8)!
 
-    @Test("2xx + Ready な単一 pod → PodReadinessInfo(isReady=true) を返す")
+    @Test("2xx + Ready single pod → returns PodReadinessInfo(isReady=true)")
     func twoXXReadyPodReturnsInfo() async throws {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 200, body: Self.readyPodJSON)
@@ -461,12 +461,12 @@ struct ControlPlaneHealthClientGetPodTests {
 
         let info = try await healthClient.getPod(name: "etcd-kanata-test", namespace: "kube-system")
 
-        let pod = try #require(info, "2xx+Ready pod は nil でないこと")
+        let pod = try #require(info, "2xx+Ready pod should not be nil")
         #expect(pod.name == "etcd-kanata-test")
-        #expect(pod.isReady, "Running+Ready pod は isReady=true であること")
+        #expect(pod.isReady, "Running+Ready pod should have isReady=true")
     }
 
-    @Test("2xx + Pending な単一 pod → PodReadinessInfo(isReady=false) を返す")
+    @Test("2xx + Pending single pod → returns PodReadinessInfo(isReady=false)")
     func twoXXPendingPodReturnsInfo() async throws {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 200, body: Self.pendingPodJSON)
@@ -475,12 +475,12 @@ struct ControlPlaneHealthClientGetPodTests {
 
         let info = try await healthClient.getPod(name: "kube-scheduler-kanata-test", namespace: "kube-system")
 
-        let pod = try #require(info, "2xx+Pending pod は nil でないこと")
+        let pod = try #require(info, "2xx+Pending pod should not be nil")
         #expect(pod.phase == "Pending")
-        #expect(!pod.isReady, "Pending pod は isReady=false であること")
+        #expect(!pod.isReady, "Pending pod should have isReady=false")
     }
 
-    @Test("404 → nil を返す (throw しない)")
+    @Test("404 → returns nil (does not throw)")
     func notFoundReturnsNil() async throws {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 404, body: nil)
@@ -489,10 +489,10 @@ struct ControlPlaneHealthClientGetPodTests {
 
         let info = try await healthClient.getPod(name: "no-such-pod", namespace: "kube-system")
 
-        #expect(info == nil, "404 は nil を返すこと (throw しないこと)")
+        #expect(info == nil, "404 should return nil (not throw)")
     }
 
-    @Test("503 → ControlPlaneHealthError.getPodFailed をスロー")
+    @Test("503 → throws ControlPlaneHealthError.getPodFailed")
     func serverErrorThrows() async {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 503, body: "Service Unavailable".data(using: .utf8))
@@ -504,7 +504,7 @@ struct ControlPlaneHealthClientGetPodTests {
         }
     }
 
-    @Test("503 → getPodFailed のステータスコードが 503")
+    @Test("503 → getPodFailed statusCode is 503")
     func serverErrorHasCorrectStatusCode() async {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 503, body: nil)
@@ -513,19 +513,19 @@ struct ControlPlaneHealthClientGetPodTests {
 
         do {
             _ = try await healthClient.getPod(name: "etcd-kanata-test", namespace: "kube-system")
-            Issue.record("エラーがスローされるべき")
+            Issue.record("an error should have been thrown")
         } catch let err as ControlPlaneHealthError {
             if case .getPodFailed(let code, _) = err {
-                #expect(code == 503, "getPodFailed のステータスコードが 503 であること")
+                #expect(code == 503, "getPodFailed statusCode should be 503")
             } else {
-                Issue.record("想定外の ControlPlaneHealthError: \(err)")
+                Issue.record("unexpected ControlPlaneHealthError: \(err)")
             }
         } catch {
-            Issue.record("想定外のエラー型: \(error)")
+            Issue.record("unexpected error type: \(error)")
         }
     }
 
-    @Test("2xx だが body が nil → nil を返す")
+    @Test("2xx but body is nil → returns nil")
     func twoXXNilBodyReturnsNil() async throws {
         let client = ScriptedRawRestClient(
             fixed: RawRestResponse(statusCode: 200, body: nil)
@@ -534,10 +534,10 @@ struct ControlPlaneHealthClientGetPodTests {
 
         let info = try await healthClient.getPod(name: "etcd-kanata-test", namespace: "kube-system")
 
-        #expect(info == nil, "2xx だが body なしは nil を返すこと")
+        #expect(info == nil, "2xx without body should return nil")
     }
 
-    @Test("transport エラー → throw が呼び出し元に伝播する")
+    @Test("transport error → throw propagates to caller")
     func transportErrorPropagates() async {
         struct NetworkError: Error {}
         let client = ScriptedRawRestClient(error: NetworkError())
@@ -549,11 +549,11 @@ struct ControlPlaneHealthClientGetPodTests {
         } catch {
             threw = true
         }
-        #expect(threw, "transport エラーは throw で伝播すること")
+        #expect(threw, "transport error should propagate as a throw")
     }
 }
 
-// MARK: - PodReadinessInfo ユニットテスト
+// MARK: - PodReadinessInfo Unit Tests
 
 @Suite("PodReadinessInfo")
 struct PodReadinessInfoTests {
@@ -569,7 +569,7 @@ struct PodReadinessInfoTests {
         #expect(pod.isReady)
     }
 
-    @Test("phase が Pending → isReady false")
+    @Test("phase is Pending → isReady false")
     func notReadyWhenPending() {
         let pod = PodReadinessInfo(
             name: "kube-scheduler-node",
@@ -580,7 +580,7 @@ struct PodReadinessInfoTests {
         #expect(!pod.isReady)
     }
 
-    @Test("readyConditionStatus が False → isReady false")
+    @Test("readyConditionStatus is False → isReady false")
     func notReadyWhenConditionFalse() {
         let pod = PodReadinessInfo(
             name: "coredns-node",
@@ -591,7 +591,7 @@ struct PodReadinessInfoTests {
         #expect(!pod.isReady)
     }
 
-    @Test("allContainersReady が false → isReady false")
+    @Test("allContainersReady is false → isReady false")
     func notReadyWhenContainersNotReady() {
         let pod = PodReadinessInfo(
             name: "kube-apiserver-node",
@@ -603,7 +603,7 @@ struct PodReadinessInfoTests {
     }
 }
 
-// MARK: - HealthProbeResult ユニットテスト
+// MARK: - HealthProbeResult Unit Tests
 
 @Suite("HealthProbeResult")
 struct HealthProbeResultTests {

@@ -1,5 +1,5 @@
-// PodShimService.resolveArgv の 4 象限テスト。
-// k8s command/args (ENTRYPOINT/CMD override) と image Entrypoint/Cmd のマージ規約を検証する。
+// Four-quadrant tests for PodShimService.resolveArgv.
+// Verifies the merge rules between k8s command/args (ENTRYPOINT/CMD override) and image Entrypoint/Cmd.
 import Testing
 
 @testable import PodHost
@@ -10,7 +10,7 @@ struct ResolveArgvTests {
     private let cmd = ["--help"]
 
     @available(macOS 26.0, *)
-    @Test("command 空 + args 空 → imageEntrypoint + imageCmd")
+    @Test("empty command + empty args → imageEntrypoint + imageCmd")
     func bothEmpty() {
         let argv = PodShimService.resolveArgv(
             command: [], args: [], imageEntrypoint: entrypoint, imageCmd: cmd
@@ -19,7 +19,7 @@ struct ResolveArgvTests {
     }
 
     @available(macOS 26.0, *)
-    @Test("command 空 + args 有 → imageEntrypoint + args (image Cmd は破棄。Traefik 回帰)")
+    @Test("empty command + args present → imageEntrypoint + args (image Cmd discarded; Traefik regression)")
     func argsOnly() {
         let argv = PodShimService.resolveArgv(
             command: [], args: ["--entrypoints.web.address=:80"],
@@ -29,7 +29,7 @@ struct ResolveArgvTests {
     }
 
     @available(macOS 26.0, *)
-    @Test("command 有 + args 空 → command (image Cmd は破棄)")
+    @Test("command present + empty args → command (image Cmd discarded)")
     func commandOnly() {
         let argv = PodShimService.resolveArgv(
             command: ["/bin/myapp"], args: [], imageEntrypoint: entrypoint, imageCmd: cmd
@@ -38,7 +38,7 @@ struct ResolveArgvTests {
     }
 
     @available(macOS 26.0, *)
-    @Test("command 有 + args 有 → command + args")
+    @Test("command present + args present → command + args")
     func commandAndArgs() {
         let argv = PodShimService.resolveArgv(
             command: ["/bin/myapp"], args: ["--flag", "x"],
@@ -48,7 +48,7 @@ struct ResolveArgvTests {
     }
 
     @available(macOS 26.0, *)
-    @Test("全て空 → [sh] フォールバック")
+    @Test("all empty → [sh] fallback")
     func allEmptyFallback() {
         let argv = PodShimService.resolveArgv(
             command: [], args: [], imageEntrypoint: [], imageCmd: []
@@ -57,9 +57,9 @@ struct ResolveArgvTests {
     }
 
     @available(macOS 26.0, *)
-    @Test("command 指定時は image config を渡さなくても (空でも) command が使われる")
+    @Test("when command is specified, command is used even without image config (even if empty)")
     func commandWithEmptyImageConfig() {
-        // bootVM の command 指定経路は imageEntrypoint/imageCmd に [] を渡す。
+        // bootVM's command-specified path passes [] for imageEntrypoint/imageCmd.
         let argv = PodShimService.resolveArgv(
             command: ["/bin/myapp"], args: ["--flag"],
             imageEntrypoint: [], imageCmd: []

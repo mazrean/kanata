@@ -1,27 +1,27 @@
 // Tests/ClusterManagerTests/IngressFoundationTests.swift
 //
-// F1 Foundation テスト。
-// - ExtraPortMapping YAML パース (control-plane + worker 両方に mapping があるケース / 無いケース)
-// - ClusterDescriptor 後方互換デコード (新フィールドなし旧 JSON → デフォルト値)
-// - VIP レンジ導出の正しさ
+// F1 Foundation tests.
+// - ExtraPortMapping YAML parsing (cases where control-plane + worker both have mappings / no mappings)
+// - ClusterDescriptor backward-compatible decoding (old JSON without new fields → default values)
+// - Correctness of VIP range derivation
 
 import Testing
 import Foundation
 import Logging
 @testable import ClusterManager
 
-// MARK: - ExtraPortMapping パーステスト
+// MARK: - ExtraPortMapping Parse Tests
 
-@Suite("ClusterConfig: extraPortMappings パース")
+@Suite("ClusterConfig: extraPortMappings parsing")
 struct ClusterConfigExtraPortMappingsTests {
 
     private var parser: ClusterConfigParser {
         ClusterConfigParser(logger: Logger(label: "test"))
     }
 
-    // MARK: 正常系: mapping あり
+    // MARK: Happy path: with mappings
 
-    @Test("control-plane のみに extraPortMappings がある場合")
+    @Test("only control-plane has extraPortMappings")
     func parseControlPlaneMappings() throws {
         let yaml = """
         kind: Cluster
@@ -39,7 +39,7 @@ struct ClusterConfigExtraPortMappingsTests {
         #expect(config.hasControlPlane == true)
         #expect(config.workerCount == 0)
 
-        // control-plane のマッピング
+        // control-plane mappings
         #expect(config.nodePortMappings.count == 1)
         let cpMappings = config.nodePortMappings[0]
         #expect(cpMappings.count == 2)
@@ -47,8 +47,8 @@ struct ClusterConfigExtraPortMappingsTests {
         let first = cpMappings[0]
         #expect(first.containerPort == 80)
         #expect(first.hostPort == 8080)
-        #expect(first.protocol == "TCP")              // デフォルト
-        #expect(first.listenAddress == "127.0.0.1")   // デフォルト
+        #expect(first.protocol == "TCP")              // default
+        #expect(first.listenAddress == "127.0.0.1")   // default
 
         let second = cpMappings[1]
         #expect(second.containerPort == 443)
@@ -57,7 +57,7 @@ struct ClusterConfigExtraPortMappingsTests {
         #expect(second.listenAddress == "0.0.0.0")
     }
 
-    @Test("worker のみに extraPortMappings がある場合")
+    @Test("only worker has extraPortMappings")
     func parseWorkerMappings() throws {
         let yaml = """
         kind: Cluster
@@ -77,10 +77,10 @@ struct ClusterConfigExtraPortMappingsTests {
         #expect(workerMappings[0].containerPort == 30080)
         #expect(workerMappings[0].hostPort == 30080)
         #expect(workerMappings[0].protocol == "UDP")
-        #expect(workerMappings[0].listenAddress == "127.0.0.1")  // デフォルト
+        #expect(workerMappings[0].listenAddress == "127.0.0.1")  // default
     }
 
-    @Test("control-plane と worker の両方に extraPortMappings がある場合")
+    @Test("both control-plane and worker have extraPortMappings")
     func parseBothRolesMappings() throws {
         let yaml = """
         kind: Cluster
@@ -116,9 +116,9 @@ struct ClusterConfigExtraPortMappingsTests {
         #expect(workerMappings[1].listenAddress == "0.0.0.0")
     }
 
-    // MARK: 正常系: mapping なし
+    // MARK: Happy path: without mappings
 
-    @Test("extraPortMappings が省略されたノードは空配列になる")
+    @Test("nodes with omitted extraPortMappings become empty arrays")
     func parseNoMappings() throws {
         let yaml = """
         kind: Cluster
@@ -132,7 +132,7 @@ struct ClusterConfigExtraPortMappingsTests {
         #expect(config.nodePortMappings[1].isEmpty)
     }
 
-    @Test("nodes なしのとき nodePortMappings は空配列")
+    @Test("nodePortMappings is empty when nodes is absent")
     func parseNoNodes() throws {
         let yaml = """
         kind: Cluster
@@ -141,7 +141,7 @@ struct ClusterConfigExtraPortMappingsTests {
         #expect(config.nodePortMappings.isEmpty)
     }
 
-    @Test("一方のノードだけ mapping あり、もう一方なし")
+    @Test("only one node has mappings, the other does not")
     func parsePartialMappings() throws {
         let yaml = """
         kind: Cluster
@@ -154,12 +154,12 @@ struct ClusterConfigExtraPortMappingsTests {
         """
         let config = try parser.parse(yaml)
         #expect(config.nodePortMappings.count == 2)
-        #expect(config.nodePortMappings[0].isEmpty)          // control-plane: なし
-        #expect(config.nodePortMappings[1].count == 1)       // worker: あり
+        #expect(config.nodePortMappings[0].isEmpty)          // control-plane: none
+        #expect(config.nodePortMappings[1].count == 1)       // worker: present
         #expect(config.nodePortMappings[1][0].containerPort == 8080)
     }
 
-    @Test("複数 worker それぞれに mapping がある場合")
+    @Test("each of multiple workers has its own mappings")
     func parseMultipleWorkersMappings() throws {
         let yaml = """
         kind: Cluster
@@ -182,9 +182,9 @@ struct ClusterConfigExtraPortMappingsTests {
         #expect(config.nodePortMappings[2][0].hostPort == 8443)
     }
 
-    // MARK: デフォルト値
+    // MARK: Default values
 
-    @Test("protocol を省略すると TCP になる")
+    @Test("omitting protocol defaults to TCP")
     func parseDefaultProtocol() throws {
         let yaml = """
         kind: Cluster
@@ -198,7 +198,7 @@ struct ClusterConfigExtraPortMappingsTests {
         #expect(config.nodePortMappings[0][0].protocol == "TCP")
     }
 
-    @Test("listenAddress を省略すると 127.0.0.1 になる")
+    @Test("omitting listenAddress defaults to 127.0.0.1")
     func parseDefaultListenAddress() throws {
         let yaml = """
         kind: Cluster
@@ -213,9 +213,9 @@ struct ClusterConfigExtraPortMappingsTests {
     }
 }
 
-// MARK: - ClusterDescriptor 後方互換デコードテスト
+// MARK: - ClusterDescriptor Backward-Compatible Decoding Tests
 
-@Suite("ClusterDescriptor 後方互換デコード (新フィールド)")
+@Suite("ClusterDescriptor backward-compatible decoding (new fields)")
 struct ClusterDescriptorBackwardCompatTests {
 
     private let decoder: JSONDecoder = {
@@ -224,7 +224,7 @@ struct ClusterDescriptorBackwardCompatTests {
         return d
     }()
 
-    /// loadBalancerVIPStart/End と nodes[].extraPortMappings を持たない旧 JSON
+    /// Legacy JSON without loadBalancerVIPStart/End or nodes[].extraPortMappings
     private var legacyJSON: String {
         """
         {
@@ -246,7 +246,7 @@ struct ClusterDescriptorBackwardCompatTests {
         """
     }
 
-    @Test("旧 JSON (loadBalancerVIPStart/End なし) → デフォルト値 200/250 で補完")
+    @Test("legacy JSON (no loadBalancerVIPStart/End) → filled in with defaults 200/250")
     func decodeLegacyVIPRange() throws {
         let data = Data(legacyJSON.utf8)
         let descriptor = try decoder.decode(ClusterDescriptor.self, from: data)
@@ -254,7 +254,7 @@ struct ClusterDescriptorBackwardCompatTests {
         #expect(descriptor.loadBalancerVIPEnd == 250)
     }
 
-    @Test("旧 JSON (nodes[].extraPortMappings なし) → 空配列で補完")
+    @Test("legacy JSON (no nodes[].extraPortMappings) → filled in with empty array")
     func decodeLegacyNodeExtraPortMappings() throws {
         let data = Data(legacyJSON.utf8)
         let descriptor = try decoder.decode(ClusterDescriptor.self, from: data)
@@ -262,7 +262,7 @@ struct ClusterDescriptorBackwardCompatTests {
         #expect(descriptor.nodes[0].extraPortMappings.isEmpty)
     }
 
-    @Test("旧 JSON (nodes フィールド自体なし) → デフォルト補完 + 全フィールドのデフォルト値")
+    @Test("legacy JSON (no nodes field at all) → default backfill + default values for all fields")
     func decodeLegacyNoNodesField() throws {
         let json = """
         {
@@ -281,16 +281,16 @@ struct ClusterDescriptorBackwardCompatTests {
         """
         let data = Data(json.utf8)
         let descriptor = try decoder.decode(ClusterDescriptor.self, from: data)
-        // nodes 後方互換
+        // nodes backward compatibility
         #expect(descriptor.nodes.count == 1)
         #expect(descriptor.nodes[0].role == .controlPlane)
-        // 新フィールドのデフォルト
+        // defaults for new fields
         #expect(descriptor.loadBalancerVIPStart == 200)
         #expect(descriptor.loadBalancerVIPEnd == 250)
         #expect(descriptor.nodes[0].extraPortMappings.isEmpty)
     }
 
-    @Test("新フィールドを含む JSON のラウンドトリップ")
+    @Test("round-trip of JSON containing new fields")
     func roundTripWithNewFields() throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -331,14 +331,14 @@ struct ClusterDescriptorBackwardCompatTests {
     }
 }
 
-// MARK: - VIP レンジ導出テスト
+// MARK: - VIP Range Derivation Tests
 
-@Suite("ClusterPaths: VIP レンジ導出")
+@Suite("ClusterPaths: VIP range derivation")
 struct ClusterPathsVIPTests {
 
     // MARK: loadBalancerVIPs
 
-    @Test("デフォルト (start=200, end=250) で 51 件の VIP リスト")
+    @Test("default (start=200, end=250) produces a VIP list of 51 entries")
     func vipDefaultRange() {
         let vips = ClusterPaths.loadBalancerVIPs(subnet: "192.168.100.0")
         #expect(vips.count == 51)
@@ -346,7 +346,7 @@ struct ClusterPathsVIPTests {
         #expect(vips.last == "192.168.100.250")
     }
 
-    @Test("VIP リストの全要素が正しい IP 形式")
+    @Test("all elements in the VIP list have the correct IP format")
     func vipListAllCorrect() {
         let vips = ClusterPaths.loadBalancerVIPs(subnet: "192.168.200.0")
         for (i, vip) in vips.enumerated() {
@@ -354,20 +354,20 @@ struct ClusterPathsVIPTests {
         }
     }
 
-    @Test("start > end のとき空配列")
+    @Test("empty array when start > end")
     func vipEmptyWhenStartGreaterThanEnd() {
         let vips = ClusterPaths.loadBalancerVIPs(subnet: "192.168.100.0", start: 250, end: 200)
         #expect(vips.isEmpty)
     }
 
-    @Test("start == end のとき 1 件")
+    @Test("single entry when start == end")
     func vipSingleElement() {
         let vips = ClusterPaths.loadBalancerVIPs(subnet: "10.0.0.0", start: 200, end: 200)
         #expect(vips.count == 1)
         #expect(vips[0] == "10.0.0.200")
     }
 
-    @Test("任意の subnet で正しい第三オクテットが使われる")
+    @Test("correct third octet is used for any given subnet")
     func vipSubnetVariants() {
         let vips100 = ClusterPaths.loadBalancerVIPs(subnet: "192.168.100.0")
         let vips101 = ClusterPaths.loadBalancerVIPs(subnet: "192.168.101.0")
@@ -375,63 +375,63 @@ struct ClusterPathsVIPTests {
         #expect(vips101[0] == "192.168.101.200")
     }
 
-    @Test("不正な subnet フォーマット → 空配列")
+    @Test("invalid subnet format → empty array")
     func vipInvalidSubnet() {
         let vips = ClusterPaths.loadBalancerVIPs(subnet: "invalid")
         #expect(vips.isEmpty)
     }
 
-    // MARK: loadBalancerVIP (index 指定)
+    // MARK: loadBalancerVIP (index-based)
 
-    @Test("index=0 → start と同じ IP")
+    @Test("index=0 → same IP as start")
     func vipIndexZero() {
         let vip = ClusterPaths.loadBalancerVIP(subnet: "192.168.100.0", index: 0)
         #expect(vip == "192.168.100.200")
     }
 
-    @Test("index=50 → end と同じ IP (200+50=250)")
+    @Test("index=50 → same IP as end (200+50=250)")
     func vipIndexLast() {
         let vip = ClusterPaths.loadBalancerVIP(subnet: "192.168.100.0", index: 50)
         #expect(vip == "192.168.100.250")
     }
 
-    @Test("index=51 → range 外なので nil")
+    @Test("index=51 → nil because it is out of range")
     func vipIndexOutOfRange() {
         let vip = ClusterPaths.loadBalancerVIP(subnet: "192.168.100.0", index: 51)
         #expect(vip == nil)
     }
 
-    @Test("カスタム start/end で正しく導出される")
+    @Test("correctly derived with custom start/end")
     func vipCustomRange() {
         let vip = ClusterPaths.loadBalancerVIP(subnet: "10.0.0.0", index: 0, start: 210, end: 220)
         #expect(vip == "10.0.0.210")
     }
 
-    @Test("カスタム start/end の境界値")
+    @Test("boundary values of custom start/end")
     func vipCustomRangeBoundary() {
         let vip = ClusterPaths.loadBalancerVIP(subnet: "10.0.0.0", index: 10, start: 210, end: 220)
         #expect(vip == "10.0.0.220")
     }
 
-    @Test("カスタム start/end 超えると nil")
+    @Test("nil when custom start/end is exceeded")
     func vipCustomRangeExceeded() {
         let vip = ClusterPaths.loadBalancerVIP(subnet: "10.0.0.0", index: 11, start: 210, end: 220)
         #expect(vip == nil)
     }
 
-    @Test("不正な subnet フォーマット → nil")
+    @Test("invalid subnet format → nil")
     func vipIndexInvalidSubnet() {
         let vip = ClusterPaths.loadBalancerVIP(subnet: "bad", index: 0)
         #expect(vip == nil)
     }
 }
 
-// MARK: - ExtraPortMapping 型テスト
+// MARK: - ExtraPortMapping Type Tests
 
 @Suite("ExtraPortMapping")
 struct ExtraPortMappingTests {
 
-    @Test("デフォルト値が正しい")
+    @Test("default values are correct")
     func defaults() {
         let m = ExtraPortMapping(containerPort: 80, hostPort: 8080)
         #expect(m.containerPort == 80)
@@ -440,7 +440,7 @@ struct ExtraPortMappingTests {
         #expect(m.listenAddress == "127.0.0.1")
     }
 
-    @Test("すべてのフィールドを指定して初期化できる")
+    @Test("can be initialized with all fields specified")
     func allFields() {
         let m = ExtraPortMapping(
             containerPort: 53,
@@ -454,21 +454,21 @@ struct ExtraPortMappingTests {
         #expect(m.listenAddress == "0.0.0.0")
     }
 
-    @Test("Equatable: 同じ値は等しい")
+    @Test("Equatable: same values are equal")
     func equatable() {
         let a = ExtraPortMapping(containerPort: 80, hostPort: 8080)
         let b = ExtraPortMapping(containerPort: 80, hostPort: 8080)
         #expect(a == b)
     }
 
-    @Test("Equatable: 異なるフィールドは等しくない")
+    @Test("Equatable: different fields are not equal")
     func equatableNotEqual() {
         let a = ExtraPortMapping(containerPort: 80, hostPort: 8080)
         let b = ExtraPortMapping(containerPort: 80, hostPort: 9090)
         #expect(a != b)
     }
 
-    @Test("Codable ラウンドトリップ")
+    @Test("Codable round-trip")
     func codableRoundTrip() throws {
         let original = ExtraPortMapping(
             containerPort: 443,

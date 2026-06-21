@@ -4,7 +4,7 @@ import Testing
 import Foundation
 @testable import ClusterManager
 
-// MARK: - ヘルパー
+// MARK: - Helpers
 
 private func makeDescriptor(
     name: String,
@@ -34,7 +34,7 @@ struct ClusterRegistryTests {
 
     // MARK: - add / get
 
-    @Test("add → get で同一 ClusterDescriptor が取れる")
+    @Test("add → get returns the same ClusterDescriptor")
     func addAndGet() async throws {
         let root = makeTempRoot()
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -52,7 +52,7 @@ struct ClusterRegistryTests {
         #expect(fetched?.status == .creating)
     }
 
-    @Test("存在しないクラスタの get は nil を返す")
+    @Test("get for a nonexistent cluster returns nil")
     func getMissing() async throws {
         let root = makeTempRoot()
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -64,7 +64,7 @@ struct ClusterRegistryTests {
 
     // MARK: - alreadyExists
 
-    @Test("同名を2回 add すると alreadyExists エラー")
+    @Test("adding the same name twice produces an alreadyExists error")
     func addTwiceAlreadyExists() async throws {
         let root = makeTempRoot()
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -80,7 +80,7 @@ struct ClusterRegistryTests {
 
     // MARK: - remove
 
-    @Test("remove 後に get は nil を返す")
+    @Test("get returns nil after remove")
     func removeAndGet() async throws {
         let root = makeTempRoot()
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -94,7 +94,7 @@ struct ClusterRegistryTests {
         #expect(result == nil)
     }
 
-    @Test("存在しないクラスタの remove は notFound エラー")
+    @Test("remove for a nonexistent cluster is a notFound error")
     func removeMissingNotFound() async throws {
         let root = makeTempRoot()
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -108,7 +108,7 @@ struct ClusterRegistryTests {
 
     // MARK: - list
 
-    @Test("空の clustersRoot で list は空配列")
+    @Test("list returns empty array for an empty clustersRoot")
     func listEmpty() async throws {
         let root = makeTempRoot()
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -118,14 +118,14 @@ struct ClusterRegistryTests {
         #expect(all.isEmpty)
     }
 
-    @Test("clustersRoot 未作成で list は空配列")
+    @Test("list returns empty array when clustersRoot does not exist")
     func listNonexistentRoot() async throws {
         let registry = ClusterRegistry(clustersRoot: "/tmp/no-such-dir-\(UUID().uuidString)")
         let all = try await registry.list()
         #expect(all.isEmpty)
     }
 
-    @Test("複数クラスタを add すると list で全件取れる")
+    @Test("list returns all clusters after adding multiple clusters")
     func listMultiple() async throws {
         let root = makeTempRoot()
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -145,7 +145,7 @@ struct ClusterRegistryTests {
 
     // MARK: - update
 
-    @Test("update で status が変わる")
+    @Test("update changes status")
     func updateStatus() async throws {
         let root = makeTempRoot()
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -161,7 +161,7 @@ struct ClusterRegistryTests {
         #expect(fetched?.status == .running)
     }
 
-    @Test("update で subnet を上書きできる")
+    @Test("update can overwrite subnet")
     func updateSubnet() async throws {
         let root = makeTempRoot()
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -177,7 +177,7 @@ struct ClusterRegistryTests {
         #expect(fetched?.subnet == "192.168.105.0")
     }
 
-    @Test("存在しないクラスタの update は notFound エラー")
+    @Test("update for a nonexistent cluster is a notFound error")
     func updateMissingNotFound() async throws {
         let root = makeTempRoot()
         defer { try? FileManager.default.removeItem(atPath: root) }

@@ -64,7 +64,7 @@ struct ResolverTests {
 
     // MARK: plain env
 
-    @Test("plain value env がそのまま ContainerSpec.env に入る")
+    @Test("plain value env is passed through into ContainerSpec.env unchanged")
     func testPlainEnv() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -87,7 +87,7 @@ struct ResolverTests {
 
     // MARK: configMapKeyRef
 
-    @Test("configMapKeyRef が解決される")
+    @Test("configMapKeyRef is resolved")
     func testConfigMapKeyRef() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -117,12 +117,12 @@ struct ResolverTests {
 
     // MARK: secretKeyRef
 
-    @Test("secretKeyRef が解決される")
+    @Test("secretKeyRef is resolved")
     func testSecretKeyRef() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
 
-        // data は Kubernetes wire format (base64 エンコード済み)
+        // data is in Kubernetes wire format (base64-encoded)
         let secret = core.v1.Secret(
             metadata: meta.v1.ObjectMeta(name: "my-secret", namespace: "default"),
             data: ["API_KEY": "czNjcjN0"]  // base64("s3cr3t")
@@ -148,7 +148,7 @@ struct ResolverTests {
 
     // MARK: envFrom configMapRef
 
-    @Test("envFrom configMapRef がバルク展開される")
+    @Test("envFrom configMapRef is bulk-expanded")
     func testEnvFromConfigMapRef() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -172,12 +172,12 @@ struct ResolverTests {
 
     // MARK: envFrom secretRef
 
-    @Test("envFrom secretRef がバルク展開される")
+    @Test("envFrom secretRef is bulk-expanded")
     func testEnvFromSecretRef() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
 
-        // data は Kubernetes wire format (base64 エンコード済み)
+        // data is in Kubernetes wire format (base64-encoded)
         let secret = core.v1.Secret(
             metadata: meta.v1.ObjectMeta(name: "app-secret", namespace: "default"),
             data: ["DB_PASS": "aHVudGVyMg==", "TOKEN": "YWJjMTIz"]  // base64("hunter2"), base64("abc123")
@@ -197,7 +197,7 @@ struct ResolverTests {
 
     // MARK: downwardAPI fieldRef
 
-    @Test("fieldRef metadata.name / metadata.namespace / status.podIP が解決される")
+    @Test("fieldRef metadata.name / metadata.namespace / status.podIP are resolved")
     func testDownwardAPIFieldRef() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -242,9 +242,9 @@ struct ResolverTests {
         #expect(spec.containers[0].env["MY_NODE_NAME"] == "test-node")
     }
 
-    // MARK: 欠落 ConfigMap → ResolveError
+    // MARK: Missing ConfigMap → ResolveError
 
-    @Test("欠落 ConfigMap → ResolveError.configMapNotFound を throw")
+    @Test("missing ConfigMap → throws ResolveError.configMapNotFound")
     func testMissingConfigMapThrows() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -262,7 +262,7 @@ struct ResolverTests {
             name: "c"
         )
         let pod = makePod(containers: [container])
-        let resolver = makeResolver(tmpDir: tmpDir)  // configMaps は空
+        let resolver = makeResolver(tmpDir: tmpDir)  // configMaps is empty
 
         await #expect(throws: ResolveError.self) {
             _ = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
@@ -271,7 +271,7 @@ struct ResolverTests {
 
     // MARK: optional configMapKeyRef → no throw
 
-    @Test("optional: true の configMapKeyRef が欠落しても throw しない")
+    @Test("missing configMapKeyRef with optional: true does not throw")
     func testOptionalConfigMapKeyRef() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -293,13 +293,13 @@ struct ResolverTests {
         let resolver = makeResolver(tmpDir: tmpDir)
 
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
-        // optional なので env["OPT"] は設定されない
+        // optional, so env["OPT"] should not be set
         #expect(spec.containers[0].env["OPT"] == nil)
     }
 
     // MARK: emptyDir volume
 
-    @Test("emptyDir volume が実体化される")
+    @Test("emptyDir volume is materialized")
     func testEmptyDirVolume() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -316,22 +316,22 @@ struct ResolverTests {
         let resolver = makeResolver(tmpDir: tmpDir)
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
 
-        // volumes に "scratch" が含まれる
+        // volumes should contain "scratch"
         let vol = spec.volumes.first(where: { $0.name == "scratch" })
         #expect(vol != nil)
         #expect(vol?.readOnly == false)
-        // ホストパスが存在する
+        // host path should exist
         let volPath = vol?.hostPath ?? ""
         #expect(FileManager.default.fileExists(atPath: volPath))
 
-        // コンテナの volumeMounts に含まれる
+        // container volumeMounts should contain it
         let mount = spec.containers[0].volumeMounts.first(where: { $0.volumeName == "scratch" })
         #expect(mount?.mountPath == "/data")
     }
 
     // MARK: configMap volume
 
-    @Test("configMap volume が実体化される")
+    @Test("configMap volume is materialized")
     func testConfigMapVolume() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -359,7 +359,7 @@ struct ResolverTests {
         #expect(vol != nil)
         #expect(vol?.readOnly == true)
 
-        // ファイルが書き込まれている
+        // File should have been written
         let filePath = "\(vol!.hostPath)/app.conf"
         let content = try String(contentsOfFile: filePath, encoding: .utf8)
         #expect(content == "host=localhost\nport=8080")
@@ -367,12 +367,12 @@ struct ResolverTests {
 
     // MARK: secret volume
 
-    @Test("secret volume が実体化される")
+    @Test("secret volume is materialized")
     func testSecretVolume() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
 
-        // data は Kubernetes wire format (base64 エンコード済み)
+        // data is in Kubernetes wire format (base64-encoded)
         let secret = core.v1.Secret(
             metadata: meta.v1.ObjectMeta(name: "my-secret", namespace: "default"),
             data: ["token": "c2VjcmV0dmFsdWU="]  // base64("secretvalue")
@@ -403,7 +403,7 @@ struct ResolverTests {
 
     // MARK: downwardAPI volume
 
-    @Test("downwardAPI volume が実体化される")
+    @Test("downwardAPI volume is materialized")
     func testDownwardAPIVolume() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -446,7 +446,7 @@ struct ResolverTests {
 
     // MARK: initContainers
 
-    @Test("initContainers の env が解決される")
+    @Test("initContainers env is resolved")
     func testInitContainersEnvResolved() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -473,7 +473,7 @@ struct ResolverTests {
 
     // MARK: projected volume with SA token placeholder
 
-    @Test("projected volume の serviceAccountToken が書き込まれる")
+    @Test("projected volume serviceAccountToken is written")
     func testProjectedSAToken() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -501,7 +501,7 @@ struct ResolverTests {
             )]
         )
         let resolver = makeResolver(tmpDir: tmpDir)
-        // saTokens に "kubernetes.io" のトークンを渡す
+        // Pass the "kubernetes.io" token in saTokens
         let spec = try await resolver.resolve(
             pod: pod,
             podIP: "10.0.0.2",
@@ -515,9 +515,9 @@ struct ResolverTests {
         #expect(tokenContent == "fake-jwt-token")
     }
 
-    // MARK: PodSpec の podIP が正しく設定される
+    // MARK: podIP in the returned PodSpec is set correctly
 
-    @Test("resolve が返す PodSpec の podIP が引数と一致する")
+    @Test("podIP in the PodSpec returned by resolve matches the argument")
     func testPodIPPassedThrough() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
@@ -526,23 +526,23 @@ struct ResolverTests {
         let resolver = makeResolver(tmpDir: tmpDir)
         let spec = try await resolver.resolve(pod: pod, podIP: "192.168.210.3")
 
-        #expect(spec.podIP == "")  // Resolver 自体は podIP を設定しない (PodController が withPodIP で注入)
+        #expect(spec.podIP == "")  // Resolver itself does not set podIP (PodController injects it via withPodIP)
     }
 
-    // MARK: kubernetes master service env 注入
+    // MARK: kubernetes master service env injection
 
-    @Test("env を持たないコンテナに KUBERNETES_SERVICE_HOST/PORT が注入される")
+    @Test("KUBERNETES_SERVICE_HOST/PORT is injected into containers without env")
     func testKubernetesMasterServiceEnvInjected() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
 
-        // env を一切持たないシンプルなコンテナ
+        // Simple container with no env at all
         let container = core.v1.Container(image: "traefik", name: "traefik")
         let pod = makePod(containers: [container])
-        let resolver = makeResolver(tmpDir: tmpDir)  // makeResolver はデフォルト 10.96.0.1:443 を使う
+        let resolver = makeResolver(tmpDir: tmpDir)  // makeResolver uses default 10.96.0.1:443
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.5")
 
-        // in-cluster client が依存する必須変数が注入されていること
+        // Required variables that in-cluster client depends on should be injected
         #expect(spec.containers[0].env["KUBERNETES_SERVICE_HOST"] == "10.96.0.1")
         #expect(spec.containers[0].env["KUBERNETES_SERVICE_PORT"] == "443")
         #expect(spec.containers[0].env["KUBERNETES_SERVICE_PORT_HTTPS"] == "443")
@@ -553,12 +553,12 @@ struct ResolverTests {
         #expect(spec.containers[0].env["KUBERNETES_PORT_443_TCP_ADDR"] == "10.96.0.1")
     }
 
-    @Test("ユーザ定義の env が注入値より後勝ちになる")
+    @Test("user-defined env takes precedence over injected values (last-write wins)")
     func testUserEnvOverridesKubernetesMasterServiceEnv() async throws {
         let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
 
-        // ユーザが KUBERNETES_SERVICE_HOST を明示的にオーバーライドしたケース
+        // Case where the user explicitly overrides KUBERNETES_SERVICE_HOST
         let container = core.v1.Container(
             env: [
                 core.v1.EnvVar(name: "KUBERNETES_SERVICE_HOST", value: "1.2.3.4"),
@@ -570,9 +570,9 @@ struct ResolverTests {
         let resolver = makeResolver(tmpDir: tmpDir)
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.6")
 
-        // Pod 定義のユーザ値が注入値を上書きする(後勝ち)
+        // Pod definition user value should override the injected value (last-write wins)
         #expect(spec.containers[0].env["KUBERNETES_SERVICE_HOST"] == "1.2.3.4")
-        // 他の変数は注入値のまま
+        // Other variables remain as injected
         #expect(spec.containers[0].env["KUBERNETES_SERVICE_PORT"] == "443")
     }
 }

@@ -6,7 +6,7 @@ import Testing
 
 // MARK: - FakeTokenReviewer
 
-/// テスト用スタブ。authenticated フラグを外部からセットして review() の返値を制御する。
+/// Test stub. Controls the return value of review() by setting the authenticated flag externally.
 private actor FakeTokenReviewer: TokenReviewer {
     private let authenticated: Bool
     private let username: String?
@@ -25,10 +25,10 @@ private actor FakeTokenReviewer: TokenReviewer {
 
 // MARK: - FakeAccessReviewer
 
-/// テスト用スタブ。allowed フラグを外部からセットして isAllowed() の返値を制御する。
+/// Test stub. Controls the return value of isAllowed() by setting the allowed flag externally.
 private actor FakeAccessReviewer: AccessReviewer {
     private let allowed: Bool
-    /// 呼び出し回数を記録するためのカウンタ。
+    /// Counter to track the number of invocations.
     private(set) var callCount: Int = 0
 
     init(allowed: Bool) {
@@ -88,7 +88,7 @@ struct TokenAuthTests {
         var fields = HTTPFields()
         fields[.authorization] = "bearer mytoken"
         let token = extractBearerToken(from: fields)
-        // Bearer プレフィックスは大文字小文字を区別する
+        // The Bearer prefix is case-sensitive
         #expect(token == nil)
     }
 
@@ -119,7 +119,7 @@ struct TokenAuthTests {
 
     // MARK: - authorize (authenticated policy, reviewer nil = auth-mode none)
 
-    @Test("authorize: authenticated policy, reviewer nil → allow (auth-mode none 回帰防止)")
+    @Test("authorize: authenticated policy, reviewer nil → allow (auth-mode none regression guard)")
     func authorizeAuthenticatedNoReviewer() async {
         let fields = HTTPFields()
         let decision = await authorize(headers: fields, policy: .authenticated, reviewer: nil)
@@ -169,7 +169,7 @@ struct TokenAuthTests {
         ResourceAttributesQuery(verb: "get", resource: "nodes", subresource: "metrics", name: "mynode")
     }
 
-    @Test("authorize: authorized policy, reviewer nil → allow (auth-mode none 回帰防止)")
+    @Test("authorize: authorized policy, reviewer nil → allow (auth-mode none regression guard)")
     func authorizeAuthorizedNoReviewer() async {
         let fields = HTTPFields()
         let decision = await authorize(
@@ -210,7 +210,7 @@ struct TokenAuthTests {
         #expect(decision == .unauthorized)
     }
 
-    @Test("authorize: authorized policy, valid token, accessReviewer nil → allow (enforce=m9 互換)")
+    @Test("authorize: authorized policy, valid token, accessReviewer nil → allow (enforce=m9 compat)")
     func authorizeAuthorizedNoAccessReviewer() async {
         var fields = HTTPFields()
         fields[.authorization] = "Bearer validtoken"
@@ -258,7 +258,7 @@ struct TokenAuthTests {
     func authorizeAuthorizedNoUsername() async {
         var fields = HTTPFields()
         fields[.authorization] = "Bearer validtoken"
-        // username nil でも authenticated true は可能(想定外状態だが防御)
+        // authenticated=true with username=nil is possible (unexpected but guarded defensively)
         let reviewer = FakeTokenReviewer(authenticated: true, username: nil)
         let accessReviewer = FakeAccessReviewer(allowed: true)
         let decision = await authorize(

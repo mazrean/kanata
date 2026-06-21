@@ -9,7 +9,7 @@ struct ClientCSRBootstrapperTests {
 
     // MARK: - buildClientCSRBody
 
-    @Test("buildClientCSRBody: signerName は kube-apiserver-client-kubelet")
+    @Test("buildClientCSRBody: signerName is kube-apiserver-client-kubelet")
     func csrBodySignerName() throws {
         let fakePEM = "-----BEGIN CERTIFICATE REQUEST-----\nZmFrZQ==\n-----END CERTIFICATE REQUEST-----\n"
         let data = try buildClientCSRBody(csrName: "test-node-csr", csrPEM: fakePEM)
@@ -19,7 +19,7 @@ struct ClientCSRBootstrapperTests {
         #expect(signerName == "kubernetes.io/kube-apiserver-client-kubelet")
     }
 
-    @Test("buildClientCSRBody: usages に digital signature と client auth が含まれる")
+    @Test("buildClientCSRBody: usages contains digital signature and client auth")
     func csrBodyUsages() throws {
         let fakePEM = "-----BEGIN CERTIFICATE REQUEST-----\nZmFrZQ==\n-----END CERTIFICATE REQUEST-----\n"
         let data = try buildClientCSRBody(csrName: "test-node-csr", csrPEM: fakePEM)
@@ -28,11 +28,11 @@ struct ClientCSRBootstrapperTests {
         let usages = spec?["usages"] as? [String] ?? []
         #expect(usages.contains("digital signature"))
         #expect(usages.contains("client auth"))
-        // serving CSR の "server auth" は含まれてはいけない
+        // "server auth" must not be included (it belongs to serving CSRs)
         #expect(!usages.contains("server auth"))
     }
 
-    @Test("buildClientCSRBody: metadata.name が CSR 名になる")
+    @Test("buildClientCSRBody: metadata.name becomes the CSR name")
     func csrBodyName() throws {
         let fakePEM = "-----BEGIN CERTIFICATE REQUEST-----\nZmFrZQ==\n-----END CERTIFICATE REQUEST-----\n"
         let csrName = "kanata-node-testhost-1234567890"
@@ -43,19 +43,19 @@ struct ClientCSRBootstrapperTests {
         #expect(name == csrName)
     }
 
-    @Test("buildClientCSRBody: request フィールドは CSR PEM の base64")
+    @Test("buildClientCSRBody: request field is base64 of the CSR PEM")
     func csrBodyRequest() throws {
         let fakePEM = "-----BEGIN CERTIFICATE REQUEST-----\nZmFrZQ==\n-----END CERTIFICATE REQUEST-----\n"
         let data = try buildClientCSRBody(csrName: "test-csr", csrPEM: fakePEM)
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         let spec = json?["spec"] as? [String: Any]
         let requestBase64 = spec?["request"] as? String ?? ""
-        // base64 デコードして元の PEM に戻ることを確認
+        // verify that base64-decoding gives back the original PEM
         let decoded = Data(base64Encoded: requestBase64).flatMap { String(data: $0, encoding: .utf8) }
         #expect(decoded == fakePEM)
     }
 
-    @Test("buildClientCSRBody: kind と apiVersion が正しい")
+    @Test("buildClientCSRBody: kind and apiVersion are correct")
     func csrBodyKind() throws {
         let fakePEM = "-----BEGIN CERTIFICATE REQUEST-----\nZmFrZQ==\n-----END CERTIFICATE REQUEST-----\n"
         let data = try buildClientCSRBody(csrName: "test-csr", csrPEM: fakePEM)

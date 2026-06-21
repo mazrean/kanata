@@ -10,12 +10,12 @@ import Testing
 
 // MARK: - FakePodClient
 
-/// テスト用の FakePodClient。watch イベントを手動で注入できる。
+/// FakePodClient for testing. Allows manual injection of watch events.
 final class FakePodClient: K8sPodClient, @unchecked Sendable {
     private var podStore: [String: core.v1.Pod] = [:]
     var listResourceVersion: String = "1"
 
-    /// watch イベントを注入するチャンネル
+    /// Channel for injecting watch events
     private var watchContinuation: AsyncThrowingStream<PodClientWatchEvent, Error>.Continuation?
 
     func injectPod(_ pod: core.v1.Pod) {
@@ -64,9 +64,9 @@ final class FakePodClient: K8sPodClient, @unchecked Sendable {
 
 final class FakeEventClient: K8sEventClient, @unchecked Sendable {
     var emittedEvents: [core.v1.Event] = []
-    /// true にすると SwiftkubeClient の実バリデーションを模倣して name が nil なら throw する
+    /// When true, mimics real SwiftkubeClient validation and throws if name is nil
     var enforceNameRequired: Bool = false
-    /// enforceNameRequired=true で実際に badRequest が投げられた回数
+    /// Number of times a badRequest was actually thrown when enforceNameRequired=true
     var nameValidationFailureCount: Int = 0
 
     func createEvent(namespace: String, _ event: core.v1.Event) async throws -> core.v1.Event {
@@ -110,7 +110,7 @@ private func makePod(
     )
 }
 
-// MARK: - FakeConfigMapClient / FakeSecretClient (テスト用)
+// MARK: - FakeConfigMapClient / FakeSecretClient (for testing)
 
 final class FakeConfigMapClient: K8sConfigMapClient, @unchecked Sendable {
     var store: [String: core.v1.ConfigMap] = [:]
@@ -167,7 +167,7 @@ private func makeController(
     )
 }
 
-// MARK: - NoopRawRestClient (テスト用)
+// MARK: - NoopRawRestClient (for testing)
 
 struct NoopRawRestClient: RawRestClient {
     func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
@@ -191,9 +191,9 @@ final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
     var lastPodStatusPutBody: Data? = nil
     var podStatusPutConflictsRemaining = 0
 
-    /// POST されたイベントボディ
+    /// Event bodies sent via POST
     var postedEventBodies: [Data] = []
-    /// POST されたパス(ボディと同インデックス)
+    /// Paths sent via POST (same index as bodies)
     var postedEventPaths: [String] = []
 
     func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
@@ -227,9 +227,9 @@ final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
 @Suite("PodController")
 struct PodControllerTests {
 
-    // MARK: 非対応フィールド検証
+    // MARK: Unsupported field validation
 
-    @Test("hostNetwork: true → バリデーション失敗")
+    @Test("hostNetwork: true → validation fails")
     func testHostNetworkRejected() async throws {
         let pod = core.v1.Pod(
             metadata: meta.v1.ObjectMeta(name: "p", namespace: "default", uid: "uid1"),
@@ -244,7 +244,7 @@ struct PodControllerTests {
         #expect(reason?.contains("hostNetwork") == true)
     }
 
-    @Test("hostPID: true → バリデーション失敗")
+    @Test("hostPID: true → validation fails")
     func testHostPIDRejected() async throws {
         let pod = core.v1.Pod(
             metadata: meta.v1.ObjectMeta(name: "p", namespace: "default", uid: "uid2"),
@@ -259,7 +259,7 @@ struct PodControllerTests {
         #expect(reason?.contains("hostPID") == true)
     }
 
-    @Test("privileged コンテナ → バリデーション失敗")
+    @Test("privileged container → validation fails")
     func testPrivilegedRejected() async throws {
         let sc = core.v1.SecurityContext(privileged: true)
         let pod = core.v1.Pod(
@@ -274,7 +274,7 @@ struct PodControllerTests {
         #expect(reason?.contains("privileged") == true)
     }
 
-    @Test("通常の Pod → バリデーション通過")
+    @Test("normal Pod → validation passes")
     func testNormalPodAccepted() async throws {
         let pod = makePod()
         let controller = makeController(podClient: FakePodClient(), eventClient: FakeEventClient())
@@ -282,9 +282,9 @@ struct PodControllerTests {
         #expect(reason == nil)
     }
 
-    // MARK: PodRuntime 駆動
+    // MARK: PodRuntime driven
 
-    @Test("added イベント → PodRuntime.startPod が呼ばれる")
+    @Test("added event → PodRuntime.startPod is called")
     func testAddedEventStartsPod() async throws {
         let podClient = FakePodClient()
         let eventClient = FakeEventClient()
@@ -300,11 +300,11 @@ struct PodControllerTests {
             podRuntime: runtime
         )
 
-        // start() を別タスクで動かして、条件成立後にキャンセル
+        // Run start() in a separate task and cancel after condition is met
         let t = Task {
             try await controller.start()
         }
-        // informer が relist して added イベントを処理するまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        // Poll until the informer relists and processes the added event (max 10 s: tolerates high load during parallel test execution)
         let addedPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < addedPollDeadline {
             if runtime.startedPods.contains("pod-uid-1") { break }
@@ -316,13 +316,13 @@ struct PodControllerTests {
         #expect(runtime.startedPods.contains("pod-uid-1"))
     }
 
-    @Test("deletionTimestamp ありの Pod → PodRuntime.stopPod が呼ばれる")
+    @Test("Pod with deletionTimestamp → PodRuntime.stopPod is called")
     func testDeletionTimestampTriggerStop() async throws {
         let podClient = FakePodClient()
         let eventClient = FakeEventClient()
         let rawClient = NoopRawRestClient()
         let runtime = FakePodRuntime()
-        // Running 状態をプリセット
+        // Pre-set Running state
         runtime.statuses["pod-del-uid"] = PodRuntimeStatus(podUID: "pod-del-uid", phase: "Running", podIP: "10.0.0.1")
 
         let pod = makePod(uid: "pod-del-uid", deletionTimestamp: Date())
@@ -338,7 +338,7 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        // stopPod が呼ばれるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        // Poll until stopPod is called (max 10 s: tolerates high load during parallel test execution)
         let delPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < delPollDeadline {
             if runtime.stoppedPods.contains("pod-del-uid") { break }
@@ -350,16 +350,16 @@ struct PodControllerTests {
         #expect(runtime.stoppedPods.contains("pod-del-uid"))
     }
 
-    // MARK: informer: watch イベント反映
+    // MARK: informer: watch event propagation
 
-    @Test("watch: modified イベント → Running 状態をキープ(冪等)")
+    @Test("watch: modified event → keeps Running state (idempotent)")
     func testWatchModifiedIdempotent() async throws {
         let podClient = FakePodClient()
         let eventClient = FakeEventClient()
         let rawClient = FakeRawRestClient()
         let runtime = FakePodRuntime()
 
-        // 既に Running 状態の Pod
+        // Pod already in Running state
         let pod = makePod(uid: "run-uid", resourceVersion: "1")
         podClient.injectPod(pod)
         runtime.statuses["run-uid"] = PodRuntimeStatus(podUID: "run-uid", phase: "Running", podIP: "10.0.0.2")
@@ -374,7 +374,7 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        // relist が終わるのを待ってから modified イベントを注入(最大 5 秒: 並列テスト実行時の高負荷に対応)
+        // Wait for relist to finish before injecting modified event (max 5 s: tolerates high load during parallel test execution)
         try await Task.sleep(for: .seconds(2))
         let modifiedPod = makePod(uid: "run-uid", resourceVersion: "2")
         podClient.injectPod(modifiedPod)
@@ -383,13 +383,13 @@ struct PodControllerTests {
         t.cancel()
         _ = try? await t.value
 
-        // 既に Running なので startPod は呼ばれない
+        // Already Running, so startPod should not be called
         #expect(!runtime.startedPods.contains("run-uid"))
     }
 
     // MARK: Pod status PUT
 
-    @Test("Pod status PUT: ボディに phase が含まれる")
+    @Test("Pod status PUT: body contains phase")
     func testPodStatusPutBody() async throws {
         let podClient = FakePodClient()
         let eventClient = FakeEventClient()
@@ -408,7 +408,7 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        // status PUT が発行されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        // Poll until status PUT is issued (max 10 s: tolerates high load during parallel test execution)
         let statusPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < statusPollDeadline {
             if rawClient.lastPodStatusPutBody != nil { break }
@@ -417,7 +417,7 @@ struct PodControllerTests {
         t.cancel()
         _ = try? await t.value
 
-        // PodRuntime.startPod が呼ばれ、status PUT が発行されているはず
+        // PodRuntime.startPod should have been called and status PUT should have been issued
         if runtime.startedPods.contains("status-uid") {
             let body = try #require(rawClient.lastPodStatusPutBody)
             let json = try JSONSerialization.jsonObject(with: body) as? [String: Any]
@@ -426,7 +426,7 @@ struct PodControllerTests {
         }
     }
 
-    @Test("Pod status PUT conflict リトライ: 2 回 409 後に成功")
+    @Test("Pod status PUT conflict retry: succeeds after 2 x 409")
     func testPodStatusPutConflictRetry() async throws {
         let podClient = FakePodClient()
         let eventClient = FakeEventClient()
@@ -446,7 +446,7 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        // 3 回 PUT(2 回 409 + 1 回成功)が完了するまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        // Poll until 3 PUTs complete (2 x 409 + 1 success) (max 10 s: tolerates high load during parallel test execution)
         let conflictPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < conflictPollDeadline {
             if rawClient.putCount >= 3 { break }
@@ -455,13 +455,13 @@ struct PodControllerTests {
         t.cancel()
         _ = try? await t.value
 
-        // 3 回 PUT が呼ばれるはず(2 回 409 + 1 回成功)
+        // PUT should be called 3 times (2 x 409 + 1 success)
         if runtime.startedPods.contains("conflict-uid") {
             #expect(rawClient.putCount >= 3)
         }
     }
 
-    // MARK: 非対応フィールド → Pod Failed + Event
+    // MARK: Unsupported field → Pod Failed + Event
 
     @Test("hostNetwork Pod → Failed phase + Warning Event")
     func testHostNetworkPodFailed() async throws {
@@ -495,7 +495,7 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        // Failed status PUT が発行されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        // Poll until Failed status PUT is issued (max 10 s: tolerates high load during parallel test execution)
         let hostNetPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < hostNetPollDeadline {
             if rawClient.lastPodStatusPutBody != nil { break }
@@ -504,28 +504,28 @@ struct PodControllerTests {
         t.cancel()
         _ = try? await t.value
 
-        // Pod は起動されない
+        // Pod should not be started
         #expect(!runtime.startedPods.contains("bad-uid"))
-        // Failed status PUT が発行される
+        // Failed status PUT should be issued
         let body = try #require(rawClient.lastPodStatusPutBody)
         let json = try JSONSerialization.jsonObject(with: body) as? [String: Any]
         let status = json?["status"] as? [String: Any]
         #expect(status?["phase"] as? String == "Failed")
-        // Warning Event が rawRestClient.post で発行される
-        // postedEventBodies に 1 件以上あり、type=Warning が含まれることを確認
-        #expect(!rawClient.postedEventBodies.isEmpty, "Warning Event が POST されていない")
+        // Warning Event should be issued via rawRestClient.post
+        // Confirm postedEventBodies has at least 1 entry containing type=Warning
+        #expect(!rawClient.postedEventBodies.isEmpty, "Warning Event was not POSTed")
         let hasWarning = rawClient.postedEventBodies.contains { data in
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
             return json["type"] as? String == "Warning"
         }
-        #expect(hasWarning, "type=Warning の Event が見つからない")
+        #expect(hasWarning, "No Event with type=Warning found")
     }
 
-    // MARK: v1.Event 発行 (raw POST) 退行防止
-    // emitEvent は rawRestClient.post で直接 /api/v1/namespaces/{ns}/events に送る。
-    // SwiftkubeClient.createEvent は metadata.name バリデーションで全件 badRequest になるため不使用。
+    // MARK: v1.Event emission (raw POST) regression guard
+    // emitEvent sends directly to /api/v1/namespaces/{ns}/events via rawRestClient.post.
+    // SwiftkubeClient.createEvent is not used because metadata.name validation causes badRequest for all entries.
 
-    @Test("emitEvent: POST ボディに metadata.name が podName. プレフィクスで設定される")
+    @Test("emitEvent: POST body has metadata.name set with podName. prefix")
     func testEmitEventMetadataNameIsSet() async throws {
         let podClient = FakePodClient()
         let rawClient = FakeRawRestClient()
@@ -540,7 +540,7 @@ struct PodControllerTests {
             pod: pod, reason: "Pulling", message: "Pulling images", eventType: "Normal"
         )
 
-        #expect(!rawClient.postedEventBodies.isEmpty, "emitEvent が POST を 1 件も送っていない")
+        #expect(!rawClient.postedEventBodies.isEmpty, "emitEvent sent no POST requests")
         let bodyData = try #require(rawClient.postedEventBodies.first)
         let json = try #require(
             try JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
@@ -549,11 +549,11 @@ struct PodControllerTests {
         let name = try #require(metadata["name"] as? String)
 
         #expect(name.hasPrefix("event-pod."),
-                "metadata.name が 'event-pod.' プレフィクスで始まらない: \(name)")
-        #expect(!name.isEmpty, "metadata.name が空文字")
+                "metadata.name does not start with 'event-pod.' prefix: \(name)")
+        #expect(!name.isEmpty, "metadata.name is empty")
     }
 
-    @Test("emitEvent: POST ボディに involvedObject・reason・reportingComponent が含まれる")
+    @Test("emitEvent: POST body contains involvedObject, reason, and reportingComponent")
     func testEmitEventPostBodyContents() async throws {
         let podClient = FakePodClient()
         let rawClient = FakeRawRestClient()
@@ -568,49 +568,49 @@ struct PodControllerTests {
             pod: pod, reason: "Started", message: "Pod VM started", eventType: "Normal"
         )
 
-        #expect(!rawClient.postedEventBodies.isEmpty, "POST が送られていない")
+        #expect(!rawClient.postedEventBodies.isEmpty, "No POST was sent")
         let bodyData = try #require(rawClient.postedEventBodies.first)
         let json = try #require(
             try JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
         )
 
-        // involvedObject に Pod の name/namespace/uid が含まれる
+        // involvedObject should contain the Pod's name/namespace/uid
         let involvedObj = try #require(json["involvedObject"] as? [String: Any])
         #expect(involvedObj["name"] as? String == "body-pod")
         #expect(involvedObj["namespace"] as? String == "default")
         #expect(involvedObj["uid"] as? String == "body-uid")
         #expect(involvedObj["kind"] as? String == "Pod")
 
-        // reason と reportingComponent が含まれる
+        // reason and reportingComponent should be present
         #expect(json["reason"] as? String == "Started")
         #expect(json["reportingComponent"] as? String == "kanata")
 
-        // eventTime は MicroTime 型(マイクロ秒 6 桁 .000000Z 必須)で、
-        // iso8601String は秒精度しか返さないため省略する。
-        // absent であること、または含む場合は ".000000" を含むことを確認。
+        // eventTime is a MicroTime type (requires 6 fractional digits .000000Z);
+        // iso8601String only provides second precision so it is omitted here.
+        // Verify it is either absent or, if present, contains ".000000".
         if let eventTimeStr = json["eventTime"] as? String {
             #expect(
                 eventTimeStr.contains(".000000"),
-                "eventTime が MicroTime 形式でない: \(eventTimeStr)"
+                "eventTime is not in MicroTime format: \(eventTimeStr)"
             )
         }
 
-        // POST パスが /api/v1/namespaces/default/events
+        // POST path should be /api/v1/namespaces/default/events
         let postedPath = try #require(rawClient.postedEventPaths.first)
         #expect(postedPath == "/api/v1/namespaces/default/events",
-                "Event POST パスが期待と異なる: \(postedPath)")
+                "Event POST path differs from expected: \(postedPath)")
     }
 
-    // MARK: 2 Pod 同時稼働 (ADR-0008 ゲート回帰防止)
+    // MARK: 2 Pods running concurrently (ADR-0008 gate regression guard)
 
-    @Test("2 Pod 同時 added → 両方 PodRuntime.startPod が呼ばれ IP が別々")
+    @Test("2 Pods added concurrently → both PodRuntime.startPod called with distinct IPs")
     func testTwoPodsConcurrentStart() async throws {
         let podClient = FakePodClient()
         let eventClient = FakeEventClient()
         let rawClient = FakeRawRestClient()
         let runtime = FakePodRuntime()
 
-        // 2 Pod を事前登録
+        // Pre-register 2 Pods
         let podA = makePod(uid: "pod-a", name: "pod-a", namespace: "default")
         let podB = makePod(uid: "pod-b", name: "pod-b", namespace: "default")
         podClient.injectPod(podA)
@@ -626,7 +626,7 @@ struct PodControllerTests {
         let t = Task {
             try await controller.start()
         }
-        // 両 Pod が起動されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        // Poll until both Pods are started (max 10 s: tolerates high load during parallel test execution)
         let twoPodPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < twoPodPollDeadline {
             if runtime.startedPods.contains("pod-a") && runtime.startedPods.contains("pod-b") { break }
@@ -635,31 +635,31 @@ struct PodControllerTests {
         t.cancel()
         _ = try? await t.value
 
-        // 両方の Pod が起動される
+        // Both Pods should be started
         #expect(runtime.startedPods.contains("pod-a"))
         #expect(runtime.startedPods.contains("pod-b"))
 
-        // FakePodRuntime は podIP 固定("10.100.0.2")だが、
-        // statuses が 2 件あることで独立した起動が確認できる
+        // FakePodRuntime uses a fixed podIP ("10.100.0.2"), but having 2 statuses
+        // confirms independent startup
         #expect(runtime.statuses["pod-a"] != nil)
         #expect(runtime.statuses["pod-b"] != nil)
 
-        // 2 Pod 分の status PUT が発行される
+        // Status PUT should be issued for both Pods
         #expect(rawClient.putCount >= 2)
     }
 }
 
-// MARK: - ADR-0023 N-14: マルチノード per-node 分離テスト
+// MARK: - ADR-0023 N-14: multi-node per-node isolation tests
 
-@Suite("PodController: per-node インスタンス分離 (ADR-0023 N-14)")
+@Suite("PodController: per-node instance isolation (ADR-0023 N-14)")
 struct PodControllerMultiNodeTests {
 
-    // makeController の nodeName / nodeNetworkContext が異なるインスタンスを 2 つ作り、
-    // 各インスタンスが自ノードの Pod だけを処理することを確認する。
+    // Create 2 instances with different nodeName / nodeNetworkContext from makeController,
+    // and verify that each instance only processes Pods on its own node.
 
-    @Test("2 インスタンスが異なる nodeName を持ち、自ノードの Pod だけを処理する")
+    @Test("2 instances have different nodeNames and each processes only its own node's Pods")
     func testTwoInstancesHandleDistinctNodePods() async throws {
-        // worker1 の Pod
+        // Pod for worker1
         let pod1 = core.v1.Pod(
             metadata: meta.v1.ObjectMeta(
                 name: "pod-w1", namespace: "default",
@@ -670,7 +670,7 @@ struct PodControllerMultiNodeTests {
                 nodeName: "dev-worker"
             )
         )
-        // worker2 の Pod
+        // Pod for worker2
         let pod2 = core.v1.Pod(
             metadata: meta.v1.ObjectMeta(
                 name: "pod-w2", namespace: "default",
@@ -682,7 +682,7 @@ struct PodControllerMultiNodeTests {
             )
         )
 
-        // worker1 用 controller
+        // Controller for worker1
         let podClient1 = FakePodClient()
         podClient1.injectPod(pod1)
         let runtime1 = FakePodRuntime()
@@ -693,7 +693,7 @@ struct PodControllerMultiNodeTests {
             podRuntime: runtime1
         )
 
-        // worker2 用 controller (別 podClient・別 runtime)
+        // Controller for worker2 (separate podClient and runtime)
         let podClient2 = FakePodClient()
         podClient2.injectPod(pod2)
         let runtime2 = FakePodRuntime()
@@ -707,7 +707,7 @@ struct PodControllerMultiNodeTests {
         let t1 = Task { try await controller1.start() }
         let t2 = Task { try await controller2.start() }
 
-        // 各 controller が自ノードの Pod を起動するまで待つ(最大 30 秒)
+        // Wait until each controller starts its node's Pod (max 30 s)
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if runtime1.startedPods.contains("uid-w1") &&
@@ -719,25 +719,25 @@ struct PodControllerMultiNodeTests {
         _ = try? await t1.value
         _ = try? await t2.value
 
-        // controller1 は uid-w1 を起動し、uid-w2 は起動しない
+        // controller1 should start uid-w1 and not start uid-w2
         #expect(runtime1.startedPods.contains("uid-w1"),
-                "controller1(dev-worker)が自ノードの pod を起動すること")
+                "controller1(dev-worker) should start its own node's pod")
         #expect(!runtime1.startedPods.contains("uid-w2"),
-                "controller1(dev-worker)が他ノードの pod を起動しないこと")
+                "controller1(dev-worker) should not start another node's pod")
 
-        // controller2 は uid-w2 を起動し、uid-w1 は起動しない
+        // controller2 should start uid-w2 and not start uid-w1
         #expect(runtime2.startedPods.contains("uid-w2"),
-                "controller2(dev-worker2)が自ノードの pod を起動すること")
+                "controller2(dev-worker2) should start its own node's pod")
         #expect(!runtime2.startedPods.contains("uid-w1"),
-                "controller2(dev-worker2)が他ノードの pod を起動しないこと")
+                "controller2(dev-worker2) should not start another node's pod")
     }
 
-    @Test("2 インスタンスが異なる NodeNetworkContext を持つ")
+    @Test("2 instances have distinct NodeNetworkContexts")
     func testTwoInstancesHaveDistinctNodeNetworkContexts() async throws {
-        // ADR-0023 D-5: 各 PodController は自ノードの gatewayIP/gatewayUID を持つ。
-        // startPod に渡される nodeContext が正しいことを ContextCapturingRuntime で確認する。
-        // FakePodRuntime は final class なので継承できない。
-        // ContextCapturingRuntime は PodRuntime プロトコルを直接実装する独立 actor。
+        // ADR-0023 D-5: Each PodController holds the gatewayIP/gatewayUID for its own node.
+        // Use ContextCapturingRuntime to verify that the nodeContext passed to startPod is correct.
+        // FakePodRuntime is a final class and cannot be subclassed.
+        // ContextCapturingRuntime is a standalone actor that directly implements the PodRuntime protocol.
 
         let context1 = NodeNetworkContext(gatewayIP: "192.168.200.5", gatewayUID: "kanata-gateway-host")
         let context2 = NodeNetworkContext(gatewayIP: "192.168.200.6", gatewayUID: "kanata-gateway-worker")
@@ -802,7 +802,7 @@ struct PodControllerMultiNodeTests {
         let t1 = Task { try await ctrl1.start() }
         let t2 = Task { try await ctrl2.start() }
 
-        // 両 Pod が startPod されるまで待つ
+        // Wait until both Pods have been passed to startPod
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             let ctx1Set = await runtime1.capturedContexts["uid-ctx1"] != nil
@@ -815,24 +815,24 @@ struct PodControllerMultiNodeTests {
         _ = try? await t1.value
         _ = try? await t2.value
 
-        // ctrl1 の startPod に context1 が渡されること
+        // context1 should be passed to ctrl1's startPod
         let ctx1 = try #require(await runtime1.capturedContexts["uid-ctx1"],
-                                "ctrl1(host) の startPod が呼ばれていない")
-        #expect(ctx1.gatewayIP == "192.168.200.5", "ctrl1 の gatewayIP が context1 と一致すること")
-        #expect(ctx1.gatewayUID == "kanata-gateway-host", "ctrl1 の gatewayUID が context1 と一致すること")
+                                "ctrl1(host) startPod was not called")
+        #expect(ctx1.gatewayIP == "192.168.200.5", "ctrl1 gatewayIP should match context1")
+        #expect(ctx1.gatewayUID == "kanata-gateway-host", "ctrl1 gatewayUID should match context1")
 
-        // ctrl2 の startPod に context2 が渡されること
+        // context2 should be passed to ctrl2's startPod
         let ctx2 = try #require(await runtime2.capturedContexts["uid-ctx2"],
-                                "ctrl2(dev-worker) の startPod が呼ばれていない")
-        #expect(ctx2.gatewayIP == "192.168.200.6", "ctrl2 の gatewayIP が context2 と一致すること")
-        #expect(ctx2.gatewayUID == "kanata-gateway-worker", "ctrl2 の gatewayUID が context2 と一致すること")
+                                "ctrl2(dev-worker) startPod was not called")
+        #expect(ctx2.gatewayIP == "192.168.200.6", "ctrl2 gatewayIP should match context2")
+        #expect(ctx2.gatewayUID == "kanata-gateway-worker", "ctrl2 gatewayUID should match context2")
     }
 }
 
-// MARK: - ContextCapturingRuntime (ADR-0023 N-14: nodeContext 検証用)
+// MARK: - ContextCapturingRuntime (ADR-0023 N-14: for verifying nodeContext)
 
-/// startPod に渡された NodeNetworkContext を pod UID ごとに記録する PodRuntime 実装。
-/// FakePodRuntime は final class で継承不可のため、PodRuntime プロトコルを直接実装する。
+/// A PodRuntime implementation that records the NodeNetworkContext passed to startPod, keyed by pod UID.
+/// FakePodRuntime is a final class and cannot be subclassed, so this directly implements the PodRuntime protocol.
 actor ContextCapturingRuntime: PodRuntime {
     private(set) var capturedContexts: [String: NodeNetworkContext] = [:]
     private var statuses: [String: PodRuntimeStatus] = [:]
@@ -875,12 +875,12 @@ actor ContextCapturingRuntime: PodRuntime {
     func stopAllPods(gracePeriodSeconds: UInt32) async {}
 }
 
-// MARK: - PodLogIndex 適合テスト
+// MARK: - PodLogIndex conformance tests
 
 @Suite("PodController+PodLogIndex")
 struct PodLogIndexTests {
 
-    @Test("start() 前は podUID が nil を返す")
+    @Test("podUID returns nil before start()")
     func podUIDBeforeStart() async {
         let controller = makeController(
             podClient: FakePodClient(),
@@ -890,7 +890,7 @@ struct PodLogIndexTests {
         #expect(uid == nil)
     }
 
-    @Test("start() 後にキャッシュから (ns, name) → uid を解決できる")
+    @Test("can resolve (ns, name) → uid from cache after start()")
     func podUIDAfterStart() async throws {
         let pod = makePod(uid: "uid-xyz", name: "my-pod", namespace: "default")
         let podClient = FakePodClient()
@@ -902,13 +902,13 @@ struct PodLogIndexTests {
             rawRestClient: NoopRawRestClient()
         )
 
-        // start() をバックグラウンドで動かす(informer の relist が完了するまで待つ)
+        // Run start() in the background (waiting for informer relist to complete)
         let task = Task {
             try? await controller.start()
         }
         defer { task.cancel() }
 
-        // relist が完了してキャッシュが埋まるまで待つ(最大 30 秒: 並列 PKI 生成による高負荷に対応)
+        // Wait until relist completes and cache is populated (max 30 s: tolerates high load from parallel PKI generation)
         let deadline = ContinuousClock().now + .seconds(30)
         var resolved: String? = nil
         while ContinuousClock().now < deadline {
@@ -920,7 +920,7 @@ struct PodLogIndexTests {
         #expect(resolved == "uid-xyz")
     }
 
-    @Test("存在しない (ns, name) は nil を返す")
+    @Test("non-existent (ns, name) returns nil")
     func podUIDNotFound() async throws {
         let pod = makePod(uid: "uid-xyz", name: "my-pod", namespace: "default")
         let podClient = FakePodClient()
@@ -937,7 +937,7 @@ struct PodLogIndexTests {
         }
         defer { task.cancel() }
 
-        // relist 完了待ち(最大 30 秒: 並列 PKI 生成による高負荷に対応)
+        // Wait for relist to complete (max 30 s: tolerates high load from parallel PKI generation)
         let deadline = ContinuousClock().now + .seconds(30)
         var knownUID: String? = nil
         while ContinuousClock().now < deadline {
@@ -946,10 +946,10 @@ struct PodLogIndexTests {
             try await Task.sleep(for: .milliseconds(50))
         }
 
-        // 存在する pod の UID は取れる
+        // UID of an existing pod should be retrievable
         #expect(knownUID == "uid-xyz")
 
-        // 存在しない pod は nil
+        // Non-existent pod should return nil
         let notFound = await controller.podUID(namespace: "default", name: "no-such-pod")
         #expect(notFound == nil)
 
@@ -959,14 +959,14 @@ struct PodLogIndexTests {
 
     // MARK: graceful termination
 
-    @Test("terminationGracePeriodSeconds が stopPod の gracePeriod に渡される")
+    @Test("terminationGracePeriodSeconds is passed as gracePeriod to stopPod")
     func testGracePeriodPassedToStopPod() async throws {
         let podClient = FakePodClient()
         let eventClient = FakeEventClient()
         let rawClient = NoopRawRestClient()
         let runtime = FakePodRuntime()
 
-        // terminationGracePeriodSeconds=45 の Pod を deletionTimestamp 付きで注入
+        // Inject Pod with terminationGracePeriodSeconds=45 and a deletionTimestamp
         let pod = makePod(
             uid: "grace-uid",
             deletionTimestamp: Date(),
@@ -986,7 +986,7 @@ struct PodLogIndexTests {
 
         let t = Task { try await controller.start() }
 
-        // stopPod が呼ばれるまでポーリング待ち(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        // Poll until stopPod is called (max 10 s: tolerates high load during parallel test execution)
         let gracePollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < gracePollDeadline {
             if runtime.stoppedPods.contains("grace-uid") { break }
@@ -995,20 +995,20 @@ struct PodLogIndexTests {
         t.cancel()
         _ = try? await t.value
 
-        // stopPod が呼ばれ、gracePeriod=45s が渡されたことを確認
+        // Verify that stopPod was called with gracePeriod=45s
         #expect(runtime.stoppedPods.contains("grace-uid"))
         let gracePeriod = runtime.stoppedGracePeriods["grace-uid"]
         #expect(gracePeriod == .seconds(45))
     }
 
-    @Test("terminationGracePeriodSeconds 未設定 → デフォルト 30s が stopPod に渡される")
+    @Test("terminationGracePeriodSeconds unset → default 30s passed to stopPod")
     func testGracePeriodDefaultsTo30s() async throws {
         let podClient = FakePodClient()
         let eventClient = FakeEventClient()
         let rawClient = NoopRawRestClient()
         let runtime = FakePodRuntime()
 
-        // terminationGracePeriodSeconds なしの Pod を deletionTimestamp 付きで注入
+        // Inject Pod without terminationGracePeriodSeconds and with a deletionTimestamp
         let pod = makePod(uid: "grace-default-uid", deletionTimestamp: Date())
         podClient.injectPod(pod)
         runtime.statuses["grace-default-uid"] = PodRuntimeStatus(
@@ -1024,7 +1024,7 @@ struct PodLogIndexTests {
 
         let t = Task { try await controller.start() }
 
-        // stopPod が呼ばれるまでポーリング待ち(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        // Poll until stopPod is called (max 10 s: tolerates high load during parallel test execution)
         let gracePollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < gracePollDeadline {
             if runtime.stoppedPods.contains("grace-default-uid") { break }
@@ -1039,22 +1039,22 @@ struct PodLogIndexTests {
     }
 }
 
-// MARK: - Pod status PUT labels/annotations 退行防止 (Task G7)
+// MARK: - Pod status PUT labels/annotations regression guard (Task G7)
 //
-// K8s の /status サブリソース PUT は metadata.labels を body の値で上書きする。
-// buildPodStatusBody が labels を省略すると Service selector がマッチせず
-// endpoint に追加されない(T2 の真因)。
+// A /status subresource PUT in K8s overwrites metadata.labels with the body value.
+// If buildPodStatusBody omits labels, the Service selector will not match and
+// the endpoint will not be added (root cause of T2).
 
 @Suite("PodController+StatusPutLabels")
 struct PodStatusPutLabelsTests {
 
-    @Test("status PUT body に Pod の labels が含まれる")
+    @Test("status PUT body contains the Pod's labels")
     func testStatusPutPreservesLabels() async throws {
         let podClient = FakePodClient()
         let rawClient = FakeRawRestClient()
         let runtime = FakePodRuntime()
 
-        // labels 付き Pod を作成
+        // Create Pod with labels
         let pod = core.v1.Pod(
             metadata: meta.v1.ObjectMeta(
                 labels: ["app": "nginx", "version": "v1"],
@@ -1078,7 +1078,7 @@ struct PodStatusPutLabelsTests {
         )
 
         let t = Task { try await controller.start() }
-        // status PUT が発行されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        // Poll until status PUT is issued (max 10 s: tolerates high load during parallel test execution)
         let labelsPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < labelsPollDeadline {
             if rawClient.lastPodStatusPutBody != nil { break }
@@ -1087,18 +1087,18 @@ struct PodStatusPutLabelsTests {
         t.cancel()
         _ = try? await t.value
 
-        // status PUT が発行されたはず
-        let body = try #require(rawClient.lastPodStatusPutBody, "status PUT が発行されていない")
+        // Status PUT should have been issued
+        let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let metadata = try #require(json["metadata"] as? [String: Any])
         let labels = try #require(metadata["labels"] as? [String: String],
-                                  "metadata.labels が status PUT body に含まれていない")
+                                  "metadata.labels not present in status PUT body")
 
-        #expect(labels["app"] == "nginx", "labels[app] が保存されていない")
-        #expect(labels["version"] == "v1", "labels[version] が保存されていない")
+        #expect(labels["app"] == "nginx", "labels[app] not preserved")
+        #expect(labels["version"] == "v1", "labels[version] not preserved")
     }
 
-    @Test("status PUT body に Pod の annotations が含まれる")
+    @Test("status PUT body contains the Pod's annotations")
     func testStatusPutPreservesAnnotations() async throws {
         let podClient = FakePodClient()
         let rawClient = FakeRawRestClient()
@@ -1127,7 +1127,7 @@ struct PodStatusPutLabelsTests {
         )
 
         let t = Task { try await controller.start() }
-        // status PUT が発行されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        // Poll until status PUT is issued (max 10 s: tolerates high load during parallel test execution)
         let annotationsPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < annotationsPollDeadline {
             if rawClient.lastPodStatusPutBody != nil { break }
@@ -1140,17 +1140,17 @@ struct PodStatusPutLabelsTests {
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let metadata = try #require(json["metadata"] as? [String: Any])
         let annotations = try #require(metadata["annotations"] as? [String: String],
-                                       "metadata.annotations が status PUT body に含まれていない")
+                                       "metadata.annotations not present in status PUT body")
         #expect(annotations["custom/note"] == "hello")
     }
 
-    @Test("labels なし Pod の status PUT body は metadata.labels を含まない")
+    @Test("status PUT body for a Pod without labels does not contain metadata.labels")
     func testStatusPutNoLabelsWhenAbsent() async throws {
         let podClient = FakePodClient()
         let rawClient = FakeRawRestClient()
         let runtime = FakePodRuntime()
 
-        // labels なし Pod(makePod のデフォルト)
+        // Pod without labels (makePod default)
         let pod = makePod(uid: "no-label-uid", name: "no-label-pod")
         podClient.injectPod(pod)
 
@@ -1162,7 +1162,7 @@ struct PodStatusPutLabelsTests {
         )
 
         let t = Task { try await controller.start() }
-        // status PUT が発行されるまでポーリング(最大 10 秒: 並列テスト実行時の高負荷に対応)
+        // Poll until status PUT is issued (max 10 s: tolerates high load during parallel test execution)
         let noLabelsPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < noLabelsPollDeadline {
             if rawClient.lastPodStatusPutBody != nil { break }
@@ -1174,32 +1174,32 @@ struct PodStatusPutLabelsTests {
         let body = try #require(rawClient.lastPodStatusPutBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let metadata = try #require(json["metadata"] as? [String: Any])
-        // labels がないときは metadata["labels"] キー自体が absent でもよい(JSON に空 dict を入れない)
+        // When no labels are present, the metadata["labels"] key itself may be absent (do not include an empty dict in JSON)
         let labels = metadata["labels"] as? [String: String]
         #expect(labels == nil || labels!.isEmpty,
-                "labels なし Pod で metadata.labels が出力されるべきではない")
+                "metadata.labels should not appear in the output for a Pod without labels")
     }
 }
 
-// MARK: - ADR-0023 N-14: per-node PodController 分離テスト
+// MARK: - ADR-0023 N-14: per-node PodController isolation tests
 
-/// PodController の per-node 化検証。
-/// ADR-0023 D-4: 各ノードに独立した PodController インスタンスが存在し、
-/// nodeName と NodeNetworkContext が各インスタンス固有であることを確認する。
-@Suite("PodController: per-node インスタンス分離 (ADR-0023 N-14)")
+/// Validation of per-node PodController instances.
+/// ADR-0023 D-4: Verify that an independent PodController instance exists for each node,
+/// and that nodeName and NodeNetworkContext are unique per instance.
+@Suite("PodController: per-node instance isolation (ADR-0023 N-14)")
 struct PodControllerPerNodeTests {
 
-    @Test("2 インスタンスが異なる nodeName を持つ: Pod 起動が各ノードの nodeName でフィルタされる")
+    @Test("2 instances have different nodeNames: Pod startup is filtered by each node's nodeName")
     func testTwoControllersHaveDifferentNodeNames() async throws {
-        // それぞれのノードに対して独立した PodController を作成する。
-        // PodController は listPods/watchPods を config.nodeName でフィルタするため、
-        // nodeName が異なれば別クライアントと別ランタイムで独立して動作する。
+        // Create an independent PodController for each node.
+        // PodController filters listPods/watchPods by config.nodeName, so
+        // controllers with different nodeNames operate independently with separate clients and runtimes.
         let podClient0 = FakePodClient()
         let podClient1 = FakePodClient()
         let runtime0 = FakePodRuntime()
         let runtime1 = FakePodRuntime()
 
-        // nodeName を変えて 2 つのコントローラを作成
+        // Create 2 controllers with different nodeNames
         let controller0 = makeController(
             nodeName: "kanata-worker",
             podClient: podClient0,
@@ -1213,13 +1213,13 @@ struct PodControllerPerNodeTests {
             podRuntime: runtime1
         )
 
-        // 各コントローラに自ノード宛の Pod を投入する
+        // Inject a Pod addressed to each controller's own node
         let pod0 = makePod(uid: "uid-worker", name: "pod-worker", nodeName: "kanata-worker")
         let pod1 = makePod(uid: "uid-worker2", name: "pod-worker2", nodeName: "kanata-worker2")
         podClient0.injectPod(pod0)
         podClient1.injectPod(pod1)
 
-        // controller0 の start で pod0 の startPod が呼ばれ、controller1 のランタイムには影響しない
+        // controller0's start should call startPod for pod0 without affecting controller1's runtime
         let t0 = Task { try await controller0.start() }
         let deadline0 = ContinuousClock().now + .seconds(10)
         while ContinuousClock().now < deadline0 {
@@ -1228,24 +1228,23 @@ struct PodControllerPerNodeTests {
         }
         t0.cancel()
 
-        // runtime0 に pod0 が起動され、runtime1 には影響しないこと
-        #expect(runtime0.startedPods.contains("uid-worker"), "controller0 のランタイムに pod0 が起動されること")
-        #expect(!runtime1.startedPods.contains("uid-worker"), "controller1 のランタイムに pod0 が混入しないこと")
+        // pod0 should be started in runtime0 and should not affect runtime1
+        #expect(runtime0.startedPods.contains("uid-worker"), "pod0 should be started in controller0's runtime")
+        #expect(!runtime1.startedPods.contains("uid-worker"), "pod0 should not leak into controller1's runtime")
     }
 
-    @Test("2 インスタンスが異なる NodeNetworkContext を持てる")
+    @Test("2 instances can have distinct NodeNetworkContexts")
     func testTwoControllersHaveDifferentNodeNetworkContexts() async throws {
-        // ADR-0023 N-0/D-5: 各ノードの gateway IP/UID は異なる。
-        // PodController は init 時に受け取った nodeNetworkContext を保持し、
-        // startPod 時に PodRuntime へ渡す。
-        // ここでは 2 つの PodController が異なる nodeNetworkContext で初期化できることを確認する。
+        // ADR-0023 N-0/D-5: Each node's gateway IP/UID is different.
+        // PodController retains the nodeNetworkContext received at init and passes it to PodRuntime at startPod.
+        // Verify here that 2 PodControllers can be initialized with different nodeNetworkContexts.
         let runtime0 = FakePodRuntime()
         let runtime1 = FakePodRuntime()
         let podClient0 = FakePodClient()
         let podClient1 = FakePodClient()
 
-        // worker ノード: gateway=kanata-gateway-kanata-worker, IP=.5
-        // worker2 ノード: gateway=kanata-gateway-kanata-worker2, IP=.6
+        // worker node: gateway=kanata-gateway-kanata-worker, IP=.5
+        // worker2 node: gateway=kanata-gateway-kanata-worker2, IP=.6
         let config0 = KanataConfig(nodeName: "kanata-worker", kubeconfigPath: "/dev/null")
         let config1 = KanataConfig(nodeName: "kanata-worker2", kubeconfigPath: "/dev/null")
         let resolver0 = Resolver(
@@ -1263,7 +1262,7 @@ struct PodControllerPerNodeTests {
             logger: Logger(label: "test.resolver.worker2")
         )
 
-        // 異なる NodeNetworkContext を持つ 2 つのコントローラを作成できること
+        // Verify that 2 controllers with different NodeNetworkContexts can be created
         let controller0 = PodController(
             config: config0,
             podClient: podClient0,
@@ -1291,11 +1290,11 @@ struct PodControllerPerNodeTests {
             logger: Logger(label: "test.pc.worker2")
         )
 
-        // 両コントローラが作成できること(型チェック)
+        // Both controllers should be creatable (type check)
         let _: PodController = controller0
         let _: PodController = controller1
 
-        // Pod を各ノード宛に投入して start → 各ランタイムに届くことを確認
+        // Inject Pods addressed to each node's controller, start, and confirm delivery to each runtime
         let pod0 = makePod(uid: "uid-w", name: "pod-w", nodeName: "kanata-worker")
         let pod1 = makePod(uid: "uid-w2", name: "pod-w2", nodeName: "kanata-worker2")
         podClient0.injectPod(pod0)
@@ -1313,10 +1312,10 @@ struct PodControllerPerNodeTests {
         t0.cancel()
         t1.cancel()
 
-        #expect(runtime0.startedPods.contains("uid-w"),  "controller0 のランタイムに pod-w が起動されること")
-        #expect(runtime1.startedPods.contains("uid-w2"), "controller1 のランタイムに pod-w2 が起動されること")
-        // クロス混入がないこと
-        #expect(!runtime0.startedPods.contains("uid-w2"), "controller0 のランタイムに pod-w2 が混入しないこと")
-        #expect(!runtime1.startedPods.contains("uid-w"),  "controller1 のランタイムに pod-w が混入しないこと")
+        #expect(runtime0.startedPods.contains("uid-w"),  "pod-w should be started in controller0's runtime")
+        #expect(runtime1.startedPods.contains("uid-w2"), "pod-w2 should be started in controller1's runtime")
+        // No cross-contamination
+        #expect(!runtime0.startedPods.contains("uid-w2"), "pod-w2 should not leak into controller0's runtime")
+        #expect(!runtime1.startedPods.contains("uid-w"),  "pod-w should not leak into controller1's runtime")
     }
 }

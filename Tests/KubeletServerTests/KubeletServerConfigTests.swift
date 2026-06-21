@@ -6,7 +6,7 @@ import Testing
 @Suite("KubeletServerConfig")
 struct KubeletServerConfigTests {
 
-    @Test("デフォルト値が正しい")
+    @Test("default values are correct")
     func defaultValues() {
         let config = KubeletServerConfig()
         #expect(config.host == "0.0.0.0")
@@ -15,7 +15,7 @@ struct KubeletServerConfigTests {
         #expect(config.certValidDays == 3650)
     }
 
-    @Test("カスタム値を指定できる")
+    @Test("custom values can be specified")
     func customValues() {
         let config = KubeletServerConfig(
             host: "127.0.0.1",

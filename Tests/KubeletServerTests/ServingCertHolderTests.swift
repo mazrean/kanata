@@ -6,31 +6,31 @@ import Testing
 
 // MARK: - ServingCertHolderTests
 //
-// `ServingCertHolder` の不変条件:
-//   1. currentCertAndKey() が保持する cert/key を返す。
-//   2. update(cert:key:) 後に currentCertAndKey() が新しい cert/key を返す。
-//   3. update() を複数回呼んだとき、最後の cert/key が返る。
+// Invariants of `ServingCertHolder`:
+//   1. currentCertAndKey() returns the held cert/key.
+//   2. After update(cert:key:), currentCertAndKey() returns the new cert/key.
+//   3. After multiple update() calls, the last cert/key is returned.
 //
-// sslContextCallback のコールパス( NIO の EventLoopPromise が必要)は
-// `box` の同じ参照を経由するため、currentCertAndKey() の正しさで
-// callback の正しさも保証される。
-// NIO の EmbeddedEventLoop をテスト依存に追加せず回帰コストを最小化する。
+// The sslContextCallback call path (which requires NIO EventLoopPromise) goes
+// through the same `box` reference, so correctness of currentCertAndKey()
+// also guarantees correctness of the callback.
+// NIO EmbeddedEventLoop is not added as a test dependency to minimize regression cost.
 
 @Suite("ServingCertHolder")
 struct ServingCertHolderTests {
 
     // MARK: - Helpers
 
-    /// テスト用の自己署名 cert/key を生成する。
+    /// Generates a self-signed cert/key for testing.
     ///
-    /// 異なる IP を指定して別の証明書を生成できる。
+    /// A different certificate can be produced by specifying a different IP.
     private func makeCert(ip: String = "127.0.0.1") throws -> (NIOSSLCertificate, NIOSSLPrivateKey) {
         try generateSelfSignedCert(ip: ip)
     }
 
     // MARK: - Tests
 
-    /// currentCertAndKey() が初期 cert/key を DER レベルで返すこと。
+    /// Verify that currentCertAndKey() returns the initial cert/key at the DER level.
     @Test("currentCertAndKey returns initial cert by DER")
     func currentCertAndKeyReturnsInitialCert() throws {
         let (cert, key) = try makeCert(ip: "192.0.2.1")
@@ -42,7 +42,7 @@ struct ServingCertHolderTests {
         #expect(derExpected == derGot)
     }
 
-    /// update(cert:key:) 後に currentCertAndKey() が新しい cert を返すこと。
+    /// Verify that currentCertAndKey() returns the new cert after update(cert:key:).
     @Test("currentCertAndKey reflects update()")
     func currentCertAndKeyReflectsUpdate() throws {
         let (cert1, key1) = try makeCert(ip: "192.0.2.1")
@@ -54,10 +54,10 @@ struct ServingCertHolderTests {
         let (got, _) = holder.currentCertAndKey()
         let der2   = try cert2.toDERBytes()
         let derGot = try got.toDERBytes()
-        #expect(der2 == derGot, "update() 後に cert2 が返るべき")
+        #expect(der2 == derGot, "cert2 should be returned after update()")
     }
 
-    /// update() 前後で cert が異なること(DER で差異確認)。
+    /// Verify that the cert differs before and after update() (confirmed at the DER level).
     @Test("cert changes after update()")
     func certChangesAfterUpdate() throws {
         let (cert1, key1) = try makeCert(ip: "192.0.2.1")
@@ -70,10 +70,10 @@ struct ServingCertHolderTests {
 
         let derBefore = try before.toDERBytes()
         let derAfter  = try after.toDERBytes()
-        #expect(derBefore != derAfter, "update() 前後で cert DER が異なるべき")
+        #expect(derBefore != derAfter, "cert DER should differ before and after update()")
     }
 
-    /// update() を複数回呼んだとき、最後の cert が返ること。
+    /// Verify that the last cert is returned after multiple update() calls.
     @Test("currentCertAndKey returns last cert after multiple updates")
     func currentCertAndKeyReturnsLastCert() throws {
         let (cert1, key1) = try makeCert(ip: "192.0.2.1")
@@ -87,6 +87,6 @@ struct ServingCertHolderTests {
         let (got, _) = holder.currentCertAndKey()
         let der3   = try cert3.toDERBytes()
         let derGot = try got.toDERBytes()
-        #expect(der3 == derGot, "最後に update した cert3 が返るべき")
+        #expect(der3 == derGot, "cert3 — the last one updated — should be returned")
     }
 }

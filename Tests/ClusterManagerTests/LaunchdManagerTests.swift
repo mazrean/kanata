@@ -4,7 +4,7 @@ import Testing
 import Foundation
 @testable import ClusterManager
 
-// MARK: - ヘルパー
+// MARK: - Helpers
 
 private func makePaths(name: String = "dev") throws -> ClusterPaths {
     try ClusterPaths(name: name, home: "/home/user")
@@ -24,12 +24,12 @@ private func makeDescriptor(name: String = "dev", subnet: String = "192.168.100.
     )
 }
 
-@Suite("LaunchdManager plist 生成")
+@Suite("LaunchdManager plist generation")
 struct LaunchdManagerTests {
 
     // MARK: - nodePlistContent
 
-    @Test("nodePlistContent に Label が含まれる")
+    @Test("nodePlistContent contains a Label")
     func nodePlistLabel() throws {
         let paths = try makePaths()
         let descriptor = try makeDescriptor()
@@ -47,7 +47,7 @@ struct LaunchdManagerTests {
         #expect(plist.contains("<string>io.kanata.kanata.dev</string>"))
     }
 
-    @Test("nodePlistContent に run-node --cluster <name> が含まれる")
+    @Test("nodePlistContent contains run-node --cluster <name>")
     func nodePlistRunNodeCluster() throws {
         let paths = try makePaths()
         let descriptor = try makeDescriptor()
@@ -67,7 +67,7 @@ struct LaunchdManagerTests {
         #expect(plist.contains("<string>dev</string>"))
     }
 
-    @Test("nodePlistContent に WorkingDirectory が含まれる")
+    @Test("nodePlistContent contains WorkingDirectory")
     func nodePlistWorkingDirectory() throws {
         let paths = try makePaths()
         let descriptor = try makeDescriptor()
@@ -83,11 +83,11 @@ struct LaunchdManagerTests {
             homeDir: "/home/user"
         )
         #expect(plist.contains("<key>WorkingDirectory</key>"))
-        // stateDir が WorkingDirectory に設定される
+        // stateDir is set as WorkingDirectory
         #expect(plist.contains("<string>/home/user/.kanata/clusters/dev</string>"))
     }
 
-    @Test("nodePlistContent に HOME 環境変数が含まれる")
+    @Test("nodePlistContent contains the HOME environment variable")
     func nodePlistHomeEnv() throws {
         let paths = try makePaths()
         let descriptor = try makeDescriptor()
@@ -106,7 +106,7 @@ struct LaunchdManagerTests {
         #expect(plist.contains("<string>/home/user</string>"))
     }
 
-    @Test("nodePlistContent にカーネルパスが含まれる")
+    @Test("nodePlistContent contains the kernel path")
     func nodePlistKernelPath() throws {
         let paths = try makePaths()
         let descriptor = try makeDescriptor()
@@ -125,7 +125,7 @@ struct LaunchdManagerTests {
         #expect(plist.contains("<string>/usr/local/share/kanata/vmlinux</string>"))
     }
 
-    @Test("nodePlistContent の Label は io.kanata.kanata.<name>")
+    @Test("nodePlistContent Label is io.kanata.kanata.<name>")
     func nodePlistLabelFormat() throws {
         let paths = try makePaths(name: "my-cluster-1")
         let descriptor = try makeDescriptor(name: "my-cluster-1")
@@ -143,7 +143,7 @@ struct LaunchdManagerTests {
         #expect(plist.contains("<string>io.kanata.kanata.my-cluster-1</string>"))
     }
 
-    @Test("nodePlistContent の ProgramArguments に --probe-bin-dir とその値が含まれる")
+    @Test("nodePlistContent ProgramArguments contains --probe-bin-dir and its value")
     func nodePlistProbeBinDir() throws {
         let paths = try makePaths()
         let descriptor = try makeDescriptor()
@@ -162,7 +162,7 @@ struct LaunchdManagerTests {
         #expect(plist.contains("<string>/usr/local/share/kanata/probe</string>"))
     }
 
-    @Test("nodePlistContent の ProgramArguments に --gw-image-dir とその値が含まれる")
+    @Test("nodePlistContent ProgramArguments contains --gw-image-dir and its value")
     func nodePlistGwImageDir() throws {
         let paths = try makePaths()
         let descriptor = try makeDescriptor()
@@ -181,8 +181,8 @@ struct LaunchdManagerTests {
         #expect(plist.contains("<string>/usr/local/share/kanata/gw-image</string>"))
     }
 
-    // pod 数に比例した graceful 停止のため ExitTimeout を十分大きく取る (SIGKILL 回避)。
-    @Test("nodePlistContent の ExitTimeout は十分大きい (>= 300)")
+    // ExitTimeout must be large enough for graceful shutdown proportional to pod count (avoiding SIGKILL).
+    @Test("nodePlistContent ExitTimeout is large enough (>= 300)")
     func nodePlistExitTimeout() throws {
         let paths = try makePaths()
         let descriptor = try makeDescriptor()
@@ -200,9 +200,9 @@ struct LaunchdManagerTests {
         #expect(plist.contains("<integer>300</integer>"))
     }
 
-    // vmnet leak 後の即 respawn 抑制: ThrottleInterval=30 で crash 後 30s 待ってから respawn。
-    // launchd デフォルト 10s では leak 直後に再 create → 1001 crash-loop になりうる (Bug3)。
-    @Test("nodePlistContent に ThrottleInterval=30 が含まれる")
+    // Suppress immediate respawn after a vmnet leak: ThrottleInterval=30 makes launchd wait 30s before
+    // respawning after a crash. The default of 10s can cause a crash-loop (re-create right after leak → 1001) (Bug3).
+    @Test("nodePlistContent contains ThrottleInterval=30")
     func nodePlistThrottleInterval() throws {
         let paths = try makePaths()
         let descriptor = try makeDescriptor()

@@ -6,9 +6,9 @@ import Testing
 
 // MARK: - FakeRawRestClient
 
-/// テスト用スタブ。POST レスポンスを外部からセットして API を差し替える。
+/// Test stub. Sets the POST response externally to replace the API.
 private final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
-    /// 次の post() 呼び出しで返すレスポンス。
+    /// Response to return on the next post() call.
     var nextResponse: RawRestResponse
 
     init(nextResponse: RawRestResponse) {
@@ -32,7 +32,7 @@ private final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
     }
 }
 
-/// SubjectAccessReview API のレスポンス JSON を生成するヘルパー。
+/// Helper that generates a SubjectAccessReview API response JSON.
 private func sarResponse(allowed: Bool) -> Data {
     let json: [String: Any] = [
         "apiVersion": "authorization.k8s.io/v1",
@@ -68,9 +68,9 @@ struct SubjectAccessReviewerTests {
         )
     }
 
-    // MARK: - 基本 allowed/denied
+    // MARK: - Basic allowed/denied
 
-    @Test("isAllowed: API が allowed=true を返すとき true")
+    @Test("isAllowed: returns true when the API returns allowed=true")
     func isAllowedTrue() async {
         let reviewer = makeReviewer(allowed: true)
         let result = await reviewer.isAllowed(
@@ -81,7 +81,7 @@ struct SubjectAccessReviewerTests {
         #expect(result == true)
     }
 
-    @Test("isAllowed: API が allowed=false を返すとき false")
+    @Test("isAllowed: returns false when the API returns allowed=false")
     func isAllowedFalse() async {
         let reviewer = makeReviewer(allowed: false)
         let result = await reviewer.isAllowed(
@@ -92,24 +92,24 @@ struct SubjectAccessReviewerTests {
         #expect(result == false)
     }
 
-    // MARK: - TTL キャッシュ
+    // MARK: - TTL cache
 
-    @Test("isAllowed: キャッシュ TTL 内は 2 回目の結果が同じ(API を再度呼ばない)")
+    @Test("isAllowed: same result on 2nd call within cache TTL (API is not called again)")
     func cacheHitSameResult() async {
         let reviewer = makeReviewer(allowed: true, ttl: 30)
 
         let first = await reviewer.isAllowed(username: "alice", groups: [], attributes: sampleAttrs)
         #expect(first == true)
 
-        // FakeRawRestClient の nextResponse を false に変えても TTL 内はキャッシュを返す
-        // (actor 内部は外から変更できないのでここでは同一 reviewer を2回呼ぶだけで OK)
+        // Even if FakeRawRestClient.nextResponse is changed to false, cache is returned within TTL.
+        // (Actor internals cannot be mutated externally; calling the same reviewer twice suffices here.)
         let second = await reviewer.isAllowed(username: "alice", groups: [], attributes: sampleAttrs)
         #expect(second == true)
     }
 
-    @Test("isAllowed: TTL=0 は毎回 API を呼ぶ")
+    @Test("isAllowed: TTL=0 calls the API on every invocation")
     func cacheMissOnExpiredTTL() async {
-        // allowed: true で返す reviewer、TTL=0
+        // reviewer that returns allowed: true, TTL=0
         let client = FakeRawRestClient(nextResponse: RawRestResponse(
             statusCode: 201,
             body: sarResponse(allowed: true)
@@ -123,15 +123,15 @@ struct SubjectAccessReviewerTests {
         let first = await reviewer.isAllowed(username: "alice", groups: [], attributes: sampleAttrs)
         #expect(first == true)
 
-        // nextResponse を false に切り替え → TTL=0 でキャッシュ期限切れのため API を再呼び出し
+        // Switch nextResponse to false → TTL=0 means cache expired, so API is called again
         client.nextResponse = RawRestResponse(statusCode: 201, body: sarResponse(allowed: false))
         let second = await reviewer.isAllowed(username: "alice", groups: [], attributes: sampleAttrs)
         #expect(second == false)
     }
 
-    // MARK: - キャッシュキーの差異
+    // MARK: - Cache key differences
 
-    @Test("isAllowed: 異なる username は別エントリ")
+    @Test("isAllowed: different username is a separate cache entry")
     func cacheDifferentUsername() async {
         let client = FakeRawRestClient(nextResponse: RawRestResponse(
             statusCode: 201,
@@ -146,13 +146,13 @@ struct SubjectAccessReviewerTests {
         let resultAlice = await reviewer.isAllowed(username: "alice", groups: [], attributes: sampleAttrs)
         #expect(resultAlice == true)
 
-        // bob 用に false を返す
+        // Return false for bob
         client.nextResponse = RawRestResponse(statusCode: 201, body: sarResponse(allowed: false))
         let resultBob = await reviewer.isAllowed(username: "bob", groups: [], attributes: sampleAttrs)
         #expect(resultBob == false)
     }
 
-    @Test("isAllowed: 異なる ResourceAttributesQuery は別エントリ")
+    @Test("isAllowed: different ResourceAttributesQuery is a separate cache entry")
     func cacheDifferentAttrs() async {
         let client = FakeRawRestClient(nextResponse: RawRestResponse(
             statusCode: 201,
@@ -170,15 +170,15 @@ struct SubjectAccessReviewerTests {
         let resultA = await reviewer.isAllowed(username: "alice", groups: [], attributes: attrsA)
         #expect(resultA == true)
 
-        // attrsB 用に false を返す
+        // Return false for attrsB
         client.nextResponse = RawRestResponse(statusCode: 201, body: sarResponse(allowed: false))
         let resultB = await reviewer.isAllowed(username: "alice", groups: [], attributes: attrsB)
         #expect(resultB == false)
     }
 
-    // MARK: - API エラー耐性
+    // MARK: - API error resilience
 
-    @Test("isAllowed: API が non-2xx を返すとき false")
+    @Test("isAllowed: returns false when the API returns non-2xx")
     func apiNon2xx() async {
         let client = FakeRawRestClient(nextResponse: RawRestResponse(statusCode: 403, body: nil))
         let reviewer = KubeSubjectAccessReviewer(
@@ -190,7 +190,7 @@ struct SubjectAccessReviewerTests {
         #expect(result == false)
     }
 
-    @Test("isAllowed: API が空 body を返すとき false")
+    @Test("isAllowed: returns false when the API returns an empty body")
     func apiEmptyBody() async {
         let client = FakeRawRestClient(nextResponse: RawRestResponse(statusCode: 201, body: nil))
         let reviewer = KubeSubjectAccessReviewer(
@@ -202,9 +202,9 @@ struct SubjectAccessReviewerTests {
         #expect(result == false)
     }
 
-    // MARK: - groups パース(TokenReviewResult.groups は TokenAuthenticator で検証済みだが念のため)
+    // MARK: - groups parsing (TokenReviewResult.groups is already verified in TokenAuthenticator, but double-checking)
 
-    @Test("ResourceAttributesQuery: subresource 省略時はフィールドが空")
+    @Test("ResourceAttributesQuery: field is empty when subresource is omitted")
     func resourceAttrsNoSubresource() {
         let attrs = ResourceAttributesQuery(verb: "get", resource: "pods")
         #expect(attrs.subresource == "")
@@ -212,7 +212,7 @@ struct SubjectAccessReviewerTests {
         #expect(attrs.name == "")
     }
 
-    @Test("ResourceAttributesQuery: 全フィールド指定")
+    @Test("ResourceAttributesQuery: all fields specified")
     func resourceAttrsAllFields() {
         let attrs = ResourceAttributesQuery(
             verb: "get",
@@ -234,13 +234,13 @@ struct SubjectAccessReviewerTests {
 @Suite("TokenReviewResult groups")
 struct TokenReviewResultGroupsTests {
 
-    @Test("groups: デフォルトは空配列")
+    @Test("groups: default is empty array")
     func defaultGroups() {
         let result = TokenReviewResult(authenticated: true, username: "alice")
         #expect(result.groups == [])
     }
 
-    @Test("groups: 指定した値が保持される")
+    @Test("groups: specified values are retained")
     func specifiedGroups() {
         let result = TokenReviewResult(
             authenticated: true,
@@ -251,7 +251,7 @@ struct TokenReviewResultGroupsTests {
         #expect(result.groups[0] == "system:serviceaccounts")
     }
 
-    @Test("groups: authenticated=false のとき空配列")
+    @Test("groups: empty array when authenticated=false")
     func groupsWhenNotAuthenticated() {
         let result = TokenReviewResult(authenticated: false, username: nil, groups: [])
         #expect(result.groups.isEmpty)

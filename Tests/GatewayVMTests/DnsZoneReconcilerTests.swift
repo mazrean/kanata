@@ -1,7 +1,7 @@
-// DnsZoneReconcilerTests — DnsZoneReconciler のユニットテスト
+// DnsZoneReconcilerTests — Unit tests for DnsZoneReconciler
 //
-// GatewayControl は StubGatewayControl を再利用する。
-// ゾーン文字列の内容を assert する。
+// Reuses StubGatewayControl for GatewayControl.
+// Asserts the contents of zone strings.
 
 import Foundation
 import GatewayVM
@@ -38,7 +38,7 @@ struct DnsZoneReconcilerTests {
 
     // MARK: buildZoneData
 
-    @Test("buildZoneData: 単一 ClusterIP Service → A レコード生成")
+    @Test("buildZoneData: single ClusterIP Service → A record generated")
     func testSingleService() async throws {
         let stub = StubGatewayControl()
         let reconciler = DnsZoneReconciler(
@@ -50,11 +50,11 @@ struct DnsZoneReconcilerTests {
         let svc = makeSvc(name: "my-svc", uid: "uid-1", clusterIP: "10.96.1.1")
         let zone = await reconciler.buildZoneData(services: ["uid-1": svc])
 
-        // FQDN が生成されること
+        // FQDN must be generated
         #expect(zone.contains("10.96.1.1 my-svc.default.svc.cluster.local"))
     }
 
-    @Test("buildZoneData: headless (clusterIP=None) は除外")
+    @Test("buildZoneData: headless (clusterIP=None) is excluded")
     func testHeadlessExcluded() async throws {
         let stub = StubGatewayControl()
         let reconciler = DnsZoneReconciler(
@@ -69,7 +69,7 @@ struct DnsZoneReconcilerTests {
         #expect(zone.isEmpty)
     }
 
-    @Test("buildZoneData: clusterIP が空文字列の Service は除外")
+    @Test("buildZoneData: Service with empty string clusterIP is excluded")
     func testEmptyClusterIPExcluded() async throws {
         let stub = StubGatewayControl()
         let reconciler = DnsZoneReconciler(
@@ -84,7 +84,7 @@ struct DnsZoneReconcilerTests {
         #expect(zone.isEmpty)
     }
 
-    @Test("buildZoneData: 複数 Service → 複数行生成、決定論的ソート順")
+    @Test("buildZoneData: multiple Services → multiple lines generated, deterministic sort order")
     func testMultipleServices() async throws {
         let stub = StubGatewayControl()
         let reconciler = DnsZoneReconciler(
@@ -103,7 +103,7 @@ struct DnsZoneReconcilerTests {
             "uid-c": svcC,
         ])
 
-        // 3 レコードすべて存在
+        // All 3 records must be present
         #expect(zone.contains("10.96.1.1 alpha.default.svc.cluster.local"))
         #expect(zone.contains("10.96.1.2 beta.default.svc.cluster.local"))
         #expect(zone.contains("10.96.0.10 kube-dns.kube-system.svc.cluster.local"))
@@ -112,7 +112,7 @@ struct DnsZoneReconcilerTests {
         #expect(lines.count == 3)
     }
 
-    @Test("buildZoneData: kube-dns (10.96.0.10) が含まれること")
+    @Test("buildZoneData: kube-dns (10.96.0.10) is included")
     func testKubeDnsIncluded() async throws {
         let stub = StubGatewayControl()
         let reconciler = DnsZoneReconciler(
@@ -132,7 +132,7 @@ struct DnsZoneReconcilerTests {
         #expect(zone.contains("10.96.0.10 kube-dns.kube-system.svc.cluster.local"))
     }
 
-    @Test("buildZoneData: カスタム clusterDomain が反映される")
+    @Test("buildZoneData: custom clusterDomain is reflected")
     func testCustomClusterDomain() async throws {
         let stub = StubGatewayControl()
         let reconciler = DnsZoneReconciler(
@@ -145,11 +145,11 @@ struct DnsZoneReconcilerTests {
         let zone = await reconciler.buildZoneData(services: ["uid-5": svc])
 
         #expect(zone.contains("10.96.1.5 my-svc.default.svc.mycluster.local"))
-        // "cluster.local" 単体(非プレフィックス)が含まれないことを確認
+        // "cluster.local" alone (not as a prefix) must not appear
         #expect(!zone.contains(" my-svc.default.svc.cluster.local"))
     }
 
-    @Test("buildZoneData: Service が空 → 空文字列")
+    @Test("buildZoneData: empty Services → empty string")
     func testEmptyServices() async throws {
         let stub = StubGatewayControl()
         let reconciler = DnsZoneReconciler(
@@ -162,7 +162,7 @@ struct DnsZoneReconcilerTests {
         #expect(zone.isEmpty)
     }
 
-    @Test("buildZoneData: ExternalName Service (clusterIP なし) は除外")
+    @Test("buildZoneData: ExternalName Service (no clusterIP) is excluded")
     func testExternalNameExcluded() async throws {
         let stub = StubGatewayControl()
         let reconciler = DnsZoneReconciler(
@@ -171,7 +171,7 @@ struct DnsZoneReconcilerTests {
             logger: Logger(label: "test.dns")
         )
 
-        // ExternalName は clusterIP を持たない (空文字列または未設定)
+        // ExternalName has no clusterIP (empty string or nil)
         let svc = core.v1.Service(
             metadata: meta.v1.ObjectMeta(
                 name: "ext-svc",
@@ -189,7 +189,7 @@ struct DnsZoneReconcilerTests {
         #expect(zone.isEmpty)
     }
 
-    @Test("buildZoneData: 決定論的なソート順 — 同じ入力から同じ出力")
+    @Test("buildZoneData: deterministic sort order — same input produces same output")
     func testDeterministicOrdering() async throws {
         let stub = StubGatewayControl()
         let reconciler = DnsZoneReconciler(
@@ -207,10 +207,10 @@ struct DnsZoneReconcilerTests {
         let zone1 = await reconciler.buildZoneData(services: services)
         let zone2 = await reconciler.buildZoneData(services: services)
 
-        // 同じ入力なら同じ出力
+        // Same input must produce same output
         #expect(zone1 == zone2)
 
-        // ソート順: alpha < mid < zoo
+        // Sort order: alpha < mid < zoo
         let lines = zone1.components(separatedBy: "\n").filter { !$0.isEmpty }
         #expect(lines.count == 3)
         #expect(lines[0].contains("alpha.default"))
@@ -220,7 +220,7 @@ struct DnsZoneReconcilerTests {
 
     // MARK: reconcile → applyDNSZone
 
-    @Test("reconcile: applyDNSZone が呼ばれる")
+    @Test("reconcile: applyDNSZone is called")
     func testReconcileCallsApply() async throws {
         let stub = StubGatewayControl()
         let reconciler = DnsZoneReconciler(
@@ -236,7 +236,7 @@ struct DnsZoneReconcilerTests {
         #expect(stub.appliedZones[0].contains("10.96.1.1"))
     }
 
-    @Test("reconcile: GatewayControl が throw しても crash しない")
+    @Test("reconcile: does not crash when GatewayControl throws")
     func testReconcileHandlesError() async throws {
         let stub = StubGatewayControl()
         stub.shouldThrowDNS = true

@@ -20,7 +20,7 @@ struct LogReaderTests {
     }
 
     private func makeCRILine(offsetSecs: Double, body: String, stream: String = "stdout") -> String {
-        // タイムスタンプ: 固定ベース + オフセット
+        // Timestamp: fixed base + offset
         let ts = Date(timeIntervalSince1970: 1_750_000_000 + offsetSecs)
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -33,7 +33,7 @@ struct LogReaderTests {
 
     // MARK: readAll — basic
 
-    @Test("CRI 行を読み込んでボディを返す")
+    @Test("reads CRI lines and returns bodies")
     func readAllBasic() throws {
         let path = try writeTempLog([
             makeCRILine(offsetSecs: 0, body: "line1"),
@@ -46,7 +46,7 @@ struct LogReaderTests {
         #expect(result[1] == "line2\n")
     }
 
-    @Test("非 CRI 行はスキップされる")
+    @Test("non-CRI lines are skipped")
     func readAllSkipsNonCRILines() throws {
         let path = try writeTempLog([
             "this is not CRI format",
@@ -60,7 +60,7 @@ struct LogReaderTests {
 
     // MARK: readAll — tailLines
 
-    @Test("tailLines=2 で末尾 2 行だけ返す")
+    @Test("tailLines=2 returns only the last 2 lines")
     func readAllTailLines() throws {
         let path = try writeTempLog([
             makeCRILine(offsetSecs: 0, body: "a"),
@@ -77,7 +77,7 @@ struct LogReaderTests {
 
     // MARK: readAll — sinceSeconds
 
-    @Test("sinceSeconds フィルタが機能する — 両方 sinceDate より古い場合は空")
+    @Test("sinceSeconds filter works — returns empty when both entries are older than sinceDate")
     func readAllSinceSeconds() throws {
         let now = Date(timeIntervalSince1970: 1_750_000_100)
         let path = try writeTempLog([
@@ -86,18 +86,18 @@ struct LogReaderTests {
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
         // sinceSeconds=80 → sinceDate = now - 80 = 1_750_000_020
-        // "very-old"(ts=1_750_000_000) < sinceDate → 除外
-        // "old"     (ts=1_750_000_010) < sinceDate → 除外
+        // "very-old" (ts=1_750_000_000) < sinceDate → excluded
+        // "old"      (ts=1_750_000_010) < sinceDate → excluded
         let result = try reader.readAll(query: ContainerLogsQuery(sinceSeconds: 80), now: now)
         #expect(result.isEmpty)
     }
 
-    @Test("sinceSeconds 以降のログだけ返す")
+    @Test("returns only logs at or after sinceSeconds")
     func readAllSinceSecondsFiltersCorrectly() throws {
         let now = Date(timeIntervalSince1970: 1_750_000_100)
         let path = try writeTempLog([
             makeCRILine(offsetSecs: 30, body: "old"),   // 1_750_000_030 < sinceDate(1_750_000_070)
-            makeCRILine(offsetSecs: 80, body: "new"),   // 1_750_000_080 >= sinceDate → 通過
+            makeCRILine(offsetSecs: 80, body: "new"),   // 1_750_000_080 >= sinceDate → passes
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
         let result = try reader.readAll(query: ContainerLogsQuery(sinceSeconds: 30), now: now)
@@ -107,7 +107,7 @@ struct LogReaderTests {
 
     // MARK: readAll — timestamps
 
-    @Test("timestamps=true でタイムスタンプが行頭に付く")
+    @Test("timestamps=true prefixes each line with a timestamp")
     func readAllWithTimestamps() throws {
         let path = try writeTempLog([
             makeCRILine(offsetSecs: 0, body: "msg"),
@@ -116,19 +116,19 @@ struct LogReaderTests {
         let result = try reader.readAll(query: ContainerLogsQuery(timestamps: true))
         #expect(result.count == 1)
         #expect(result[0].hasSuffix(" msg\n"))
-        #expect(result[0].contains("2025"))  // タイムスタンプが含まれる(2025年のエポック)
+        #expect(result[0].contains("2025"))  // timestamp is present (2025 epoch)
     }
 
     // MARK: readAll — limitBytes
 
-    @Test("limitBytes で出力を切り捨てる")
+    @Test("limitBytes truncates output")
     func readAllLimitBytes() throws {
         let path = try writeTempLog([
             makeCRILine(offsetSecs: 0, body: "abc"),  // "abc\n" = 4B
             makeCRILine(offsetSecs: 1, body: "def"),  // "def\n" = 4B
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
-        // limitBytes=6: 1 行目(4B)は OK、2 行目(4B)は累計 8B > 6B で除外
+        // limitBytes=6: line 1 (4B) is OK; line 2 (4B) brings cumulative total to 8B > 6B → excluded
         let result = try reader.readAll(query: ContainerLogsQuery(limitBytes: 6))
         #expect(result.count == 1)
         #expect(result[0] == "abc\n")
@@ -136,7 +136,7 @@ struct LogReaderTests {
 
     // MARK: readAll — empty file
 
-    @Test("空ファイルは空配列を返す")
+    @Test("empty file returns an empty array")
     func readAllEmptyFile() throws {
         let path = try writeTempLog([])
         let reader = LogReader(logFilePath: path, logger: testLogger)
@@ -147,17 +147,17 @@ struct LogReaderTests {
 
 // MARK: - PodLogIndex path resolution
 
-/// PodLogIndex 適合の単体テスト(PodController は使わずパス計算のみ検証)。
+/// Unit tests for PodLogIndex conformance (path computation only; PodController is not used).
 @Suite("ContainerLogs path resolution")
 struct ContainerLogsPathTests {
 
-    @Test("UID と container 名からログパスを組み立てる")
+    @Test("builds log path from UID and container name")
     func logFilePath() {
         let uid = "abc-def-123"
         let container = "app"
         let baseDir = "/tmp/kanata/run"
         let expected = "\(baseDir)/pods/\(uid)/logs/\(container).log"
-        // KubeletServer のハンドラは `<logsBaseDir>/pods/<uid>/logs/<container>.log` を使う
+        // KubeletServer handler uses `<logsBaseDir>/pods/<uid>/logs/<container>.log`
         let actual = "\(baseDir)/pods/\(uid)/logs/\(container).log"
         #expect(actual == expected)
     }

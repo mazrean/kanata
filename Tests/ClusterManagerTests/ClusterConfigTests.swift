@@ -5,7 +5,7 @@ import Foundation
 import Logging
 @testable import ClusterManager
 
-// MARK: - ClusterConfigParser テスト
+// MARK: - ClusterConfigParser Tests
 
 @Suite("ClusterConfigParser")
 struct ClusterConfigParserTests {
@@ -14,9 +14,9 @@ struct ClusterConfigParserTests {
         ClusterConfigParser(logger: Logger(label: "test"))
     }
 
-    // MARK: 正常系
+    // MARK: Happy path
 
-    @Test("control-plane + worker×2 の YAML を正しくパースする")
+    @Test("correctly parses YAML with control-plane + 2 workers")
     func parseThreeNodeCluster() throws {
         let yaml = """
         kind: Cluster
@@ -31,7 +31,7 @@ struct ClusterConfigParserTests {
         #expect(config.workerCount == 2)
     }
 
-    @Test("worker のみ (control-plane なし) をパースできる")
+    @Test("can parse worker-only (no control-plane)")
     func parseWorkerOnly() throws {
         let yaml = """
         kind: Cluster
@@ -43,7 +43,7 @@ struct ClusterConfigParserTests {
         #expect(config.workerCount == 1)
     }
 
-    @Test("control-plane のみ (worker なし) をパースできる")
+    @Test("can parse control-plane-only (no workers)")
     func parseControlPlaneOnly() throws {
         let yaml = """
         kind: Cluster
@@ -55,7 +55,7 @@ struct ClusterConfigParserTests {
         #expect(config.workerCount == 0)
     }
 
-    @Test("nodes なしの YAML は hasControlPlane=false, workerCount=0 を返す")
+    @Test("YAML without nodes returns hasControlPlane=false, workerCount=0")
     func parseNoNodes() throws {
         let yaml = """
         kind: Cluster
@@ -65,7 +65,7 @@ struct ClusterConfigParserTests {
         #expect(config.workerCount == 0)
     }
 
-    @Test("複数 control-plane があっても hasControlPlane=true・1件とみなす")
+    @Test("multiple control-planes still yield hasControlPlane=true, treated as one")
     func parseMultipleControlPlane() throws {
         let yaml = """
         kind: Cluster
@@ -73,15 +73,15 @@ struct ClusterConfigParserTests {
           - role: control-plane
           - role: control-plane
         """
-        // ADR-0023 D-1: 複数あっても hasControlPlane=true のまま(エラーにしない)
+        // ADR-0023 D-1: even with multiple, hasControlPlane remains true (not an error)
         let config = try parser.parse(yaml)
         #expect(config.hasControlPlane == true)
         #expect(config.workerCount == 0)
     }
 
-    // MARK: 未知キー無視
+    // MARK: Unknown key tolerance
 
-    @Test("未知のトップレベルキーは無視してパースできる")
+    @Test("unknown top-level keys are ignored and parsing succeeds")
     func ignoreUnknownTopLevelKeys() throws {
         let yaml = """
         kind: Cluster
@@ -96,7 +96,7 @@ struct ClusterConfigParserTests {
         #expect(config.workerCount == 1)
     }
 
-    @Test("nodes[] の未知キーは無視してパースできる")
+    @Test("unknown keys inside nodes[] are ignored and parsing succeeds")
     func ignoreUnknownNodeKeys() throws {
         let yaml = """
         kind: Cluster
@@ -118,7 +118,7 @@ struct ClusterConfigParserTests {
         #expect(config.workerCount == 1)
     }
 
-    @Test("apiVersion 違いでもエラーにならない")
+    @Test("no error for different apiVersion")
     func parseAnyApiVersion() throws {
         let yaml = """
         kind: Cluster
@@ -130,7 +130,7 @@ struct ClusterConfigParserTests {
         #expect(config.workerCount == 1)
     }
 
-    @Test("kind キーなしでも警告だけでパースできる")
+    @Test("can parse with only a warning when kind key is absent")
     func parseNoKindKey() throws {
         let yaml = """
         nodes:
@@ -140,9 +140,9 @@ struct ClusterConfigParserTests {
         #expect(config.workerCount == 1)
     }
 
-    // MARK: エラー系
+    // MARK: Error cases
 
-    @Test("kind が Cluster 以外は unexpectedKind を throw する")
+    @Test("throws unexpectedKind when kind is not Cluster")
     func parseUnexpectedKind() throws {
         let yaml = """
         kind: KubeadmCluster
@@ -154,7 +154,7 @@ struct ClusterConfigParserTests {
         }
     }
 
-    @Test("nodes[].role が未知の値は unknownRole を throw する")
+    @Test("throws unknownRole when nodes[].role has an unknown value")
     func parseUnknownRole() throws {
         let yaml = """
         kind: Cluster
@@ -166,7 +166,7 @@ struct ClusterConfigParserTests {
         }
     }
 
-    @Test("nodes[].role が欠如した場合は missingRole を throw する")
+    @Test("throws missingRole when nodes[].role is absent")
     func parseMissingRole() throws {
         let yaml = """
         kind: Cluster
@@ -179,7 +179,7 @@ struct ClusterConfigParserTests {
         }
     }
 
-    @Test("2番目の node で unknownRole のとき index=1 が入る")
+    @Test("unknownRole on the second node carries index=1")
     func parseUnknownRoleSecondNode() throws {
         let yaml = """
         kind: Cluster
@@ -192,28 +192,28 @@ struct ClusterConfigParserTests {
         }
     }
 
-    @Test("YAML パースエラーは parseFailure を throw する")
+    @Test("YAML parse error throws parseFailure")
     func parseInvalidYaml() throws {
         let yaml = "{ invalid: yaml: ["
         do {
             _ = try parser.parse(yaml)
             Issue.record("expected ClusterConfigError.parseFailure to be thrown")
         } catch ClusterConfigError.parseFailure {
-            // 期待通り
+            // expected
         } catch {
             Issue.record("expected parseFailure, got \(error)")
         }
     }
 }
 
-// MARK: - KubeletPortAllocator.allocateBand テスト
+// MARK: - KubeletPortAllocator.allocateBand Tests
 
 @Suite("KubeletPortAllocator.allocateBand")
 struct KubeletPortAllocatorBandTests {
 
-    // MARK: 正常系
+    // MARK: Happy path
 
-    @Test("既存クラスタなし・count=1 → 10250 を返す")
+    @Test("no existing clusters, count=1 → returns 10250")
     func allocateBandFromEmpty() throws {
         let base = try KubeletPortAllocator.allocateBand(
             usedPorts: [],
@@ -223,7 +223,7 @@ struct KubeletPortAllocatorBandTests {
         #expect(base == 10250)
     }
 
-    @Test("既存クラスタなし・count=3 → 10250 を返す")
+    @Test("no existing clusters, count=3 → returns 10250")
     func allocateBandCount3FromEmpty() throws {
         let base = try KubeletPortAllocator.allocateBand(
             usedPorts: [],
@@ -233,7 +233,7 @@ struct KubeletPortAllocatorBandTests {
         #expect(base == 10250)
     }
 
-    @Test("base=10250 count=1 が占有 → count=1 の割当は 10251 を返す")
+    @Test("base=10250 count=1 is occupied → count=1 allocation returns 10251")
     func allocateBandSkipsExisting() throws {
         let base = try KubeletPortAllocator.allocateBand(
             usedPorts: [10250],
@@ -244,9 +244,9 @@ struct KubeletPortAllocatorBandTests {
         #expect(base == 10251)
     }
 
-    @Test("base=10250 count=3 が占有 → count=1 の割当は 10253 を返す")
+    @Test("base=10250 count=3 is occupied → count=1 allocation returns 10253")
     func allocateBandSkipsExistingBand() throws {
-        // [10250, 10252] が占有 → 次の空き 1-band は 10253
+        // [10250, 10252] are occupied → next free 1-band is 10253
         let base = try KubeletPortAllocator.allocateBand(
             usedPorts: [10250],
             usedNodeCounts: [10250: 3],
@@ -256,9 +256,9 @@ struct KubeletPortAllocatorBandTests {
         #expect(base == 10253)
     }
 
-    @Test("base=10250 count=2, base=10253 count=2 が占有 → count=2 の割当は 10255 を返す")
+    @Test("base=10250 count=2 and base=10253 count=2 are occupied → count=2 allocation returns 10255")
     func allocateBandMultipleExisting() throws {
-        // [10250,10251] と [10253,10254] が占有 → count=2 帯の最小空き base は 10255
+        // [10250,10251] and [10253,10254] are occupied → smallest free base for count=2 band is 10255
         let base = try KubeletPortAllocator.allocateBand(
             usedPorts: [10250, 10253],
             usedNodeCounts: [10250: 2, 10253: 2],
@@ -268,9 +268,9 @@ struct KubeletPortAllocatorBandTests {
         #expect(base == 10255)
     }
 
-    @Test("usedNodeCounts が省略されると全クラスタを count=1 とみなす")
+    @Test("omitting usedNodeCounts treats all clusters as count=1")
     func allocateBandDefaultNodeCount() throws {
-        // usedNodeCounts 省略 → 10250 が count=1 占有 → 次は 10251
+        // usedNodeCounts omitted → 10250 occupied with count=1 → next is 10251
         let base = try KubeletPortAllocator.allocateBand(
             usedPorts: [10250],
             count: 1,
@@ -279,9 +279,9 @@ struct KubeletPortAllocatorBandTests {
         #expect(base == 10251)
     }
 
-    @Test("OS 占有ポートを帯内に含む候補はスキップされる")
+    @Test("candidates containing an OS-occupied port within the band are skipped")
     func allocateBandSkipsOSBusy() throws {
-        // 10250 が OS 占有 → count=1 の割当は 10251
+        // 10250 is OS-occupied → count=1 allocation returns 10251
         let base = try KubeletPortAllocator.allocateBand(
             usedPorts: [],
             count: 1,
@@ -290,9 +290,9 @@ struct KubeletPortAllocatorBandTests {
         #expect(base == 10251)
     }
 
-    @Test("count=2 の帯で一部ポートが OS 占有ならスキップされる")
+    @Test("band is skipped if any port within a count=2 band is OS-occupied")
     func allocateBandSkipsPartialOSBusy() throws {
-        // 10250 は空き・10251 は OS 占有 → [10250,10251] は使えない → 次は 10252
+        // 10250 is free; 10251 is OS-occupied → [10250,10251] cannot be used → next is 10252
         let base = try KubeletPortAllocator.allocateBand(
             usedPorts: [],
             count: 2,
@@ -301,9 +301,9 @@ struct KubeletPortAllocatorBandTests {
         #expect(base == 10252)
     }
 
-    // MARK: エラー系
+    // MARK: Error cases
 
-    @Test("count=1 で全ポート使用中 → PortExhaustedError を throw する")
+    @Test("all ports in use with count=1 → throws PortExhaustedError")
     func allocateBandExhausted() throws {
         let used = Set(10250...10349)
         #expect(throws: PortExhaustedError.self) {
@@ -316,7 +316,7 @@ struct KubeletPortAllocatorBandTests {
         }
     }
 
-    @Test("count=100 は [10250,10349] ちょうど → 10250 を返す")
+    @Test("count=100 exactly spans [10250,10349] → returns 10250")
     func allocateBandFullRange() throws {
         let base = try KubeletPortAllocator.allocateBand(
             usedPorts: [],
@@ -326,9 +326,9 @@ struct KubeletPortAllocatorBandTests {
         #expect(base == 10250)
     }
 
-    @Test("count=51 で base=10250 count=50 が占有 → 残り 50 に収まらず PortExhaustedError")
+    @Test("count=51 with base=10250 count=50 occupied → cannot fit in remaining 50, throws PortExhaustedError")
     func allocateBandNoRoomForLargeBand() throws {
-        // [10250,10299] が占有、残りは [10300,10349] = 50 ポート → count=51 は入らない
+        // [10250,10299] occupied; remaining is [10300,10349] = 50 ports → count=51 does not fit
         #expect(throws: PortExhaustedError.self) {
             try KubeletPortAllocator.allocateBand(
                 usedPorts: [10250],
@@ -340,9 +340,9 @@ struct KubeletPortAllocatorBandTests {
     }
 }
 
-// MARK: - ClusterDescriptor nodes 後方互換デコードテスト
+// MARK: - ClusterDescriptor nodes Backward-Compatible Decoding Tests
 
-@Suite("ClusterDescriptor.nodes 後方互換")
+@Suite("ClusterDescriptor.nodes backward compatibility")
 struct ClusterDescriptorNodesTests {
 
     private let iso8601: ISO8601DateFormatter = {
@@ -369,7 +369,7 @@ struct ClusterDescriptorNodesTests {
         """
     }
 
-    @Test("nodes フィールドなし → ホスト control-plane 1件が補完される")
+    @Test("no nodes field → one host control-plane is filled in")
     func decodeNoNodesField() throws {
         let data = Data(baseJSON.utf8)
         let decoder = JSONDecoder()
@@ -384,7 +384,7 @@ struct ClusterDescriptorNodesTests {
         #expect(node.gatewayIP == "192.168.100.5")
     }
 
-    @Test("nodes フィールドあり → そのまま使われる")
+    @Test("nodes field present → used as-is")
     func decodeWithNodesField() throws {
         let json = """
         {
@@ -418,7 +418,7 @@ struct ClusterDescriptorNodesTests {
         #expect(descriptor.nodes[2].gatewayIP == "192.168.100.7")
     }
 
-    @Test("エンコード→デコードのラウンドトリップで nodes が保持される")
+    @Test("encode → decode round-trip preserves nodes")
     func roundTripWithNodes() throws {
         let paths = try ClusterPaths(name: "rt", home: "/tmp")
         let nodes: [NodeDescriptor] = [
@@ -453,7 +453,7 @@ struct ClusterDescriptorNodesTests {
         #expect(decoded.nodes[1].gatewayIP == "192.168.101.6")
     }
 
-    @Test("init(nodes:nil) → defaultHostNode が nodes に設定される")
+    @Test("init(nodes:nil) → defaultHostNode is set in nodes")
     func initNodesNil() throws {
         let descriptor = ClusterDescriptor(
             name: "x",
@@ -472,7 +472,7 @@ struct ClusterDescriptorNodesTests {
         #expect(descriptor.nodes[0].gatewayIP == "192.168.102.5")
     }
 
-    @Test("defaultHostNode の gatewayIP は subnet の末尾を .5 に置換したもの")
+    @Test("defaultHostNode gatewayIP is the subnet with the last octet replaced by .5")
     func defaultHostNodeGatewayIP() {
         let node = ClusterDescriptor.defaultHostNode(
             name: "g",

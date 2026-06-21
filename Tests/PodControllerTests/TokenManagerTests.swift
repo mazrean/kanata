@@ -7,7 +7,7 @@ import Testing
 
 // MARK: - FakeRawRestClientForToken
 
-/// TokenRequest 専用の Fake。POST を受けてトークンレスポンスを返す。
+/// A Fake dedicated to TokenRequest. Receives POSTs and returns token responses.
 final class FakeRawRestClientForToken: RawRestClient, @unchecked Sendable {
     var tokenRequestPaths: [String] = []
     var tokenRequestBodies: [Data] = []
@@ -52,9 +52,9 @@ final class FakeRawRestClientForToken: RawRestClient, @unchecked Sendable {
 @Suite("TokenManager")
 struct TokenManagerTests {
 
-    // MARK: リクエストボディ構築
+    // MARK: Request body construction
 
-    @Test("TokenRequest POST パスが正しい")
+    @Test("TokenRequest POST path is correct")
     func testTokenRequestPath() async throws {
         let rc = FakeRawRestClientForToken()
         let manager = TokenManager(
@@ -69,7 +69,7 @@ struct TokenManagerTests {
         )
 
         let task = Task { await manager.run { _ in } }
-        // 最初の発行を待つ
+        // Wait for the first issuance
         try await Task.sleep(for: .milliseconds(100))
         task.cancel()
 
@@ -77,7 +77,7 @@ struct TokenManagerTests {
             "/api/v1/namespaces/mynamespace/serviceaccounts/mysa/token")
     }
 
-    @Test("TokenRequest リクエストボディに audiences・expirationSeconds・boundObjectRef が含まれる")
+    @Test("TokenRequest body contains audiences, expirationSeconds, and boundObjectRef")
     func testTokenRequestBodyStructure() async throws {
         let rc = FakeRawRestClientForToken()
         let manager = TokenManager(
@@ -95,7 +95,7 @@ struct TokenManagerTests {
         try await Task.sleep(for: .milliseconds(100))
         task.cancel()
 
-        // 最初のリクエストボディを検証 (audience: "kubernetes.io" の分)
+        // Validate the first request body (for audience: "kubernetes.io")
         #expect(!rc.tokenRequestBodies.isEmpty)
         let body = try JSONSerialization.jsonObject(with: rc.tokenRequestBodies[0]) as! [String: Any]
         #expect((body["kind"] as? String) == "TokenRequest")
@@ -110,9 +110,9 @@ struct TokenManagerTests {
         #expect((boundRef?["uid"] as? String) == "pod-uid-123")
     }
 
-    // MARK: トークン受信
+    // MARK: Token delivery
 
-    @Test("run() が onRefresh コールバックにトークンを渡す")
+    @Test("run() passes the token to the onRefresh callback")
     func testTokenDelivered() async throws {
         let rc = FakeRawRestClientForToken()
         rc.tokenToReturn = "eyJhbGciOiJSUzI1NiJ9.fakepayload.fakesig"
@@ -144,9 +144,9 @@ struct TokenManagerTests {
         #expect(receivedTokens["kubernetes.io"] == "eyJhbGciOiJSUzI1NiJ9.fakepayload.fakesig")
     }
 
-    // MARK: API エラー時の挙動
+    // MARK: Behavior on API error
 
-    @Test("API 403 エラー時に currentTokens() は空のまま")
+    @Test("currentTokens() remains empty on API 403 error")
     func testAPIErrorNoTokenSet() async throws {
         let rc = FakeRawRestClientForToken()
         rc.shouldFail = true
@@ -162,18 +162,18 @@ struct TokenManagerTests {
         )
 
         let task = Task { await manager.run { _ in } }
-        // 少し待つ (エラー後リトライは 30s スリープするのでまず 1 回だけ試みる)
+        // Wait briefly (retry after error sleeps 30s, so only 1 attempt is made first)
         try await Task.sleep(for: .milliseconds(200))
         task.cancel()
 
-        // エラーのためトークンは空のまま
+        // Token should remain empty due to error
         let tokens = await manager.currentTokens()
         #expect(tokens.isEmpty)
     }
 
-    // MARK: 複数 audience
+    // MARK: Multiple audiences
 
-    @Test("複数 audience それぞれに POST する")
+    @Test("POSTs to each of multiple audiences")
     func testMultipleAudiences() async throws {
         let rc = FakeRawRestClientForToken()
         let manager = TokenManager(
@@ -201,16 +201,16 @@ struct TokenManagerTests {
         }
         task.cancel()
 
-        // 2 つの audience 分 POST された
+        // Should have POSTed for 2 audiences
         #expect(rc.tokenRequestPaths.count == 2)
-        // それぞれ token が返されている
+        // Each should have returned a token
         #expect(receivedTokens["kubernetes.io"] != nil)
         #expect(receivedTokens["vault.cluster"] != nil)
     }
 
-    // MARK: NodeRestriction 対応(M12): audience 空文字 sentinel
+    // MARK: NodeRestriction support (M12): empty string audience sentinel
 
-    @Test("audience が空文字(sentinel)のとき TokenRequest body に audiences フィールドを含まない")
+    @Test("when audience is empty string (sentinel), TokenRequest body omits the audiences field")
     func testEmptyAudienceOmitsAudiencesField() async throws {
         let rc = FakeRawRestClientForToken()
         let manager = TokenManager(
@@ -218,7 +218,7 @@ struct TokenManagerTests {
             serviceAccountName: "sa",
             podName: "pod",
             podUID: "uid-xyz",
-            audiences: [""],  // sentinel: NodeRestriction 回避のためデフォルト audience を使う
+            audiences: [""],  // sentinel: use default audience to bypass NodeRestriction
             expirationSeconds: 3600,
             rawRestClient: rc,
             logger: Logger(label: "test")
@@ -240,24 +240,24 @@ struct TokenManagerTests {
         }
         task.cancel()
 
-        // POST が 1 回呼ばれること
+        // POST should be called once
         #expect(rc.tokenRequestBodies.count == 1)
         let body = try #require(rc.tokenRequestBodies.first)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let spec = try #require(json["spec"] as? [String: Any])
 
-        // audiences フィールドが省略されていること(NodeRestriction 回避)
-        #expect(spec["audiences"] == nil, "audience 空文字のとき audiences フィールドは省略される")
+        // audiences field should be omitted (NodeRestriction bypass)
+        #expect(spec["audiences"] == nil, "audiences field should be omitted when audience is empty string")
 
-        // expirationSeconds と boundObjectRef は含まれること
-        #expect(spec["expirationSeconds"] != nil, "expirationSeconds は含まれること")
-        #expect(spec["boundObjectRef"] != nil, "boundObjectRef は含まれること")
+        // expirationSeconds and boundObjectRef should be present
+        #expect(spec["expirationSeconds"] != nil, "expirationSeconds should be present")
+        #expect(spec["boundObjectRef"] != nil, "boundObjectRef should be present")
 
-        // sentinel "" キーでトークンが格納されること(Resolver とのキー一致)
-        #expect(receivedTokens[""] != nil, "空文字キーでトークンが格納されること")
+        // Token should be stored under the "" sentinel key (matches Resolver's key)
+        #expect(receivedTokens[""] != nil, "token should be stored under empty string key")
     }
 
-    @Test("audience が明示されているとき TokenRequest body に audiences フィールドを含む")
+    @Test("when audience is explicitly specified, TokenRequest body includes the audiences field")
     func testExplicitAudienceIncludesAudiencesField() async throws {
         let rc = FakeRawRestClientForToken()
         let manager = TokenManager(
@@ -287,8 +287,8 @@ struct TokenManagerTests {
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let spec = try #require(json["spec"] as? [String: Any])
 
-        // 明示 audience のとき audiences フィールドが含まれること
+        // When audience is explicit, audiences field should be present
         let audiences = spec["audiences"] as? [String]
-        #expect(audiences == ["vault"], "明示 audience のとき audiences フィールドが含まれること")
+        #expect(audiences == ["vault"], "audiences field should be present when audience is explicitly specified")
     }
 }

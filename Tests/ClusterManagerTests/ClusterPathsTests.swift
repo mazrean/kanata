@@ -7,39 +7,39 @@ import Foundation
 @Suite("ClusterPaths")
 struct ClusterPathsTests {
 
-    // MARK: - validate: 正常系
+    // MARK: - validate: Happy path
 
-    @Test("validate: 最小クラスタ名 (1 文字) は通過する")
+    @Test("validate: minimum cluster name (1 character) passes")
     func validateSingleChar() throws {
         try ClusterPaths.validate(name: "a")
     }
 
-    @Test("validate: ハイフン含みの名前は通過する")
+    @Test("validate: name with hyphens passes")
     func validateWithHyphen() throws {
         try ClusterPaths.validate(name: "my-cluster-1")
     }
 
-    @Test("validate: dev は通過する")
+    @Test("validate: dev passes")
     func validateDev() throws {
         try ClusterPaths.validate(name: "dev")
     }
 
-    @Test("validate: 63 文字は通過する")
+    @Test("validate: 63 characters passes")
     func validateMaxLength() throws {
         let maxName = String(repeating: "a", count: 63)
         try ClusterPaths.validate(name: maxName)
     }
 
-    // MARK: - validate: 異常系
+    // MARK: - validate: Error cases
 
-    @Test("validate: 空文字はエラー")
+    @Test("validate: empty string is an error")
     func validateEmpty() throws {
         #expect(throws: ClusterNameError.self) {
             try ClusterPaths.validate(name: "")
         }
     }
 
-    @Test("validate: 64 文字以上はエラー")
+    @Test("validate: 64 or more characters is an error")
     func validateTooLong() throws {
         let longName = String(repeating: "a", count: 64)
         #expect(throws: ClusterNameError.self) {
@@ -47,110 +47,110 @@ struct ClusterPathsTests {
         }
     }
 
-    @Test("validate: 先頭ハイフンはエラー")
+    @Test("validate: leading hyphen is an error")
     func validateLeadingHyphen() throws {
         #expect(throws: ClusterNameError.self) {
             try ClusterPaths.validate(name: "-x")
         }
     }
 
-    @Test("validate: 末尾ハイフンはエラー")
+    @Test("validate: trailing hyphen is an error")
     func validateTrailingHyphen() throws {
         #expect(throws: ClusterNameError.self) {
             try ClusterPaths.validate(name: "x-")
         }
     }
 
-    @Test("validate: 大文字はエラー")
+    @Test("validate: uppercase letters are an error")
     func validateUppercase() throws {
         #expect(throws: ClusterNameError.self) {
             try ClusterPaths.validate(name: "Dev")
         }
     }
 
-    @Test("validate: アンダースコアはエラー")
+    @Test("validate: underscore is an error")
     func validateUnderscore() throws {
         #expect(throws: ClusterNameError.self) {
             try ClusterPaths.validate(name: "a_b")
         }
     }
 
-    @Test("validate: ドットはエラー")
+    @Test("validate: dot is an error")
     func validateDot() throws {
         #expect(throws: ClusterNameError.self) {
             try ClusterPaths.validate(name: "a.b")
         }
     }
 
-    // MARK: - 導出プロパティ
+    // MARK: - Derived properties
 
-    @Test("nodeLabel は io.kanata.kanata.<name> 形式")
+    @Test("nodeLabel has the format io.kanata.kanata.<name>")
     func nodeLabel() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.nodeLabel == "io.kanata.kanata.dev")
     }
 
-    @Test("stateDir は ~/.kanata/clusters/<name> 形式")
+    @Test("stateDir has the format ~/.kanata/clusters/<name>")
     func stateDir() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.stateDir == "/home/user/.kanata/clusters/dev")
     }
 
-    @Test("runDir は stateDir/run")
+    @Test("runDir is stateDir/run")
     func runDir() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.runDir == "/home/user/.kanata/clusters/dev/run")
     }
 
-    @Test("pkiDir は stateDir/pki")
+    @Test("pkiDir is stateDir/pki")
     func pkiDir() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.pkiDir == "/home/user/.kanata/clusters/dev/pki")
     }
 
-    @Test("staticPodsDir は stateDir/static-pods")
+    @Test("staticPodsDir is stateDir/static-pods")
     func staticPodsDir() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.staticPodsDir == "/home/user/.kanata/clusters/dev/static-pods")
     }
 
-    @Test("coreDNSConfigDir は runDir/coredns")
+    @Test("coreDNSConfigDir is runDir/coredns")
     func coreDNSConfigDir() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.coreDNSConfigDir == "/home/user/.kanata/clusters/dev/run/coredns")
     }
 
-    @Test("adminKubeconfigPath は stateDir/admin.kubeconfig")
+    @Test("adminKubeconfigPath is stateDir/admin.kubeconfig")
     func adminKubeconfigPath() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.adminKubeconfigPath == "/home/user/.kanata/clusters/dev/admin.kubeconfig")
     }
 
-    @Test("clusterMetadataPath は stateDir/cluster.json")
+    @Test("clusterMetadataPath is stateDir/cluster.json")
     func clusterMetadataPath() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.clusterMetadataPath == "/home/user/.kanata/clusters/dev/cluster.json")
     }
 
-    @Test("nodePlistPath は stateDir/io.kanata.kanata.<name>.plist")
+    @Test("nodePlistPath is stateDir/io.kanata.kanata.<name>.plist")
     func nodePlistPath() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.nodePlistPath == "/home/user/.kanata/clusters/dev/io.kanata.kanata.dev.plist")
     }
 
-    @Test("contextName は kanata-<name> 形式")
+    @Test("contextName has the format kanata-<name>")
     func contextName() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.contextName == "kanata-dev")
     }
 
-    @Test("kubeClusterName は kanata-<name> 形式")
+    @Test("kubeClusterName has the format kanata-<name>")
     func kubeClusterName() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.kubeClusterName == "kanata-dev")
     }
 
-    @Test("kubeUserName は kanata-<name>-admin 形式")
+    @Test("kubeUserName has the format kanata-<name>-admin")
     func kubeUserName() throws {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.kubeUserName == "kanata-dev-admin")

@@ -1,7 +1,7 @@
-// GatewayVMTests — GatewayVM のユニットテスト
+// GatewayVMTests — Unit tests for GatewayVM
 //
-// G1: GatewayVM の実起動テストは VM ブートを必要とするため e2e-m7 でカバーする。
-// ここでは GatewayControl プロトコルの型検証と per-node インスタンス分離を検証する。
+// G1: Real boot tests for GatewayVM require VM boot and are covered in e2e-m7.
+// Here we verify GatewayControl protocol conformance and per-node instance isolation.
 
 import GatewayVM
 import Logging
@@ -13,7 +13,7 @@ struct GatewayVMTests {
     @Test("GatewayVM conforms to GatewayControl")
     @available(macOS 26.0, *)
     func gatewayVMConformsToGatewayControl() async throws {
-        // コンパイル時型チェック: GatewayVM が GatewayControl プロトコルを実装していること
+        // Compile-time type check: GatewayVM conforms to GatewayControl protocol
         let runtime = PodRuntimeImpl(
             kernelPath: "/nonexistent/kernel",
             logger: Logger(label: "test.runtime")
@@ -27,14 +27,14 @@ struct GatewayVMTests {
     }
 }
 
-// MARK: - ADR-0023 N-14: マルチノード per-node 分離テスト
+// MARK: - ADR-0023 N-14: Multi-node per-node isolation tests
 
-@Suite("GatewayVM: per-node インスタンス分離 (ADR-0023 N-14)")
+@Suite("GatewayVM: per-node instance isolation (ADR-0023 N-14)")
 struct GatewayVMMultiNodeTests {
 
-    // 単一の PodRuntimeImpl を N インスタンスの GatewayVM で共有する設計を
-    // init 引数の値分離として検証する。
-    // 実 VM 起動は e2e が担うため、ここでは設定値の独立性を確認する。
+    // Verify the design of sharing a single PodRuntimeImpl across N GatewayVM instances
+    // as independent init argument values.
+    // Actual VM startup is covered by e2e; here we confirm configuration independence.
 
     @available(macOS 26.0, *)
     private func makeRuntime() -> PodRuntimeImpl {
@@ -44,7 +44,7 @@ struct GatewayVMMultiNodeTests {
         )
     }
 
-    @Test("N インスタンスが異なる nodeUID を持つ")
+    @Test("N instances have distinct nodeUIDs")
     @available(macOS 26.0, *)
     func multipleInstancesHaveDistinctUIDs() async throws {
         let runtime = makeRuntime()
@@ -76,18 +76,18 @@ struct GatewayVMMultiNodeTests {
             logger: Logger(label: "test.gw.worker2")
         )
 
-        // 3 インスタンスの型チェック
+        // Type check 3 instances
         let _: [any GatewayControl] = [hostGW, worker1GW, worker2GW]
 
-        // nodeUID が異なることを init 引数経由で検証する
-        // (actor の private property なので init で渡した値を applyDNSZone の
-        //  logger metadata 等で間接検証するより、init 引数の型安全性を確認する)
-        // コンパイル成功 = UID が独立したインスタンスを生成できる
-        // 実動作の分離は ensureRunning → gatewaySocketPath(uid:) の e2e で確認。
-        #expect(Bool(true), "3 インスタンスが異なる nodeUID で初期化できること")
+        // Verify distinct nodeUIDs via init arguments.
+        // (Since it is an actor private property, checking type safety of init args
+        //  is more direct than indirect inspection via applyDNSZone logger metadata etc.)
+        // Compilation success = instances with independent UIDs can be created.
+        // Runtime isolation is verified by e2e: ensureRunning → gatewaySocketPath(uid:).
+        #expect(Bool(true), "3 instances can be initialized with distinct nodeUIDs")
     }
 
-    @Test("N インスタンスが異なる gatewayIP を持つ (D-3: .5/.6/.7)")
+    @Test("N instances have distinct gatewayIPs (D-3: .5/.6/.7)")
     @available(macOS 26.0, *)
     func multipleInstancesHaveDistinctGatewayIPs() async throws {
         let runtime = makeRuntime()
@@ -96,23 +96,23 @@ struct GatewayVMMultiNodeTests {
         // ADR-0023 D-3: nodeIndex=0→.5, 1→.6, 2→.7
         let expectedIPs = ["192.168.200.5", "192.168.200.6", "192.168.200.7"]
 
-        // GatewayVM の gatewayIP は init 時に計算・保存される。
-        // applyDNSZone は coreDNSConfigDir に書くだけで gatewayIP を使わないため、
-        // ensureRunning を呼ばずに IP 算出ロジックだけを検証する。
+        // GatewayVM's gatewayIP is computed and stored at init time.
+        // applyDNSZone only writes to coreDNSConfigDir and does not use gatewayIP, so
+        // we validate only the IP computation logic without calling ensureRunning.
         //
-        // gatewayIP の明示渡しが空のとき podSubnet から .5 を導出する後方互換ロジックもテスト。
+        // Also test backward-compatibility logic that derives .5 from podSubnet when gatewayIP is omitted.
         let gwDefault = GatewayVM(
             natKernelPath: "/nonexistent/kernel",
             podSubnet: subnet,
-            // gatewayIP 省略 → .5 を自動導出
+            // gatewayIP omitted → .5 is auto-derived
             podRuntime: runtime,
             logger: Logger(label: "test.gw.default")
         )
-        // 省略インスタンスは後方互換で .5 になるはず。
-        // (private property のため直接検証できないが、設計値をコメントで宣言)
+        // The omitted instance should be .5 for backward compatibility.
+        // (Cannot be verified directly as it is a private property; the design value is declared in the comment.)
         let _: any GatewayControl = gwDefault
 
-        // 3 ノードぶんのインスタンスを明示 IP で生成できること
+        // Instances for 3 nodes can be created with explicit IPs
         let gateways: [any GatewayControl] = try expectedIPs.enumerated().map { idx, ip in
             GatewayVM(
                 natKernelPath: "/nonexistent/kernel",
@@ -123,31 +123,31 @@ struct GatewayVMMultiNodeTests {
                 logger: Logger(label: "test.gw.node\(idx)")
             )
         }
-        #expect(gateways.count == 3, "3 インスタンスが生成できること")
+        #expect(gateways.count == 3, "3 instances must be created")
     }
 
-    @Test("後方互換: nodeUID 省略時は PodRuntimeImpl.gatewayUID を使う")
+    @Test("backward compatibility: omitting nodeUID uses PodRuntimeImpl.gatewayUID")
     @available(macOS 26.0, *)
     func defaultNodeUIDIsLegacyGatewayUID() async throws {
         let runtime = makeRuntime()
 
-        // nodeUID を省略すると PodRuntimeImpl.gatewayUID ("kanata-gateway") がデフォルト値になる。
-        // シングルノード既存挙動と互換性があることをコンパイル+型チェックで確認。
+        // Omitting nodeUID defaults to PodRuntimeImpl.gatewayUID ("kanata-gateway").
+        // Verified via compile-time type check that it is compatible with the existing single-node behavior.
         let gw = GatewayVM(
             natKernelPath: "/nonexistent/kernel",
             podSubnet: "192.168.200.0",
-            // nodeUID 省略 = PodRuntimeImpl.gatewayUID
+            // nodeUID omitted = PodRuntimeImpl.gatewayUID
             podRuntime: runtime,
             logger: Logger(label: "test.gw.legacy")
         )
         let _: any GatewayControl = gw
-        #expect(Bool(true), "省略時のデフォルト nodeUID でインスタンス化できること")
+        #expect(Bool(true), "instance can be created with the default nodeUID when omitted")
     }
 
-    @Test("NoopGatewayControl: ensureRunning/applyNftRuleset/applyDNSZone がエラーなく返る")
+    @Test("NoopGatewayControl: ensureRunning/applyNftRuleset/applyDNSZone return without error")
     func noopGatewayControlIsNoOp() async throws {
         let noop = NoopGatewayControl()
-        // 全メソッドが throw しないこと
+        // All methods must not throw
         try await noop.ensureRunning()
         try await noop.applyNftRuleset("add table ip kanata {}")
         try await noop.applyDNSZone("10.0.0.1 test.default.svc.cluster.local")

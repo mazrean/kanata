@@ -7,9 +7,9 @@ import Foundation
 @Suite("ProbePathResolver")
 struct ProbePathResolverTests {
 
-    // MARK: - ヘルパー
+    // MARK: - Helpers
 
-    /// テスト用にテンポラリディレクトリ内に kanata-probe ファイルを作成するヘルパー。
+    /// Helper that creates a kanata-probe file inside a temporary directory for testing.
     private func makeTempDir() throws -> (url: URL, cleanup: () -> Void) {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("ProbePathResolverTests-\(UUID().uuidString)")
@@ -17,14 +17,14 @@ struct ProbePathResolverTests {
         return (tmp, { try? FileManager.default.removeItem(at: tmp) })
     }
 
-    // MARK: - explicit 指定
+    // MARK: - explicit path
 
-    @Test("explicit 非空: baseDir 基準で絶対化し kanata-probe が存在すればディレクトリを返す")
+    @Test("non-empty explicit: absolutized relative to baseDir; returns directory when kanata-probe exists")
     func explicitRelativePathReturnsDir() throws {
         let (tmp, cleanup) = try makeTempDir()
         defer { cleanup() }
 
-        // tmp/myprobe/kanata-probe を作成
+        // create tmp/myprobe/kanata-probe
         let probeDir = tmp.appendingPathComponent("myprobe")
         try FileManager.default.createDirectory(at: probeDir, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: probeDir.appendingPathComponent("kanata-probe").path, contents: nil)
@@ -38,7 +38,7 @@ struct ProbePathResolverTests {
         #expect(result == probeDir.path)
     }
 
-    @Test("explicit 絶対パス: baseDir を無視して絶対パスのディレクトリを返す")
+    @Test("absolute explicit path: ignores baseDir and returns the absolute directory")
     func explicitAbsolutePathReturnsDir() throws {
         let (tmp, cleanup) = try makeTempDir()
         defer { cleanup() }
@@ -56,12 +56,12 @@ struct ProbePathResolverTests {
         #expect(result == probeDir.path)
     }
 
-    @Test("explicit 非空で kanata-probe が無い場合は notFound を throw する")
+    @Test("non-empty explicit throws notFound when kanata-probe is absent")
     func explicitMissingProbeThrows() throws {
         let (tmp, cleanup) = try makeTempDir()
         defer { cleanup() }
 
-        // ディレクトリは存在するが kanata-probe ファイルがない
+        // directory exists but kanata-probe file is absent
         let emptyDir = tmp.appendingPathComponent("empty")
         try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
 
@@ -74,9 +74,9 @@ struct ProbePathResolverTests {
         }
     }
 
-    // MARK: - brew レイアウト検出
+    // MARK: - Brew layout detection
 
-    @Test("explicit 空: brew レイアウトの share/kanata/probe に kanata-probe があれば返す")
+    @Test("empty explicit: returns brew layout share/kanata/probe when kanata-probe is present there")
     func brewLayoutDetected() throws {
         let (tmp, cleanup) = try makeTempDir()
         defer { cleanup() }
@@ -98,14 +98,14 @@ struct ProbePathResolverTests {
             baseDir:          "/nonexistent/base"
         )
 
-        // URL.standardized で正規化されるため実パスと比較
+        // compare against the real path since URL.standardized normalizes it
         let expected = URL(fileURLWithPath: "\(binDir.path)/../share/kanata/probe").standardized.path
         #expect(result == expected)
     }
 
-    // MARK: - dev レイアウト fallback
+    // MARK: - Dev layout fallback
 
-    @Test("explicit 空: brew パスになく baseDir/.build/kanata-probe に kanata-probe があれば返す")
+    @Test("empty explicit: returns baseDir/.build/kanata-probe when kanata-probe is absent from brew path")
     func devLayoutFallback() throws {
         let (tmp, cleanup) = try makeTempDir()
         defer { cleanup() }
@@ -115,7 +115,7 @@ struct ProbePathResolverTests {
         try FileManager.default.createDirectory(at: devProbeDir, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: devProbeDir.appendingPathComponent("kanata-probe").path, contents: nil)
 
-        // brew パスを外れた場所に kanata バイナリを置く(share/kanata/probe は存在しない)
+        // place kanata binary outside the brew path (share/kanata/probe does not exist)
         let binDir = tmp.appendingPathComponent("bin")
         try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
         let kanataBin = binDir.appendingPathComponent("kanata").path
@@ -130,9 +130,9 @@ struct ProbePathResolverTests {
         #expect(result == devProbeDir.path)
     }
 
-    // MARK: - 全滅
+    // MARK: - Neither layout found
 
-    @Test("explicit 空: brew も dev も存在しなければ notFound を throw する")
+    @Test("empty explicit: throws notFound when neither brew nor dev layout exists")
     func neitherLayoutThrows() throws {
         let (tmp, cleanup) = try makeTempDir()
         defer { cleanup() }
@@ -151,7 +151,7 @@ struct ProbePathResolverTests {
         }
     }
 
-    @Test("notFound エラーは探索したパスを含む description を持つ")
+    @Test("notFound error has a description containing the searched paths")
     func notFoundDescriptionContainsSearchedPaths() throws {
         let (tmp, cleanup) = try makeTempDir()
         defer { cleanup() }
@@ -167,12 +167,12 @@ struct ProbePathResolverTests {
                 kanataBinaryPath: kanataBin,
                 baseDir:          tmp.path
             )
-            Issue.record("notFound が throw されるべき")
+            Issue.record("notFound should have been thrown")
         } catch ProbePathError.notFound(let searched) {
             #expect(!searched.isEmpty)
-            // brew パスと dev パスの両方が記録されている
+            // both brew and dev paths are recorded
             #expect(searched.count == 2)
-            // description に探索パスが含まれている
+            // description contains the searched paths
             let desc = ProbePathError.notFound(searched: searched).description
             for path in searched {
                 #expect(desc.contains(path))

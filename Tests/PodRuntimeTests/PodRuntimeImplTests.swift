@@ -21,9 +21,9 @@ struct PodRuntimeImplTests {
 
     // MARK: - rootfs GC (F2)
 
-    @Test("cleanup: 対象 UID の .img は削除され他 UID の .img は残る")
+    @Test("cleanup: .img files for the target UID are deleted; other UID .img files remain")
     func testCleanupRootfsScope() async throws {
-        // tmp artifactsDir を作成し、2 Pod 分の .img を配置する
+        // Create a tmp artifactsDir and place .img files for 2 Pods
         let artifactsDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("kanata-artifacts-\(UUID().uuidString)", isDirectory: true)
             .path
@@ -34,20 +34,20 @@ struct PodRuntimeImplTests {
         let runDir = makeTmpRunDir()
         defer { try? FileManager.default.removeItem(atPath: runDir) }
 
-        // 対象 Pod (uid に "/" を含む → "_" に変換)
+        // Target Pod (uid contains "/" → replaced with "_")
         let targetUID = "ns/pod-target-uuid"
         let safeUID = targetUID.replacingOccurrences(of: "/", with: "_")
 
-        // 別 Pod (削除されてはいけない)
+        // Another Pod (must not be deleted)
         let otherSafeUID = "other-pod-uuid"
 
-        // 対象の .img ファイルを作成
+        // Create target .img files
         let initfsPath = "\(rootfsDir)/shim-initfs-\(safeUID).img"
         let containerPath = "\(rootfsDir)/shim-rootfs-\(safeUID)-c1.img"
         FileManager.default.createFile(atPath: initfsPath, contents: Data("initfs".utf8))
         FileManager.default.createFile(atPath: containerPath, contents: Data("rootfs".utf8))
 
-        // 別 Pod の .img ファイルを作成
+        // Create the other Pod's .img files
         let otherInitfsPath = "\(rootfsDir)/shim-initfs-\(otherSafeUID).img"
         let otherContainerPath = "\(rootfsDir)/shim-rootfs-\(otherSafeUID)-c1.img"
         FileManager.default.createFile(atPath: otherInitfsPath, contents: Data("other-initfs".utf8))
@@ -60,15 +60,15 @@ struct PodRuntimeImplTests {
             logger: Logger(label: "test")
         )
 
-        // cleanup を internal テスト用に呼べないため、stopPod を経由する代わりに
-        // cleanupForTesting を使う。ただし PodRuntimeImpl には公開テストフックがないため
-        // ShimEntry を runningShims に直接注入して stopPod シナリオを再現する。
+        // Because cleanup cannot be called directly for internal testing, use cleanupForTesting
+        // instead of going through stopPod. However, since PodRuntimeImpl has no public test hooks,
+        // directly injecting a ShimEntry into runningShims to reproduce the stopPod scenario is tricky.
         //
-        // アプローチ: cleanupImgFiles が cleanup() 内で呼ばれるため、
-        // runningShims に entry を注入して processの終了後に cleanup を誘発させる難しさがある。
+        // Approach: cleanupImgFiles is called inside cleanup(), but inducing cleanup
+        // by injecting an entry into runningShims after the process exits is complex.
         //
-        // 代わりに: PodRuntimeImpl の内部メソッドを @testable import でアクセスして
-        // cleanup(entry:) を直接呼ぶ。
+        // Alternative: access internal methods of PodRuntimeImpl via @testable import
+        // and call cleanup(entry:) directly.
         let pod = PodSpec(
             uid: targetUID,
             namespace: "ns",
@@ -83,20 +83,20 @@ struct PodRuntimeImplTests {
             pidFilePath: "\(runDir)/\(targetUID).pid"
         )
 
-        // 対象 UID の .img は削除されている
+        // .img files for the target UID should be deleted
         #expect(!FileManager.default.fileExists(atPath: initfsPath),
-                "initfs の .img が削除されていない: \(initfsPath)")
+                "initfs .img was not deleted: \(initfsPath)")
         #expect(!FileManager.default.fileExists(atPath: containerPath),
-                "container rootfs の .img が削除されていない: \(containerPath)")
+                "container rootfs .img was not deleted: \(containerPath)")
 
-        // 他 UID の .img は残っている
+        // .img files for other UIDs should remain
         #expect(FileManager.default.fileExists(atPath: otherInitfsPath),
-                "他 UID の initfs が誤削除された: \(otherInitfsPath)")
+                "initfs for another UID was incorrectly deleted: \(otherInitfsPath)")
         #expect(FileManager.default.fileExists(atPath: otherContainerPath),
-                "他 UID の rootfs が誤削除された: \(otherContainerPath)")
+                "rootfs for another UID was incorrectly deleted: \(otherContainerPath)")
     }
 
-    @Test("safeUID 変換: '/' を '_' に置換する")
+    @Test("safeUID conversion: replaces '/' with '_'")
     func testSafeUID() {
         let uid = "namespace/pod-name/suffix"
         let safeUID = uid.replacingOccurrences(of: "/", with: "_")
@@ -104,40 +104,40 @@ struct PodRuntimeImplTests {
         #expect(!safeUID.contains("/"))
     }
 
-    // MARK: - ContainerStats 換算 (F3-shim 規約)
+    // MARK: - ContainerStats conversion (F3-shim contract)
 
-    @Test("working_set: usageBytes - inactiveFile (0 クランプ)")
+    @Test("working_set: usageBytes - inactiveFile (clamped to 0)")
     func testWorkingSetCalculation() {
         func workingSet(usageBytes: UInt64, inactiveFile: UInt64) -> UInt64 {
             usageBytes > inactiveFile ? usageBytes - inactiveFile : 0
         }
 
-        // usageBytes > inactiveFile → 差分
+        // usageBytes > inactiveFile → difference
         #expect(workingSet(usageBytes: 1000, inactiveFile: 300) == 700)
 
-        // usageBytes < inactiveFile → 0 クランプ
+        // usageBytes < inactiveFile → clamped to 0
         #expect(workingSet(usageBytes: 100, inactiveFile: 200) == 0)
 
-        // 等しい場合 → 0
+        // equal → 0
         #expect(workingSet(usageBytes: 500, inactiveFile: 500) == 0)
 
-        // inactiveFile = 0 → 全体が working_set
+        // inactiveFile = 0 → entire amount is working_set
         #expect(workingSet(usageBytes: 800, inactiveFile: 0) == 800)
     }
 
-    @Test("cpu 秒換算: usageUsec / 1e6")
+    @Test("cpu seconds conversion: usageUsec / 1e6")
     func testCPUSecondsConversion() {
-        // 1,000,000 usec = 1.0 秒
+        // 1,000,000 usec = 1.0 s
         let usageUsec: UInt64 = 1_000_000
         let cpuSec = Double(usageUsec) / 1_000_000.0
         #expect(cpuSec == 1.0)
 
-        // 500,000 usec = 0.5 秒
+        // 500,000 usec = 0.5 s
         let usageUsec2: UInt64 = 500_000
         let cpuSec2 = Double(usageUsec2) / 1_000_000.0
         #expect(cpuSec2 == 0.5)
 
-        // 0 usec = 0.0 秒
+        // 0 usec = 0.0 s
         let usageUsec3: UInt64 = 0
         let cpuSec3 = Double(usageUsec3) / 1_000_000.0
         #expect(cpuSec3 == 0.0)

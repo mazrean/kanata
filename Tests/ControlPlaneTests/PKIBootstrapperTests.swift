@@ -1,12 +1,12 @@
-// PKIBootstrapperTests — PKIBootstrapper ユニットテスト
+// PKIBootstrapperTests — PKIBootstrapper unit tests
 //
-// 対象:
-//   - ensurePKI の冪等性: 2 回呼んで既存ファイルが再生成されない（mtime 同一）
-//   - 14 種すべてのファイルが存在すること
-//   - 生成 cert の CN / O(admin は system:masters) / SAN / EKU / basicConstraints 検証
+// Coverage:
+//   - ensurePKI idempotency: calling twice does not regenerate existing files (mtime unchanged)
+//   - all 14 required files are present
+//   - generated cert CN / O (admin is system:masters) / SAN / EKU / basicConstraints validation
 //
-// テストフレームワーク: Swift Testing (import Testing, @Suite/@Test/#expect)
-// スタイル: Tests/ControlPlaneTests/ControlPlaneStaticPodsTests.swift に準拠
+// Test framework: Swift Testing (import Testing, @Suite/@Test/#expect)
+// Style: follows Tests/ControlPlaneTests/ControlPlaneStaticPodsTests.swift
 
 import ControlPlane
 import Foundation
@@ -15,16 +15,16 @@ import SwiftASN1
 import Testing
 import X509
 
-// MARK: - DN アクセスヘルパー
+// MARK: - DN access helpers
 
-/// DistinguishedName から指定 OID の属性値を文字列として返す。
+/// Returns the attribute value for the given OID from a DistinguishedName as a String.
 private func dnAttribute(_ dn: DistinguishedName, oid: ASN1ObjectIdentifier) -> String? {
     dn.flatMap { $0 }.first(where: { $0.type == oid }).map { $0.value.description }
 }
 
-// MARK: - ファイル存在テスト
+// MARK: - File existence tests
 
-@Suite("PKIBootstrapper.ensurePKI — 生成ファイル")
+@Suite("PKIBootstrapper.ensurePKI — generated files")
 struct PKIBootstrapperFileTests {
     private let logger = Logger(label: "test.pki.files")
 
@@ -36,7 +36,7 @@ struct PKIBootstrapperFileTests {
         return dir
     }
 
-    /// 設計契約 §担当 A に準拠した必要ファイルリスト
+    /// Required file list per design contract section A.
     private let expectedFiles: [String] = [
         "ca.crt", "ca.key",
         "etcd/ca.crt", "etcd/ca.key",
@@ -54,7 +54,7 @@ struct PKIBootstrapperFileTests {
         "admin.crt", "admin.key",
     ]
 
-    @Test("ensurePKI: 必要な全ファイルが生成される")
+    @Test("ensurePKI: all required files are generated")
     func allFilesGenerated() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -70,15 +70,15 @@ struct PKIBootstrapperFileTests {
             let path = (pkiDir as NSString).appendingPathComponent(rel)
             #expect(
                 FileManager.default.fileExists(atPath: path),
-                "ファイルが存在しない: \(rel)"
+                "File does not exist: \(rel)"
             )
         }
     }
 }
 
-// MARK: - 冪等性テスト
+// MARK: - Idempotency tests
 
-@Suite("PKIBootstrapper.ensurePKI — 冪等性")
+@Suite("PKIBootstrapper.ensurePKI — idempotency")
 struct PKIBootstrapperIdempotencyTests {
     private let logger = Logger(label: "test.pki.idempotency")
 
@@ -90,7 +90,7 @@ struct PKIBootstrapperIdempotencyTests {
         return dir
     }
 
-    @Test("ensurePKI: 2 回呼んで既存ファイルの mtime が変わらない（冪等）")
+    @Test("ensurePKI: calling twice does not change the mtime of existing files (idempotent)")
     func idempotentOnSecondCall() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -98,7 +98,7 @@ struct PKIBootstrapperIdempotencyTests {
         let apiserverIP = "192.168.210.2"
         let etcdIP      = "192.168.210.3"
 
-        // 1 回目
+        // First call
         try PKIBootstrapper.ensurePKI(
             pkiDir: pkiDir,
             apiserverIP: apiserverIP,
@@ -106,7 +106,7 @@ struct PKIBootstrapperIdempotencyTests {
             logger: logger
         )
 
-        // 代表的なファイルの mtime を記録
+        // Record mtime of representative files
         let probeFiles = ["ca.crt", "admin.crt", "etcd/ca.crt", "apiserver.crt"]
         var mtimesBefore: [String: Date] = [:]
         for rel in probeFiles {
@@ -115,10 +115,10 @@ struct PKIBootstrapperIdempotencyTests {
             mtimesBefore[rel] = attrs[.modificationDate] as? Date
         }
 
-        // 少し待って mtime の粒度を確保
+        // Wait briefly to ensure mtime granularity
         Thread.sleep(forTimeInterval: 1.1)
 
-        // 2 回目
+        // Second call
         try PKIBootstrapper.ensurePKI(
             pkiDir: pkiDir,
             apiserverIP: apiserverIP,
@@ -126,19 +126,19 @@ struct PKIBootstrapperIdempotencyTests {
             logger: logger
         )
 
-        // mtime が変わっていないことを確認
+        // Verify mtime has not changed
         for rel in probeFiles {
             let path = (pkiDir as NSString).appendingPathComponent(rel)
             let attrs = try FileManager.default.attributesOfItem(atPath: path)
             let mtimeAfter = attrs[.modificationDate] as? Date
             #expect(
                 mtimesBefore[rel] == mtimeAfter,
-                "2 回目の呼び出しで \(rel) が再生成された (before=\(String(describing: mtimesBefore[rel])), after=\(String(describing: mtimeAfter)))"
+                "Second call regenerated \(rel) (before=\(String(describing: mtimesBefore[rel])), after=\(String(describing: mtimeAfter)))"
             )
         }
     }
 
-    @Test("ensurePKI: 2 回目呼び出しでファイル内容（バイト）が変わらない")
+    @Test("ensurePKI: file content (bytes) does not change on the second call")
     func idempotentContentUnchanged() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -172,15 +172,15 @@ struct PKIBootstrapperIdempotencyTests {
             let contentsAfter = try Data(contentsOf: URL(fileURLWithPath: path))
             #expect(
                 contentsBefore[rel] == contentsAfter,
-                "2 回目の呼び出しで \(rel) の内容が変わった"
+                "Second call changed the content of \(rel)"
             )
         }
     }
 }
 
-// MARK: - 証明書内容テスト
+// MARK: - Certificate content tests
 
-@Suite("PKIBootstrapper.ensurePKI — 証明書内容")
+@Suite("PKIBootstrapper.ensurePKI — certificate content")
 struct PKIBootstrapperCertContentTests {
     private let logger = Logger(label: "test.pki.content")
 
@@ -198,7 +198,7 @@ struct PKIBootstrapperCertContentTests {
         return try Certificate(pemEncoded: pem)
     }
 
-    @Test("ca.crt: CN=kubernetes、basicConstraints=CA")
+    @Test("ca.crt: CN=kubernetes, basicConstraints=CA")
     func clusterCABasicConstraints() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -213,7 +213,7 @@ struct PKIBootstrapperCertContentTests {
         let cert = try loadCert(pkiDir: pkiDir, rel: "ca.crt")
 
         let cn = dnAttribute(cert.subject, oid: .RDNAttributeType.commonName)
-        #expect(cn == "kubernetes", "ca.crt の CN が kubernetes でない: \(String(describing: cn))")
+        #expect(cn == "kubernetes", "ca.crt CN is not kubernetes: \(String(describing: cn))")
 
         // basicConstraints — CA:true
         if let bcExt = try cert.extensions.basicConstraints {
@@ -221,14 +221,14 @@ struct PKIBootstrapperCertContentTests {
             case .isCertificateAuthority:
                 break // OK
             default:
-                Issue.record("ca.crt の basicConstraints が CA:true でない")
+                Issue.record("ca.crt basicConstraints is not CA:true")
             }
         } else {
-            Issue.record("ca.crt に basicConstraints 拡張がない")
+            Issue.record("ca.crt has no basicConstraints extension")
         }
     }
 
-    @Test("etcd/ca.crt: CN=etcd-ca、basicConstraints=CA")
+    @Test("etcd/ca.crt: CN=etcd-ca, basicConstraints=CA")
     func etcdCABasicConstraints() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -242,21 +242,21 @@ struct PKIBootstrapperCertContentTests {
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "etcd/ca.crt")
         let cn = dnAttribute(cert.subject, oid: .RDNAttributeType.commonName)
-        #expect(cn == "etcd-ca", "etcd/ca.crt の CN が etcd-ca でない: \(String(describing: cn))")
+        #expect(cn == "etcd-ca", "etcd/ca.crt CN is not etcd-ca: \(String(describing: cn))")
 
         if let bcExt = try cert.extensions.basicConstraints {
             switch bcExt {
             case .isCertificateAuthority:
                 break
             default:
-                Issue.record("etcd/ca.crt の basicConstraints が CA:true でない")
+                Issue.record("etcd/ca.crt basicConstraints is not CA:true")
             }
         } else {
-            Issue.record("etcd/ca.crt に basicConstraints 拡張がない")
+            Issue.record("etcd/ca.crt has no basicConstraints extension")
         }
     }
 
-    @Test("front-proxy-ca.crt: CN=front-proxy-ca、basicConstraints=CA")
+    @Test("front-proxy-ca.crt: CN=front-proxy-ca, basicConstraints=CA")
     func frontProxyCABasicConstraints() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -270,21 +270,21 @@ struct PKIBootstrapperCertContentTests {
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "front-proxy-ca.crt")
         let cn = dnAttribute(cert.subject, oid: .RDNAttributeType.commonName)
-        #expect(cn == "front-proxy-ca", "front-proxy-ca.crt の CN が不正: \(String(describing: cn))")
+        #expect(cn == "front-proxy-ca", "front-proxy-ca.crt CN is invalid: \(String(describing: cn))")
 
         if let bcExt = try cert.extensions.basicConstraints {
             switch bcExt {
             case .isCertificateAuthority:
                 break
             default:
-                Issue.record("front-proxy-ca.crt の basicConstraints が CA:true でない")
+                Issue.record("front-proxy-ca.crt basicConstraints is not CA:true")
             }
         } else {
-            Issue.record("front-proxy-ca.crt に basicConstraints 拡張がない")
+            Issue.record("front-proxy-ca.crt has no basicConstraints extension")
         }
     }
 
-    @Test("admin.crt: CN=kubernetes-admin、O=system:masters、EKU=clientAuth")
+    @Test("admin.crt: CN=kubernetes-admin, O=system:masters, EKU=clientAuth")
     func adminCertCNAndOrg() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -299,20 +299,20 @@ struct PKIBootstrapperCertContentTests {
         let cert = try loadCert(pkiDir: pkiDir, rel: "admin.crt")
 
         let cn = dnAttribute(cert.subject, oid: .RDNAttributeType.commonName)
-        #expect(cn == "kubernetes-admin", "admin.crt の CN が不正: \(String(describing: cn))")
+        #expect(cn == "kubernetes-admin", "admin.crt CN is invalid: \(String(describing: cn))")
 
         let org = dnAttribute(cert.subject, oid: .RDNAttributeType.organizationName)
-        #expect(org == "system:masters", "admin.crt の O が system:masters でない: \(String(describing: org))")
+        #expect(org == "system:masters", "admin.crt O is not system:masters: \(String(describing: org))")
 
         // EKU: clientAuth
         if let eku = try cert.extensions.extendedKeyUsage {
-            #expect(eku.contains(.clientAuth), "admin.crt の EKU に clientAuth がない")
+            #expect(eku.contains(.clientAuth), "admin.crt EKU does not contain clientAuth")
         } else {
-            Issue.record("admin.crt に EKU 拡張がない")
+            Issue.record("admin.crt has no EKU extension")
         }
     }
 
-    @Test("apiserver.crt: CN=kube-apiserver、EKU=serverAuth、SAN に apiserverIP/127.0.0.1/10.96.0.1/DNS×4")
+    @Test("apiserver.crt: CN=kube-apiserver, EKU=serverAuth, SAN contains apiserverIP/127.0.0.1/10.96.0.1/4 DNS names")
     func apiserverCertSANAndEKU() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -328,13 +328,13 @@ struct PKIBootstrapperCertContentTests {
         let cert = try loadCert(pkiDir: pkiDir, rel: "apiserver.crt")
 
         let cn = dnAttribute(cert.subject, oid: .RDNAttributeType.commonName)
-        #expect(cn == "kube-apiserver", "apiserver.crt の CN が不正: \(String(describing: cn))")
+        #expect(cn == "kube-apiserver", "apiserver.crt CN is invalid: \(String(describing: cn))")
 
         // EKU: serverAuth
         if let eku = try cert.extensions.extendedKeyUsage {
-            #expect(eku.contains(.serverAuth), "apiserver.crt の EKU に serverAuth がない")
+            #expect(eku.contains(.serverAuth), "apiserver.crt EKU does not contain serverAuth")
         } else {
-            Issue.record("apiserver.crt に EKU 拡張がない")
+            Issue.record("apiserver.crt has no EKU extension")
         }
 
         // SAN
@@ -350,19 +350,19 @@ struct PKIBootstrapperCertContentTests {
                 return s
             }
 
-            #expect(ipStrings.contains(apiserverIP), "apiserver.crt SAN に apiserverIP がない")
-            #expect(ipStrings.contains("127.0.0.1"), "apiserver.crt SAN に 127.0.0.1 がない")
-            #expect(ipStrings.contains("10.96.0.1"), "apiserver.crt SAN に 10.96.0.1 がない")
-            #expect(dnsNames.contains("kubernetes"), "apiserver.crt SAN に DNS:kubernetes がない")
-            #expect(dnsNames.contains("kubernetes.default"), "apiserver.crt SAN に DNS:kubernetes.default がない")
-            #expect(dnsNames.contains("kubernetes.default.svc"), "apiserver.crt SAN に kubernetes.default.svc がない")
-            #expect(dnsNames.contains("kubernetes.default.svc.cluster.local"), "apiserver.crt SAN に kubernetes.default.svc.cluster.local がない")
+            #expect(ipStrings.contains(apiserverIP), "apiserver.crt SAN does not contain apiserverIP")
+            #expect(ipStrings.contains("127.0.0.1"), "apiserver.crt SAN does not contain 127.0.0.1")
+            #expect(ipStrings.contains("10.96.0.1"), "apiserver.crt SAN does not contain 10.96.0.1")
+            #expect(dnsNames.contains("kubernetes"), "apiserver.crt SAN does not contain DNS:kubernetes")
+            #expect(dnsNames.contains("kubernetes.default"), "apiserver.crt SAN does not contain DNS:kubernetes.default")
+            #expect(dnsNames.contains("kubernetes.default.svc"), "apiserver.crt SAN does not contain kubernetes.default.svc")
+            #expect(dnsNames.contains("kubernetes.default.svc.cluster.local"), "apiserver.crt SAN does not contain kubernetes.default.svc.cluster.local")
         } else {
-            Issue.record("apiserver.crt に SAN 拡張がない")
+            Issue.record("apiserver.crt has no SAN extension")
         }
     }
 
-    @Test("etcd/server.crt: EKU=serverAuth+clientAuth、SAN に etcdIP/127.0.0.1/localhost")
+    @Test("etcd/server.crt: EKU=serverAuth+clientAuth, SAN contains etcdIP/127.0.0.1/localhost")
     func etcdServerCertSANAndEKU() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -379,10 +379,10 @@ struct PKIBootstrapperCertContentTests {
 
         // EKU: serverAuth + clientAuth
         if let eku = try cert.extensions.extendedKeyUsage {
-            #expect(eku.contains(.serverAuth), "etcd/server.crt EKU に serverAuth がない")
-            #expect(eku.contains(.clientAuth), "etcd/server.crt EKU に clientAuth がない")
+            #expect(eku.contains(.serverAuth), "etcd/server.crt EKU does not contain serverAuth")
+            #expect(eku.contains(.clientAuth), "etcd/server.crt EKU does not contain clientAuth")
         } else {
-            Issue.record("etcd/server.crt に EKU 拡張がない")
+            Issue.record("etcd/server.crt has no EKU extension")
         }
 
         // SAN
@@ -398,15 +398,15 @@ struct PKIBootstrapperCertContentTests {
                 return s
             }
 
-            #expect(ipStrings.contains(etcdIP), "etcd/server.crt SAN に etcdIP がない")
-            #expect(ipStrings.contains("127.0.0.1"), "etcd/server.crt SAN に 127.0.0.1 がない")
-            #expect(dnsNames.contains("localhost"), "etcd/server.crt SAN に localhost がない")
+            #expect(ipStrings.contains(etcdIP), "etcd/server.crt SAN does not contain etcdIP")
+            #expect(ipStrings.contains("127.0.0.1"), "etcd/server.crt SAN does not contain 127.0.0.1")
+            #expect(dnsNames.contains("localhost"), "etcd/server.crt SAN does not contain localhost")
         } else {
-            Issue.record("etcd/server.crt に SAN 拡張がない")
+            Issue.record("etcd/server.crt has no SAN extension")
         }
     }
 
-    @Test("controller-manager.crt: CN=system:kube-controller-manager、EKU=clientAuth")
+    @Test("controller-manager.crt: CN=system:kube-controller-manager, EKU=clientAuth")
     func controllerManagerCert() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -420,16 +420,16 @@ struct PKIBootstrapperCertContentTests {
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "controller-manager.crt")
         let cn = dnAttribute(cert.subject, oid: .RDNAttributeType.commonName)
-        #expect(cn == "system:kube-controller-manager", "controller-manager.crt の CN が不正: \(String(describing: cn))")
+        #expect(cn == "system:kube-controller-manager", "controller-manager.crt CN is invalid: \(String(describing: cn))")
 
         if let eku = try cert.extensions.extendedKeyUsage {
-            #expect(eku.contains(.clientAuth), "controller-manager.crt EKU に clientAuth がない")
+            #expect(eku.contains(.clientAuth), "controller-manager.crt EKU does not contain clientAuth")
         } else {
-            Issue.record("controller-manager.crt に EKU 拡張がない")
+            Issue.record("controller-manager.crt has no EKU extension")
         }
     }
 
-    @Test("scheduler.crt: CN=system:kube-scheduler、EKU=clientAuth")
+    @Test("scheduler.crt: CN=system:kube-scheduler, EKU=clientAuth")
     func schedulerCert() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -443,16 +443,16 @@ struct PKIBootstrapperCertContentTests {
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "scheduler.crt")
         let cn = dnAttribute(cert.subject, oid: .RDNAttributeType.commonName)
-        #expect(cn == "system:kube-scheduler", "scheduler.crt の CN が不正: \(String(describing: cn))")
+        #expect(cn == "system:kube-scheduler", "scheduler.crt CN is invalid: \(String(describing: cn))")
 
         if let eku = try cert.extensions.extendedKeyUsage {
-            #expect(eku.contains(.clientAuth), "scheduler.crt EKU に clientAuth がない")
+            #expect(eku.contains(.clientAuth), "scheduler.crt EKU does not contain clientAuth")
         } else {
-            Issue.record("scheduler.crt に EKU 拡張がない")
+            Issue.record("scheduler.crt has no EKU extension")
         }
     }
 
-    @Test("有効期限: 全 CA cert が約 3650 日先まで有効")
+    @Test("Validity: all CA certs are valid for approximately 3650 days")
     func certValidity3650Days() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
@@ -466,7 +466,7 @@ struct PKIBootstrapperCertContentTests {
 
         let caCerts = ["ca.crt", "etcd/ca.crt", "front-proxy-ca.crt"]
         let now = Date()
-        let expectedMinDays: TimeInterval = 3640 * 86400 // 3650 日より 10 日短いマージン
+        let expectedMinDays: TimeInterval = 3640 * 86400 // 10-day margin below 3650 days
 
         for rel in caCerts {
             let cert = try loadCert(pkiDir: pkiDir, rel: rel)
@@ -474,7 +474,7 @@ struct PKIBootstrapperCertContentTests {
             let remaining = notAfter.timeIntervalSince(now)
             #expect(
                 remaining >= expectedMinDays,
-                "\(rel) の有効期限が 3650 日未満: \(remaining / 86400) 日"
+                "\(rel) validity is less than 3650 days: \(remaining / 86400) days"
             )
         }
     }

@@ -8,7 +8,7 @@ import Testing
 
 // MARK: - Helper
 
-/// テスト用の Request をクエリ文字列から組み立てる。
+/// Builds a test Request from a query string.
 private func makeRequest(queryString: String) -> Request {
     let uriStr = "/exec/default/pod/container?\(queryString)"
     return Request(
@@ -28,25 +28,25 @@ struct ExecQueryParserTests {
 
     // MARK: - formDecode
 
-    @Test("formDecode: + をスペースに変換する")
+    @Test("formDecode: converts + to space")
     func formDecodePlus() {
         let result = formDecode(Substring("hello+world"))
         #expect(result == "hello world")
     }
 
-    @Test("formDecode: %20 をスペースに変換する")
+    @Test("formDecode: converts %20 to space")
     func formDecodePercent() {
         let result = formDecode(Substring("hello%20world"))
         #expect(result == "hello world")
     }
 
-    @Test("formDecode: 変換なし")
+    @Test("formDecode: no conversion needed")
     func formDecodeNoChange() {
         let result = formDecode(Substring("echo"))
         #expect(result == "echo")
     }
 
-    @Test("formDecode: + と %20 の混在")
+    @Test("formDecode: mix of + and %20")
     func formDecodeMixed() {
         let result = formDecode(Substring("hello+world%20foo"))
         #expect(result == "hello world foo")
@@ -54,7 +54,7 @@ struct ExecQueryParserTests {
 
     // MARK: - parseExecQuery: command
 
-    @Test("parseExecQuery: コマンドなし → デフォルト /bin/sh")
+    @Test("parseExecQuery: no command → default /bin/sh")
     func defaultCommand() {
         let req = makeRequest(queryString: "")
         let params = parseExecQuery(req, containerName: "app")
@@ -69,14 +69,14 @@ struct ExecQueryParserTests {
         #expect(params.command == ["echo"])
     }
 
-    @Test("parseExecQuery: command 複数キーでコマンドと引数を分割")
+    @Test("parseExecQuery: multiple command keys split command and arguments")
     func multipleCommandKeys() {
         let req = makeRequest(queryString: "command=echo&command=hello&command=world")
         let params = parseExecQuery(req, containerName: "app")
         #expect(params.command == ["echo", "hello", "world"])
     }
 
-    @Test("parseExecQuery: command でスペース含む引数(+ エンコード)")
+    @Test("parseExecQuery: command with space-containing argument (+ encoded)")
     func commandWithPlusEncoding() {
         let req = makeRequest(queryString: "command=echo&command=hello+world")
         let params = parseExecQuery(req, containerName: "app")
@@ -99,7 +99,7 @@ struct ExecQueryParserTests {
         #expect(params.tty == true)
     }
 
-    @Test("parseExecQuery: tty 未指定 → tty=false")
+    @Test("parseExecQuery: tty not specified → tty=false")
     func ttyDefault() {
         let req = makeRequest(queryString: "command=sh")
         let params = parseExecQuery(req, containerName: "app")
@@ -108,7 +108,7 @@ struct ExecQueryParserTests {
 
     // MARK: - parseExecQuery: stdin/stdout/stderr
 
-    @Test("parseExecQuery: デフォルトは stdin/stdout/stderr すべて true")
+    @Test("parseExecQuery: default is stdin/stdout/stderr all true")
     func defaultStdioFlags() {
         let req = makeRequest(queryString: "")
         let params = parseExecQuery(req, containerName: "app")
@@ -140,7 +140,7 @@ struct ExecQueryParserTests {
 
     // MARK: - parseExecQuery: containerName
 
-    @Test("parseExecQuery: containerName がそのまま ExecParams.containerName に入る")
+    @Test("parseExecQuery: containerName is passed through as ExecParams.containerName")
     func containerNamePassthrough() {
         let req = makeRequest(queryString: "")
         let params = parseExecQuery(req, containerName: "my-container")
