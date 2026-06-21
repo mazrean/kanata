@@ -12,7 +12,8 @@ import Yams
 
 /// kind 互換 YAML から読み取ったクラスタ構成の正規化結果。
 ///
-/// パース結果は「control-plane の有無 + worker の個数」に正規化される純粋な値型。
+/// パース結果は「control-plane の有無 + worker の個数 + ノードごとの extraPortMappings」
+/// に正規化される純粋な値型。
 /// ノード名・ポート・IP の割当は呼び出し側が行う(本型は関知しない)。
 public struct ClusterConfig: Sendable, Equatable {
     /// control-plane ロールのノードが1つ以上存在するか。
@@ -22,9 +23,21 @@ public struct ClusterConfig: Sendable, Equatable {
     /// worker ロールのノード数。
     public var workerCount: Int
 
-    public init(hasControlPlane: Bool, workerCount: Int) {
+    /// ノードごとの extraPortMappings。
+    ///
+    /// インデックスは YAML の `nodes[]` の並び順に対応する:
+    /// control-plane が先頭、以降は worker の出現順。
+    /// YAML の `extraPortMappings` が省略されたノードは空配列となる。
+    public var nodePortMappings: [[ExtraPortMapping]]
+
+    public init(
+        hasControlPlane: Bool,
+        workerCount: Int,
+        nodePortMappings: [[ExtraPortMapping]] = []
+    ) {
         self.hasControlPlane = hasControlPlane
         self.workerCount = workerCount
+        self.nodePortMappings = nodePortMappings
     }
 }
 
@@ -85,6 +98,7 @@ public struct ClusterConfigParser {
         // nodes パース
         var hasControlPlane = false
         var workerCount = 0
+        var nodePortMappings: [[ExtraPortMapping]] = []
 
         if let nodes = dict["nodes"] as? [[String: Any]] {
             for (index, node) in nodes.enumerated() {
@@ -109,13 +123,24 @@ public struct ClusterConfigParser {
                 default:
                     throw ClusterConfigError.unknownRole(role, index: index)
                 }
+
+                // extraPortMappings パース (省略時は空配列)
+                let mappings = parseExtraPortMappings(
+                    node["extraPortMappings"],
+                    nodeIndex: index
+                )
+                nodePortMappings.append(mappings)
             }
         } else if dict["nodes"] != nil {
             // nodes が存在するが配列でない
             logger.warning("ClusterConfig: 'nodes' の型が想定外です。無視します")
         }
 
-        return ClusterConfig(hasControlPlane: hasControlPlane, workerCount: workerCount)
+        return ClusterConfig(
+            hasControlPlane: hasControlPlane,
+            workerCount: workerCount,
+            nodePortMappings: nodePortMappings
+        )
     }
 }
 
@@ -152,4 +177,52 @@ public enum ClusterConfigError: Error, Equatable {
 private struct ClusterConfigInternalError: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }
+}
+
+extension ClusterConfigParser {
+    /// YAML の `extraPortMappings` 配列をパースして `[ExtraPortMapping]` を返す。
+    ///
+    /// - Parameters:
+    ///   - raw: `nodes[nodeIndex]["extraPortMappings"]` の生値。`nil` または配列でない場合は `[]` を返す。
+    ///   - nodeIndex: ログ用ノードインデックス。
+    /// - Returns: パース結果。不正なエントリは警告を出してスキップする。
+    fileprivate func parseExtraPortMappings(_ raw: Any?, nodeIndex: Int) -> [ExtraPortMapping] {
+        guard let rawArray = raw else {
+            return []
+        }
+        guard let entries = rawArray as? [[String: Any]] else {
+            logger.warning(
+                "ClusterConfig: nodes[\(nodeIndex)].extraPortMappings の型が想定外です。無視します"
+            )
+            return []
+        }
+
+        var result: [ExtraPortMapping] = []
+        for (entryIndex, entry) in entries.enumerated() {
+            guard let containerPort = entry["containerPort"] as? Int else {
+                logger.warning(
+                    "ClusterConfig: nodes[\(nodeIndex)].extraPortMappings[\(entryIndex)]: containerPort が不正または欠如しています。このエントリを無視します"
+                )
+                continue
+            }
+            guard let hostPort = entry["hostPort"] as? Int else {
+                logger.warning(
+                    "ClusterConfig: nodes[\(nodeIndex)].extraPortMappings[\(entryIndex)]: hostPort が不正または欠如しています。このエントリを無視します"
+                )
+                continue
+            }
+            let proto       = entry["protocol"]      as? String ?? "TCP"
+            let listenAddr  = entry["listenAddress"]  as? String ?? "127.0.0.1"
+
+            result.append(
+                ExtraPortMapping(
+                    containerPort: containerPort,
+                    hostPort: hostPort,
+                    protocol: proto,
+                    listenAddress: listenAddr
+                )
+            )
+        }
+        return result
+    }
 }

@@ -707,12 +707,41 @@ struct RunNode: AsyncParsableCommand {
             )
 
             // podRuntime は上流 (read-back 検証ブロック) で既に構築済み(共有)。
+
+            // serviceCIDR の第一ホストアドレスを kubernetes master Service ClusterIP として算出する。
+            // 例: "10.96.0.0/12" → network base 10.96.0.0 + 1 = "10.96.0.1"
+            // (PKIBootstrapper も同値 "10.96.0.1" を apiserver SAN にハードコードしており一致する)
+            let kubernetesServiceHost: String = {
+                let cidr = desc.serviceCIDR  // e.g. "10.96.0.0/12"
+                let parts = cidr.split(separator: "/", maxSplits: 1)
+                guard parts.count == 2,
+                      let prefixLen = Int(parts[1]), prefixLen >= 0, prefixLen <= 32
+                else { return "10.96.0.1" }
+
+                let ipStr = String(parts[0])
+                let octets = ipStr.split(separator: ".").compactMap { UInt32($0) }
+                guard octets.count == 4 else { return "10.96.0.1" }
+
+                let raw = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+                // ネットワークアドレスのマスク計算 (prefixLen=0 のとき mask=0)
+                let mask: UInt32 = prefixLen == 0 ? 0 : (~UInt32(0)) << (32 - prefixLen)
+                let networkBase = raw & mask
+                let firstHost = networkBase + 1
+
+                let o0 = (firstHost >> 24) & 0xFF
+                let o1 = (firstHost >> 16) & 0xFF
+                let o2 = (firstHost >> 8)  & 0xFF
+                let o3 =  firstHost        & 0xFF
+                return "\(o0).\(o1).\(o2).\(o3)"
+            }()
+
             let resolver = Resolver(
                 configMapClient: kubeClient,
                 secretClient: kubeClient,
                 runDir: runDir,
                 nodeName: nodeDesc.name,
-                logger: Logger(label: "kanata.resolver.\(nodeTag)")
+                logger: Logger(label: "kanata.resolver.\(nodeTag)"),
+                kubernetesServiceHost: kubernetesServiceHost
             )
 
             // static pod source はホストノード(control-plane)のみ生成する。
@@ -874,6 +903,65 @@ struct RunNode: AsyncParsableCommand {
             await serviceProxyController.run()
         }
 
+        // MARK: - クラスタ単位コンポーネント: ServiceStatusReconciler + HostPortProxy
+
+        // ServiceStatusReconciler は Service watch でクラスタ全体の LoadBalancer VIP を管理する。
+        // onVIPsChanged で control-plane gateway VM への ip addr add を繋ぎ、
+        // ProxyReconciler が status 変化で nft DNAT を自動追従する (連鎖設計)。
+        let controlPlaneGateway: any GatewayControl = perNodeStacks.first(where: {
+            $0.nodeDescriptor.role == .controlPlane
+        })?.gatewayVM ?? NoopGatewayControl()
+
+        let serviceStatusReconciler = ServiceStatusReconciler(
+            serviceClient: kubeClient,
+            rawRestClient: rawRestClient,
+            subnet: desc.subnet,
+            vipStart: desc.loadBalancerVIPStart,
+            vipEnd: desc.loadBalancerVIPEnd,
+            onVIPsChanged: { vips in
+                // VIP 採番/解放後に control-plane gateway へ差分適用する。
+                // applyVirtualIPs は GatewayVM が起動済みでなければ自然にエラー吸収される。
+                try? await controlPlaneGateway.applyVirtualIPs(vips)
+            },
+            logger: Logger(label: "kanata.service-status-reconciler")
+        )
+        let serviceStatusTask = Task {
+            await serviceStatusReconciler.run()
+        }
+        logger.info("kanata: ServiceStatusReconciler started",
+                    metadata: ["subnet": .string(desc.subnet),
+                               "vipStart": .stringConvertible(desc.loadBalancerVIPStart),
+                               "vipEnd": .stringConvertible(desc.loadBalancerVIPEnd)])
+
+        // HostPortProxy: 全ノードの extraPortMappings を集約し、空なら起動しない。
+        let allExtraPortMappings = desc.nodes.flatMap { $0.extraPortMappings }
+        let capturedPodRuntime = podRuntime
+        let hostPortProxy: HostPortProxy?
+        if !allExtraPortMappings.isEmpty {
+            let proxy = HostPortProxy(
+                mappings: allExtraPortMappings,
+                serviceClient: kubeClient,
+                endpointSliceClient: RawEndpointSliceClient(rawRestClient: rawRestClient),
+                execRunner: podRuntime,
+                findPodUID: { ip in
+                    await capturedPodRuntime.findPodUIDByIP(ip)
+                },
+                findContainerName: { ip in
+                    await capturedPodRuntime.findPodContainerNameByIP(ip)
+                },
+                logger: Logger(label: "kanata.hostport-proxy")
+            )
+            hostPortProxy = proxy
+            Task {
+                await proxy.start()
+            }
+            logger.info("kanata: HostPortProxy started",
+                        metadata: ["mappings": .stringConvertible(allExtraPortMappings.count)])
+        } else {
+            hostPortProxy = nil
+            logger.info("kanata: HostPortProxy skipped (extraPortMappings なし)")
+        }
+
         // MARK: - per-node + 共有: TaskGroup で全コンポーネントを並行起動
 
         // NodeController / PodController / KubeletServer / CSRManager / StaticPodSource を
@@ -958,6 +1046,13 @@ struct RunNode: AsyncParsableCommand {
                 throw error
             }
         }
+
+        // graceful shutdown: クラスタ単位コンポーネントを先に停止する。
+        // HostPortProxy は即時キャンセル (accept ループ終了 + 進行中 relay 閉鎖)。
+        hostPortProxy?.stop()
+        // ServiceStatusReconciler の Task をキャンセルして reconcile ループを終了する。
+        serviceStatusTask.cancel()
+        logger.info("kanata: ServiceStatusReconciler / HostPortProxy stopped")
 
         // graceful shutdown: 全 pod VM を停止してから終了する。
         // launchd の ExitTimeout(300s、nodePlistContent の nodeExitTimeoutSeconds 参照)内に収まるよう

@@ -544,6 +544,25 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         }
     }
 
+    // MARK: - argv 解決
+
+    /// k8s command/args と OCI image Entrypoint/Cmd をマージして実行 argv を返す純関数。
+    /// command は ENTRYPOINT の override、args は CMD の override (Docker/k8s セマンティクス)。
+    ///   - command 空 + args 空 → imageEntrypoint + imageCmd
+    ///   - command 空 + args 有 → imageEntrypoint + args (image Cmd は破棄)
+    ///   - command 有 + args 空 → command (image Cmd は破棄)
+    ///   - command 有 + args 有 → command + args
+    /// 全て空なら ["sh"] にフォールバックする。
+    static func resolveArgv(
+        command: [String], args: [String],
+        imageEntrypoint: [String], imageCmd: [String]
+    ) -> [String] {
+        let head = command.isEmpty ? imageEntrypoint : command
+        let tail = args.isEmpty ? (command.isEmpty ? imageCmd : []) : args
+        let argv = head + tail
+        return argv.isEmpty ? ["sh"] : argv
+    }
+
     // MARK: - VM boot
 
     @available(macOS 26.0, *)
@@ -624,17 +643,25 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 let rootfsMount = try await EXT4Unpacker(blockSizeInBytes: 512).unpack(
                     image, for: armPlatform, at: rootfsPath
                 )
-                // command/args が空なら OCI イメージのデフォルト Entrypoint+Cmd を使う。
-                let cargs: [String] = spec.command + spec.args
+                // k8s command は image ENTRYPOINT の override、args は image CMD の override。
+                // command が空のときは image ENTRYPOINT を必ず前置し、args は image Cmd を置換する
+                // (Docker/k8s セマンティクス)。command 指定時は image config 不要。
                 let finalArgs: [String]
-                if cargs.isEmpty {
-                    let ociConfig = try await image.config(for: armPlatform)
-                    let entrypoint = ociConfig.config?.entrypoint ?? []
-                    let cmd = ociConfig.config?.cmd ?? []
-                    let defaultArgs = entrypoint + cmd
-                    finalArgs = defaultArgs.isEmpty ? ["sh"] : defaultArgs
+                if !spec.command.isEmpty {
+                    // command 指定 → ENTRYPOINT を完全 override。args があれば後続に付与 (image Cmd は破棄)。
+                    finalArgs = Self.resolveArgv(
+                        command: spec.command, args: spec.args,
+                        imageEntrypoint: [], imageCmd: []
+                    )
                 } else {
-                    finalArgs = cargs
+                    // command 未指定 → image ENTRYPOINT を前置。
+                    // args 指定なら image Cmd を args で置換、未指定なら image Cmd を使う。
+                    let ociConfig = try await image.config(for: armPlatform)
+                    finalArgs = Self.resolveArgv(
+                        command: spec.command, args: spec.args,
+                        imageEntrypoint: ociConfig.config?.entrypoint ?? [],
+                        imageCmd: ociConfig.config?.cmd ?? []
+                    )
                 }
                 // env: K8s から渡された env があればそれを使い、PATH だけ保証する。
                 let baseEnv = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]

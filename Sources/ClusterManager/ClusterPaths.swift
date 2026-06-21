@@ -110,6 +110,50 @@ public struct ClusterPaths: Sendable {
         return base + nodeIndex
     }
 
+    // MARK: - LoadBalancer VIP 導出ヘルパ (純粋関数)
+
+    /// LoadBalancer Service VIP プール全体を IP 文字列の配列で返す。
+    ///
+    /// VIP プールは `subnet` の末尾オクテットを `start`〜`end` に置換したアドレス列。
+    /// デフォルト値 (start=200, end=250) は `ClusterDescriptor.loadBalancerVIPStart/End` の
+    /// デフォルトと対応している。
+    ///
+    /// - Parameters:
+    ///   - subnet: サブネット文字列 ("192.168.<N>.0" 形式)。
+    ///   - start:  末尾オクテットの開始値 (含む)。デフォルト 200。
+    ///   - end:    末尾オクテットの終了値 (含む)。デフォルト 250。
+    /// - Returns: VIP 文字列の配列 (start から end まで順番に)。
+    ///            `start > end` の場合や `subnet` のフォーマットが不正な場合は空配列。
+    public static func loadBalancerVIPs(subnet: String, start: Int = 200, end: Int = 250) -> [String] {
+        guard start <= end else { return [] }
+        var parts = subnet.split(separator: ".").map(String.init)
+        guard parts.count == 4 else { return [] }
+        return (start...end).map { octet in
+            parts[3] = "\(octet)"
+            return parts.joined(separator: ".")
+        }
+    }
+
+    /// LoadBalancer Service VIP を index 指定で返す。
+    ///
+    /// `loadBalancerVIPs(subnet:start:end:)` の要素単体アクセス版。
+    /// B1(LoadBalancer) チームが VIP を1つずつ払い出す際に使う。
+    ///
+    /// - Parameters:
+    ///   - subnet: サブネット文字列 ("192.168.<N>.0" 形式)。
+    ///   - index:  0 始まりのプール内インデックス。
+    ///   - start:  末尾オクテットの開始値 (含む)。デフォルト 200。
+    ///   - end:    末尾オクテットの終了値 (含む)。デフォルト 250。
+    /// - Returns: VIP 文字列。`index` が範囲外の場合や `subnet` フォーマット不正の場合は `nil`。
+    public static func loadBalancerVIP(subnet: String, index: Int, start: Int = 200, end: Int = 250) -> String? {
+        let octet = start + index
+        guard octet <= end else { return nil }
+        var parts = subnet.split(separator: ".").map(String.init)
+        guard parts.count == 4 else { return nil }
+        parts[3] = "\(octet)"
+        return parts.joined(separator: ".")
+    }
+
     // MARK: - バリデーション
 
     /// クラスタ名が命名規則を満たすか検証する。

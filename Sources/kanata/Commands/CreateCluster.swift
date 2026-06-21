@@ -170,26 +170,57 @@ struct CreateCluster: AsyncParsableCommand {
         // 5b. NodeDescriptor 配列を構築する (ADR-0023 D-3 / D-7)
         //    - control-plane (ホスト): name=nodeName, role=.controlPlane, port=base, gateway=subnet.5
         //    - worker i (1-indexed): name=<cluster>-worker[i], role=.worker, port=base+i, gateway=subnet.(5+i)
+        //
+        // extraPortMappings 分配:
+        //   clusterConfig.nodePortMappings は YAML nodes[] 出現順(control-plane=0, worker1=1, ...) に対応。
+        //   範囲外のインデックスは空配列とみなす(--config 省略時や省略ノードへの安全な fallback)。
         let subnetPrefix = subnet.split(separator: ".").prefix(3).map(String.init).joined(separator: ".")
         var nodeDescriptors: [NodeDescriptor] = []
 
-        // control-plane ノード
+        /// nodePortMappings の安全なアクセサ。範囲外は [] を返す。
+        func portMappings(at index: Int) -> [ExtraPortMapping] {
+            guard index < clusterConfig.nodePortMappings.count else { return [] }
+            return clusterConfig.nodePortMappings[index]
+        }
+
+        // control-plane ノード (nodePortMappings インデックス 0)
         nodeDescriptors.append(NodeDescriptor(
             name: nodeName,
             role: .controlPlane,
             kubeletPort: resolvedKubeletPort,
-            gatewayIP: "\(subnetPrefix).5"
+            gatewayIP: "\(subnetPrefix).5",
+            extraPortMappings: portMappings(at: 0)
         ))
 
-        // worker ノード
+        // worker ノード (nodePortMappings インデックス i, i=1,2,...)
         for i in 1...max(1, clusterConfig.workerCount) where i <= clusterConfig.workerCount {
             let workerName = i == 1 ? "\(name)-worker" : "\(name)-worker\(i)"
             nodeDescriptors.append(NodeDescriptor(
                 name: workerName,
                 role: .worker,
                 kubeletPort: resolvedKubeletPort + i,
-                gatewayIP: "\(subnetPrefix).\(5 + i)"
+                gatewayIP: "\(subnetPrefix).\(5 + i)",
+                extraPortMappings: portMappings(at: i)
             ))
+        }
+
+        // 5c. 同一クラスタ内の hostPort 衝突検出
+        //    listenAddress:hostPort の組が重複する場合はクラスタ作成を失敗させる。
+        //    TODO: 複数クラスタ間の衝突検出は将来課題 (HostPortProxy 起動時の EADDRINUSE で検知される)。
+        var seenHostPorts: [String: String] = [:]  // "listenAddr:hostPort" → "nodeName"
+        for node in nodeDescriptors {
+            for mapping in node.extraPortMappings {
+                let key = "\(mapping.listenAddress):\(mapping.hostPort)"
+                if let conflict = seenHostPorts[key] {
+                    throw ValidationError(
+                        "extraPortMappings に hostPort 衝突があります: "
+                        + "\(mapping.listenAddress):\(mapping.hostPort) が "
+                        + "'\(conflict)' と '\(node.name)' の両方に指定されています。"
+                        + "同一クラスタ内で listenAddress:hostPort の組は一意にしてください。"
+                    )
+                }
+                seenHostPorts[key] = node.name
+            }
         }
 
         // 6a. ClusterDescriptor 構築 + 永続化 (status: .creating)

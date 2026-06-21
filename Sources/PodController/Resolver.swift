@@ -101,19 +101,28 @@ public struct Resolver: Sendable {
     private let runDir: String
     private let nodeName: String
     private let logger: Logger
+    /// kubernetes master Service の ClusterIP (KUBERNETES_SERVICE_HOST 注入に使う)。
+    /// デフォルトは serviceCIDR "10.96.0.0/12" の第一ホストアドレス。
+    private let kubernetesServiceHost: String
+    /// kubernetes master Service のポート (KUBERNETES_SERVICE_PORT 注入に使う)。
+    private let kubernetesServicePort: String
 
     public init(
         configMapClient: any K8sConfigMapClient,
         secretClient: any K8sSecretClient,
         runDir: String,
         nodeName: String,
-        logger: Logger
+        logger: Logger,
+        kubernetesServiceHost: String = "10.96.0.1",
+        kubernetesServicePort: String = "443"
     ) {
         self.configMapClient = configMapClient
         self.secretClient = secretClient
         self.runDir = runDir
         self.nodeName = nodeName
         self.logger = logger
+        self.kubernetesServiceHost = kubernetesServiceHost
+        self.kubernetesServicePort = kubernetesServicePort
     }
 
     // MARK: - Public API
@@ -219,6 +228,20 @@ public struct Resolver: Sendable {
             container: core.v1.Container
         ) async throws -> [String: String] {
             var result: [String: String] = [:]
+
+            // kubelet が全 Pod へ注入する kubernetes master Service の環境変数。
+            // in-cluster client (client-go 等) が KUBERNETES_SERVICE_HOST/PORT に依存するため必須。
+            // ユーザ定義の envFrom/env を後から適用することで Pod 定義側が上書きできる(後勝ち)。
+            let kHost = kubernetesServiceHost
+            let kPort = kubernetesServicePort
+            result["KUBERNETES_SERVICE_HOST"]                         = kHost
+            result["KUBERNETES_SERVICE_PORT"]                         = kPort
+            result["KUBERNETES_SERVICE_PORT_HTTPS"]                   = kPort
+            result["KUBERNETES_PORT"]                                 = "tcp://\(kHost):\(kPort)"
+            result["KUBERNETES_PORT_\(kPort)_TCP"]                   = "tcp://\(kHost):\(kPort)"
+            result["KUBERNETES_PORT_\(kPort)_TCP_PROTO"]             = "tcp"
+            result["KUBERNETES_PORT_\(kPort)_TCP_PORT"]              = kPort
+            result["KUBERNETES_PORT_\(kPort)_TCP_ADDR"]              = kHost
 
             // envFrom (configMapRef / secretRef バルク) — spec 上は containers[].envFrom
             for envFrom in container.envFrom ?? [] {

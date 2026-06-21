@@ -29,11 +29,49 @@ public struct NodeDescriptor: Codable, Sendable, Equatable {
     /// gateway VM の IP アドレス (フル IP。例: "192.168.100.5", "192.168.100.6")
     public var gatewayIP: String
 
-    public init(name: String, role: NodeRole, kubeletPort: Int, gatewayIP: String) {
+    /// kind 互換の extraPortMappings。ホスト側ポート ↔ コンテナ側ポートの対応。
+    ///
+    /// 後方互換: このフィールドを持たない既存の cluster.json をデコードした場合、
+    /// 空配列となる。
+    public var extraPortMappings: [ExtraPortMapping]
+
+    public init(
+        name: String,
+        role: NodeRole,
+        kubeletPort: Int,
+        gatewayIP: String,
+        extraPortMappings: [ExtraPortMapping] = []
+    ) {
         self.name = name
         self.role = role
         self.kubeletPort = kubeletPort
         self.gatewayIP = gatewayIP
+        self.extraPortMappings = extraPortMappings
+    }
+
+    // MARK: - Codable (後方互換)
+
+    private enum CodingKeys: String, CodingKey {
+        case name, role, kubeletPort, gatewayIP, extraPortMappings
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name              = try c.decode(String.self,   forKey: .name)
+        role              = try c.decode(NodeRole.self,  forKey: .role)
+        kubeletPort       = try c.decode(Int.self,       forKey: .kubeletPort)
+        gatewayIP         = try c.decode(String.self,   forKey: .gatewayIP)
+        // 後方互換: 旧 cluster.json は extraPortMappings を持たないので decodeIfPresent
+        extraPortMappings = try c.decodeIfPresent([ExtraPortMapping].self, forKey: .extraPortMappings) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(name,              forKey: .name)
+        try c.encode(role,              forKey: .role)
+        try c.encode(kubeletPort,       forKey: .kubeletPort)
+        try c.encode(gatewayIP,         forKey: .gatewayIP)
+        try c.encode(extraPortMappings, forKey: .extraPortMappings)
     }
 }
 
@@ -74,6 +112,23 @@ public struct ClusterDescriptor: Sendable {
     /// CoreDNS / kube-dns の ClusterIP (v1 デフォルト: "10.96.0.10")
     public var clusterDNS: String
 
+    // MARK: - LoadBalancer VIP プール
+
+    /// LoadBalancer Service に割り当てる VIP の先頭アドレスの末尾オクテット。
+    ///
+    /// VIP プールは podSubnet の `.loadBalancerVIPStart` 〜 `.loadBalancerVIPEnd`。
+    /// デフォルトは `.200` 〜 `.250` (51 個)。
+    ///
+    /// 後方互換: このフィールドを持たない既存の cluster.json をデコードした場合、
+    /// デフォルト値 200 が使われる。
+    public var loadBalancerVIPStart: Int
+
+    /// LoadBalancer Service に割り当てる VIP の末尾アドレスの末尾オクテット。
+    ///
+    /// 後方互換: このフィールドを持たない既存の cluster.json をデコードした場合、
+    /// デフォルト値 250 が使われる。
+    public var loadBalancerVIPEnd: Int
+
     // MARK: - マルチノード (ADR-0023 D-7)
 
     /// クラスタを構成するノードの配列。ADR-0023 D-7。
@@ -95,6 +150,8 @@ public struct ClusterDescriptor: Sendable {
         serviceCIDR: String = "10.96.0.0/12",
         clusterDomain: String = "cluster.local",
         clusterDNS: String = "10.96.0.10",
+        loadBalancerVIPStart: Int = 200,
+        loadBalancerVIPEnd: Int = 250,
         nodes: [NodeDescriptor]? = nil
     ) {
         self.name = name
@@ -108,6 +165,8 @@ public struct ClusterDescriptor: Sendable {
         self.serviceCIDR = serviceCIDR
         self.clusterDomain = clusterDomain
         self.clusterDNS = clusterDNS
+        self.loadBalancerVIPStart = loadBalancerVIPStart
+        self.loadBalancerVIPEnd = loadBalancerVIPEnd
         // nodes が未指定の場合はホスト control-plane 1件でデフォルト化
         self.nodes = nodes ?? [Self.defaultHostNode(name: name, subnet: subnet, kubeletPort: kubeletPort)]
     }
@@ -169,11 +228,13 @@ public struct ClusterDescriptor: Sendable {
 
 extension ClusterDescriptor: Codable {
     // CodingKeys を明示して自動合成 Codable を制御する。
-    // `nodes` は decodeIfPresent で読み、欠如時はデフォルト補完する。
+    // `nodes` / `loadBalancerVIPStart` / `loadBalancerVIPEnd` は decodeIfPresent で読み、
+    // 欠如時はデフォルト値で補完する(後方互換)。
     private enum CodingKeys: String, CodingKey {
         case name, subnet, kubeletPort, contextName, nodeLabel
         case stateDir, createdAt, status
         case serviceCIDR, clusterDomain, clusterDNS
+        case loadBalancerVIPStart, loadBalancerVIPEnd
         case nodes
     }
 
@@ -192,6 +253,10 @@ extension ClusterDescriptor: Codable {
         clusterDomain = try container.decodeIfPresent(String.self, forKey: .clusterDomain) ?? "cluster.local"
         clusterDNS    = try container.decodeIfPresent(String.self, forKey: .clusterDNS)    ?? "10.96.0.10"
 
+        // 後方互換: LoadBalancer VIP レンジが無ければデフォルト値を補完
+        loadBalancerVIPStart = try container.decodeIfPresent(Int.self, forKey: .loadBalancerVIPStart) ?? 200
+        loadBalancerVIPEnd   = try container.decodeIfPresent(Int.self, forKey: .loadBalancerVIPEnd)   ?? 250
+
         // 後方互換: nodes が無ければホスト control-plane 1件を補完
         if let decoded = try container.decodeIfPresent([NodeDescriptor].self, forKey: .nodes) {
             nodes = decoded
@@ -203,18 +268,20 @@ extension ClusterDescriptor: Codable {
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
 
-        try container.encode(name,          forKey: .name)
-        try container.encode(subnet,        forKey: .subnet)
-        try container.encode(kubeletPort,   forKey: .kubeletPort)
-        try container.encode(contextName,   forKey: .contextName)
-        try container.encode(nodeLabel,     forKey: .nodeLabel)
-        try container.encode(stateDir,      forKey: .stateDir)
-        try container.encode(createdAt,     forKey: .createdAt)
-        try container.encode(status,        forKey: .status)
-        try container.encode(serviceCIDR,   forKey: .serviceCIDR)
-        try container.encode(clusterDomain, forKey: .clusterDomain)
-        try container.encode(clusterDNS,    forKey: .clusterDNS)
-        try container.encode(nodes,         forKey: .nodes)
+        try container.encode(name,                 forKey: .name)
+        try container.encode(subnet,               forKey: .subnet)
+        try container.encode(kubeletPort,          forKey: .kubeletPort)
+        try container.encode(contextName,          forKey: .contextName)
+        try container.encode(nodeLabel,            forKey: .nodeLabel)
+        try container.encode(stateDir,             forKey: .stateDir)
+        try container.encode(createdAt,            forKey: .createdAt)
+        try container.encode(status,               forKey: .status)
+        try container.encode(serviceCIDR,          forKey: .serviceCIDR)
+        try container.encode(clusterDomain,        forKey: .clusterDomain)
+        try container.encode(clusterDNS,           forKey: .clusterDNS)
+        try container.encode(loadBalancerVIPStart, forKey: .loadBalancerVIPStart)
+        try container.encode(loadBalancerVIPEnd,   forKey: .loadBalancerVIPEnd)
+        try container.encode(nodes,                forKey: .nodes)
     }
 }
 

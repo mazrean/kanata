@@ -6,12 +6,21 @@ import SwiftkubeModel  // core.v1.Service / IntOrString は SwiftkubeModel 依�
 
 /// Service + EndpointSlice キャッシュから nft ルールセットを計算し GatewayControl に push する actor。
 ///
-/// 対象: type=ClusterIP の Service × Ready な endpoint のみ。
-/// スコープ外(繰り延べ): NodePort / LoadBalancer / ExternalName / sessionAffinity / headless / topology。
+/// 対象: type=ClusterIP / NodePort / LoadBalancer の Service × Ready な endpoint。
+/// スコープ外(繰り延べ): ExternalName / sessionAffinity / headless / topology。
 ///
 /// DNS 特別扱い: clusterDNS(通常 10.96.0.10)の clusterIP を持つ Service は endpoint ベースの
 /// DNAT を生成せず、代わりに coreDNSIP:53 への固定 DNAT を生成する。
 /// これにより CoreDNS static pod (podSubnet.4) へクエリを届ける。
+///
+/// NodePort/LoadBalancer 拡張:
+///   NodePort  : `spec.ports[].nodePort` 番号帯(30000-32767)で `fib daddr type local` 条件付きの
+///               DNAT を生成する。daddr を特定 gateway IP に固定しないのは「全 gateway に同一
+///               ルールセット」前提を守るため。`fib daddr type local` により gateway VM 自身宛の
+///               通信のみ DNAT し、Pod が外部 IP の同番号帯ポートへ出る通信は横取りしない。
+///   LoadBalancer: clusterIP DNAT(ClusterIP と同様) + nodePort DNAT + VIP DNAT を生成する。
+///               VIP は `status.loadBalancer.ingress[].ip` から読む。
+///               status 未設定・空の場合は VIP 分をスキップし、次回 reconcile で乗せる。
 ///
 /// nft ルールセット形式(アトミック自己完結な差し替えイディオム):
 /// ```
@@ -162,11 +171,16 @@ public actor ProxyReconciler {
                 let ns = svc.metadata?.namespace,
                 let name = svc.metadata?.name,
                 let spec = svc.spec,
-                spec.type == "ClusterIP" || spec.type == nil,   // nil は ClusterIP 扱い
+                // nil は ClusterIP 扱い / NodePort / LoadBalancer を対象とする
+                // ExternalName は除外(clusterIP が "None" または空になるケースは下で除外される)
+                spec.type == "ClusterIP" || spec.type == nil
+                    || spec.type == "NodePort" || spec.type == "LoadBalancer",
                 let clusterIP = spec.clusterIP,
                 !clusterIP.isEmpty,
                 clusterIP != "None"                              // headless は除外
             else { continue }
+
+            let svcType = spec.type ?? "ClusterIP"
 
             // clusterDNS は endpoint ベース DNAT を生成せず、coreDNSIP:53 への固定 DNAT を使う。
             // CoreDNS static pod (podSubnet.4) は vmnet セグメント内に固定 IP で存在するため、
@@ -197,12 +211,30 @@ public actor ProxyReconciler {
 
             guard !readyAddresses.isEmpty else { continue }
 
+            // LoadBalancer の VIP: status.loadBalancer.ingress[].ip を収集する。
+            // status が未設定・空の場合はスキップ(別担当 ServiceStatusReconciler が後から書き戻す)。
+            let loadBalancerVIPs: [String]
+            if svcType == "LoadBalancer" {
+                loadBalancerVIPs = svc.status?.loadBalancer?.ingress?.compactMap { $0.ip } ?? []
+            } else {
+                loadBalancerVIPs = []
+            }
+
             // Service の各ポートに対してルールを生成
             let ports = spec.ports ?? []
             for svcPort in ports {
                 let port = svcPort.port
                 let protoStr = (svcPort.protocol ?? "TCP").lowercased()
-                guard protoStr == "tcp" || protoStr == "udp" else { continue }
+                guard protoStr == "tcp" || protoStr == "udp" else {
+                    // SCTP など未対応プロトコルは nft ルール生成のスコープ外としてスキップする。
+                    // 無音スキップを避けるため警告ログを出す。
+                    logger.warning("ProxyReconciler: 未対応プロトコルのポートをスキップ",
+                                   metadata: [
+                                       "proto": .string(protoStr),
+                                       "port": .stringConvertible(svcPort.port),
+                                   ])
+                    continue
+                }
 
                 // targetPort: EndpointSlice の port リストから name で照合する
                 // EndpointSlice の ports[].name は Service.ports[].name と対応する
@@ -215,15 +247,45 @@ public actor ProxyReconciler {
 
                 guard let targetPort else { continue }
 
-                // DNAT ルール生成(複数 endpoint 時は mark ベース N+1 ルール)
-                let rules = buildDNATRule(
+                // 1. clusterIP DNAT: ClusterIP / NodePort / LoadBalancer 共通
+                //    ip daddr <clusterIP> <proto> dport <port> → endpoints へ DNAT
+                let clusterIPRules = buildDNATRule(
                     clusterIP: clusterIP,
                     proto: protoStr,
                     svcPort: port,
                     endpoints: readyAddresses,
                     targetPort: targetPort
                 )
-                preroutingRules.append(contentsOf: rules)
+                preroutingRules.append(contentsOf: clusterIPRules)
+
+                // 2. NodePort DNAT: NodePort / LoadBalancer で nodePort フィールドが設定されている場合
+                //    daddr 指定なし で <proto> dport <nodePort> → endpoints へ DNAT。
+                //    daddr を特定 gateway IP に固定しないのは「全 gateway に同一ルールセット」前提のため。
+                //    nodePort 番号帯(30000-32767)で clusterIP port との衝突は起きない。
+                if (svcType == "NodePort" || svcType == "LoadBalancer"),
+                   let nodePort = svcPort.nodePort, nodePort > 0 {
+                    let nodePortRules = buildNodePortDNATRule(
+                        proto: protoStr,
+                        nodePort: nodePort,
+                        endpoints: readyAddresses,
+                        targetPort: targetPort
+                    )
+                    preroutingRules.append(contentsOf: nodePortRules)
+                }
+
+                // 3. VIP DNAT: LoadBalancer のみ。status に VIP が設定されている場合。
+                //    ip daddr <VIP> <proto> dport <port> → endpoints へ DNAT。
+                //    VIP が複数ある場合は各 VIP ごとにルールを生成する。
+                for vip in loadBalancerVIPs {
+                    let vipRules = buildDNATRule(
+                        clusterIP: vip,
+                        proto: protoStr,
+                        svcPort: port,
+                        endpoints: readyAddresses,
+                        targetPort: targetPort
+                    )
+                    preroutingRules.append(contentsOf: vipRules)
+                }
             }
         }
 
@@ -271,6 +333,14 @@ public actor ProxyReconciler {
             return intVal
         }
 
+        // targetPort が named string (例: "http") かつ EndpointSlice に ports 情報がない場合、
+        // ポートを解決できずスキップされる。設定ミスや EndpointSlice 遅延の可能性があるため警告を出す。
+        logger.warning("ProxyReconciler: targetPort を解決できずスキップ",
+                       metadata: [
+                           "svcPortName": .string(svcPortName ?? "(nil)"),
+                           "svcTargetPort": .string(svcTargetPort.map { "\($0)" } ?? "(nil)"),
+                           "proto": .string(proto),
+                       ])
         return nil
     }
 
@@ -304,6 +374,47 @@ public actor ProxyReconciler {
         // mark ベース round-robin: N+1 ルール
         // 1. mark set: numgen inc で mark を 0..N-1 に設定(ct state new = 新規接続のみ)
         // 2. mark 別 dnat: mark 値に対応した backend へ転送
+        let n = endpoints.count
+        var rules: [String] = []
+        rules.append("\(prefix) meta mark set numgen inc mod \(n)")
+        for (i, ep) in endpoints.enumerated() {
+            rules.append("\(prefix) meta mark \(i) dnat to \(ep):\(targetPort)")
+        }
+        return rules
+    }
+
+    /// NodePort / LoadBalancer 用の nodePort DNAT ルール文字列群を生成する。
+    ///
+    /// `buildDNATRule` と異なり `ip daddr` の代わりに `fib daddr type local` 条件を使う。
+    /// 理由:
+    ///   - `fib daddr type local` は「宛先 IP が自ノード(gateway VM 自身)のローカルアドレス」の
+    ///     場合にのみマッチする nft の fib 式。kube-proxy の KUBE-NODEPORTS チェーンが使う
+    ///     iptables `-m addrtype --dst-type LOCAL` と同等。
+    ///   - daddr を特定 gateway IP に固定しないため「全 gateway に同一ルールセット」前提(ADR-0023)を守れる。
+    ///     各 gateway で local が個別に解決されるので、N ノード構成でも同一ルールが成立する。
+    ///   - gateway VM はデフォルトゲートウェイであるため、Pod が外部ホストの nodePort 帯ポートへ
+    ///     出ようとする通信も prerouting に到達する。`fib daddr type local` なしでは外部 IP:nodePort
+    ///     宛の通信まで横取りして Pod 内の endpoint に化けてしまう(外部接続が壊れるバグ)。
+    ///     この条件により「gateway VM 自身宛」のみ DNAT し、Pod の外部向け通信は素通りさせる。
+    ///
+    /// endpoint が 1 つの場合:
+    ///   `fib daddr type local <proto> dport <nodePort> ct state new dnat to <ep>:<targetPort>`
+    /// endpoint が複数の場合: mark ベース round-robin (N+1 要素) — buildDNATRule と同方式。
+    private func buildNodePortDNATRule(
+        proto: String,
+        nodePort: Int32,
+        endpoints: [String],
+        targetPort: Int32
+    ) -> [String] {
+        // fib daddr type local: 宛先が自ノード(gateway VM)の IP の場合のみ DNAT する。
+        // これにより Pod が外部 IP の nodePort 帯ポートへ出る通信を横取りしない。
+        let prefix = "        fib daddr type local \(proto) dport \(nodePort) ct state new"
+
+        if endpoints.count == 1 {
+            return ["\(prefix) dnat to \(endpoints[0]):\(targetPort)"]
+        }
+
+        // mark ベース round-robin: N+1 ルール
         let n = endpoints.count
         var rules: [String] = []
         rules.append("\(prefix) meta mark set numgen inc mod \(n)")

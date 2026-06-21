@@ -376,17 +376,9 @@ public actor PodController {
             return
         }
 
-        // kube-system / kube-public / kube-node-lease の Pod はスキップ。
-        // DaemonSet(kindnet 等)が virtual-kubelet Node にスケジュールされる場合があるが、
-        // これらは VM で実行できないため無視する。
-        // ただし static pod (annotation kanata.io/static-pod: "true") は kube-system でも処理する。
-        let isStaticPod = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
-        let systemNamespaces: Set<String> = ["kube-system", "kube-public", "kube-node-lease"]
-        if systemNamespaces.contains(namespace) && !isStaticPod {
-            logger.debug("PodController: skipping system namespace pod",
-                         metadata: ["namespace": .string(namespace), "name": .string(name)])
-            return
-        }
+        // 注: kube-system 等の system namespace でも通常 Pod (ingress controller 等) は処理する。
+        // static pod 本体/mirror の二重起動は直前の mirror pod skip が防ぐ。
+        // VM 非対応 DaemonSet (kindnet 等) の混在は別ホスト運用で回避する方針 (overlay-e2e-gotchas)。
 
         // deletionTimestamp がセットされていたら graceful 削除フロー
         if pod.metadata?.deletionTimestamp != nil {
@@ -453,10 +445,7 @@ public actor PodController {
 
     /// Pod の削除を処理する。
     private func reconcileDeletedPod(_ pod: core.v1.Pod) async throws {
-        guard let uid = pod.metadata?.uid,
-              let namespace = pod.metadata?.namespace else { return }
-        let systemNamespaces: Set<String> = ["kube-system", "kube-public", "kube-node-lease"]
-        if systemNamespaces.contains(namespace) { return }
+        guard let uid = pod.metadata?.uid else { return }
         let gracePeriod = Duration.seconds(Int(pod.spec?.terminationGracePeriodSeconds ?? 30))
         do {
             try await podRuntime.stopPod(uid: uid, gracePeriod: gracePeriod)
@@ -855,7 +844,7 @@ public actor PodController {
             }
             var entry: [String: Any] = [
                 "name": cs.name,
-                "ready": cs.ready,
+                "ready": containerReadiness[runtimeStatus.podUID]?[cs.name] ?? cs.ready,
                 "restartCount": Int(cs.restartCount),
                 "image": cs.image,
                 "imageID": cs.imageID,

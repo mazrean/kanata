@@ -1,0 +1,21 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+# Ingress e2e 検証用クラスタ設定 (1 ノード構成)。
+#
+# extraPortMappings: host の 127.0.0.1:8080 を listen し、
+# containerPort=30080 (traefik Service の nodePort) への Service を
+# エンドポイント pod へ kanata が exec relay する。
+# traefik.yaml Service の nodePort: 30080 と必ず一致させること。
+#
+# 対応表:
+#   traefik.yaml  spec.ports[web].nodePort: 30080
+#   extraPortMappings containerPort:        30080  ← 一致
+#   hostPort:                               8080   ← T5 で curl する port
+#   PROXY_PORT 変数デフォルト:              8080   ← 上記と一致
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8080
+        listenAddress: "127.0.0.1"
+        protocol: TCP

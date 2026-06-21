@@ -362,9 +362,17 @@ let package = Package(
             path: "Tests/PodRuntimeTests"
         ),
         .testTarget(
+            name: "PodHostTests",
+            dependencies: [
+                "PodHost",
+            ],
+            path: "Tests/PodHostTests"
+        ),
+        .testTarget(
             name: "GatewayVMTests",
             dependencies: [
                 "GatewayVM",
+                "KanataCore",
                 "PodRuntime",
                 .product(name: "Logging", package: "swift-log"),
             ],

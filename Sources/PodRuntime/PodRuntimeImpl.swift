@@ -542,6 +542,19 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         }?.uid
     }
 
+    /// 指定 pod IP を持つ起動中 pod の UID を返す。
+    /// HostPortProxy が endpoint pod IP → pod UID 変換に使う (B2a DI クロージャ)。
+    public func findPodUIDByIP(_ ip: String) -> String? {
+        runningShims.values.first { $0.assignedIP == ip }?.uid
+    }
+
+    /// 指定 pod IP を持つ起動中 pod の最初のアプリコンテナ名を返す。
+    /// HostPortProxy が exec のコンテナ名を決定するために使う。
+    public func findPodContainerNameByIP(_ ip: String) -> String? {
+        guard let entry = runningShims.values.first(where: { $0.assignedIP == ip }) else { return nil }
+        return entry.pod.containers.first?.name
+    }
+
     // MARK: - M23 Stage B: in-process pod 起動
 
     /// in-process モードで 1 pod の VM を起動する。
@@ -735,8 +748,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         }
         let prefix = parts.prefix(3).joined(separator: ".")
         // .1=host bridge, .2=apiserver, .3=etcd, .4=coreDNS, .5=gateway VM を予約し、
-        // .6〜.254 を Pod に割り当てる
-        for i in 6...254 {
+        // .6〜.199 を Pod に割り当てる (.200〜.250 は LoadBalancer VIP プール予約)
+        for i in 6...199 {
             let candidate = "\(prefix).\(i)"
             if !allocatedIPs.contains(candidate) {
                 allocatedIPs.insert(candidate)

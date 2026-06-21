@@ -528,4 +528,51 @@ struct ResolverTests {
 
         #expect(spec.podIP == "")  // Resolver 自体は podIP を設定しない (PodController が withPodIP で注入)
     }
+
+    // MARK: kubernetes master service env 注入
+
+    @Test("env を持たないコンテナに KUBERNETES_SERVICE_HOST/PORT が注入される")
+    func testKubernetesMasterServiceEnvInjected() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        // env を一切持たないシンプルなコンテナ
+        let container = core.v1.Container(image: "traefik", name: "traefik")
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(tmpDir: tmpDir)  // makeResolver はデフォルト 10.96.0.1:443 を使う
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.5")
+
+        // in-cluster client が依存する必須変数が注入されていること
+        #expect(spec.containers[0].env["KUBERNETES_SERVICE_HOST"] == "10.96.0.1")
+        #expect(spec.containers[0].env["KUBERNETES_SERVICE_PORT"] == "443")
+        #expect(spec.containers[0].env["KUBERNETES_SERVICE_PORT_HTTPS"] == "443")
+        #expect(spec.containers[0].env["KUBERNETES_PORT"] == "tcp://10.96.0.1:443")
+        #expect(spec.containers[0].env["KUBERNETES_PORT_443_TCP"] == "tcp://10.96.0.1:443")
+        #expect(spec.containers[0].env["KUBERNETES_PORT_443_TCP_PROTO"] == "tcp")
+        #expect(spec.containers[0].env["KUBERNETES_PORT_443_TCP_PORT"] == "443")
+        #expect(spec.containers[0].env["KUBERNETES_PORT_443_TCP_ADDR"] == "10.96.0.1")
+    }
+
+    @Test("ユーザ定義の env が注入値より後勝ちになる")
+    func testUserEnvOverridesKubernetesMasterServiceEnv() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        // ユーザが KUBERNETES_SERVICE_HOST を明示的にオーバーライドしたケース
+        let container = core.v1.Container(
+            env: [
+                core.v1.EnvVar(name: "KUBERNETES_SERVICE_HOST", value: "1.2.3.4"),
+            ],
+            image: "alpine",
+            name: "c"
+        )
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.6")
+
+        // Pod 定義のユーザ値が注入値を上書きする(後勝ち)
+        #expect(spec.containers[0].env["KUBERNETES_SERVICE_HOST"] == "1.2.3.4")
+        // 他の変数は注入値のまま
+        #expect(spec.containers[0].env["KUBERNETES_SERVICE_PORT"] == "443")
+    }
 }

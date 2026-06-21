@@ -53,6 +53,11 @@ public protocol GatewayControl: Sendable {
     /// DNS ゾーン設定を CoreDNS hosts ファイルに適用する。
     /// `zoneData` は hosts ファイル形式 (IP FQDN の行リスト)。
     func applyDNSZone(_ zoneData: String) async throws
+
+    /// LoadBalancer VIP を gateway VM の NIC に宣言的・冪等に付与する。
+    /// `vips` が現在付与済みセットと同一なら no-op に収束する。
+    /// 追加分は `ip addr add <VIP>/32 dev eth0`、削除分は `ip addr del <VIP>/32 dev eth0` で適用する。
+    func applyVirtualIPs(_ vips: [String]) async throws
 }
 
 // MARK: - NoopGatewayControl
@@ -63,6 +68,7 @@ public struct NoopGatewayControl: GatewayControl, Sendable {
     public func ensureRunning() async throws {}
     public func applyNftRuleset(_ ruleset: String) async throws {}
     public func applyDNSZone(_ zoneData: String) async throws {}
+    public func applyVirtualIPs(_ vips: [String]) async throws {}
 }
 
 // MARK: - GatewayVMError
@@ -115,9 +121,20 @@ public actor GatewayVM: GatewayControl {
     private let gwImageDir: String
     private let logger: Logger
 
+    // MARK: 実行時状態
+
+    /// 現在 gateway VM の NIC に付与済みの VIP セット。
+    /// applyVirtualIPs が差分適用するために保持する。actor 内なので排他アクセスが保証される。
+    private var appliedVIPs: Set<String> = []
+
     // MARK: 定数
 
     private static let gwContainerID = "gw"
+
+    /// setupGateway の send_redirects 無効化ループと同じ NIC 名 "eth0" を使用する。
+    /// gateway VM は vmnet に接続された単一 NIC で起動し、
+    /// sysctl の iface ループ (line 368) が "eth0" を明示しているためここも固定とする。
+    private static let gwNICName = "eth0"
 
     /// gw コンテナイメージ参照名 (G8: alpine ベースの nft 焼込みイメージ)。
     /// Makefile の build-gw-image が .artifacts/gw-image/ に OCI Layout として export し、
@@ -318,6 +335,73 @@ public actor GatewayVM: GatewayControl {
 
         let recordCount = zoneData.isEmpty ? 0 : zoneData.components(separatedBy: "\n").filter { !$0.isEmpty }.count
         logger.info("GatewayVM: CoreDNS hosts file updated", metadata: ["records": "\(recordCount)"])
+    }
+
+    public func applyVirtualIPs(_ vips: [String]) async throws {
+        // nodeIndex=0 の gateway VM のみが VIP を集約して保持する (L2 ARP 競合回避)。
+        // nft DNAT による fan-out は別担当が全 gateway に設定する。
+        guard let socketPath = await podRuntime.gatewaySocketPath(uid: nodeUID) else {
+            throw GatewayVMError.notRunning
+        }
+
+        let desired = Set(vips)
+
+        // 同一セットなら何もしない — applyNftRuleset の冪等スキップと同じ思想。
+        guard desired != appliedVIPs else {
+            logger.debug("GatewayVM: VIPs unchanged, skipping apply", metadata: ["count": "\(desired.count)"])
+            return
+        }
+
+        let toAdd    = desired.subtracting(appliedVIPs)
+        let toRemove = appliedVIPs.subtracting(desired)
+
+        logger.info("GatewayVM: applying VIP diff",
+                    metadata: ["add": "\(toAdd.count)", "del": "\(toRemove.count)", "nic": .string(Self.gwNICName)])
+
+        // 削除を先に実行して IP の重複付与を避ける。
+        for vip in toRemove.sorted() {
+            logger.debug("GatewayVM: removing VIP", metadata: ["vip": .string(vip)])
+            let result = try await execInGW(
+                socketPath: socketPath,
+                args: ["ip", "addr", "del", "\(vip)/32", "dev", Self.gwNICName]
+            )
+            if result.exitCode != 0 {
+                // EADDRNOTAVAIL (アドレス未存在) は実質 no-op なので警告どまり。
+                // 他エラーは throw して呼び出し元に伝える。
+                logger.warning("GatewayVM: ip addr del failed",
+                               metadata: ["vip": .string(vip), "exit": "\(result.exitCode)",
+                                          "stderr": .string(result.stderr.prefix(200).description)])
+                throw GatewayVMError.execFailed(
+                    command: "ip addr del \(vip)/32 dev \(Self.gwNICName)",
+                    exitCode: result.exitCode,
+                    stderr: result.stderr
+                )
+            }
+        }
+
+        // 追加。
+        for vip in toAdd.sorted() {
+            logger.debug("GatewayVM: adding VIP", metadata: ["vip": .string(vip)])
+            let result = try await execInGW(
+                socketPath: socketPath,
+                args: ["ip", "addr", "add", "\(vip)/32", "dev", Self.gwNICName]
+            )
+            if result.exitCode != 0 {
+                logger.error("GatewayVM: ip addr add failed",
+                             metadata: ["vip": .string(vip), "exit": "\(result.exitCode)",
+                                        "stderr": .string(result.stderr.prefix(200).description)])
+                throw GatewayVMError.execFailed(
+                    command: "ip addr add \(vip)/32 dev \(Self.gwNICName)",
+                    exitCode: result.exitCode,
+                    stderr: result.stderr
+                )
+            }
+        }
+
+        // 内部状態を更新して次回呼び出しの差分計算に使う。
+        appliedVIPs = desired
+        logger.info("GatewayVM: VIPs applied",
+                    metadata: ["active": "\(appliedVIPs.count)", "nic": .string(Self.gwNICName)])
     }
 
     // MARK: - Private: 初期セットアップ

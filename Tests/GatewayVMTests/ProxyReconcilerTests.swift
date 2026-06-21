@@ -16,6 +16,7 @@ import Testing
 final class StubGatewayControl: GatewayControl, @unchecked Sendable {
     var appliedRulesets: [String] = []
     var appliedZones: [String] = []
+    var appliedVIPs: [[String]] = []
     var shouldThrow: Bool = false
     var shouldThrowDNS: Bool = false
 
@@ -31,6 +32,11 @@ final class StubGatewayControl: GatewayControl, @unchecked Sendable {
         appliedZones.append(zoneData)
     }
 
+    // GatewayControl プロトコルに別担当が追加した VIP 付与 API — テストでは空実装。
+    func applyVirtualIPs(_ vips: [String]) async throws {
+        appliedVIPs.append(vips)
+    }
+
     enum StubError: Error { case applyFailed }
 }
 
@@ -41,17 +47,27 @@ private func makeService(
     name: String,
     uid: String,
     clusterIP: String,
-    ports: [(name: String?, port: Int32, targetPort: Int32, proto: String)] = [],
-    type: String = "ClusterIP"
+    ports: [(name: String?, port: Int32, targetPort: Int32, proto: String, nodePort: Int32?)] = [],
+    type: String = "ClusterIP",
+    loadBalancerVIPs: [String] = []
 ) -> core.v1.Service {
     let svcPorts = ports.map { p in
         core.v1.ServicePort(
             name: p.name,
+            nodePort: p.nodePort,
             port: p.port,
             protocol: p.proto,
             targetPort: IntOrString(integerLiteral: Int(p.targetPort))
         )
     }
+    // LoadBalancer VIP を status に設定する
+    let status: core.v1.ServiceStatus? = loadBalancerVIPs.isEmpty ? nil : core.v1.ServiceStatus(
+        loadBalancer: core.v1.LoadBalancerStatus(
+            ingress: loadBalancerVIPs.map { ip in
+                core.v1.LoadBalancerIngress(ip: ip)
+            }
+        )
+    )
     return core.v1.Service(
         metadata: meta.v1.ObjectMeta(
             name: name,
@@ -62,7 +78,8 @@ private func makeService(
             clusterIP: clusterIP,
             ports: svcPorts,
             type: `type`
-        )
+        ),
+        status: status
     )
 }
 
@@ -120,7 +137,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-1",
             clusterIP: "10.96.1.1",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -162,7 +179,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-2",
             clusterIP: "10.96.1.2",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -204,7 +221,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-3",
             clusterIP: "10.96.1.3",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         // 2 endpoint のうち 1 つだけ ready
         let endpoints = [
@@ -245,7 +262,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-4",
             clusterIP: "10.96.1.4",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -266,8 +283,8 @@ struct ProxyReconcilerTests {
         #expect(ruleset.contains("table ip kanata_proxy"))
     }
 
-    @Test("buildNftRuleset: ClusterIP でない Service は除外")
-    func testNonClusterIPExcluded() async throws {
+    @Test("buildNftRuleset: ExternalName Service (clusterIP 空) は除外")
+    func testExternalNameExcluded() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControls: [stub],
@@ -275,12 +292,13 @@ struct ProxyReconcilerTests {
             logger: Logger(label: "test.proxy")
         )
 
+        // ExternalName は clusterIP が "" になる
         let svc = makeService(
             name: "my-svc",
             uid: "svc-uid-5",
-            clusterIP: "10.96.1.5",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")],
-            type: "NodePort"
+            clusterIP: "",
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)],
+            type: "ExternalName"
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -295,7 +313,7 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-5": slice]
         )
 
-        // NodePort は除外: DNAT ルールなし
+        // ExternalName は clusterIP が空 → guard で除外される: DNAT ルールなし
         #expect(!ruleset.contains("dnat to"))
     }
 
@@ -312,7 +330,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-6",
             clusterIP: "None",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -344,8 +362,8 @@ struct ProxyReconcilerTests {
             uid: "svc-uid-7",
             clusterIP: "10.96.1.7",
             ports: [
-                (name: "http", port: 80, targetPort: 8080, proto: "TCP"),
-                (name: "metrics", port: 9090, targetPort: 9090, proto: "TCP"),
+                (name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil),
+                (name: "metrics", port: 9090, targetPort: 9090, proto: "TCP", nodePort: nil),
             ]
         )
         let slice = makeEndpointSlice(
@@ -385,7 +403,7 @@ struct ProxyReconcilerTests {
             name: "dns-svc",
             uid: "svc-uid-8",
             clusterIP: "10.96.0.20",
-            ports: [(name: "dns", port: 53, targetPort: 5353, proto: "UDP")]
+            ports: [(name: "dns", port: 53, targetPort: 5353, proto: "UDP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "dns-slice",
@@ -417,7 +435,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-9",
             clusterIP: "10.96.1.9",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         // ns-b の EndpointSlice — my-svc という名前だが namespace が違う
         let slice = makeEndpointSlice(
@@ -453,7 +471,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-10",
             clusterIP: "10.96.1.10",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -507,7 +525,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-11",
             clusterIP: "10.96.1.11",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -575,7 +593,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-13",
             clusterIP: "10.96.1.13",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -615,7 +633,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-14",
             clusterIP: "10.96.1.14",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice1 = makeEndpointSlice(
             name: "my-svc-slice",
@@ -666,8 +684,8 @@ struct ProxyReconcilerTests {
             uid: "svc-uid-dns",
             clusterIP: "10.96.0.10",
             ports: [
-                (name: "dns", port: 53, targetPort: 53, proto: "UDP"),
-                (name: "dns-tcp", port: 53, targetPort: 53, proto: "TCP"),
+                (name: "dns", port: 53, targetPort: 53, proto: "UDP", nodePort: nil),
+                (name: "dns-tcp", port: 53, targetPort: 53, proto: "TCP", nodePort: nil),
             ]
         )
         // kind 側 CoreDNS の EndpointSlice (vmnet 非到達、使われないことを確認)
@@ -757,7 +775,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-null",
             clusterIP: "10.96.1.50",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         // endpoints が空の slice (null から decode された状態を再現)
         let emptySlice = RawEndpointSlice(
@@ -808,7 +826,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-normal",
             clusterIP: "10.96.1.99",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP")]
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -827,5 +845,459 @@ struct ProxyReconcilerTests {
         #expect(ruleset.contains("ip daddr 10.96.1.99 tcp dport 80 ct state new dnat to 10.0.0.7:8080"))
         // gatewayIP:53 は含まれないこと
         #expect(!ruleset.contains("192.168.210.1:53"))
+    }
+
+    // MARK: NodePort / LoadBalancer
+
+    @Test("buildNftRuleset: NodePort Service → clusterIP DNAT + nodePort DNAT 両方生成")
+    func testNodePortService() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        let svc = makeService(
+            name: "np-svc",
+            uid: "svc-uid-np1",
+            clusterIP: "10.96.2.1",
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 30080)],
+            type: "NodePort"
+        )
+        let slice = makeEndpointSlice(
+            name: "np-svc-slice",
+            uid: "slice-uid-np1",
+            serviceName: "np-svc",
+            addresses: [["10.0.0.10"]],
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-np1": svc],
+            endpointSlices: ["slice-uid-np1": slice]
+        )
+
+        // clusterIP DNAT: 既存 ClusterIP ロジックと同様
+        #expect(ruleset.contains("ip daddr 10.96.2.1 tcp dport 80 ct state new dnat to 10.0.0.10:8080"))
+        // nodePort DNAT: fib daddr type local 条件付き(gateway VM 自身宛のみ DNAT)
+        #expect(ruleset.contains("fib daddr type local tcp dport 30080 ct state new dnat to 10.0.0.10:8080"))
+        // nodePort ルールに ip daddr が含まれないこと(gateway IP を固定しない)
+        // fib daddr type local で各 gateway が自身の IP を動的に解決する
+        let lines = ruleset.components(separatedBy: "\n")
+        let nodePortLine = lines.first { $0.contains("dport 30080") }
+        if let line = nodePortLine {
+            #expect(!line.contains("ip daddr"), "nodePort ルールに ip daddr を含まないこと: \(line)")
+            #expect(line.contains("fib daddr type local"), "nodePort ルールに fib daddr type local が含まれること: \(line)")
+        }
+    }
+
+    @Test("buildNftRuleset: NodePort Service の nodePort が nil → nodePort ルールなし")
+    func testNodePortNilSkipped() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        // nodePort: nil の NodePort Service (apiserver による採番前の状態を模擬)
+        let svc = makeService(
+            name: "np-svc",
+            uid: "svc-uid-np2",
+            clusterIP: "10.96.2.2",
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)],
+            type: "NodePort"
+        )
+        let slice = makeEndpointSlice(
+            name: "np-svc-slice",
+            uid: "slice-uid-np2",
+            serviceName: "np-svc",
+            addresses: [["10.0.0.11"]],
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-np2": svc],
+            endpointSlices: ["slice-uid-np2": slice]
+        )
+
+        // clusterIP DNAT は生成される
+        #expect(ruleset.contains("ip daddr 10.96.2.2 tcp dport 80 ct state new dnat to 10.0.0.11:8080"))
+        // nodePort ルールは生成されない(nodePort: nil → スキップ)
+        #expect(!ruleset.contains("dport 0"))
+    }
+
+    @Test("buildNftRuleset: NodePort Service, 複数 endpoint → nodePort ルールも mark ベース round-robin")
+    func testNodePortMultipleEndpoints() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        let svc = makeService(
+            name: "np-svc",
+            uid: "svc-uid-np3",
+            clusterIP: "10.96.2.3",
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 30083)],
+            type: "NodePort"
+        )
+        let slice = makeEndpointSlice(
+            name: "np-svc-slice",
+            uid: "slice-uid-np3",
+            serviceName: "np-svc",
+            addresses: [["10.0.0.12"], ["10.0.0.13"]],
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-np3": svc],
+            endpointSlices: ["slice-uid-np3": slice]
+        )
+
+        // nodePort mark ベース round-robin: N+1 ルール(fib daddr type local 条件付き)
+        #expect(ruleset.contains("fib daddr type local tcp dport 30083 ct state new meta mark set numgen inc mod 2"))
+        #expect(ruleset.contains("fib daddr type local tcp dport 30083 ct state new meta mark 0 dnat to 10.0.0.12:8080"))
+        #expect(ruleset.contains("fib daddr type local tcp dport 30083 ct state new meta mark 1 dnat to 10.0.0.13:8080"))
+    }
+
+    @Test("buildNftRuleset: LoadBalancer Service → clusterIP + nodePort + VIP DNAT すべて生成")
+    func testLoadBalancerServiceAllRules() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        let svc = makeService(
+            name: "lb-svc",
+            uid: "svc-uid-lb1",
+            clusterIP: "10.96.3.1",
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31080)],
+            type: "LoadBalancer",
+            loadBalancerVIPs: ["192.168.210.200"]
+        )
+        let slice = makeEndpointSlice(
+            name: "lb-svc-slice",
+            uid: "slice-uid-lb1",
+            serviceName: "lb-svc",
+            addresses: [["10.0.0.20"]],
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-lb1": svc],
+            endpointSlices: ["slice-uid-lb1": slice]
+        )
+
+        // 1. clusterIP DNAT
+        #expect(ruleset.contains("ip daddr 10.96.3.1 tcp dport 80 ct state new dnat to 10.0.0.20:8080"))
+        // 2. nodePort DNAT (fib daddr type local 条件付き)
+        #expect(ruleset.contains("fib daddr type local tcp dport 31080 ct state new dnat to 10.0.0.20:8080"))
+        let lines = ruleset.components(separatedBy: "\n")
+        let nodePortLine = lines.first { $0.contains("dport 31080") }
+        if let line = nodePortLine {
+            #expect(!line.contains("ip daddr"), "nodePort ルールに ip daddr を含まないこと: \(line)")
+            #expect(line.contains("fib daddr type local"), "nodePort ルールに fib daddr type local が含まれること: \(line)")
+        }
+        // 3. VIP DNAT
+        #expect(ruleset.contains("ip daddr 192.168.210.200 tcp dport 80 ct state new dnat to 10.0.0.20:8080"))
+    }
+
+    @Test("buildNftRuleset: LoadBalancer Service で VIP status 未設定 → VIP DNAT なし(clusterIP + nodePort のみ)")
+    func testLoadBalancerVIPStatusMissing() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        // loadBalancerVIPs を省略 → status に VIP なし
+        let svc = makeService(
+            name: "lb-svc",
+            uid: "svc-uid-lb2",
+            clusterIP: "10.96.3.2",
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31082)],
+            type: "LoadBalancer"
+            // loadBalancerVIPs: [] がデフォルト → status に VIP セットされない
+        )
+        let slice = makeEndpointSlice(
+            name: "lb-svc-slice",
+            uid: "slice-uid-lb2",
+            serviceName: "lb-svc",
+            addresses: [["10.0.0.21"]],
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-lb2": svc],
+            endpointSlices: ["slice-uid-lb2": slice]
+        )
+
+        // clusterIP DNAT は生成される
+        #expect(ruleset.contains("ip daddr 10.96.3.2 tcp dport 80 ct state new dnat to 10.0.0.21:8080"))
+        // nodePort DNAT は生成される(fib daddr type local 条件付き)
+        #expect(ruleset.contains("fib daddr type local tcp dport 31082 ct state new dnat to 10.0.0.21:8080"))
+        // VIP DNAT は生成されない(status 未設定 → スキップ、別担当が後から書き戻す)
+        // LoadBalancerVIP プール(192.168.210.200-250)に合致する IP が含まれないことで確認
+        let hasVIPDNAT = ruleset.components(separatedBy: "\n").contains { line in
+            line.contains("ip daddr 192.168.210.2") && line.contains("dnat to")
+        }
+        #expect(!hasVIPDNAT, "VIP status 未設定時は VIP DNAT ルールが生成されないこと")
+    }
+
+    @Test("buildNftRuleset: LoadBalancer Service で VIP 複数 → 各 VIP にルール生成")
+    func testLoadBalancerMultipleVIPs() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        let svc = makeService(
+            name: "lb-svc",
+            uid: "svc-uid-lb3",
+            clusterIP: "10.96.3.3",
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31083)],
+            type: "LoadBalancer",
+            loadBalancerVIPs: ["192.168.210.201", "192.168.210.202"]
+        )
+        let slice = makeEndpointSlice(
+            name: "lb-svc-slice",
+            uid: "slice-uid-lb3",
+            serviceName: "lb-svc",
+            addresses: [["10.0.0.22"]],
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-lb3": svc],
+            endpointSlices: ["slice-uid-lb3": slice]
+        )
+
+        // 各 VIP に DNAT ルールが生成されること
+        #expect(ruleset.contains("ip daddr 192.168.210.201 tcp dport 80 ct state new dnat to 10.0.0.22:8080"))
+        #expect(ruleset.contains("ip daddr 192.168.210.202 tcp dport 80 ct state new dnat to 10.0.0.22:8080"))
+    }
+
+    // MARK: fib daddr type local 回帰テスト
+
+    @Test("buildNftRuleset: NodePort nodePort ルールに fib daddr type local が含まれる(Pod 外部接続横取り防止)")
+    func testNodePortFibDaddrTypeLocal() async throws {
+        // このテストは M24 レビューで発覚した「Pod が外部 IP の nodePort 帯ポートへ出ると
+        // gateway VM がデフォルト GW であるため prerouting にヒットし endpoint に横取りされる」
+        // バグの回帰テスト。fib daddr type local を外した場合に検知できる。
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        let svc = makeService(
+            name: "fib-svc",
+            uid: "svc-uid-fib1",
+            clusterIP: "10.96.4.1",
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 30999)],
+            type: "NodePort"
+        )
+        let slice = makeEndpointSlice(
+            name: "fib-svc-slice",
+            uid: "slice-uid-fib1",
+            serviceName: "fib-svc",
+            addresses: [["10.0.1.1"]],
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-fib1": svc],
+            endpointSlices: ["slice-uid-fib1": slice]
+        )
+
+        // nodePort ルールに fib daddr type local が含まれること
+        let lines = ruleset.components(separatedBy: "\n")
+        let nodePortLine = lines.first { $0.contains("dport 30999") }
+        #expect(nodePortLine != nil, "nodePort ルールが存在すること")
+        if let line = nodePortLine {
+            #expect(line.contains("fib daddr type local"), "外部接続横取り防止のため fib daddr type local が必要: \(line)")
+            #expect(!line.contains("ip daddr"), "特定 IP に固定されていないこと(全 gateway で同一ルール): \(line)")
+        }
+        // clusterIP DNAT は fib 条件なし(変更対象外)
+        #expect(ruleset.contains("ip daddr 10.96.4.1 tcp dport 80 ct state new dnat to 10.0.1.1:8080"))
+    }
+
+    @Test("buildNftRuleset: LoadBalancer nodePort ルールにも fib daddr type local が含まれる")
+    func testLoadBalancerNodePortFibDaddrTypeLocal() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        let svc = makeService(
+            name: "lb-fib-svc",
+            uid: "svc-uid-fib2",
+            clusterIP: "10.96.4.2",
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31999)],
+            type: "LoadBalancer",
+            loadBalancerVIPs: ["192.168.210.210"]
+        )
+        let slice = makeEndpointSlice(
+            name: "lb-fib-svc-slice",
+            uid: "slice-uid-fib2",
+            serviceName: "lb-fib-svc",
+            addresses: [["10.0.1.2"]],
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-fib2": svc],
+            endpointSlices: ["slice-uid-fib2": slice]
+        )
+
+        // nodePort ルールに fib daddr type local が含まれること
+        let lines = ruleset.components(separatedBy: "\n")
+        let nodePortLine = lines.first { $0.contains("dport 31999") }
+        if let line = nodePortLine {
+            #expect(line.contains("fib daddr type local"), "LoadBalancer の nodePort ルールにも fib daddr type local が必要: \(line)")
+        }
+        // clusterIP DNAT と VIP DNAT は ip daddr 指定あり(変更対象外)
+        #expect(ruleset.contains("ip daddr 10.96.4.2 tcp dport 80 ct state new dnat to 10.0.1.2:8080"))
+        #expect(ruleset.contains("ip daddr 192.168.210.210 tcp dport 80 ct state new dnat to 10.0.1.2:8080"))
+    }
+
+    @Test("buildNftRuleset: ClusterIP + NodePort 同居で mark 番号が干渉しないこと")
+    func testClusterIPAndNodePortMarkNoConflict() async throws {
+        // ClusterIP Service と NodePort Service が同時に存在するとき、
+        // それぞれの mark ベース round-robin ルールが互いの mark 値を参照しないことを確認する。
+        // (mark は prerouting 内で per-rule に発行されるため、異なる daddr/dport 条件で分離される)
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        // ClusterIP Service: 2 endpoint → mark ベース round-robin
+        let clusterSvc = makeService(
+            name: "cluster-svc",
+            uid: "svc-uid-mark1",
+            clusterIP: "10.96.5.1",
+            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)],
+            type: "ClusterIP"
+        )
+        let clusterSlice = makeEndpointSlice(
+            name: "cluster-svc-slice",
+            uid: "slice-uid-mark1",
+            serviceName: "cluster-svc",
+            addresses: [["10.0.2.1"], ["10.0.2.2"]],
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+
+        // NodePort Service: 2 endpoint → mark ベース round-robin
+        let nodeSvc = makeService(
+            name: "node-svc",
+            uid: "svc-uid-mark2",
+            clusterIP: "10.96.5.2",
+            ports: [(name: "http", port: 80, targetPort: 9090, proto: "TCP", nodePort: 30500)],
+            type: "NodePort"
+        )
+        let nodeSlice = makeEndpointSlice(
+            name: "node-svc-slice",
+            uid: "slice-uid-mark2",
+            serviceName: "node-svc",
+            addresses: [["10.0.2.3"], ["10.0.2.4"]],
+            ports: [(name: "http", port: 9090, proto: "TCP")]
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-mark1": clusterSvc, "svc-uid-mark2": nodeSvc],
+            endpointSlices: ["slice-uid-mark1": clusterSlice, "slice-uid-mark2": nodeSlice]
+        )
+
+        // ClusterIP の mark ルール: ip daddr 条件付き
+        #expect(ruleset.contains("ip daddr 10.96.5.1 tcp dport 80 ct state new meta mark set numgen inc mod 2"))
+        #expect(ruleset.contains("ip daddr 10.96.5.1 tcp dport 80 ct state new meta mark 0 dnat to 10.0.2.1:8080"))
+        #expect(ruleset.contains("ip daddr 10.96.5.1 tcp dport 80 ct state new meta mark 1 dnat to 10.0.2.2:8080"))
+
+        // NodePort の clusterIP 側 mark ルール: ip daddr 条件付き
+        #expect(ruleset.contains("ip daddr 10.96.5.2 tcp dport 80 ct state new meta mark set numgen inc mod 2"))
+        // NodePort の nodePort 側 mark ルール: fib daddr type local 条件付き
+        #expect(ruleset.contains("fib daddr type local tcp dport 30500 ct state new meta mark set numgen inc mod 2"))
+        #expect(ruleset.contains("fib daddr type local tcp dport 30500 ct state new meta mark 0 dnat to 10.0.2.3:9090"))
+        #expect(ruleset.contains("fib daddr type local tcp dport 30500 ct state new meta mark 1 dnat to 10.0.2.4:9090"))
+
+        // 各ルールが適切に daddr/dport で分離されており、互いの mark 値が独立していること:
+        // clusterIP ルールに fib が混入しないこと
+        let clusterMarkLine = ruleset.components(separatedBy: "\n").first { $0.contains("10.96.5.1") && $0.contains("mark 0 dnat") }
+        if let line = clusterMarkLine {
+            #expect(!line.contains("fib daddr type local"), "clusterIP ルールに fib が含まれないこと: \(line)")
+        }
+    }
+
+    @Test("buildNftRuleset: targetPort named + EndpointSlice ports 無し → ルールが生成されない")
+    func testNamedTargetPortWithNoSlicePorts() async throws {
+        // targetPort が named string のとき、EndpointSlice に ports が無いと
+        // resolveTargetPort は nil を返し、ルールがスキップされることを確認する。
+        // (warning ログは検証しない。挙動の確認に留める)
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        // targetPort を named string "http" として Service を作成する。
+        // makeService は IntOrString(integerLiteral:) を使うため、ここでは直接構築する。
+        let svcPorts = [
+            core.v1.ServicePort(
+                name: "http",
+                nodePort: nil,
+                port: 80,
+                protocol: "TCP",
+                targetPort: IntOrString(stringLiteral: "http")   // named targetPort
+            )
+        ]
+        let svc = core.v1.Service(
+            metadata: meta.v1.ObjectMeta(
+                name: "named-tp-svc",
+                namespace: "default",
+                uid: "svc-uid-named1"
+            ),
+            spec: core.v1.ServiceSpec(
+                clusterIP: "10.96.6.1",
+                ports: svcPorts,
+                type: "ClusterIP"
+            )
+        )
+
+        // EndpointSlice に ports を持たせない(ports: nil)
+        let slice = RawEndpointSlice(
+            metadata: RawEndpointSliceMeta(
+                namespace: "default",
+                uid: "slice-uid-named1",
+                labels: ["kubernetes.io/service-name": "named-tp-svc"]
+            ),
+            addressType: "IPv4",
+            endpoints: [RawEndpoint(addresses: ["10.0.3.1"], conditions: RawEndpointConditions(ready: true))],
+            ports: nil   // ports 無し → resolveTargetPort が nil を返す
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-named1": svc],
+            endpointSlices: ["slice-uid-named1": slice]
+        )
+
+        // targetPort が解決できないため DNAT ルールが生成されないこと
+        // (10.0.3.1 の endpoint は存在するが targetPort 不明でスキップ)
+        #expect(!ruleset.contains("dnat to 10.0.3.1"), "named targetPort + ports 無し → ルールが生成されないこと")
+        // table 骨格は残ること
+        #expect(ruleset.contains("table ip kanata_proxy"))
     }
 }
