@@ -5,34 +5,34 @@ import Logging
 import NIOCore
 import NIOFoundationCompat
 
-// MARK: - attach WebSocket ブリッジ
+// MARK: - attach WebSocket bridge
 //
 // /attach/{ns}/{pod}/{container} — v5.channel.k8s.io
 //
-// 【制約】vminitd に PID1 stdin を後付けで再接続する API が存在しない。
-//   - stdout/stderr: M4 でキャプチャ済みの CRI ログを LogReader.follow で tail し
-//     ch1(stdout)/ch2(stderr) に流す。
-//   - stdin(ch0):   **非対応**。ch0 は無視する。
+// [Constraint] vminitd has no API to reconnect PID1 stdin after the fact.
+//   - stdout/stderr: tail the CRI logs already captured in M4 via LogReader.follow,
+//     and stream them to ch1 (stdout) / ch2 (stderr).
+//   - stdin (ch0):   **not supported**. ch0 is ignored.
 //
-// この制約は ADR-M5-attach に記録する。
+// This constraint is documented in ADR-M5-attach.
 //
-// 対応するクエリパラメータ:
-//   stdin=true|false   (無視)
-//   stdout=true|false  (false なら ch1 を送らない)
-//   stderr=true|false  (false なら ch2 を送らない)
-//   tty=true|false     (CRI ログが TTY 出力かどうか。ch1/ch2 の切替に影響なし)
+// Supported query parameters:
+//   stdin=true|false   (ignored)
+//   stdout=true|false  (if false, ch1 is not sent)
+//   stderr=true|false  (if false, ch2 is not sent)
+//   tty=true|false     (whether CRI log is TTY output; does not affect ch1/ch2 switching)
 
-/// LogReader が返す行を WebSocket v5 チャンネルに流す attach ブリッジ。
+/// Attach bridge that streams lines from LogReader to WebSocket v5 channels.
 ///
 /// - Parameters:
-///   - uid:         Pod UID
-///   - containerName: コンテナ名
-///   - logsBaseDir: ログベースディレクトリ (`<base>/pods/<uid>/logs/<container>.log`)
-///   - stdout:      ch1 (stdout) を送るか
-///   - stderr:      ch2 (stderr) を送るか
-///   - inbound:     WebSocket 受信ストリーム (stdin は無視)
-///   - outbound:    WebSocket 送信先
-///   - logger:      ロガー
+///   - uid:           Pod UID
+///   - containerName: Container name
+///   - logsBaseDir:   Log base directory (`<base>/pods/<uid>/logs/<container>.log`)
+///   - stdout:        Whether to send ch1 (stdout)
+///   - stderr:        Whether to send ch2 (stderr)
+///   - inbound:       WebSocket inbound stream (stdin is ignored)
+///   - outbound:      WebSocket outbound writer
+///   - logger:        Logger
 func runAttachBridge(
     uid: String,
     containerName: String,
@@ -48,7 +48,7 @@ func runAttachBridge(
     guard FileManager.default.fileExists(atPath: logFilePath) else {
         logger.warning("attach: log file not found",
                        metadata: ["path": .string(logFilePath)])
-        // status フレーム (exit 1) でクローズ
+        // close with a status frame (exit 1)
         let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
         if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
         return
@@ -58,7 +58,7 @@ func runAttachBridge(
                 metadata: ["uid": .string(uid), "container": .string(containerName),
                            "stdout": .stringConvertible(stdout), "stderr": .stringConvertible(stderr)])
 
-    // follow=true で CRI ログを tail する
+    // Tail CRI logs with follow=true
     let query = ContainerLogsQuery(
         tailLines: nil,
         sinceSeconds: nil,
@@ -70,7 +70,7 @@ func runAttachBridge(
     )
     let reader = LogReader(logFilePath: logFilePath, logger: logger)
 
-    // inbound を別 Task で drain する(stdin は無視するが、WebSocket を開けたままにする)
+    // Drain inbound in a separate Task (stdin is ignored, but keep the WebSocket open)
     let drainTask = Task {
         do {
             for try await _ in inbound { }
@@ -78,7 +78,7 @@ func runAttachBridge(
     }
     defer { drainTask.cancel() }
 
-    // CRI ログストリームをチャンネルに変換して送出する
+    // Convert the CRI log stream to channels and send
     for await line in reader.streamWithStream(query: query) {
         let channel: K8sChannel
         switch line.stream {
@@ -94,7 +94,7 @@ func runAttachBridge(
         do {
             try await outbound.write(.binary(ByteBuffer(bytes: Array(frame))))
         } catch {
-            // クライアント切断
+            // client disconnected
             break
         }
     }

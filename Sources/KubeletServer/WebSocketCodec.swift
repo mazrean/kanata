@@ -1,19 +1,19 @@
 import Foundation
 import NIOCore
 
-// v5.channel.k8s.io WebSocket コーデック
+// v5.channel.k8s.io WebSocket codec
 //
-// binary frame の先頭 1 バイトがチャネル ID。残りがペイロード。
+// The first byte of a binary frame is the channel ID; the rest is the payload.
 //
-// チャネル一覧:
-//   0 = stdin  (クライアント → サーバ)
-//   1 = stdout (サーバ → クライアント)
-//   2 = stderr (サーバ → クライアント)
-//   3 = error  (サーバ → クライアント): metav1.Status JSON
-//   4 = resize (双方向):               {"Width":<w>,"Height":<h>}
-// 255 = StreamClose (双方向):          ペイロード 1 バイト = 閉じたチャネル ID
+// Channel list:
+//   0 = stdin       (client → server)
+//   1 = stdout      (server → client)
+//   2 = stderr      (server → client)
+//   3 = error       (server → client): metav1.Status JSON
+//   4 = resize      (bidirectional):   {"Width":<w>,"Height":<h>}
+// 255 = StreamClose (bidirectional):   1-byte payload = the channel ID being closed
 
-/// v5.channel.k8s.io のチャネル ID
+/// Channel ID for v5.channel.k8s.io
 public enum K8sChannel: UInt8, Sendable {
     case stdin       = 0
     case stdout      = 1
@@ -23,11 +23,11 @@ public enum K8sChannel: UInt8, Sendable {
     case streamClose = 255
 }
 
-/// リサイズイベント
+/// Resize event
 public struct ResizeEvent: Codable, Sendable {
-    /// 列数
+    /// Number of columns
     public let Width: UInt16
-    /// 行数
+    /// Number of rows
     public let Height: UInt16
 
     public init(width: UInt16, height: UInt16) {
@@ -36,11 +36,11 @@ public struct ResizeEvent: Codable, Sendable {
     }
 }
 
-/// ch3 で送る metav1.Status JSON
+/// metav1.Status JSON sent on ch3
 public enum ExecStatus: Sendable {
     case success
     case nonZeroExit(Int32)
-    /// M11-A: 認可エラー。WebSocket upgrade 後に ch3 で Failure を通知して Close する。
+    /// M11-A: Authorization error. Sends a Failure notification on ch3 after WebSocket upgrade, then closes.
     case unauthorized
     case forbidden
 
@@ -86,10 +86,10 @@ public enum ExecStatus: Sendable {
     }
 }
 
-/// v5.channel.k8s.io フレームをエンコード/デコードするユーティリティ
+/// Utility for encoding/decoding v5.channel.k8s.io frames
 public enum WebSocketCodec: Sendable {
 
-    /// チャネル ID + ペイロードから binary frame のバイト列を作る
+    /// Builds the byte sequence of a binary frame from a channel ID and payload
     public static func encode(channel: K8sChannel, payload: Data) -> Data {
         var frame = Data(capacity: 1 + payload.count)
         frame.append(channel.rawValue)
@@ -97,8 +97,8 @@ public enum WebSocketCodec: Sendable {
         return frame
     }
 
-    /// binary frame の先頭バイトを読んでチャネルとペイロードに分解する
-    /// - Returns: `(channel, payload)` または不正フォーマット時は `nil`
+    /// Reads the first byte of a binary frame and splits it into a channel and payload
+    /// - Returns: `(channel, payload)`, or `nil` on an invalid format
     public static func decode(frame: Data) -> (channel: K8sChannel, payload: Data)? {
         guard !frame.isEmpty else { return nil }
         let rawChannel = frame[frame.startIndex]
@@ -107,18 +107,18 @@ public enum WebSocketCodec: Sendable {
         return (channel, Data(payload))
     }
 
-    /// StreamClose フレームを作る(ペイロード = 閉じるチャネル ID 1 バイト)
+    /// Builds a StreamClose frame (payload = 1 byte: the channel ID to close)
     public static func streamCloseFrame(closingChannel: K8sChannel) -> Data {
         Data([K8sChannel.streamClose.rawValue, closingChannel.rawValue])
     }
 
-    /// ch3 ステータスフレームを作る
+    /// Builds a ch3 status frame
     public static func statusFrame(_ status: ExecStatus) throws -> Data {
         let json = try status.jsonData
         return encode(channel: .error, payload: json)
     }
 
-    /// ch4 リサイズフレームを作る
+    /// Builds a ch4 resize frame
     public static func resizeFrame(_ event: ResizeEvent) throws -> Data {
         let json = try JSONEncoder().encode(event)
         return encode(channel: .resize, payload: json)

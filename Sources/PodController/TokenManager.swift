@@ -1,25 +1,25 @@
-// TokenManager — ServiceAccount トークン管理 (M3-b)
+// TokenManager — ServiceAccount token management (M3-b)
 //
-// 責務:
-//   - TokenRequest API (POST /api/v1/namespaces/{ns}/serviceaccounts/{name}/token) を
-//     RawRestClient で直叩きしてトークンを取得する。
-//     SwiftkubeClient の tokenRequests API は実装が壊れているため使わない。
-//   - projected volume 向けにトークンをファイルとして提供する。
-//   - 有効期限の 80% でリフレッシュするループを持つ (kubelet 準拠)。
-//   - Task キャンセルで graceful 停止する。
+// Responsibilities:
+//   - Obtain tokens by calling the TokenRequest API
+//     (POST /api/v1/namespaces/{ns}/serviceaccounts/{name}/token) directly via RawRestClient.
+//     SwiftkubeClient's tokenRequests API is not used because its implementation is broken.
+//   - Provide tokens as files for projected volumes.
+//   - Run a refresh loop at 80% of the token expiry time (following kubelet behavior).
+//   - Stop gracefully on Task cancellation.
 //
-// 設計原則 (ADR-0004):
-//   API 解決は kanata 側。shim はトークンを持たない。
-//   トークンはディスクに書く (将来 tmpfs 化予定)。
+// Design principle (ADR-0004):
+//   API resolution happens in kanata. The shim holds no tokens.
+//   Tokens are written to disk (tmpfs is planned for a future iteration).
 //
-// 実機検証 (#20 完了条件):
-//   kind 実機で発行したトークンが API に受理されること。
+// Real-world validation (#20 acceptance criterion):
+//   A token issued against a live kind cluster must be accepted by the API.
 
 import Foundation
 import KanataCore
 import Logging
 
-// MARK: - TokenRequest レスポンス型
+// MARK: - TokenRequest response type
 
 private struct TokenRequestResponse: Decodable {
     struct Status: Decodable {
@@ -31,10 +31,10 @@ private struct TokenRequestResponse: Decodable {
 
 // MARK: - TokenManager
 
-/// ServiceAccount トークンの発行とリフレッシュを管理するコンポーネント。
+/// Component that manages ServiceAccount token issuance and refresh.
 ///
-/// 1 Pod につき 1 つの TokenManager を作成し、`run()` を Task でバックグラウンド実行する。
-/// Pod 削除時は Task をキャンセルして停止する。
+/// Create one TokenManager per Pod and run `run()` as a background Task.
+/// Cancel the Task when the Pod is deleted to stop the manager.
 public actor TokenManager {
     private let namespace: String
     private let serviceAccountName: String
@@ -45,11 +45,11 @@ public actor TokenManager {
     private let rawRestClient: any RawRestClient
     private let logger: Logger
 
-    /// 最新のトークン (audience → token)。Resolver が saTokens として読む。
+    /// Most recent tokens (audience → token). Read by Resolver as saTokens.
     private var tokens: [String: String] = [:]
 
-    /// トークン更新時に通知するコールバック。
-    /// PodController が Resolver を再呼び出しする際に使う。
+    /// Callback invoked when tokens are refreshed.
+    /// Used by PodController to re-call the Resolver.
     private var onRefresh: (@Sendable ([String: String]) async -> Void)?
 
     public init(
@@ -74,9 +74,9 @@ public actor TokenManager {
 
     // MARK: - Public API
 
-    /// TokenManager を起動する。タスクキャンセルで停止。
+    /// Starts the TokenManager. Stops on task cancellation.
     ///
-    /// - Parameter onRefresh: トークンが発行/更新されたときに呼ばれるコールバック。
+    /// - Parameter onRefresh: Callback invoked when a token is issued or refreshed.
     public func run(onRefresh: @escaping @Sendable ([String: String]) async -> Void) async {
         self.onRefresh = onRefresh
         while !Task.isCancelled {
@@ -99,28 +99,28 @@ public actor TokenManager {
                      metadata: ["ns": .string(namespace), "sa": .string(serviceAccountName)])
     }
 
-    /// 現在保持しているトークンを取得する。
+    /// Returns the currently held tokens.
     public func currentTokens() -> [String: String] {
         tokens
     }
 
     // MARK: - Private
 
-    /// トークンを発行し、有効期限の 80% でリフレッシュするまでスリープする。
+    /// Issues tokens and sleeps until the 80% refresh point of the expiry time.
     private func issueAndScheduleRefresh() async throws {
         let newTokens = try await issueTokens()
         tokens = newTokens
         let cb = onRefresh
         await cb?(newTokens)
 
-        // リフレッシュタイミング: expirationSeconds * 0.8
+        // Refresh timing: expirationSeconds * 0.8
         let sleepSeconds = Double(expirationSeconds) * 0.8
         logger.debug("TokenManager: next refresh in \(Int(sleepSeconds))s",
                      metadata: ["ns": .string(namespace), "sa": .string(serviceAccountName)])
         try await Task.sleep(for: .seconds(sleepSeconds))
     }
 
-    /// TokenRequest API を呼んで audience ごとのトークンを返す。
+    /// Calls the TokenRequest API and returns a token per audience.
     private func issueTokens() async throws -> [String: String] {
         var result: [String: String] = [:]
         for audience in audiences {
@@ -132,16 +132,16 @@ public actor TokenManager {
 
     /// POST /api/v1/namespaces/{ns}/serviceaccounts/{name}/token
     ///
-    /// audience が空文字 `""` のとき、TokenRequest body の `audiences` フィールドを省略する。
-    /// apiserver は `audiences` を省略した場合 --api-audiences(デフォルトは issuer URL)を適用し、
-    /// NodeRestriction の「要求 audience ⊆ Pod volume 宣言 audience」制約を回避できる。
-    /// volume の serviceAccountToken.audience が未指定(None)の Pod に対応(M12 修正)。
+    /// When audience is the empty string `""`, omit the `audiences` field from the TokenRequest body.
+    /// The apiserver then applies --api-audiences (default: issuer URL) when `audiences` is omitted,
+    /// bypassing the NodeRestriction constraint "requested audience ⊆ Pod volume declared audience".
+    /// This handles Pods whose volume serviceAccountToken.audience is unspecified (None) (M12 fix).
     private func issueToken(audience: String) async throws -> String {
         let path = "/api/v1/namespaces/\(namespace)/serviceaccounts/\(serviceAccountName)/token"
 
-        // audience が空文字(sentinel)のとき audiences フィールド自体を省略する。
-        // apiserver がデフォルト api-audiences を適用するため、
-        // volume 宣言と不一致にならない。
+        // When audience is the empty sentinel string, omit the audiences field entirely.
+        // The apiserver applies the default api-audiences, so there is no mismatch
+        // with the volume declaration.
         var spec: [String: Any] = [
             "expirationSeconds": expirationSeconds,
             "boundObjectRef": [

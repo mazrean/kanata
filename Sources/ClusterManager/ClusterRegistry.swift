@@ -1,16 +1,16 @@
 // Sources/ClusterManager/ClusterRegistry.swift
 //
-// ~/.kanata/clusters/ 配下の cluster.json を走査して ClusterDescriptor を管理する。
-// per-cluster cluster.json を正とする。別途 index ファイルは持たない。
-// actor で排他制御し、マルチプロセス同時アクセスは考慮外(v1)。
+// Manages ClusterDescriptors by scanning cluster.json files under ~/.kanata/clusters/.
+// The per-cluster cluster.json is the source of truth; no separate index file is maintained.
+// Exclusive access is enforced via actor; concurrent multi-process access is out of scope (v1).
 
 import Foundation
 
-/// `~/.kanata/clusters/` 配下の `cluster.json` を CRUD する actor。
+/// Actor that performs CRUD on `cluster.json` files under `~/.kanata/clusters/`.
 ///
-/// - 各クラスタは `<clustersRoot>/<name>/cluster.json` に `ClusterDescriptor` を JSON 永続化する。
-/// - `list()` はサブディレクトリを走査して cluster.json を検出する。index ファイルは持たない。
-/// - actor により全メソッドは排他実行される(マルチプロセス同時アクセスは考慮外)。
+/// - Each cluster persists its `ClusterDescriptor` as JSON at `<clustersRoot>/<name>/cluster.json`.
+/// - `list()` detects cluster.json files by scanning subdirectories. No index file is maintained.
+/// - All methods execute exclusively by virtue of being an actor (concurrent multi-process access is out of scope).
 public actor ClusterRegistry {
     private let clustersRoot: String
 
@@ -31,12 +31,12 @@ public actor ClusterRegistry {
         self.clustersRoot = clustersRoot
     }
 
-    // MARK: - 読み取り
+    // MARK: - Read
 
-    /// 登録済み全クラスタの `ClusterDescriptor` を返す。
+    /// Returns `ClusterDescriptor` for all registered clusters.
     ///
-    /// `clustersRoot` が存在しない場合は空配列を返す。
-    /// cluster.json のデシリアライズに失敗したエントリはスキップする。
+    /// Returns an empty array if `clustersRoot` does not exist.
+    /// Entries that fail to deserialize from cluster.json are skipped.
     public func list() throws -> [ClusterDescriptor] {
         let fm = FileManager.default
         var isDir: ObjCBool = false
@@ -64,7 +64,7 @@ public actor ClusterRegistry {
         return descriptors
     }
 
-    /// 指定名のクラスタを返す。存在しなければ `nil`。
+    /// Returns the cluster with the given name, or `nil` if it does not exist.
     public func get(name: String) throws -> ClusterDescriptor? {
         let jsonPath = "\(clustersRoot)/\(name)/cluster.json"
         guard FileManager.default.fileExists(atPath: jsonPath) else {
@@ -73,11 +73,11 @@ public actor ClusterRegistry {
         return try loadDescriptor(at: jsonPath)
     }
 
-    // MARK: - 書き込み
+    // MARK: - Write
 
-    /// 新規クラスタを永続化する。
+    /// Persists a new cluster.
     ///
-    /// `cluster.json` が既に存在する場合は `ClusterRegistryError.alreadyExists` を throw する。
+    /// Throws `ClusterRegistryError.alreadyExists` if `cluster.json` already exists.
     public func add(_ descriptor: ClusterDescriptor) throws {
         let dir = "\(clustersRoot)/\(descriptor.name)"
         let jsonPath = "\(dir)/cluster.json"
@@ -87,7 +87,7 @@ public actor ClusterRegistry {
             throw ClusterRegistryError.alreadyExists(descriptor.name)
         }
 
-        // ディレクトリが未作成の場合は作成する
+        // Create the directory if it does not yet exist
         if !fm.fileExists(atPath: dir) {
             do {
                 try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -99,9 +99,9 @@ public actor ClusterRegistry {
         try writeDescriptor(descriptor, to: jsonPath)
     }
 
-    /// クラスタメタデータを更新する(status 変更・subnet 上書き等)。
+    /// Updates cluster metadata (e.g., status change, subnet overwrite).
     ///
-    /// `cluster.json` が存在しない場合は `ClusterRegistryError.notFound` を throw する。
+    /// Throws `ClusterRegistryError.notFound` if `cluster.json` does not exist.
     public func update(_ descriptor: ClusterDescriptor) throws {
         let jsonPath = "\(clustersRoot)/\(descriptor.name)/cluster.json"
         guard FileManager.default.fileExists(atPath: jsonPath) else {
@@ -110,10 +110,10 @@ public actor ClusterRegistry {
         try writeDescriptor(descriptor, to: jsonPath)
     }
 
-    /// クラスタを削除する。
+    /// Removes a cluster.
     ///
-    /// `cluster.json` のみを削除する。ディレクトリ削除は `ClusterLifecycle` が担当する。
-    /// `cluster.json` が存在しない場合は `ClusterRegistryError.notFound` を throw する。
+    /// Deletes only `cluster.json`. Directory removal is handled by `ClusterLifecycle`.
+    /// Throws `ClusterRegistryError.notFound` if `cluster.json` does not exist.
     public func remove(name: String) throws {
         let jsonPath = "\(clustersRoot)/\(name)/cluster.json"
         let fm = FileManager.default
@@ -157,14 +157,14 @@ public actor ClusterRegistry {
     }
 }
 
-// MARK: - エラー型
+// MARK: - Error types
 
-/// `ClusterRegistry` が throw するエラー。
+/// Errors thrown by `ClusterRegistry`.
 public enum ClusterRegistryError: Error {
-    /// 同名の cluster.json が既に存在する。
+    /// A cluster.json with the same name already exists.
     case alreadyExists(String)
-    /// 指定名の cluster.json が存在しない。
+    /// A cluster.json with the specified name does not exist.
     case notFound(String)
-    /// ファイルシステム操作に失敗した。
+    /// A filesystem operation failed.
     case ioError(Swift.Error)
 }

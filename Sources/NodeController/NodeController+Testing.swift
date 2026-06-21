@@ -3,29 +3,29 @@ import KanataCore
 import Logging
 import SwiftkubeModel
 
-// テストから @testable import NodeController で呼べる internal ヘルパー。
-// プロダクションコードには影響しない。
+// Internal helpers callable from tests via @testable import NodeController.
+// Has no effect on production code.
 extension NodeController {
-    /// ensureNode の internal ラッパー (テスト用)
+    /// Internal wrapper for ensureNode (test use only)
     func ensureNodeForTest() async throws -> core.v1.Node {
         try await ensureNode()
     }
 
-    /// ensureLease の internal ラッパー (テスト用)
+    /// Internal wrapper for ensureLease (test use only)
     func ensureLeaseForTest() async throws {
         try await ensureLease()
     }
 
-    /// renewLease の internal ラッパー (テスト用)
+    /// Internal wrapper for renewLease (test use only)
     func renewLeaseForTest() async throws {
         try await renewLease()
     }
 }
 
-// MARK: - テスト専用ファクトリ
+// MARK: - Test-only factory
 
-/// rawRestClient を省略できるテスト用ファクトリ。
-/// nil を渡すと NoopRawRestClient を使う。
+/// Test factory that allows rawRestClient to be omitted.
+/// Passes nil to use NoopRawRestClient.
 func makeNodeControllerForTest(
     config: KanataConfig,
     nodeClient: any K8sNodeClient,
@@ -48,7 +48,7 @@ func makeNodeControllerForTest(
 
 // MARK: - NoopRawRestClient
 
-/// テスト用の何もしない RawRestClient。200 OK を返すだけ。
+/// A no-op RawRestClient for tests. Always returns 200 OK.
 struct NoopRawRestClient: RawRestClient {
     func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
         RawRestResponse(statusCode: 200, body: nil)

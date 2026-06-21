@@ -4,9 +4,9 @@ import Logging
 import SwiftkubeClient
 import SwiftkubeModel
 
-// MARK: - WatchEvent (informer 内部)
+// MARK: - WatchEvent (informer internal)
 
-/// informer がワークキューに積むイベント種別。
+/// Event types enqueued into the work queue by the informer.
 enum PodWatchEvent: Sendable {
     case added(core.v1.Pod)
     case modified(core.v1.Pod)
@@ -15,24 +15,24 @@ enum PodWatchEvent: Sendable {
 
 // MARK: - K8sPodClient
 
-/// SwiftkubeClient の Pod 操作を抽象化するプロトコル。テスト用の FakePodClient と実 KubernetesClient の両方に適用。
+/// Protocol abstracting Pod operations via SwiftkubeClient. Applied to both the test FakePodClient and the real KubernetesClient.
 public protocol K8sPodClient: Sendable {
     func listPods(nodeName: String) async throws -> (pods: [core.v1.Pod], resourceVersion: String)
-    /// watch イベントのストリームを返す。呼び出し元がタスクキャンセルを発行するまで流れ続ける。
-    /// 410 Gone などの ERROR は `PodClientWatchError` として throw する。
+    /// Returns a stream of watch events that continues until the caller cancels the task.
+    /// ERRORs such as 410 Gone are thrown as `PodClientWatchError`.
     func watchPods(nodeName: String, resourceVersion: String) async throws -> AsyncThrowingStream<PodClientWatchEvent, Error>
     func getPod(namespace: String, name: String) async throws -> core.v1.Pod
-    /// Pod を削除する。virtual kubelet が stopPod 完了後に呼び、Pod を kube-apiserver から削除する。
-    /// 404 は無視してよい (既に削除済みの場合)。
+    /// Deletes a Pod. Called by the virtual kubelet after stopPod completes, to remove the Pod from kube-apiserver.
+    /// 404 may be ignored (Pod already deleted).
     func deletePod(namespace: String, name: String) async throws
 }
 
-/// informer が watch ストリームから受け取るイベント。
+/// Events received by the informer from the watch stream.
 public enum PodClientWatchEvent: Sendable {
     case added(core.v1.Pod)
     case modified(core.v1.Pod)
     case deleted(core.v1.Pod)
-    /// ERROR イベント(410 Gone 等)。relist が必要。
+    /// ERROR event (e.g. 410 Gone). A relist is required.
     case error(Int32)
 }
 
@@ -91,15 +91,15 @@ extension KubernetesClient: K8sPodClient {
 
     public func deletePod(namespace: String, name: String) async throws {
         do {
-            // gracePeriodSeconds=0 で即時削除する。
-            // デフォルト grace を使うと kube-apiserver が再度 Terminating 待ちになる。
+            // Delete immediately with gracePeriodSeconds=0.
+            // Using the default grace period causes kube-apiserver to enter Terminating again.
             try await namespaceScoped(for: core.v1.Pod.self).delete(
                 inNamespace: .namespace(namespace),
                 name: name,
                 options: meta.v1.DeleteOptions(gracePeriodSeconds: 0)
             )
         } catch let error as SwiftkubeClientError {
-            // 404 は無視 (Pod が既に削除済みの場合)
+            // Ignore 404 (Pod already deleted)
             if case .statusError(let status) = error, status.code == 404 { return }
             throw error
         }
@@ -108,26 +108,26 @@ extension KubernetesClient: K8sPodClient {
 
 // MARK: - PodInformer
 
-/// `spec.nodeName` で絞り込んだ Pod の list+watch informer。
+/// list+watch informer for Pods filtered by `spec.nodeName`.
 ///
-/// - ローカルキャッシュ(UID → Pod)と resourceVersion を管理する
-/// - watch が切れたら自動的に relist → watch を再開する
-/// - `ERROR` イベント(410 Gone を含む)は relist でリセットする
-/// - 5 分間隔の full resync でキャッシュと API サーバを突合し、差分イベントを生成する
+/// - Manages a local cache (UID → Pod) and the resourceVersion
+/// - Automatically relists then resumes watching when the watch connection drops
+/// - Resets the cache on `ERROR` events (including 410 Gone) via relist
+/// - Performs a full resync every 5 minutes to reconcile the cache against the API server and emit diff events
 actor PodInformer {
     private let podClient: any K8sPodClient
     private let nodeName: String
     private let logger: Logger
 
-    /// キャッシュ: UID → Pod
+    /// Cache: UID → Pod
     private var cache: [String: core.v1.Pod] = [:]
-    /// 現在の resourceVersion
+    /// Current resourceVersion
     private var resourceVersion: String = ""
 
-    /// 5 分間隔の full resync
+    /// Full resync interval: 5 minutes
     private let resyncInterval: Duration = .seconds(300)
 
-    /// イベントをワークキューへ送るチャンネル
+    /// Channel for sending events to the work queue
     private let eventContinuation: AsyncStream<PodWatchEvent>.Continuation
 
     init(
@@ -144,7 +144,7 @@ actor PodInformer {
 
     // MARK: - Public API
 
-    /// informer を起動する。タスクキャンセルで停止。
+    /// Starts the informer. Stops on task cancellation.
     func run() async {
         let baseDelay: Double = 5
         let maxDelay: Double = 30
@@ -152,8 +152,8 @@ actor PodInformer {
         while !Task.isCancelled {
             do {
                 try await runOnce()
-                // runOnce が正常終了(watch が切れて relist が必要な場合でも
-                // runOnce はエラーなしで終わることがある)したら連続失敗をリセット
+                // Reset consecutive failure count when runOnce exits cleanly
+                // (runOnce can finish without error even when the watch drops and a relist is needed)
                 failures = 0
             } catch {
                 if Task.isCancelled { break }
@@ -168,19 +168,19 @@ actor PodInformer {
         logger.debug("PodInformer stopped")
     }
 
-    /// キャッシュのスナップショットを返す(reconcile ループが参照する)。
+    /// Returns a snapshot of the cache (referenced by the reconcile loop).
     func snapshot() -> [String: core.v1.Pod] {
         cache
     }
 
     // MARK: - Private
 
-    /// 1 サイクル: relist → watch ループ + resync タイマー。
+    /// One cycle: relist → watch loop + resync timer.
     private func runOnce() async throws {
-        // 1. full list でキャッシュを初期化
+        // 1. Initialize cache with a full list
         try await relist()
 
-        // 2. watch と resync を並行実行。どちらかが終了/失敗したら全体を再開する
+        // 2. Run watch and resync concurrently. If either finishes or fails, restart both.
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { [self] in
                 try await self.runWatchLoop()
@@ -188,7 +188,7 @@ actor PodInformer {
             group.addTask { [self] in
                 try await self.runResyncLoop()
             }
-            // どちらかが終了/失敗したら両方キャンセルして呼び出し元に制御を戻す
+            // If either finishes or fails, cancel both and return control to the caller
             do {
                 try await group.next()
                 group.cancelAll()
@@ -199,7 +199,7 @@ actor PodInformer {
         }
     }
 
-    /// full list でキャッシュを構築し、削除済みオブジェクトの `deleted` イベントを生成する。
+    /// Builds the cache from a full list and generates `deleted` events for objects no longer present.
     private func relist() async throws {
         logger.debug("PodInformer: relist", metadata: ["node": .string(nodeName)])
         let (pods, rv) = try await podClient.listPods(nodeName: nodeName)
@@ -209,12 +209,12 @@ actor PodInformer {
             return (uid, pod)
         })
 
-        // relist 前に存在して、relist 後に消えたオブジェクト → deleted
+        // Objects present before relist but absent after → deleted
         for (uid, old) in cache where newCache[uid] == nil {
             logger.debug("PodInformer: deleted(relist)", metadata: ["uid": .string(uid)])
             eventContinuation.yield(.deleted(old))
         }
-        // 新たに現れたもの → added; resourceVersion が変化したもの → modified
+        // Newly appeared → added; resourceVersion changed → modified
         for (uid, new) in newCache {
             if let old = cache[uid] {
                 if (old.metadata?.resourceVersion ?? "") != (new.metadata?.resourceVersion ?? "") {
@@ -231,7 +231,7 @@ actor PodInformer {
                      metadata: ["count": .stringConvertible(cache.count), "rv": .string(rv)])
     }
 
-    /// watch ループ。410 Gone や ERROR イベントで throw して relist を促す。
+    /// Watch loop. Throws on 410 Gone or ERROR events to trigger a relist.
     private func runWatchLoop() async throws {
         logger.debug("PodInformer: starting watch", metadata: ["rv": .string(resourceVersion)])
         let stream = try await podClient.watchPods(nodeName: nodeName, resourceVersion: resourceVersion)
@@ -245,17 +245,17 @@ actor PodInformer {
             case .deleted(let pod):
                 handleDeleted(pod)
             case .error(let code):
-                // ERROR イベント(410 Gone を含む) → relist が必要
+                // ERROR event (including 410 Gone) → relist required
                 logger.info("PodInformer: watch ERROR event, forcing relist",
                             metadata: ["code": .stringConvertible(code)])
                 throw PodInformerError.watchError
             }
         }
-        // watch ストリームが EOF → 再接続のため throw
+        // Watch stream reached EOF → throw to reconnect
         throw PodInformerError.watchEnded
     }
 
-    /// 5 分間隔の resync ループ。
+    /// Resync loop running at 5-minute intervals.
     private func runResyncLoop() async throws {
         while !Task.isCancelled {
             try await Task.sleep(for: resyncInterval)

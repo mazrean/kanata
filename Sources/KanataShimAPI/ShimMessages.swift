@@ -167,19 +167,19 @@ extension ShimV1_ContainerSpec: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
 
 // MARK: - DNSConfig
 
-/// Pod の DNS 設定。CreatePodRequest に含め shim が resolv.conf 生成に使う。
+/// DNS configuration for the Pod. Included in CreatePodRequest; used by the shim to generate resolv.conf.
 public struct ShimV1_DNSConfig: Sendable {
-    /// DNS ポリシー文字列: "ClusterFirst" / "ClusterFirstWithHostNet" / "Default" / "None"
+    /// DNS policy string: "ClusterFirst" / "ClusterFirstWithHostNet" / "Default" / "None"
     public var policy: String = "ClusterFirst"
-    /// 上書きするネームサーバー IP リスト
+    /// List of nameserver IPs to override
     public var nameservers: [String] = []
-    /// 上書きする search ドメインリスト
+    /// List of search domains to override
     public var searches: [String] = []
-    /// resolv.conf options に追記するエントリ (e.g. "ndots:5")
+    /// Entries to append to resolv.conf options (e.g. "ndots:5")
     public var options: [String] = []
-    /// クラスタ DNS サーバー IP (ClusterFirst 時に使う; 空なら 10.96.0.10)
+    /// Cluster DNS server IP (used in ClusterFirst mode; defaults to 10.96.0.10 if empty)
     public var clusterDNS: String = ""
-    /// クラスタドメイン (e.g. "cluster.local")
+    /// Cluster domain (e.g. "cluster.local")
     public var clusterDomain: String = ""
     public var unknownFields = SwiftProtobuf.UnknownStorage()
     public init() {}
@@ -236,20 +236,20 @@ public struct ShimV1_CreatePodRequest: Sendable {
     public var podName: String = ""
     public var namespace: String = ""
     public var assignedIP: String = ""
-    // field 5: netdService — 削除済み(ADR-0022: netd 経路廃止)
-    // field 6: rootfsPath — 未使用(後方互換のため残す)
+    // field 5: netdService — removed (ADR-0022: netd path abolished)
+    // field 6: rootfsPath — unused (retained for backwards compatibility)
     public var kernelPath: String = ""
     public var artifactsDir: String = ""
-    // field 9: 旧 ContainerSpec container — 削除済み(後方互換 wire は unknownFields に落ちる)
+    // field 9: old ContainerSpec container — removed (backward-compat wire data falls into unknownFields)
     public var initContainers: [ShimV1_ContainerSpec] = []
     public var containers: [ShimV1_ContainerSpec] = []
     public var volumes: [ShimV1_VolumeSpec] = []
-    /// run-dir — shim がログを書く場所の親。logs は <runDir>/pods/<uid>/logs/<container>.log
+    /// run-dir — parent directory where the shim writes logs. Logs are at <runDir>/pods/<uid>/logs/<container>.log
     public var runDir: String = ""
-    /// DNS 設定 (resolv.conf 生成に使う)
+    /// DNS configuration (used to generate resolv.conf)
     public var dnsConfig: ShimV1_DNSConfig = ShimV1_DNSConfig()
-    /// kanata-probe バイナリを含むホスト側ディレクトリパス (例: .build/kanata-probe)。
-    /// VM 内の /run/kanata/bin に ro virtiofs share でマウントされる。
+    /// Host-side directory path containing the kanata-probe binary (e.g. .build/kanata-probe).
+    /// Mounted into the VM at /run/kanata/bin as a read-only virtiofs share.
     public var probeBinDir: String = ""
     public var unknownFields = SwiftProtobuf.UnknownStorage()
     public init() {}
@@ -270,8 +270,8 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
             case 2: try { try decoder.decodeSingularStringField(value: &self.podName) }()
             case 3: try { try decoder.decodeSingularStringField(value: &self.namespace) }()
             case 4: try { try decoder.decodeSingularStringField(value: &self.assignedIP) }()
-            // field 5 (netdService) — 削除済み(ADR-0022)。受信しても無視してスキップ。
-            // field 6 (rootfsPath) と field 9 (旧 container) は無視してスキップ
+            // field 5 (netdService) — removed (ADR-0022). Ignore and skip on receipt.
+            // field 6 (rootfsPath) and field 9 (old container) are also ignored and skipped.
             case 7: try { try decoder.decodeSingularStringField(value: &self.kernelPath) }()
             case 8: try { try decoder.decodeSingularStringField(value: &self.artifactsDir) }()
             case 10: try { try decoder.decodeRepeatedMessageField(value: &self.initContainers) }()
@@ -868,17 +868,17 @@ extension ShimV1_StatisticsRequest: SwiftProtobuf.Message, SwiftProtobuf._Messag
 
 // MARK: - ContainerStats
 
-/// 単一コンテナの CPU/メモリ統計。StatisticsResponse.containers の要素。
+/// CPU/memory statistics for a single container. An element of StatisticsResponse.containers.
 public struct ShimV1_ContainerStats: Sendable {
-    /// コンテナ ID (KanataPodShim 内の containerStatuses キーと一致)。
+    /// Container ID (matches the containerStatuses key in KanataPodShim).
     public var id: String = ""
-    /// CPU 累積使用量 (マイクロ秒)。cAdvisor 規約: usageUsec / 1e6 で秒換算する。
+    /// Cumulative CPU usage (microseconds). cAdvisor convention: divide usageUsec by 1e6 to get seconds.
     public var cpuUsageUsec: UInt64 = 0
-    /// メモリ使用量 (バイト、cgroup memory.current 相当)。
+    /// Memory usage in bytes (equivalent to cgroup memory.current).
     public var memoryUsageBytes: UInt64 = 0
-    /// メモリ Working Set (バイト)。cAdvisor 規約: usageBytes - inactiveFile (0 クランプ)。
+    /// Memory Working Set in bytes. cAdvisor convention: usageBytes - inactiveFile (clamped to 0).
     public var memoryWorkingSetBytes: UInt64 = 0
-    /// メモリ上限 (バイト、cgroup memory.max)。
+    /// Memory limit in bytes (cgroup memory.max).
     public var memoryLimitBytes: UInt64 = 0
     public var unknownFields = SwiftProtobuf.UnknownStorage()
     public init() {}
@@ -927,10 +927,10 @@ extension ShimV1_ContainerStats: SwiftProtobuf.Message, SwiftProtobuf._MessageIm
 
 // MARK: - StatisticsResponse
 
-/// Statistics RPC のレスポンス。全コンテナの統計と VM ブート時刻を含む。
+/// Response for the Statistics RPC. Contains statistics for all containers and the VM boot time.
 public struct ShimV1_StatisticsResponse: Sendable {
     public var containers: [ShimV1_ContainerStats] = []
-    /// VM ブート時刻 (Unix タイムスタンプ秒)。container_start_time_seconds ラベルに使う。
+    /// VM boot time (Unix timestamp in seconds). Used for the container_start_time_seconds label.
     public var bootTime: Int64 = 0
     public var unknownFields = SwiftProtobuf.UnknownStorage()
     public init() {}

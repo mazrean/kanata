@@ -6,11 +6,11 @@ import StaticPodSource
 import SwiftkubeClient
 import SwiftkubeModel
 
-// NOTE: PodLogIndex は KanataCore で定義されている。PodController はそこに適合する。
+// NOTE: PodLogIndex is defined in KanataCore. PodController conforms to it.
 
 // MARK: - K8sEventClient
 
-/// SwiftkubeClient の Event 作成を抽象化するプロトコル。
+/// Protocol abstracting Event creation via SwiftkubeClient.
 public protocol K8sEventClient: Sendable {
     func createEvent(namespace: String, _ event: core.v1.Event) async throws -> core.v1.Event
 }
@@ -23,14 +23,14 @@ extension KubernetesClient: K8sEventClient {
 
 // MARK: - PodController
 
-/// Pod の watch → reconcile → status/Event PUT を管理するコントローラ。
+/// Controller that manages Pod watch → reconcile → status/Event PUT.
 ///
-/// 責務:
-/// - `PodInformer` からのイベントをワークキューに積む
-/// - 非対応フィールドを検出して Pod Failed + Event を記録する
-/// - 対応フィールドの Pod を `PodRuntime` に渡して起動・削除する
-/// - Pod status を raw JSON PUT (+ conflict リトライ) で更新する
-/// - Kubernetes Event を発行する (Pulling/Pulled/Created/Started/Killing)
+/// Responsibilities:
+/// - Enqueue events from `PodInformer` into the work queue
+/// - Detect unsupported fields and record Pod Failed + Event
+/// - Hand supported Pods to `PodRuntime` for start/stop
+/// - Update Pod status via raw JSON PUT (with conflict retry)
+/// - Emit Kubernetes Events (Pulling/Pulled/Created/Started/Killing)
 public actor PodController {
     private let config: KanataConfig
     private let podClient: any K8sPodClient
@@ -39,30 +39,30 @@ public actor PodController {
     private let podRuntime: any PodRuntime
     private let resolver: Resolver
     private let logger: Logger
-    /// このノードの gateway 文脈。startPod 時に PodRuntime へ渡す(N-7)。
+    /// Gateway context for this node. Passed to PodRuntime at startPod time (N-7).
     private let nodeNetworkContext: NodeNetworkContext
 
-    /// probe 実行に使う ExecRunner (PodRuntime が実装)。
+    /// ExecRunner used for probe execution (implemented by PodRuntime).
     private let execRunner: (any ExecRunner)?
-    /// liveness/startup 失敗時の再起動ドライバ (#33 完成後に注入)。
+    /// Restart driver invoked on liveness/startup failure (injected after #33 is complete).
     private let restarter: (any ContainerRestarter)?
-    /// static pod manifest ディレクトリからイベントを受け取るソース。nil のとき static pod 機能は無効。
+    /// Source that receives events from the static pod manifest directory. nil disables static pod support.
     private let staticPodSource: (any StaticPodEventSource)?
-    /// mirror pod を apiserver に POST/DELETE するクライアント。nil のとき mirror pod 生成は行わない。
+    /// Client for POST/DELETE of mirror pods to the apiserver. nil disables mirror pod creation.
     private let mirrorPodClient: (any MirrorPodClient)?
 
-    /// 実行中の TokenManager と対応する Task。uid → (manager, task)
+    /// Running TokenManagers and their associated Tasks. uid → (manager, task)
     private var tokenManagerTasks: [String: Task<Void, Never>] = [:]
 
-    /// 各コンテナの readiness 状態。uid → containerName → isReady
-    /// probe がない場合は nil (条件なし=Ready とみなす)。
+    /// Readiness state per container. uid → containerName → isReady
+    /// nil when no probe is configured (no condition = considered Ready).
     private var containerReadiness: [String: [String: Bool]] = [:]
 
-    /// probe 管理。uid ごとに ProbeRunner を保持する。
+    /// Probe management. Holds a ProbeRunner per uid.
     private var probeController = PodProbeController()
 
-    /// informer への参照。start() が呼ばれた後に設定される。
-    /// PodLogIndex.podUID が informer キャッシュから (ns, name) → uid を引くために使う。
+    /// Reference to the informer. Set after start() is called.
+    /// Used by PodLogIndex.podUID to resolve (ns, name) → uid from the informer cache.
     var informer: PodInformer?
 
     public init(
@@ -95,11 +95,11 @@ public actor PodController {
 
     // MARK: - Public API
 
-    /// コントローラを起動する。タスクキャンセルで停止。
+    /// Starts the controller. Stops on task cancellation.
     public func start() async throws {
         logger.info("PodController starting", metadata: ["node": .string(config.nodeName)])
 
-        // kanata 再起動後に生存 shim を再接続
+        // Reconnect surviving shims after kanata restarts
         let recovered = (try? await podRuntime.recoverPods()) ?? []
         if !recovered.isEmpty {
             logger.info("PodController: recovered pods",
@@ -115,8 +115,8 @@ public actor PodController {
         )
         self.informer = informer
 
-        // shim が自然終了したとき (restartPolicy: Never で全コンテナ完了) に
-        // reconcilePod を再トリガーして Succeeded/Failed に遷移させる。
+        // When a shim exits naturally (all containers complete under restartPolicy: Never),
+        // re-trigger reconcilePod to transition to Succeeded/Failed.
         await podRuntime.setExitCallback { [weak self] uid in
             guard let self else { return }
             await self.triggerReconcileForUID(uid)
@@ -129,11 +129,11 @@ public actor PodController {
             group.addTask { [self] in
                 try await self.runReconcileLoop(events: eventStream)
             }
-            // static pod イベントループ。
-            // informer/apiserver の接続状態から完全に独立して動く必要がある(bootstrap
-            // chicken-and-egg: apiserver が static pod として起動する間も reconcile が必要)。
-            // runStaticPodLoop は非 throws でエラーを吸収するため、このタスクは
-            // キャンセルされるまで終了しない = informer/reconcile を殺さない。
+            // Static pod event loop.
+            // Must run completely independently of the informer/apiserver connection state
+            // (bootstrap chicken-and-egg: reconcile is needed while apiserver starts as a static pod).
+            // runStaticPodLoop is non-throwing and absorbs errors, so this task never exits
+            // until cancellation — it does not kill the informer/reconcile tasks.
             if let source = staticPodSource {
                 group.addTask { [self] in
                     await self.runStaticPodLoop(source: source)
@@ -149,13 +149,13 @@ public actor PodController {
         }
     }
 
-    /// shim exit callback から呼ばれる。uid で Pod を取得して reconcilePod を再実行する。
+    /// Called from the shim exit callback. Fetches the Pod by uid and re-runs reconcilePod.
     private func triggerReconcileForUID(_ uid: String) async {
         logger.debug("PodController: shim exited, triggering reconcile",
                      metadata: ["uid": .string(uid)])
-        // uid で Pod を検索する (namespace は不明なので default から試みる)
-        // PodInformer の cached list から取得するのが理想だが、簡便のため
-        // getAllPods を使って node 上の Pod から uid で検索する。
+        // Search for the Pod by uid (namespace is unknown, so fall back to default).
+        // Ideally we would look up from the PodInformer cached list, but for simplicity
+        // we use getAllPods to search among Pods on the node by uid.
         do {
             let (pods, _) = try await podClient.listPods(nodeName: config.nodeName)
             guard let pod = pods.first(where: { $0.metadata?.uid == uid }) else {
@@ -172,17 +172,17 @@ public actor PodController {
 
     // MARK: - Static pod loop
 
-    /// static pod イベントストリームを消費する。
-    /// apiserver への接続に依存せず、エラーは握りつぶしてキャンセルまで継続する。
-    /// reconcile は informer ループと同じ `reconcilePod` / `reconcileDeletedPod` 経路を使う。
-    /// イベントごとに独立した Task で並列実行する。
-    /// 二重起動は PodRuntimeImpl.startingPods セット + reconcilePod の冪等性(getPodStatus 確認)で防ぐ。
+    /// Consumes the static pod event stream.
+    /// Does not depend on apiserver connectivity; errors are swallowed and the loop runs until cancellation.
+    /// Reconcile uses the same `reconcilePod` / `reconcileDeletedPod` path as the informer loop.
+    /// Each event is processed in an independent Task for parallel execution.
+    /// Double-starts are prevented by PodRuntimeImpl.startingPods set + reconcilePod idempotency (getPodStatus check).
     private func runStaticPodLoop(source: any StaticPodEventSource) async {
         logger.info("PodController: static pod loop started")
         for await event in source.events {
             guard !Task.isCancelled else { break }
-            // etcd/apiserver を並列起動するため、イベントごとに非同期 Task で処理する。
-            // エラーはログして握りつぶし、ループ自体はキャンセルまで継続する。
+            // Process each event in an async Task to start etcd/apiserver in parallel.
+            // Log and swallow errors; the loop itself continues until cancellation.
             Task {
                 guard !Task.isCancelled else { return }
                 do {
@@ -196,13 +196,13 @@ public actor PodController {
         logger.info("PodController: static pod loop stopped")
     }
 
-    /// static pod イベントを reconcile 経路に流す。
+    /// Routes a static pod event through the reconcile path.
     private func reconcileStaticPodEvent(_ event: StaticPodEvent) async throws {
         switch event {
         case .upserted(let pod):
             try await reconcilePod(pod)
-            // mirror pod を再試行ループで生成し、作成後に現在の runtime status を push する。
-            // apiserver 不在・エラーは握りつぶし、static pod の実行をブロックしない。
+            // Create the mirror pod in a retry loop and push the current runtime status after creation.
+            // Swallow apiserver absence and errors; do not block static pod execution.
             if let client = mirrorPodClient {
                 Task { [weak self] in
                     guard let self else { return }
@@ -210,26 +210,26 @@ public actor PodController {
                 }
             }
         case .removed(let uid):
-            // uid のみ。manifest ファイルから Pod オブジェクトが消えた後なので
-            // stopPod で VM を停止する。IP 解放は PodRuntime 側が uid で管理している。
+            // uid only. The Pod object has been removed from the manifest file,
+            // so stop the VM via stopPod. IP release is managed by PodRuntime using the uid.
             do {
                 try await podRuntime.stopPod(uid: uid, gracePeriod: .seconds(30))
             } catch PodRuntimeError.podNotFound {
-                // 既に停止済み — 無視
+                // Already stopped — ignore
             }
             logger.info("PodController: static pod removed", metadata: ["uid": .string(uid)])
         }
     }
 
-    /// mirror pod 作成を成功まで再試行し、作成後に現在の runtime status を push する。
+    /// Retries mirror pod creation until it succeeds, then pushes the current runtime status.
     ///
-    /// - apiserver が起動中(connectTimeout 等)の間は ensureMirrorPod が失敗し続ける。
-    /// - 再試行ループ(最大 36 回、指数 backoff base 2s〜max 10s)で数分をカバーする。
-    /// - 終了条件は「mirror 名で getPod が成功する=mirror pod が apiserver に実在する」こと。
-    ///   updatePodStatus は getPod 404 を黙って return するため、その成否は終了判定に使えない
-    ///   (mirror pod 未作成のまま break してしまうため)。実在確認後に現在の runtime status を
-    ///   push し、以降は watch/reconcile 機構に委ねて break する。
-    /// - static pod の実行はブロックしない(エラーはすべて握りつぶす)。
+    /// - ensureMirrorPod keeps failing while the apiserver is starting (connectTimeout, etc.).
+    /// - A retry loop (up to 36 attempts, exponential backoff base 2s–max 10s) covers several minutes.
+    /// - The exit condition is "getPod by mirror name succeeds = mirror pod exists in the apiserver."
+    ///   updatePodStatus silently returns on a 404 getPod, so its success cannot be used as the exit signal
+    ///   (it would break without creating the mirror pod). After confirming existence, push the current
+    ///   runtime status and hand off to the watch/reconcile mechanism.
+    /// - Does not block static pod execution (all errors are swallowed).
     private func ensureMirrorPodWithStatus(
         pod: core.v1.Pod,
         client: any MirrorPodClient,
@@ -238,10 +238,10 @@ public actor PodController {
         guard let uid = pod.metadata?.uid,
               let name = pod.metadata?.name else { return }
         let namespace = pod.metadata?.namespace ?? "kube-system"
-        // static pod → mirror 名(getPod / status PUT で使う apiserver 上の名前)。
+        // static pod → mirror name (the apiserver-side name used for getPod / status PUT).
         guard let mirrorName = apiserverPodName(for: pod) else { return }
 
-        // テスト注入可能な間隔リスト。nil のとき指数 backoff(base 2s〜max 10s)を使う。
+        // Test-injectable interval list. When nil, uses exponential backoff (base 2s–max 10s).
         let intervals: [Duration]? = retryIntervals
         let maxAttempts = intervals.map { $0.count } ?? 36
 
@@ -249,16 +249,16 @@ public actor PodController {
         while attempt < maxAttempts {
             guard !Task.isCancelled else { break }
 
-            // mirror pod 作成(冪等。create 失敗は握りつぶす)。
+            // Create mirror pod (idempotent; swallow create failures).
             await ensureMirrorPod(pod: pod, client: client)
 
-            // mirror pod が apiserver に実在するか明示確認する。
-            // updatePodStatus は getPod 404 を黙って return するため、それを早期終了の
-            // 証拠にはできない(mirror pod 未作成のまま break してしまう)。
-            // mirror 名で getPod が成功する=create が apiserver に届いた、を終了条件にする。
+            // Explicitly confirm that the mirror pod exists in the apiserver.
+            // updatePodStatus silently returns on 404, so it cannot be used as proof of early exit
+            // (it would break without creating the mirror pod).
+            // Use "getPod by mirror name succeeds = create reached the apiserver" as the exit condition.
             let mirrorExists = (try? await podClient.getPod(namespace: namespace, name: mirrorName)) != nil
             if mirrorExists {
-                // 現在の runtime status を push してから break する。
+                // Push the current runtime status before breaking.
                 if let status = try? await podRuntime.getPodStatus(uid: uid),
                    status.phase == "Running" || status.phase == "Succeeded" || status.phase == "Failed" {
                     try? await updatePodStatus(pod: pod, runtimeStatus: status)
@@ -268,7 +268,7 @@ public actor PodController {
                 return
             }
 
-            // mirror pod まだ不在(getPod 404)→ break せず backoff して再試行。
+            // Mirror pod not yet present (getPod 404) → do not break; backoff and retry.
             logger.debug("PodController: mirror pod not yet present, will retry",
                          metadata: ["name": .string(name), "attempt": .stringConvertible(attempt + 1)])
 
@@ -277,7 +277,7 @@ public actor PodController {
             if let intervals {
                 sleepDuration = intervals[attempt]
             } else {
-                // 指数 backoff: 2s * 2^attempt、上限 10s
+                // Exponential backoff: 2s * 2^attempt, capped at 10s
                 let expSeconds = min(2 * (1 << min(attempt, 10)), 10)
                 sleepDuration = .seconds(expSeconds)
             }
@@ -291,8 +291,8 @@ public actor PodController {
         }
     }
 
-    /// mirror pod を apiserver に best-effort POST する。
-    /// 失敗しても static pod の動作には影響しない(完全にデカップルした背景処理)。
+    /// Best-effort POST of a mirror pod to the apiserver.
+    /// Failures do not affect static pod operation (fully decoupled background process).
     private func ensureMirrorPod(pod: core.v1.Pod, client: any MirrorPodClient) async {
         guard let name = pod.metadata?.name else { return }
         let namespace = pod.metadata?.namespace ?? "kube-system"
@@ -302,14 +302,14 @@ public actor PodController {
             ?? pod.metadata?.uid
             ?? UUID().uuidString
 
-        // architect が付与済みのアノテーションは二重付与しない
+        // Do not duplicate annotations already set by the architect
         if annotations[StaticPodSource.MirrorAnnotation.mirror] == nil {
             annotations[StaticPodSource.MirrorAnnotation.mirror] = stableUID
         }
         if annotations[StaticPodSource.MirrorAnnotation.source] == nil {
             annotations[StaticPodSource.MirrorAnnotation.source] = "file"
         }
-        // hash はソースが付与済みでなければスキップ(バイト列が不明なため)
+        // Skip hash unless the source has already set it (byte sequence is unknown)
 
         let mirrorName = StaticPodSource.mirrorPodName(
             staticPodName: name, nodeName: config.nodeName)
@@ -317,7 +317,7 @@ public actor PodController {
         var mirrorMeta = pod.metadata ?? meta.v1.ObjectMeta()
         mirrorMeta.name = mirrorName
         mirrorMeta.namespace = namespace
-        mirrorMeta.uid = nil            // apiserver が採番する
+        mirrorMeta.uid = nil            // assigned by the apiserver
         mirrorMeta.resourceVersion = nil
         mirrorMeta.annotations = annotations
 
@@ -357,37 +357,38 @@ public actor PodController {
         }
     }
 
-    /// Pod の追加・変更を処理する。
+    /// Handles Pod add and update events.
     private func reconcilePod(_ pod: core.v1.Pod) async throws {
         guard let uid = pod.metadata?.uid,
               let namespace = pod.metadata?.namespace,
               let name = pod.metadata?.name else { return }
 
-        // mirror pod (kubernetes.io/config.mirror アノテーション付き) は apiserver 可視化用の
-        // 影武者であり、実体は static pod ソース経由 (決定論的 UID) で既に起動済み。
-        // apiserver watch で戻ってきた mirror pod を再 startPod すると、static pod 本体と
-        // 同じ固定 IP で二重起動して両者が衝突・死亡する。mirror pod は VM を持たないため
-        // ここで早期 return する (status push は handleReadinessChange が mirror 名宛てに別途行う)。
-        // 注: static pod ソースが emit するイベント側 pod には mirror アノテーションは付かない
-        //     (StaticPodSource.scan は本体に source/hash/static-pod のみ付与し、mirror は別コピー)。
+        // Mirror pods (with the kubernetes.io/config.mirror annotation) are apiserver-visible
+        // shadows; the real instance is already running via the static pod source (deterministic UID).
+        // Re-calling startPod for a mirror pod returned by an apiserver watch would double-start it
+        // on the same fixed IP as the static pod itself, causing both to collide and die.
+        // Mirror pods have no VM, so return early here
+        // (status push is handled separately by handleReadinessChange addressed to the mirror name).
+        // Note: pods emitted as events by the static pod source carry no mirror annotation
+        //       (StaticPodSource.scan attaches only source/hash/static-pod to the real pod; mirror is a separate copy).
         if pod.metadata?.annotations?[StaticPodSource.MirrorAnnotation.mirror] != nil {
             logger.debug("PodController: skipping mirror pod (apiserver-visible shadow of static pod)",
                          metadata: ["namespace": .string(namespace), "name": .string(name)])
             return
         }
 
-        // 注: kube-system 等の system namespace でも通常 Pod (ingress controller 等) は処理する。
-        // static pod 本体/mirror の二重起動は直前の mirror pod skip が防ぐ。
-        // VM 非対応 DaemonSet (kindnet 等) の混在は別ホスト運用で回避する方針 (overlay-e2e-gotchas)。
+        // Note: regular Pods (e.g., ingress controllers) are processed even in system namespaces like kube-system.
+        // Double-starting the static pod body/mirror is prevented by the mirror pod skip above.
+        // Non-VM DaemonSets (e.g., kindnet) are handled by running them on a separate host (overlay-e2e-gotchas).
 
-        // deletionTimestamp がセットされていたら graceful 削除フロー
+        // If deletionTimestamp is set, follow the graceful deletion flow
         if pod.metadata?.deletionTimestamp != nil {
             logger.info("PodController: deletionTimestamp detected",
                         metadata: ["namespace": .string(namespace), "name": .string(name)])
-            // PodRuntime に pod が存在しない場合は既に停止済み。
-            // Succeeded の status が既に PUT 済みのため再度 stop → status PUT は不要。
-            // この確認なしで stopPodGracefully を呼ぶと、PUT が watch イベントを起こして
-            // deletionTimestamp ループになる。
+            // If the Pod does not exist in PodRuntime it is already stopped.
+            // A Succeeded status has already been PUT, so another stop → status PUT is unnecessary.
+            // Calling stopPodGracefully without this check would trigger a watch event from the PUT
+            // and create a deletionTimestamp loop.
             let existingStatus = try? await podRuntime.getPodStatus(uid: uid)
             guard existingStatus != nil else {
                 logger.debug("PodController: pod already stopped, skipping",
@@ -399,7 +400,7 @@ public actor PodController {
             return
         }
 
-        // 非対応フィールドのバリデーション
+        // Validate unsupported fields
         if let reason = validatePodSpec(pod) {
             logger.warning("PodController: unsupported field, failing pod",
                            metadata: ["uid": .string(uid), "reason": .string(reason)])
@@ -409,10 +410,10 @@ public actor PodController {
             return
         }
 
-        // 既に Running / Succeeded / Failed なら何もしない(冪等)
-        // Succeeded/Failed は restartPolicy: Never の Pod が正常/異常終了した後の終端状態。
-        // shim が停止して getPodStatus が nil を返しても、K8s 側の phase が既に Succeeded/Failed
-        // なら再起動しない。
+        // No-op if already Running / Succeeded / Failed (idempotent)
+        // Succeeded/Failed are terminal states after a restartPolicy: Never Pod completes normally or abnormally.
+        // Even if the shim stops and getPodStatus returns nil, do not restart
+        // if the K8s-side phase is already Succeeded/Failed.
         let podPhase = pod.status?.phase ?? ""
         if podPhase == "Succeeded" || podPhase == "Failed" {
             return
@@ -420,18 +421,18 @@ public actor PodController {
         if let status = try await podRuntime.getPodStatus(uid: uid) {
             switch status.phase {
             case "Pending":
-                // startPod または restart が進行中 — 何もしない
+                // startPod or restart is in progress — do nothing
                 return
             case "Running":
-                // Running — status を PUT して restartCount などを最新化する
+                // Running — PUT status to refresh restartCount etc.
                 try await updatePodStatus(pod: pod, runtimeStatus: status)
                 return
             case "Succeeded":
-                // 全コンテナが正常終了 — phase を Succeeded に PUT して終わり
+                // All containers exited normally — PUT phase as Succeeded and finish
                 try await updatePodStatus(pod: pod, runtimeStatus: status)
                 return
             case "Failed":
-                // コンテナが異常終了 — phase を Failed に PUT して終わり
+                // Container exited abnormally — PUT phase as Failed and finish
                 try await updatePodStatus(pod: pod, runtimeStatus: status)
                 return
             default:
@@ -439,18 +440,18 @@ public actor PodController {
             }
         }
 
-        // Pod を起動する
+        // Start the Pod
         try await startPod(pod)
     }
 
-    /// Pod の削除を処理する。
+    /// Handles Pod deletion events.
     private func reconcileDeletedPod(_ pod: core.v1.Pod) async throws {
         guard let uid = pod.metadata?.uid else { return }
         let gracePeriod = Duration.seconds(Int(pod.spec?.terminationGracePeriodSeconds ?? 30))
         do {
             try await podRuntime.stopPod(uid: uid, gracePeriod: gracePeriod)
         } catch PodRuntimeError.podNotFound {
-            // 既に停止済みなので無視
+            // Already stopped — ignore
         }
     }
 
@@ -461,15 +462,15 @@ public actor PodController {
               let namespace = pod.metadata?.namespace,
               let name = pod.metadata?.name else { return }
 
-        // emitEvent は best-effort。await しないことで apiserver 不在でもブロックしない。
+        // emitEvent is best-effort. Not awaited so apiserver absence does not block.
         Task { try? await self.emitEvent(pod: pod, reason: "Pulling", message: "Pulling images", eventType: "Normal") }
 
-        // Step 1: IP を先に確保する。downwardAPI status.podIP の fieldRef 解決に podIP が必要なため。
-        // static pod (annotation kanata.io/static-pod-ip) は採番せず固定 IP を予約する
-        // (ADR-0014 案B: vmnet 固定 IP。CP は podSubnet 内の決め打ち IP でリッスンする)。
+        // Step 1: Reserve an IP first. podIP is needed for downwardAPI status.podIP fieldRef resolution.
+        // Static pods (annotation kanata.io/static-pod-ip) reserve a fixed IP without allocating one
+        // (ADR-0014 option B: vmnet fixed IP. CP listens on a hardcoded IP within the podSubnet).
         let podIP: String
         if let fixedIP = pod.metadata?.annotations?["kanata.io/static-pod-ip"], !fixedIP.isEmpty {
-            // 固定 IP を IP プールに登録して採番時の二重払い出しを防ぐ
+            // Register the fixed IP in the IP pool to prevent double-allocation
             await podRuntime.reservePodIP(fixedIP)
             podIP = fixedIP
             logger.info("PodController: using static pod fixed IP",
@@ -487,8 +488,8 @@ public actor PodController {
             }
         }
 
-        // Step 2: projected SA token が必要な場合は TokenManager を起動してトークンを先取得する。
-        // saTokens は audience → JWT トークン のマップ。
+        // Step 2: If a projected SA token is required, start the TokenManager and pre-fetch the token.
+        // saTokens is a map of audience → JWT token.
         let saTokens: [String: String]
         if podNeedsServiceAccountToken(pod) {
             let saName = pod.spec?.serviceAccountName ?? "default"
@@ -503,8 +504,8 @@ public actor PodController {
                 rawRestClient: rawRestClient,
                 logger: logger
             )
-            // 最初のトークン発行を待つ。
-            // AsyncStream で TokenManager → PodController にトークンを渡す。
+            // Wait for the first token to be issued.
+            // Tokens are passed from TokenManager → PodController via an AsyncStream.
             let (firstTokenStream, firstTokenContinuation) =
                 AsyncStream<[String: String]>.makeStream()
             let task = Task {
@@ -514,7 +515,7 @@ public actor PodController {
             }
             tokenManagerTasks[uid] = task
 
-            // 最初のトークンが来るまで待つ
+            // Wait until the first token arrives
             var firstTokens: [String: String]? = nil
             for await t in firstTokenStream {
                 firstTokens = t
@@ -534,8 +535,8 @@ public actor PodController {
             saTokens = [:]
         }
 
-        // Step 3: Resolver で ConfigMap/Secret/env/downwardAPI/volume を解決する。
-        // 失敗時は確保した IP を解放し Pod を Pending 維持する。
+        // Step 3: Resolve ConfigMap/Secret/env/downwardAPI/volume via Resolver.
+        // On failure, release the reserved IP and keep the Pod in Pending.
         let spec: PodSpec
         do {
             let resolved = try await resolver.resolve(pod: pod, podIP: podIP, saTokens: saTokens)
@@ -567,9 +568,9 @@ public actor PodController {
         Task { try? await self.emitEvent(pod: pod, reason: "Pulled", message: "Images pulled", eventType: "Normal") }
         Task { try? await self.emitEvent(pod: pod, reason: "Created", message: "Pod VM created", eventType: "Normal") }
 
-        // N-7: nodeNetworkContext は init で注入済み。自ノードの gateway IP/UID を渡す。
-        // CP 静的 Pod (kanata.io/static-pod: "true") は vmnet host bridge (.1) を gateway に使う。
-        // これにより ホスト APIServerProxy が apiserver VM に直接 ARP/TCP 接続できる。
+        // N-7: nodeNetworkContext is injected at init. Pass this node's gateway IP/UID.
+        // CP static Pods (kanata.io/static-pod: "true") use the vmnet host bridge (.1) as the gateway.
+        // This allows the host APIServerProxy to connect to the apiserver VM directly via ARP/TCP.
         let isStaticPod = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
         let nodeContext = isStaticPod
             ? NodeNetworkContext(gatewayIP: nodeNetworkContext.gatewayIP,
@@ -590,7 +591,7 @@ public actor PodController {
         Task { try? await self.emitEvent(pod: pod, reason: "Started", message: "Pod VM started", eventType: "Normal") }
         try await updatePodStatus(pod: pod, runtimeStatus: status)
 
-        // probe を開始する。ExecRunner がなければ probe は実行しない。
+        // Start probes. Probes are not run if no ExecRunner is available.
         if let runner = execRunner, let usablePodIP = status.podIP {
             await startProbes(pod: pod, podUID: uid, podIP: usablePodIP, execRunner: runner)
         }
@@ -604,7 +605,7 @@ public actor PodController {
         podIP: String,
         execRunner: any ExecRunner
     ) async {
-        // readiness がある場合は「未確認=NotReady」として初期化する
+        // If readiness probes are configured, initialize state as "unchecked = NotReady"
         let containers = pod.spec?.containers ?? []
         var readinessInit: [String: Bool] = [:]
         for c in containers {
@@ -649,13 +650,13 @@ public actor PodController {
                     metadata: ["uid": .string(podUID), "container": .string(containerName),
                                "ready": .stringConvertible(ready), "allReady": .stringConvertible(allReady)])
 
-        // Pod status を更新して Ready condition を反映する
+        // Update Pod status to reflect the Ready condition
         guard let namespace = pod.metadata?.namespace,
               let apiserverName = apiserverPodName(for: pod) else { return }
         do {
             let currentPod = try await podClient.getPod(namespace: namespace, name: apiserverName)
             if let status = try await podRuntime.getPodStatus(uid: podUID) {
-                // readiness を runtimeStatus に反映させた形で PUT する
+                // PUT with readiness reflected in runtimeStatus
                 var adjustedStatus = status
                 adjustedStatus = PodRuntimeStatus(
                     podUID: podUID,
@@ -685,7 +686,7 @@ public actor PodController {
 
     // MARK: - SA Token helpers
 
-    /// Pod が serviceAccountToken projected volume ソースを持つか判定する。
+    /// Returns whether the Pod has a serviceAccountToken projected volume source.
     private func podNeedsServiceAccountToken(_ pod: core.v1.Pod) -> Bool {
         for vol in pod.spec?.volumes ?? [] {
             if let proj = vol.projected {
@@ -697,27 +698,27 @@ public actor PodController {
         return false
     }
 
-    /// Pod の projected volumes から ServiceAccountToken の audience を収集する。
+    /// Collects ServiceAccountToken audiences from the Pod's projected volumes.
     ///
-    /// audience が明示されていない場合は空文字 `""` を sentinel として使い、
-    /// TokenManager に「apiserver のデフォルト audience を使う」ことを伝える。
-    /// "kubernetes.io" を代入しないのは NodeRestriction が
-    /// 「要求 audience ⊆ Pod volume 宣言 audience」を強制するため(M12 修正)。
+    /// When no audience is explicitly specified, the empty string `""` is used as a sentinel
+    /// to tell TokenManager to use the apiserver's default audience.
+    /// "kubernetes.io" is not substituted because NodeRestriction enforces
+    /// "requested audience ⊆ Pod volume declared audience" (M12 fix).
     private func collectSATokenAudiences(_ pod: core.v1.Pod) -> [String] {
         var audiences: [String] = []
         for vol in pod.spec?.volumes ?? [] {
             if let proj = vol.projected {
                 for src in proj.sources ?? [] {
                     if let sat = src.serviceAccountToken {
-                        // audience 未指定のとき "kubernetes.io" を代入しない。
-                        // 空文字 "" を sentinel にして TokenRequest の audiences フィールドを省略させる。
+                        // Do not substitute "kubernetes.io" when audience is unspecified.
+                        // Use empty string "" as a sentinel to omit the audiences field in TokenRequest.
                         audiences.append(sat.audience ?? "")
                     }
                 }
             }
         }
-        // volumes が空 / projected がない場合でもデフォルト SA token を発行するため
-        // sentinel "" を返す(TokenRequest は audiences 省略 → apiserver デフォルト適用)。
+        // Even when volumes are empty or no projected volume exists, return sentinel ""
+        // so a default SA token is issued (TokenRequest omits audiences → apiserver applies default).
         return audiences.isEmpty ? [""] : audiences
     }
 
@@ -726,11 +727,11 @@ public actor PodController {
               let namespace = pod.metadata?.namespace,
               let name = pod.metadata?.name else { return }
 
-        // probe を停止する
+        // Stop probes
         await probeController.stopProbes(podUID: uid)
         containerReadiness.removeValue(forKey: uid)
 
-        // TokenManager を停止する
+        // Stop the TokenManager
         tokenManagerTasks[uid]?.cancel()
         tokenManagerTasks.removeValue(forKey: uid)
 
@@ -740,9 +741,9 @@ public actor PodController {
         do {
             try await podRuntime.stopPod(uid: uid, gracePeriod: gracePeriod)
         } catch PodRuntimeError.podNotFound {
-            // 既に停止済みなので無視
+            // Already stopped — ignore
         }
-        // VM 停止完了後に status を Succeeded に更新する。
+        // After the VM stops, update status to Succeeded.
         let succeeded = PodRuntimeStatus(
             podUID: uid,
             phase: "Succeeded",
@@ -751,10 +752,10 @@ public actor PodController {
             startTime: nil
         )
         try await updatePodStatus(pod: pod, runtimeStatus: succeeded)
-        // kube-apiserver に Pod の削除を完了させる。
-        // virtual kubelet は stopPod 完了後に Pod を自分で DELETE することで
-        // kube-apiserver が Pod オブジェクトを削除する。
-        // (phase: Succeeded の PUT だけでは kube-apiserver は Pod を自動削除しない)
+        // Signal kube-apiserver to complete Pod deletion.
+        // As a virtual kubelet, we DELETE the Pod ourselves after stopPod completes,
+        // which causes kube-apiserver to remove the Pod object.
+        // (A PUT of phase: Succeeded alone does not cause kube-apiserver to auto-delete the Pod)
         do {
             try await podClient.deletePod(namespace: namespace, name: name)
             logger.info("PodController: pod deleted from apiserver",
@@ -768,7 +769,7 @@ public actor PodController {
 
     // MARK: - Pod status PUT
 
-    /// Pod status を raw JSON PUT で更新する。409 conflict は 5 回リトライ。
+    /// Updates Pod status via raw JSON PUT. Retries up to 5 times on 409 conflict.
     private func updatePodStatus(pod: core.v1.Pod, runtimeStatus: PodRuntimeStatus) async throws {
         guard let namespace = pod.metadata?.namespace,
               let apiserverName = apiserverPodName(for: pod) else { return }
@@ -824,14 +825,15 @@ public actor PodController {
 
         func buildContainerStatusEntry(_ cs: ContainerRuntimeStatus) -> [String: Any] {
             var stateDict: [String: Any] = [:]
-            // state(running/waiting/terminated)は readiness とは独立。
-            // readiness probe 失敗中でもコンテナは「走っている」ので state.running のまま、
-            // ready フィールドだけ false にする(K8s と同じ)。terminated を一度 PUT すると
-            // apiserver が non-terminated への遷移を拒否する(HTTP 422)ため特に重要。
+            // state (running/waiting/terminated) is independent of readiness.
+            // Even while a readiness probe is failing the container is still "running",
+            // so keep state.running and only set ready to false (same as K8s).
+            // This is especially important because once terminated is PUT,
+            // the apiserver rejects transitions back to non-terminated (HTTP 422).
             if runtimeStatus.phase == "Running", let startedAt = cs.startedAt {
                 stateDict["running"] = ["startedAt": iso8601String(startedAt)] as [String: Any]
             } else if cs.lastExitCode != nil, cs.startedAt == nil {
-                // 再起動の合間(未起動 + 前回終了情報あり)= CrashLoopBackOff 待機中
+                // Between restarts (not yet started + previous exit info present) = waiting in CrashLoopBackOff
                 stateDict["waiting"] = [
                     "reason": "CrashLoopBackOff",
                     "message": "back-off restarting failed container",
@@ -851,7 +853,7 @@ public actor PodController {
                 "containerID": cs.containerID,
                 "state": stateDict,
             ]
-            // lastState.terminated: 再起動後のみ前インスタンスの終了情報を付加する
+            // lastState.terminated: attach previous instance's exit info only after a restart
             if let exitCode = cs.lastExitCode {
                 var lastTerminated: [String: Any] = ["exitCode": Int(exitCode), "reason": "Error"]
                 if let finishedAt = cs.lastFinishedAt {
@@ -881,13 +883,13 @@ public actor PodController {
         }
 
         // conditions
-        // readiness probe がある場合は containerReadiness で判定する。
-        // probe がない(containerReadiness[uid] == nil)場合は phase だけで判定する。
+        // When readiness probes are configured, evaluate using containerReadiness.
+        // When no probe is configured (containerReadiness[uid] == nil), evaluate by phase alone.
         let uid = runtimeStatus.podUID
         let isRunning = runtimeStatus.phase == "Running"
         let containersReady: Bool
         if let readiness = containerReadiness[uid] {
-            // readiness probe が設定されているコンテナが全て ready かつ Running
+            // All containers with readiness probes configured are ready and Running
             containersReady = isRunning && readiness.values.allSatisfy { $0 }
         } else {
             containersReady = isRunning
@@ -901,10 +903,10 @@ public actor PodController {
             ["type": "PodScheduled", "status": "True", "lastTransitionTime": now] as [String: Any],
         ]
 
-        // /status サブリソースへの PUT でも metadata の labels/annotations は body の値で
-        // 上書きされる(K8s PrepareForUpdate の挙動)。
-        // labels が欠落すると Service selector がマッチせず endpoint に追加されない。
-        // real kubelet と同様に既存 labels/annotations を metadata に含める。
+        // Even a PUT to the /status subresource overwrites metadata labels/annotations
+        // with the body values (K8s PrepareForUpdate behavior).
+        // Missing labels cause Service selectors to not match and the endpoint to be excluded.
+        // Include existing labels/annotations in metadata, as a real kubelet does.
         var metadata: [String: Any] = [
             "name": name,
             "namespace": namespace,
@@ -934,18 +936,19 @@ public actor PodController {
         let uid = pod.metadata?.uid ?? ""
         let now = Date()
 
-        // K8s 慣例: metadata.name = "<involvedObject.name>.<16進ミリ秒タイムスタンプ>"
+        // K8s convention: metadata.name = "<involvedObject.name>.<hex millisecond timestamp>"
         let eventName = "\(podName).\(String(UInt64(now.timeIntervalSince1970 * 1000), radix: 16))"
         let nowStr = iso8601String(now)
 
-        // SwiftkubeClient の create は内部バリデーションが metadata.name を要求するが
-        // 実際の HTTP リクエスト構築時に弾かれる(M3 から全件 badRequest)。
-        // Node status PUT と同じく rawRestClient で直接 POST する。
+        // SwiftkubeClient's create requires metadata.name in its internal validation,
+        // but it is rejected at HTTP request construction time (all requests return badRequest since M3).
+        // Use rawRestClient to POST directly, as with Node status PUT.
         //
-        // eventTime は MicroTime 型(マイクロ秒 6 桁 .000000Z 必須)で、
-        // iso8601String が返す秒精度 "...Z" を送ると API が 400 を返す(M1 Lease で同問題)。
-        // firstTimestamp/lastTimestamp は Time 型(秒精度)なので iso8601String のままで OK。
-        // eventTime は optional なので省略する。
+        // eventTime is a MicroTime type (requires 6-digit microsecond ".000000Z" suffix);
+        // sending the second-precision "...Z" from iso8601String causes the API to return 400
+        // (same problem seen with M1 Lease).
+        // firstTimestamp/lastTimestamp are Time types (second precision), so iso8601String is fine.
+        // eventTime is optional, so omit it.
         let body: [String: Any] = [
             "apiVersion": "v1",
             "kind": "Event",
@@ -997,22 +1000,22 @@ public actor PodController {
 
     // MARK: - Unsupported field validation
 
-    /// README §スコープ外 の非対応フィールドを検出する。
-    /// 問題があれば理由文字列、なければ nil を返す。
+    /// Detects unsupported fields listed in README §Out of scope.
+    /// Returns a reason string if a problem is found, or nil otherwise.
     func validatePodSpec(_ pod: core.v1.Pod) -> String? {
         guard let spec = pod.spec else { return nil }
 
-        // static pod (kubeadm 準拠 CP) は hostNetwork:true と hostPath(PKI マウント)を持つ。
-        // これらは CP として必要な構成なのでバリデーションを通す。
-        // 通常 Pod では従来どおり Failed のまま(回帰防止)。
+        // Static pods (kubeadm-compliant CP) use hostNetwork:true and hostPath (PKI mounts).
+        // These are required for CP operation, so they pass validation.
+        // Regular Pods continue to fail as before (regression guard).
         let isStaticPod = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
 
-        // hostNetwork / hostPID / hostIPC
+        // hostNetwork / hostPID / hostIPC checks
         if spec.hostNetwork == true && !isStaticPod { return "hostNetwork is not supported" }
         if spec.hostPID == true { return "hostPID is not supported" }
         if spec.hostIPC == true { return "hostIPC is not supported" }
 
-        // コンテナ単位の非対応フィールド
+        // Per-container unsupported fields
         for c in spec.containers + (spec.initContainers ?? []) {
             if let sc = c.securityContext {
                 if sc.privileged == true {
@@ -1028,7 +1031,7 @@ public actor PodController {
                     return "seLinuxOptions in container '\(c.name)' is not supported"
                 }
             }
-            // hostPath ボリューム。static pod(PKI マウント等)では許可する。
+            // hostPath volumes. Permitted for static pods (PKI mounts etc.).
             if !isStaticPod {
                 for vm in c.volumeMounts ?? [] {
                     let volName = vm.name
@@ -1040,7 +1043,7 @@ public actor PodController {
             }
         }
 
-        // Pod レベルの securityContext
+        // Pod-level securityContext
         if let psc = spec.securityContext {
             if psc.seccompProfile != nil { return "pod seccompProfile is not supported" }
             if psc.seLinuxOptions != nil { return "pod seLinuxOptions is not supported" }
@@ -1051,18 +1054,18 @@ public actor PodController {
 
     // MARK: - Helpers
 
-    /// pod が apiserver 上で登録されている名前を返す。
-    /// static pod(annotation kanata.io/static-pod == "true")は mirror pod 名
-    /// `<staticPodName>-<nodeName>`、それ以外はローカル名そのまま。
+    /// Returns the name under which the pod is registered in the apiserver.
+    /// For static pods (annotation kanata.io/static-pod == "true"), returns the mirror pod name
+    /// `<staticPodName>-<nodeName>`; otherwise returns the local name as-is.
     ///
-    /// 冪等性: 名前が既に `-<nodeName>` で終わっている場合は再付与しない。
-    /// これにより handleReadinessChange が getPod で取得した mirror pod を
-    /// updatePodStatus に渡しても二重接尾辞が付かない。
+    /// Idempotency: if the name already ends with `-<nodeName>`, the suffix is not appended again.
+    /// This prevents a double suffix when handleReadinessChange passes a mirror pod
+    /// fetched via getPod to updatePodStatus.
     func apiserverPodName(for pod: core.v1.Pod) -> String? {
         guard let name = pod.metadata?.name else { return nil }
         let isStatic = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
         guard isStatic else { return name }
-        // 既に mirror 名(末尾が -<nodeName>)なら冪等にそのまま返す
+        // Already a mirror name (ending with -<nodeName>) — return as-is (idempotent)
         let suffix = "-\(config.nodeName)"
         if name.hasSuffix(suffix) { return name }
         return StaticPodSource.mirrorPodName(staticPodName: name, nodeName: config.nodeName)

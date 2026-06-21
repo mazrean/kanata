@@ -15,8 +15,8 @@ import SwiftkubeModel
 
 // MARK: - KubernetesClient adapter for MirrorPodClient
 
-/// KubernetesClient を MirrorPodClient として使えるようにする adapter。
-/// static pod mirror pod の POST/DELETE に使う。
+/// Adapter that allows KubernetesClient to be used as a MirrorPodClient.
+/// Used for POST/DELETE of static pod mirror pods.
 extension KubernetesClient: MirrorPodClient {
     public func createPod(namespace: String, _ pod: core.v1.Pod) async throws -> core.v1.Pod {
         try await namespaceScoped(for: core.v1.Pod.self).create(inNamespace: .namespace(namespace), pod)
@@ -30,7 +30,7 @@ extension KubernetesClient: MirrorPodClient {
                 options: meta.v1.DeleteOptions(gracePeriodSeconds: 0)
             )
         } catch let error as SwiftkubeClientError {
-            // 404 は無視 (mirror pod が既に削除済みの場合)
+            // Ignore 404 (mirror pod may already be deleted)
             if case .statusError(let status) = error, status.code == 404 { return }
             throw error
         }
@@ -87,22 +87,22 @@ struct RunNode: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "run-node",
         abstract: "Run the kanata node agent (internal — invoked by launchd).",
-        // 内部コマンドであることを明示; `kanata --help` に表示させない (ADR §C-6)
+        // Marked as internal; hidden from `kanata --help` (ADR §C-6)
         shouldDisplay: false
     )
 
-    // self-host 判定のセンチネル定数: `--kubeconfig` のデフォルト値を一箇所で定義する。
-    // self-host 判定は `kubeconfig == RunNode.defaultKubeconfigPath` で実値比較するため、
-    // このデフォルト値が変わるならば判定ロジックも連動して変わる。
+    // Sentinel constant for self-host detection: defines the default value of `--kubeconfig` in one place.
+    // The self-host check is a literal comparison `kubeconfig == RunNode.defaultKubeconfigPath`,
+    // so if this default changes, the detection logic must change with it.
     static let defaultKubeconfigPath: String = "\(NSHomeDirectory())/.kube/config"
 
     // MARK: - Cluster-aware flag (ADR §C-6, §G-1)
 
-    /// per-cluster 名。launchd から起動される内部コマンドのため必須。
+    /// Per-cluster name. Required because this is an internal command launched by launchd.
     @Option(help: "Cluster name (required when launched by launchd).")
     var cluster: String
 
-    // MARK: - Existing flags (すべて既存フラグを維持; 後方互換)
+    // MARK: - Existing flags (all preserved as-is for backward compatibility)
 
     @Option(help: "Path to the Linux kernel image.")
     var kernelPath: String = ".artifacts/kernel/vmlinux"
@@ -128,7 +128,7 @@ struct RunNode: AsyncParsableCommand {
     @Option(help: "Directory containing the gw-image OCI layout (default: auto-detect brew/dev layout).")
     var gwImageDir: String = ""
 
-    // デフォルトは ~/.kanata/run (非 root で書ける)。M8 launchd 化後は /var/run/kanata に変更。
+    // Default is ~/.kanata/run (writable without root). After M8 launchd integration, this will change to /var/run/kanata.
     @Option(help: "Run directory for shim sockets and PID files (default: ~/.kanata/run).")
     var runDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/run"
 
@@ -138,82 +138,83 @@ struct RunNode: AsyncParsableCommand {
     @Option(help: "Path to the NAT-enabled kernel image for the gateway VM (default: .artifacts/nat-kernel/vmlinux).")
     var natKernelPath: String = ".artifacts/nat-kernel/vmlinux"
 
-    /// 認可モード。
-    ///   none    = 全エンドポイント無認証(デフォルト・回帰防止)
-    ///   enforce = Bearer token を Kubernetes TokenReview API で検証する(m9 互換)
-    ///   rbac    = enforce + SubjectAccessReview で 403 も返す
+    /// Authorization mode.
+    ///   none    = all endpoints unauthenticated (default; regression guard)
+    ///   enforce = validates Bearer token via the Kubernetes TokenReview API (m9-compatible)
+    ///   rbac    = enforce + SubjectAccessReview (also returns 403)
     @Option(help: "Authentication mode: none (default), enforce (TokenReview), or rbac (TokenReview + SubjectAccessReview).")
     var authMode: String = "none"
 
-    /// CSR モード。
-    ///   off = 自己署名証明書を使う(デフォルト・回帰防止)
-    ///   on  = Kubernetes kubelet-serving CSR を使って CA 署名証明書を取得する
+    /// CSR mode.
+    ///   off = use a self-signed certificate (default; regression guard)
+    ///   on  = obtain a CA-signed certificate via the Kubernetes kubelet-serving CSR
     @Option(help: "CSR mode: off (default, self-signed) or on (kubelet-serving CSR).")
     var csrMode: String = "off"
 
-    /// Bootstrap モード。
-    ///   off = admin kubeconfig を使う(デフォルト・回帰防止)
-    ///   on  = bootstrap token で client CSR を提出し node client cert を取得して
-    ///         以降の全 apiserver アクセスを system:node:<nodeName> identity で行う
+    /// Bootstrap mode.
+    ///   off = use admin kubeconfig (default; regression guard)
+    ///   on  = submit a client CSR with a bootstrap token, acquire a node client cert,
+    ///         and use the system:node:<nodeName> identity for all subsequent apiserver access
     @Option(help: "Bootstrap mode: off (default, admin kubeconfig) or on (client CSR bootstrap for node identity).")
     var bootstrapMode: String = "off"
 
-    /// Bootstrap token(bootstrap-mode=on のとき必須)。
-    /// `kubeadm token create --ttl=0` で発行した <id>.<secret> 形式の文字列。
+    /// Bootstrap token (required when bootstrap-mode=on).
+    /// A string in <id>.<secret> format issued by `kubeadm token create --ttl=0`.
     @Option(help: "Bootstrap token for client CSR (required when bootstrap-mode=on).")
     var bootstrapToken: String = ""
 
-    /// static pod manifest ディレクトリ。指定しない場合は static pod 機能を無効にする。
-    /// CP bootstrap スクリプトが生成した manifest をここに置く。
+    /// Static pod manifest directory. If not specified, the static pod feature is disabled.
+    /// Manifests generated by the CP bootstrap script are placed here.
     @Option(help: "Directory to watch for static pod manifests (disabled if not set).")
     var staticPodPath: String = ""
 
-    /// 埋め込み CP static pod を自動展開するかどうか。
-    ///   on  (デフォルト) = 埋め込みテンプレートを --cp-manifest-dir に展開して読む。
-    ///   off             = 埋め込み展開を行わない (--static-pod-path が別途指定されている場合も同様)。
+    /// Whether to automatically materialize embedded CP static pods.
+    ///   on  (default) = materialize embedded templates into --cp-manifest-dir and read from there.
+    ///   off           = do not materialize embedded manifests (also applies when --static-pod-path is specified separately).
     @Option(help: "Control plane embedded manifest mode: on (default, materialize embedded CP manifests) or off.")
     var controlPlane: String = "on"
 
-    /// 埋め込み CP manifest を展開するディレクトリ (controlPlane=on 時のみ使用)。
+    /// Directory where embedded CP manifests are materialized (used only when controlPlane=on).
     @Option(help: "Directory where embedded CP manifests are materialized (default: ~/.kanata/static-pods).")
     var cpManifestDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/static-pods"
 
-    /// CP コンポーネントが参照する PKI ディレクトリ (証明書・kubeconfig)。
+    /// PKI directory referenced by CP components (certificates and kubeconfig).
     @Option(help: "PKI directory for CP components (certs/kubeconfig, default: ~/.kanata/pki).")
     var cpPkiDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/pki"
 
-    /// kube-apiserver の Pod IP。空の場合は podSubnet の .2 を使う。
+    /// Pod IP for kube-apiserver. If empty, the .2 address of podSubnet is used.
     @Option(help: "kube-apiserver Pod IP (default: podSubnet .2, e.g. 192.168.200.2).")
     var cpApiserverIP: String = ""
 
-    /// etcd の Pod IP。空の場合は podSubnet の .3 を使う。
+    /// Pod IP for etcd. If empty, the .3 address of podSubnet is used.
     @Option(help: "etcd Pod IP (default: podSubnet .3, e.g. 192.168.200.3).")
     var cpEtcdIP: String = ""
 
-    /// 埋め込む kube-apiserver/controller-manager/scheduler のイメージバージョン。
+    /// Image version for the embedded kube-apiserver/controller-manager/scheduler.
     @Option(help: "Kubernetes version tag for CP component images (default: v1.36.0).")
     var cpK8sVersion: String = "v1.36.0"
 
-    /// 埋め込む etcd のイメージバージョン。
+    /// Image version for the embedded etcd.
     @Option(help: "etcd image version for CP (default: 3.5.16-0).")
     var cpEtcdVersion: String = "3.5.16-0"
 
-    /// CoreDNS Pod の固定 IP。空の場合は podSubnet の .4 を使う。
+    /// Fixed IP for the CoreDNS Pod. If empty, the .4 address of podSubnet is used.
     @Option(help: "CoreDNS Pod IP (default: podSubnet .4, e.g. 192.168.200.4).")
     var cpDnsIP: String = ""
 
-    /// CoreDNS 設定ファイルのホスト側ディレクトリ。
+    /// Host-side directory for CoreDNS config files.
     @Option(help: "Host directory for CoreDNS config files (Corefile, cluster.hosts). Default: <runDir>/coredns.")
     var cpDnsConfigDir: String = ""
 
-    /// 埋め込む CoreDNS のイメージバージョン。
+    /// Image version for the embedded CoreDNS.
     @Option(help: "CoreDNS image version for CP (default: 1.12.1).")
     var cpCoreDNSVersion: String = "1.12.1"
 
-    // MARK: - デフォルト値のセンチネル — cluster-driven overriding 判定用
+    // MARK: - Default-value sentinels — used for cluster-driven overriding detection
 
-    // 各フラグのデフォルト値を定数として保持し、ユーザーが明示指定した場合 (≠ デフォルト) は
-    // ClusterDescriptor の値より CLI フラグを優先する (ADR §G-1 後方互換)。
+    // Each flag's default value is stored as a constant. When the user explicitly provides a value
+    // (i.e., it differs from the default), the CLI flag takes precedence over ClusterDescriptor
+    // (ADR §G-1 backward compatibility).
     private static let defaultRunDir: String =
         "\(FileManager.default.homeDirectoryForCurrentUser.path)/.kanata/run"
     private static let defaultCpPkiDir: String =
@@ -227,24 +228,24 @@ struct RunNode: AsyncParsableCommand {
     mutating func run() async throws {
         // MARK: - Cluster-driven overriding (ADR §C-6, §G-1, §G-4)
         //
-        // --cluster が指定されている場合:
-        //   ClusterPaths + ClusterDescriptor をロードし、各フラグのデフォルト値を上書きする。
-        //   ユーザーが明示的に渡したフラグ (≠ デフォルト値) はそのまま維持し、後方互換を保つ。
+        // When --cluster is specified:
+        //   Load ClusterPaths + ClusterDescriptor and overwrite each flag's default value.
+        //   Flags explicitly provided by the user (≠ default value) are preserved for backward compatibility.
         //
-        // --cluster が空の場合:
-        //   外部クラスタ参加モード。今日の Kanata.run() と完全同一の経路を維持する (ADR §G-1)。
+        // When --cluster is empty:
+        //   External cluster join mode. Follows the exact same path as today's Kanata.run() (ADR §G-1).
 
-        // per-cluster PKI/kubeconfig 生成で使うパス。
-        // ClusterPaths バリデーション + パス導出
+        // Paths used for per-cluster PKI/kubeconfig generation.
+        // ClusterPaths validation + path derivation
         let paths = try ClusterPaths(name: cluster)
-        // ClusterDescriptor をロード (存在しなければ明確なエラー)
+        // Load ClusterDescriptor (produce a clear error if it does not exist)
         guard let desc = try await ClusterRegistry().get(name: cluster) else {
             throw ValidationError(
                 "cluster '\(cluster)' not found — run `kanata create cluster \(cluster)` first"
             )
         }
 
-        // デフォルト値のままであれば per-cluster 値で上書きする (明示指定は維持)
+        // Overwrite with per-cluster values where the flag is still at its default (explicit values are preserved)
         if runDir == RunNode.defaultRunDir { runDir = paths.runDir }
         if cpPkiDir == RunNode.defaultCpPkiDir { cpPkiDir = paths.pkiDir }
         if cpManifestDir == RunNode.defaultCpManifestDir { cpManifestDir = paths.staticPodsDir }
@@ -252,30 +253,30 @@ struct RunNode: AsyncParsableCommand {
         if podSubnet == RunNode.defaultPodSubnet { podSubnet = desc.subnet }
         if kubeletPort == RunNode.defaultKubeletPort { kubeletPort = desc.kubeletPort }
 
-        // per-cluster admin kubeconfig / kubeconfig 名前 (ADR §E-2)
+        // Per-cluster admin kubeconfig / kubeconfig name (ADR §E-2)
         let effectiveAdminKubeconfigPath = paths.adminKubeconfigPath
         let effectiveContextName = paths.contextName
         let effectiveKubeClusterName = paths.kubeClusterName
         let effectiveKubeUserName = paths.kubeUserName
 
-        // launchd / 手動 / e2e 全経路で run-dir を保証する(e2e スクリプトの mkdir に頼らない)。
+        // Ensure run-dir exists for all code paths: launchd, manual, and e2e (don't rely on e2e scripts' mkdir).
         try? FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
 
         bootstrapLogging()
         let logger = Logger(label: "kanata")
         logger.info("kanata \(KanataVersion.current) starting", metadata: ["node": .string(nodeName)])
 
-        // ADR-0022 (M23 Stage C): --cluster は必須。常に self-host モード (ADR §G-4)。
+        // ADR-0022 (M23 Stage C): --cluster is required. Always self-host mode (ADR §G-4).
         let isSelfHostMode = true
 
-        // M20 self-host 時は KubeConfig.from(...) より前に PKI/kubeconfig を生成し、
-        // kanata 自身が読む kubeconfig パスを admin.kubeconfig に差し替える。
-        // --kubeconfig 明示指定の場合はこのブロックをスキップする(回帰防止)。
+        // M20: In self-host mode, generate PKI/kubeconfig before KubeConfig.from(...) and
+        // switch the kubeconfig path kanata reads to admin.kubeconfig.
+        // If --kubeconfig is explicitly specified, skip this block (regression guard).
         let effectiveKubeconfigPath: String
         if isSelfHostMode {
-            // apiserverIP / etcdIP の導出 (CP materialize ブロックと同一ロジック、重複なく共有)。
-            // podSubnet は netd 整合前だが PKI/kubeconfig 生成は IP のみ必要なので問題ない。
-            // cpApiserverIP/cpEtcdIP が明示されていればそれを優先する(既存挙動を維持)。
+            // Derive apiserverIP / etcdIP (same logic as the CP materialize block; no duplication).
+            // podSubnet is pre-netd-alignment but PKI/kubeconfig generation only needs the IPs, so this is fine.
+            // If cpApiserverIP/cpEtcdIP are explicitly set, those take precedence (preserving existing behavior).
             let subnetParts = podSubnet.components(separatedBy: ".")
             let subnetPrefix = subnetParts.count == 4
                 ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2])"
@@ -284,13 +285,13 @@ struct RunNode: AsyncParsableCommand {
             let etcdIP = cpEtcdIP.isEmpty ? "\(subnetPrefix).3" : cpEtcdIP
 
             logger.info(
-                "kanata: self-host モード — PKI/kubeconfig を自動生成します",
+                "kanata: self-host mode — auto-generating PKI/kubeconfig",
                 metadata: ["apiserverIP": .string(apiserverIP), "etcdIP": .string(etcdIP)]
             )
 
-            // PKI 生成は致命的失敗 → logger.error 後 throw でプロセス終了。
-            // PKI/admin kubeconfig が無ければ CP も kanata 接続も成立しないため、
-            // フォールバックせず即終了することで不整合状態を防ぐ。
+            // PKI generation failure is fatal → log the error then throw to terminate the process.
+            // Without PKI/admin kubeconfig, neither the CP nor kanata's own connection can be established,
+            // so we exit immediately rather than falling back, to prevent an inconsistent state.
             do {
                 try PKIBootstrapper.ensurePKI(
                     pkiDir: cpPkiDir,
@@ -298,7 +299,7 @@ struct RunNode: AsyncParsableCommand {
                     etcdIP: etcdIP,
                     logger: logger
                 )
-                logger.info("kanata: PKI 生成完了", metadata: ["pkiDir": .string(cpPkiDir)])
+                logger.info("kanata: PKI generation complete", metadata: ["pkiDir": .string(cpPkiDir)])
 
                 try AdminKubeconfig.generate(
                     pkiDir: cpPkiDir,
@@ -310,7 +311,7 @@ struct RunNode: AsyncParsableCommand {
                     logger: logger
                 )
                 logger.info(
-                    "kanata: admin kubeconfig 生成完了",
+                    "kanata: admin kubeconfig generation complete",
                     metadata: ["path": .string(effectiveAdminKubeconfigPath)]
                 )
 
@@ -320,30 +321,30 @@ struct RunNode: AsyncParsableCommand {
                     logger: logger
                 )
                 logger.info(
-                    "kanata: kubeconfig 非破壊マージ完了",
+                    "kanata: kubeconfig non-destructive merge complete",
                     metadata: ["merged_into": .string(RunNode.defaultKubeconfigPath)]
                 )
             } catch {
                 logger.error(
-                    "kanata: self-host PKI/kubeconfig 生成に失敗しました — 起動を中止します",
+                    "kanata: self-host PKI/kubeconfig generation failed — aborting startup",
                     metadata: ["error": .string("\(error)")]
                 )
                 throw error
             }
 
-            // kanata 自身が接続に使う kubeconfig を admin.kubeconfig に差し替える。
-            // `self.kubeconfig` は書き換えず effectiveKubeconfigPath ローカル変数で管理する。
+            // Switch the kubeconfig kanata uses for its own connection to admin.kubeconfig.
+            // `self.kubeconfig` is not modified; effectiveKubeconfigPath is managed as a local variable.
             effectiveKubeconfigPath = effectiveAdminKubeconfigPath
             logger.info(
-                "kanata: self-host モード — kubeconfig を admin.kubeconfig に差し替えます",
+                "kanata: self-host mode — switching kubeconfig to admin.kubeconfig",
                 metadata: ["path": .string(effectiveKubeconfigPath)]
             )
         } else {
-            // 外部クラスタ参加モード: --kubeconfig 明示指定またはcontrolPlane=off。生成なし。
+            // External cluster join mode: --kubeconfig explicitly specified or controlPlane=off. No generation.
             effectiveKubeconfigPath = kubeconfig
         }
 
-        // kubeConfig を変数に保持して cluster CA bytes を取り出す(M11 mTLS DI 用)。
+        // Hold kubeConfig in a variable to extract cluster CA bytes (for M11 mTLS DI).
         let kubeConfig = try KubeConfig.from(url: URL(fileURLWithPath: effectiveKubeconfigPath))
         guard let kubeClient = KubernetesClient(
             kubeConfig: kubeConfig,
@@ -354,11 +355,11 @@ struct RunNode: AsyncParsableCommand {
         }
         defer { try? kubeClient.syncShutdown() }
 
-        // M11 mTLS: kubeconfig の cluster CA を取り出す。
-        // kubeClient.config.trustRoots(NIOSSLTrustRoots)は SwiftkubeClient 内部で
-        // パースされるが、KubeletServer に NIOSSLTrustRoots 型を渡すには NIOSSL が
-        // 直接 import 必要。そのため PEM バイト列として渡し KubeletServer 内でパースする。
-        // context → cluster → certificate-authority-data の順に取り出す。
+        // M11 mTLS: extract the cluster CA from kubeconfig.
+        // kubeClient.config.trustRoots (NIOSSLTrustRoots) is parsed internally by SwiftkubeClient,
+        // but passing NIOSSLTrustRoots to KubeletServer would require a direct NIOSSL import.
+        // Instead, pass it as PEM bytes and let KubeletServer parse them internally.
+        // Extraction order: context → cluster → certificate-authority-data.
         let clusterCAPEMBytes: [UInt8]? = {
             let targetContext = kubeContext.isEmpty ? kubeConfig.currentContext : kubeContext
             guard let ctx = kubeConfig.contexts?.first(where: { $0.name == targetContext })?.context,
@@ -375,10 +376,10 @@ struct RunNode: AsyncParsableCommand {
             return nil
         }()
 
-        // M12 node identity: bootstrap-mode=on のとき、bootstrap token で client CSR を提出し
-        // csrapprover による自動承認を待って node client cert を取得する。
-        // 取得した x509 cert で RawRestClient を再生成し、以降の全コンポーネントに渡す。
-        // bootstrap-mode=off(デフォルト)は admin kubeconfig を据え置き(回帰防止)。
+        // M12 node identity: when bootstrap-mode=on, submit a client CSR with the bootstrap token,
+        // wait for automatic approval by csrapprover, and acquire a node client cert.
+        // Rebuild RawRestClient with the obtained x509 cert and pass it to all subsequent components.
+        // bootstrap-mode=off (default) keeps the admin kubeconfig in place (regression guard).
         let rawRestClient: any RawRestClient
         if bootstrapMode == "on" {
             guard !bootstrapToken.isEmpty else {
@@ -393,8 +394,8 @@ struct RunNode: AsyncParsableCommand {
                 runDir: runDir,
                 logger: Logger(label: "kanata.bootstrap")
             )
-            // node client cert で x509 RawRestClient を生成(MTELG 強制済み)
-            // admin kubeconfig の authentication を x509 に差し替えた新 config を作る
+            // Build an x509 RawRestClient from the node client cert (MTELG enforced)
+            // Create a new config that replaces the admin kubeconfig's authentication with x509
             let nodeConfig = KubernetesClientConfig(
                 masterURL: kubeClient.config.masterURL,
                 namespace: kubeClient.config.namespace,
@@ -410,7 +411,7 @@ struct RunNode: AsyncParsableCommand {
                 metadata: ["node": .string(nodeName)]
             )
         } else {
-            // off = admin kubeconfig をそのまま使う(M1〜M11 互換、回帰防止)
+            // off = use admin kubeconfig as-is (compatible with M1–M11, regression guard)
             rawRestClient = try KubernetesRawRestClient(
                 config: kubeClient.config,
                 logger: logger
@@ -418,9 +419,9 @@ struct RunNode: AsyncParsableCommand {
             logger.info("kanata: bootstrap-mode=off, using admin kubeconfig")
         }
 
-        // PodRuntime を構築する。PKI/CP 起動より前に作るのは、vmnet network を早期に生成し
-        // read-back 値を割当 subnet と照合する (ADR-0022 §subnet/PKI 再配線) ため。
-        // 同一 PodRuntimeImpl を後段でもそのまま使うので network 予約は 1 つに保たれる。
+        // Build PodRuntime before PKI/CP startup so that the vmnet network is created early
+        // and its read-back value can be compared against the assigned subnet (ADR-0022 §subnet/PKI rewiring).
+        // The same PodRuntimeImpl instance is reused downstream, keeping network reservations at exactly one.
         let resolvedKanataBin = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
         let resolvedProbeDirEarly = try ProbePathResolver.resolve(
             explicit: probeBinDir,
@@ -437,44 +438,45 @@ struct RunNode: AsyncParsableCommand {
             logger: Logger(label: "kanata.runtime")
         )
 
-        // subnet 整合 / read-back 検証 (ADR-0022):
-        // run-node が所有する vmnet network の read-back subnet を割当 subnet と照合する。
-        // 一致しなければ証明書 IP がズレるため fail-fast する (silent 不整合は厳禁)。
+        // Subnet alignment / read-back verification (ADR-0022):
+        // Compare the read-back subnet of the vmnet network owned by run-node against the assigned subnet.
+        // If they differ, certificate IPs would be mismatched, so we fail fast (silent inconsistency is forbidden).
         guard let actualSubnet = await podRuntime.actualSubnet() else {
             logger.error(
-                "kanata: vmnet network の作成に失敗しました — 起動を中止します。真因は VmnetNetworkOwner.create の throw です (どの vmnet API がどの status で失敗したかは直前の \"PodRuntime: vmnet network create failed\" ログ行の message / status_raw を参照)。確認: macOS 26 / vm.entitlements 署名 / vmnet 予約枯渇"
+                "kanata: vmnet network creation failed — aborting startup. Root cause is a throw in VmnetNetworkOwner.create (see the preceding \"PodRuntime: vmnet network create failed\" log line for which vmnet API failed and its status_raw). Check: macOS 26 / vm.entitlements signing / vmnet reservation exhaustion."
             )
-            // vmnet network 作成失敗時: ネットワークが確立していないため解放不要。
-            // throw ExitCode は Darwin.exit に変換されるため ARC deinit を保証しない。
-            // ただし network が未確立なので stopAllPods の呼び出しは不要。
+            // vmnet network creation failed: the network was never established, so no release is needed.
+            // throw ExitCode is converted to Darwin.exit, which does not guarantee ARC deinit.
+            // However, since the network is not established, calling stopAllPods is unnecessary.
             throw ExitCode(1)
         }
         if actualSubnet != podSubnet {
-            // 割当 subnet と read-back が不一致。PKI は割当 subnet で生成済みのため証明書 IP がズレる。
-            // 黙って続行せず fail-fast する (ADR-0022: hint==actual 前提が崩れたら気づける)。
+            // Read-back and assigned subnet mismatch. PKI was generated with the assigned subnet,
+            // so certificate IPs would be wrong. Fail fast instead of continuing silently
+            // (ADR-0022: this lets us detect when the hint==actual invariant breaks).
             logger.error(
-                "kanata: vmnet read-back subnet が割当 subnet と不一致 — PKI 証明書 IP がズレるため起動を中止します",
+                "kanata: vmnet read-back subnet does not match assigned subnet — aborting because PKI certificate IPs would be mismatched",
                 metadata: [
                     "assigned": .string(podSubnet),
                     "actual": .string(actualSubnet),
                 ]
             )
-            // vmnet network は作成済み(actualSubnet が non-nil)なので CFRelease のために解放が必要。
-            // throw ExitCode は Darwin.exit に変換されるため ARC deinit を保証しない。
-            // stopAllPods(gracePeriodSeconds: 0) が vmnet network を解放する唯一の安全経路。
+            // The vmnet network was created (actualSubnet is non-nil), so it must be released (CFRelease).
+            // throw ExitCode is converted to Darwin.exit, which does not guarantee ARC deinit.
+            // stopAllPods(gracePeriodSeconds: 0) is the only safe path to release the vmnet network.
             await podRuntime.stopAllPods(gracePeriodSeconds: 0)
-            logger.info("kanata: early-exit — vmnet network を解放しました (subnet 不一致)")
+            logger.info("kanata: early-exit — vmnet network released (subnet mismatch)")
             throw ExitCode(1)
         }
         logger.info(
-            "kanata: vmnet read-back subnet は割当 subnet と一致 (pod-host)",
+            "kanata: vmnet read-back subnet matches assigned subnet (pod-host)",
             metadata: ["subnet": .string(actualSubnet)]
         )
 
-        // Z: host TCP proxy 起動 — podSubnet 確定後に apiserverIP (.2) を導出し、
-        // 127.0.0.1:6443 → apiserverIP:6443 の raw TCP proxy を非同期で起動する。
-        // controlPlane=on (self-host) のときのみ意味を持つが、off でも無害なので常に起動する。
-        // bind 失敗は APIServerProxy.run() 内で warning のみ出して継続する(致命にしない)。
+        // Z: start the host TCP proxy — after podSubnet is finalized, derive apiserverIP (.2) and
+        // asynchronously start a raw TCP proxy from 127.0.0.1:6443 → apiserverIP:6443.
+        // This is meaningful only when controlPlane=on (self-host), but is harmless in off mode, so it always starts.
+        // Bind failures are handled in APIServerProxy.run() with a warning only (non-fatal).
         if isSelfHostMode {
             let capturedPodRuntime = podRuntime
             let proxy = APIServerProxy(
@@ -491,13 +493,13 @@ struct RunNode: AsyncParsableCommand {
             logger.info("kanata: APIServerProxy started (exec-based tunnel)")
         }
 
-        // M16 CP 埋め込み: podSubnet 確定後(netd 整合済み)、StaticPodSource 初期化前に
-        // CP manifest を展開する。IP 導出は確定後の podSubnet を使うため、この位置に置く。
-        // --static-pod-path が明示指定されている場合は既存ディレクトリを優先し、埋め込み展開は行わない
-        // (M13 e2e の回帰防止: cp-bootstrap.sh が生成したディレクトリを上書きしない)。
-        // M18 CoreDNS: dnsIP と dnsConfigDir は podSubnet 確定後に導出し、
-        // GatewayVM 構築(applyDNSZone の配送先)と ProxyReconciler(ServiceProxyController)
-        // にも渡す必要があるため、controlPlane ブロックの外で先に計算する。
+        // M16 CP embedding: after podSubnet is finalized (netd aligned), materialize CP manifests
+        // before StaticPodSource is initialized. IP derivation uses the finalized podSubnet, hence this position.
+        // If --static-pod-path is explicitly specified, that directory takes priority and embedded materialization
+        // is skipped (M13 e2e regression guard: do not overwrite the directory created by cp-bootstrap.sh).
+        // M18 CoreDNS: dnsIP and dnsConfigDir are derived after podSubnet is finalized and must also be
+        // passed to GatewayVM construction (applyDNSZone destination) and ProxyReconciler (ServiceProxyController),
+        // so they are computed here, outside the controlPlane block.
         let subnetPartsForDNS = podSubnet.components(separatedBy: ".")
         let subnetPrefixForDNS = subnetPartsForDNS.count == 4
             ? "\(subnetPartsForDNS[0]).\(subnetPartsForDNS[1]).\(subnetPartsForDNS[2])"
@@ -507,13 +509,13 @@ struct RunNode: AsyncParsableCommand {
 
         let effectiveStaticPodPath: String?
         if !staticPodPath.isEmpty {
-            // 明示指定された場合はそのまま使う
+            // Use the explicitly specified path as-is
             effectiveStaticPodPath = staticPodPath
-            logger.info("kanata: static-pod-path 明示指定 — 埋め込み CP materialize をスキップ",
+            logger.info("kanata: static-pod-path explicitly specified — skipping embedded CP materialization",
                         metadata: ["path": .string(staticPodPath)])
         } else if controlPlane == "on" {
-            // podSubnet の先頭 3 オクテットから .2/.3 を導出する。
-            // 例: "192.168.200.0" → apiserver "192.168.200.2", etcd "192.168.200.3"
+            // Derive .2/.3 from the first 3 octets of podSubnet.
+            // Example: "192.168.200.0" → apiserver "192.168.200.2", etcd "192.168.200.3"
             let subnetParts = podSubnet.components(separatedBy: ".")
             let subnetPrefix = subnetParts.count == 4
                 ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2])"
@@ -521,8 +523,8 @@ struct RunNode: AsyncParsableCommand {
             let apiserverIP = cpApiserverIP.isEmpty ? "\(subnetPrefix).2" : cpApiserverIP
             let etcdIP = cpEtcdIP.isEmpty ? "\(subnetPrefix).3" : cpEtcdIP
             do {
-                // CoreDNS config dir (Corefile + cluster.hosts) を materialize より前に準備する。
-                // virtiofs は startPod 時点のディレクトリをマウントするため、static pod 起動前に用意が必要。
+                // Prepare the CoreDNS config dir (Corefile + cluster.hosts) before materialization.
+                // virtiofs mounts the directory snapshot at startPod time, so it must be ready before static pods start.
                 try prepareCoreDNSConfigDir(at: coreDNSConfigDir, logger: logger)
 
                 _ = try ControlPlaneStaticPods.materialize(
@@ -544,22 +546,22 @@ struct RunNode: AsyncParsableCommand {
                 )
                 effectiveStaticPodPath = cpManifestDir
             } catch {
-                logger.error("kanata: CP manifest materialize 失敗 — static pod を無効化して継続",
+                logger.error("kanata: CP manifest materialization failed — disabling static pods and continuing",
                              metadata: ["error": .string("\(error)")])
                 effectiveStaticPodPath = nil
             }
         } else {
-            // controlPlane == "off" かつ --static-pod-path 未指定 → static pod 無効
+            // controlPlane == "off" and --static-pod-path not specified → static pods disabled
             effectiveStaticPodPath = nil
-            logger.info("kanata: controlPlane=off かつ static-pod-path 未指定 — static pod 無効")
+            logger.info("kanata: controlPlane=off and static-pod-path not specified — static pods disabled")
         }
 
-        // MARK: - 共有サービス: auth レビュアー (全ノード共通)
+        // MARK: - Shared services: auth reviewers (common to all nodes)
 
-        // F2/F5: auth-mode による認証・認可レビュアーの生成。
-        //   none    → reviewer/accessReviewer ともに nil(全無認証、回帰防止)
-        //   enforce → TokenReviewer のみ(authenticated 確認)
-        //   rbac    → TokenReviewer + SubjectAccessReviewer(401 + 403)
+        // F2/F5: Create authentication/authorization reviewers based on auth-mode.
+        //   none    → both reviewer and accessReviewer are nil (all unauthenticated; regression guard)
+        //   enforce → TokenReviewer only (checks authenticated)
+        //   rbac    → TokenReviewer + SubjectAccessReviewer (401 + 403)
         let tokenReviewer: (any TokenReviewer)?
         let accessReviewer: (any AccessReviewer)?
         switch authMode {
@@ -586,23 +588,23 @@ struct RunNode: AsyncParsableCommand {
             logger.info("kanata: auth-mode=none, authentication disabled")
         }
 
-        // MARK: - 共有サービス: GwImageDir 解決前に全ノード名リストを確定 (N-9 SAN 用)
+        // MARK: - Shared services: finalize the full node name list before GwImageDir resolution (for N-9 SAN)
 
-        // SAN に含める全ノード名リスト。csrMode=on / 自己署名いずれでも使う。
-        // desc.nodes が確定するのは ClusterDescriptor ロード後なので、ここで計算する。
+        // Full list of node names to include in SANs. Used for both csrMode=on and self-signed.
+        // desc.nodes is available after ClusterDescriptor is loaded, so this is computed here.
         let allNodeNames: [String] = desc.nodes.map { $0.name }
 
-        // MARK: - 共有サービス: CSR は per-node で生成 (N-9)
+        // MARK: - Shared services: CSRs are generated per-node (N-9)
 
-        // F3/F4: csr-mode on のとき CSRManager を各ノード分生成し bootstrap する。
-        // off(デフォルト)は全ノード servingCertHolder = nil → 自己署名経路(回帰防止)。
+        // F3/F4: When csr-mode=on, create a CSRManager for each node and bootstrap it.
+        // off (default): all nodes have servingCertHolder = nil → self-signed path (regression guard).
         //
-        // per-node 分離の理由: 各 KubeletServer は別ポートで listen するため、
-        // サーバ証明書の SAN には少なくとも自ノード名が含まれる必要がある。
-        // 複数ノードを同一 cert で兼ねる場合は additionalDNSNames に他ノード名を列挙する。
+        // Reason for per-node separation: each KubeletServer listens on a different port,
+        // so the server certificate's SAN must include at least the node's own name.
+        // If multiple nodes share a single cert, list the other node names in additionalDNSNames.
         //
-        // bootstrap は全ノード直列(承認待ちは最大 60s × ノード数)。
-        // 将来は並列化も可能だが v1 では単純化のため直列とする。
+        // Bootstrap runs serially for all nodes (approval wait is at most 60s × node count).
+        // Parallelization is possible in the future, but v1 keeps it simple with serial execution.
         struct PerNodeCSR {
             let holder: ServingCertHolder
             let manager: CSRManager
@@ -612,7 +614,7 @@ struct RunNode: AsyncParsableCommand {
         if csrMode == "on" {
             logger.info("kanata: csr-mode=on, bootstrapping CSR per-node...")
             let ip = primaryIPv4Address() ?? "127.0.0.1"
-            // 他ノード名も SAN に含める(N-12 と同方針: 全ノード名を SAN に列挙)
+            // Include other node names in SANs as well (same policy as N-12: enumerate all node names in SAN)
             let additionalDNSNames = allNodeNames
 
             for nodeDesc in desc.nodes {
@@ -637,24 +639,24 @@ struct RunNode: AsyncParsableCommand {
             logger.info("kanata: csr-mode=off, self-signed TLS")
         }
 
-        // MARK: - 共有サービス: GwImageDir 解決 (全ノード共通)
+        // MARK: - Shared services: GwImageDir resolution (common to all nodes)
 
-        // gw-image OCI Layout を解決する。plist が --gw-image-dir で絶対値を渡していればそれを使い、
-        // 空(直接起動など)の場合は brew/dev レイアウトから自動検出する。見つからなくても gateway は
-        // レジストリ pull にフォールバックできるため fail-fast しない。
+        // Resolve the gw-image OCI Layout. If the plist passes an absolute path via --gw-image-dir, use it;
+        // if empty (e.g., direct invocation), auto-detect from the brew/dev layout.
+        // Even if not found, the gateway can fall back to registry pull, so we do not fail fast.
         let resolvedGwImageDir = (try? GwImagePathResolver.resolve(
             explicit: gwImageDir,
             kanataBinaryPath: resolvedKanataBin,
             baseDir: FileManager.default.currentDirectoryPath
         )) ?? ""
 
-        // MARK: - per-node スタック構築 (ADR-0023 D-4)
+        // MARK: - Per-node stack construction (ADR-0023 D-4)
         //
-        // desc.nodes 配列をループして、各ノードに対応する
-        // NodeController / PodController / KubeletServer / GatewayVM を生成する。
-        // 現状 desc.nodes が1件(ホストノードのみ)のとき、既存の挙動と完全に同一になるように構成する。
+        // Iterate over desc.nodes and create the NodeController / PodController / KubeletServer / GatewayVM
+        // for each node. When desc.nodes has exactly one entry (host node only), behavior is identical
+        // to the existing implementation.
 
-        /// 1ノード分のコンポーネント群をまとめた型。
+        /// Groups all components for a single node.
         struct PerNodeStack {
             let nodeDescriptor: NodeDescriptor
             let nodeController: NodeController
@@ -666,31 +668,31 @@ struct RunNode: AsyncParsableCommand {
 
         var perNodeStacks: [PerNodeStack] = []
 
-        // 全ノードの gateway IP を pod 払い出しより前に同期予約する(IP 衝突防止)。
-        // allocateIP が 6...254 をスキャンする前に allocatedIPs へ登録しておくことで、
-        // GatewayVM.ensureRunning() の遅延 Task と static pod の動的 IP 払い出しのレースを回避する。
+        // Synchronously reserve all gateway IPs for all nodes before pod IP allocation (prevents IP conflicts).
+        // By registering in allocatedIPs before allocateIP scans 6...254,
+        // we avoid a race between the deferred Task in GatewayVM.ensureRunning() and dynamic IP allocation for static pods.
         for nodeDesc in desc.nodes {
             await podRuntime.reserveGatewayIP(nodeDesc.gatewayIP)
         }
 
-        // control-plane taint は worker が存在する場合のみ付与する(kind 準拠)。
-        // single-node(CP のみ)クラスタでは taint を外し、通常 pod が CP ノードへ
-        // スケジュールできるようにする(e2e T6 単ノード egress 回帰の根本対策)。
+        // Apply the control-plane taint only when workers exist (kind-compatible behavior).
+        // In a single-node (CP-only) cluster, remove the taint so that normal pods can be
+        // scheduled onto the CP node (root fix for the e2e T6 single-node egress regression).
         let hasWorker = desc.nodes.contains { $0.role == .worker }
 
         for nodeDesc in desc.nodes {
-            let nodeTag = nodeDesc.name  // ログ識別子
+            let nodeTag = nodeDesc.name  // log identifier
 
-            // ノード固有の KanataConfig を生成する。
-            // staticPodPath はホストノード(control-plane)のみに持たせる。
-            // worker ノードは static pod を持たない(ADR-0023 D-1)。
+            // Build a KanataConfig specific to this node.
+            // staticPodPath is assigned only to the host node (control-plane).
+            // Worker nodes do not have static pods (ADR-0023 D-1).
             let nodeStaticPodPath: String? = nodeDesc.role == .controlPlane ? effectiveStaticPodPath : nil
             let nodeKanataConfig = KanataConfig(
                 nodeName: nodeDesc.name,
                 kubeconfigPath: effectiveKubeconfigPath,
-                // N-8: NodeController の daemonEndpoints.kubeletEndpoint.Port 広告に使う。
-                // KubeletServer の実際の bind は KubeletServerConfig.port(下記)が担うため、
-                // KanataConfig.kubeletPort は広告専用の値として per-node ポートを渡す(N-9 対応済み)。
+                // N-8: Used to advertise NodeController's daemonEndpoints.kubeletEndpoint.Port.
+                // The actual bind of KubeletServer is handled by KubeletServerConfig.port (below),
+                // so KanataConfig.kubeletPort is passed as an advertisement-only value per node (N-9 compliant).
                 kubeletPort: nodeDesc.kubeletPort,
                 staticPodPath: nodeStaticPodPath
             )
@@ -700,17 +702,17 @@ struct RunNode: AsyncParsableCommand {
                 nodeClient: kubeClient,
                 leaseClient: kubeClient,
                 rawRestClient: rawRestClient,
-                // NodeController 内部で config.nodeName を Logger のメタデータに付与する(N-8)。
+                // NodeController internally attaches config.nodeName to Logger metadata (N-8).
                 logger: Logger(label: "kanata.nodecontroller"),
                 isControlPlane: nodeDesc.role == .controlPlane,
                 applyControlPlaneTaint: nodeDesc.role == .controlPlane && hasWorker
             )
 
-            // podRuntime は上流 (read-back 検証ブロック) で既に構築済み(共有)。
+            // podRuntime was already built upstream (in the read-back verification block) and is shared here.
 
-            // serviceCIDR の第一ホストアドレスを kubernetes master Service ClusterIP として算出する。
-            // 例: "10.96.0.0/12" → network base 10.96.0.0 + 1 = "10.96.0.1"
-            // (PKIBootstrapper も同値 "10.96.0.1" を apiserver SAN にハードコードしており一致する)
+            // Compute the first host address of serviceCIDR as the kubernetes master Service ClusterIP.
+            // Example: "10.96.0.0/12" → network base 10.96.0.0 + 1 = "10.96.0.1"
+            // (PKIBootstrapper also hardcodes the same value "10.96.0.1" in the apiserver SAN, so they match.)
             let kubernetesServiceHost: String = {
                 let cidr = desc.serviceCIDR  // e.g. "10.96.0.0/12"
                 let parts = cidr.split(separator: "/", maxSplits: 1)
@@ -723,7 +725,7 @@ struct RunNode: AsyncParsableCommand {
                 guard octets.count == 4 else { return "10.96.0.1" }
 
                 let raw = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
-                // ネットワークアドレスのマスク計算 (prefixLen=0 のとき mask=0)
+                // Network address mask calculation (mask=0 when prefixLen=0)
                 let mask: UInt32 = prefixLen == 0 ? 0 : (~UInt32(0)) << (32 - prefixLen)
                 let networkBase = raw & mask
                 let firstHost = networkBase + 1
@@ -744,8 +746,8 @@ struct RunNode: AsyncParsableCommand {
                 kubernetesServiceHost: kubernetesServiceHost
             )
 
-            // static pod source はホストノード(control-plane)のみ生成する。
-            // effectiveStaticPodPath は上記の CP materialize ブロックで決定される。
+            // The static pod source is created only for the host node (control-plane).
+            // effectiveStaticPodPath is determined by the CP materialize block above.
             let nodeSps: (any StaticPodEventSource)?
             if let spPath = nodeKanataConfig.staticPodPath {
                 logger.info("kanata: static pod path set",
@@ -762,8 +764,8 @@ struct RunNode: AsyncParsableCommand {
                             metadata: ["node": .string(nodeTag)])
             }
 
-            // N-7 + N-5: gatewayUID を1回算出し、PodController(nodeContext)と GatewayVM(nodeUID)
-            // の両方に同じ値を渡す(単一ソース契約)。
+            // N-7 + N-5: Compute gatewayUID once and pass the same value to both
+            // PodController (nodeContext) and GatewayVM (nodeUID) (single-source contract).
             let gatewayUID = "kanata-gateway-\(nodeDesc.name)"
             let pcNodeContext = NodeNetworkContext(
                 gatewayIP: nodeDesc.gatewayIP,
@@ -784,19 +786,19 @@ struct RunNode: AsyncParsableCommand {
                 logger: Logger(label: "kanata.podcontroller.\(nodeTag)")
             )
 
-            // N-9: ノードごとに別ポートで KubeletServer を listen させる。
-            // KubeletServer は KubeletServerConfig.port を bind するため、
-            // nodeDesc.kubeletPort を渡すだけで N インスタンスが別ポートで listen できる。
-            // serving cert は per-node CSR holder を使う(csr-mode=on 時)。
-            // csr-mode=off 時は自己署名を生成し、SAN に全ノード名を含める(N-12 と同方針)。
+            // N-9: Have each KubeletServer listen on a different port per node.
+            // KubeletServer binds to KubeletServerConfig.port, so passing nodeDesc.kubeletPort
+            // is sufficient to have N instances listening on separate ports.
+            // The serving cert uses the per-node CSR holder (when csr-mode=on).
+            // When csr-mode=off, a self-signed cert is generated with all node names in the SAN (same policy as N-12).
             let nodeServingCertHolder: ServingCertHolder?
             if csrMode == "on" {
                 nodeServingCertHolder = perNodeCSRMap[nodeDesc.name]?.holder
             } else {
-                // 自己署名: additionalDNSNames に全ノード名を渡して SAN を統一する。
-                // KubeletServer.start() 内の generateSelfSignedCert がこれを使う。
-                // ただし KubeletServer は certHolder=nil のとき内部で generateSelfSignedCert を
-                // 呼ぶため、ここでは holder を渡さない(nil = 自己署名経路、回帰防止)。
+                // Self-signed: pass all node names to additionalDNSNames to unify the SAN.
+                // generateSelfSignedCert inside KubeletServer.start() will use this.
+                // However, KubeletServer calls generateSelfSignedCert internally when certHolder=nil,
+                // so we do not pass a holder here (nil = self-signed path; regression guard).
                 nodeServingCertHolder = nil
             }
             let nodeKubeletServerConfig = KubeletServerConfig(
@@ -815,12 +817,12 @@ struct RunNode: AsyncParsableCommand {
                 accessReviewer: accessReviewer,
                 nodeName: nodeDesc.name,
                 servingCertHolder: nodeServingCertHolder,
-                // M11 mTLS: kubeconfig の cluster CA(PEM バイト列)を KubeletServer に DI する。
+                // M11 mTLS: inject the cluster CA from kubeconfig (as PEM bytes) into KubeletServer.
                 clusterCAPEMBytes: clusterCAPEMBytes
             )
 
-            // N-5: GatewayVM に per-node の gatewayUID と gatewayIP を渡す。
-            // gatewayUID は上で算出した単一ソース値を使い、PodController と一致させる。
+            // N-5: Pass the per-node gatewayUID and gatewayIP to GatewayVM.
+            // Use the single-source gatewayUID computed above to keep it consistent with PodController.
             let gvm = GatewayVM(
                 natKernelPath: natKernelPath,
                 podSubnet: podSubnet,
@@ -854,19 +856,19 @@ struct RunNode: AsyncParsableCommand {
                         ])
         }
 
-        // MARK: - ゲートウェイ VM + ServiceProxyController をバックグラウンドで起動
+        // MARK: - Start gateway VMs + ServiceProxyController in the background
         //
-        // N-6: 単一 ServiceProxyController に全ノードの GatewayVM を渡し fan-out する(ADR-0023 §150)。
-        // - gateway boot は各ノード独立バックグラウンド Task。Node 登録/Ready をブロックしない。
-        // - ServiceProxyController は boot 完了を待たずに起動し、informer watch を開始する。
-        //   各 reconcile サイクルで ready でない gateway へ apply は自然にエラー吸収される。
-        // - clusterDNS は ClusterDescriptor から取得(N-1 で確定した共有値)。
+        // N-6: Pass all nodes' GatewayVMs to a single ServiceProxyController to fan out (ADR-0023 §150).
+        // - Gateway boot runs as an independent background Task per node; does not block Node registration/Ready.
+        // - ServiceProxyController starts without waiting for boot completion and begins the informer watch.
+        //   Applies to gateways that are not yet ready naturally absorb errors each reconcile cycle.
+        // - clusterDNS is retrieved from ClusterDescriptor (shared value finalized in N-1).
         let capturedCoreDNSIP = coreDNSIP
         let capturedClusterDNS = desc.clusterDNS
         let allGatewayVMs: [GatewayVM] = perNodeStacks.map { $0.gatewayVM }
         let capturedLogger = logger
 
-        // 各ノードの GatewayVM を独立バックグラウンド Task で boot する。
+        // Boot each node's GatewayVM as an independent background Task.
         for stack in perNodeStacks {
             let capturedGatewayVM = stack.gatewayVM
             let capturedNodeTag = stack.nodeDescriptor.name
@@ -887,8 +889,8 @@ struct RunNode: AsyncParsableCommand {
             }
         }
 
-        // N-6: 単一 ServiceProxyController が全 gateway に nft を fan-out する。
-        // 1セットの informer で watch し、N 個の gateway に適用することで watch 負荷を抑える。
+        // N-6: A single ServiceProxyController fans out nft rules to all gateways.
+        // One set of informers watches and applies to N gateways, reducing watch load.
         Task {
             let serviceProxyController = ServiceProxyController(
                 serviceClient: kubeClient,
@@ -903,11 +905,11 @@ struct RunNode: AsyncParsableCommand {
             await serviceProxyController.run()
         }
 
-        // MARK: - クラスタ単位コンポーネント: ServiceStatusReconciler + HostPortProxy
+        // MARK: - Cluster-level components: ServiceStatusReconciler + HostPortProxy
 
-        // ServiceStatusReconciler は Service watch でクラスタ全体の LoadBalancer VIP を管理する。
-        // onVIPsChanged で control-plane gateway VM への ip addr add を繋ぎ、
-        // ProxyReconciler が status 変化で nft DNAT を自動追従する (連鎖設計)。
+        // ServiceStatusReconciler watches Services to manage LoadBalancer VIPs cluster-wide.
+        // onVIPsChanged triggers ip addr add on the control-plane gateway VM,
+        // and ProxyReconciler automatically follows status changes to update nft DNAT (chained design).
         let controlPlaneGateway: any GatewayControl = perNodeStacks.first(where: {
             $0.nodeDescriptor.role == .controlPlane
         })?.gatewayVM ?? NoopGatewayControl()
@@ -919,8 +921,8 @@ struct RunNode: AsyncParsableCommand {
             vipStart: desc.loadBalancerVIPStart,
             vipEnd: desc.loadBalancerVIPEnd,
             onVIPsChanged: { vips in
-                // VIP 採番/解放後に control-plane gateway へ差分適用する。
-                // applyVirtualIPs は GatewayVM が起動済みでなければ自然にエラー吸収される。
+                // After VIP allocation/release, apply the diff to the control-plane gateway.
+                // If GatewayVM is not yet started, applyVirtualIPs naturally absorbs the error.
                 try? await controlPlaneGateway.applyVirtualIPs(vips)
             },
             logger: Logger(label: "kanata.service-status-reconciler")
@@ -933,7 +935,7 @@ struct RunNode: AsyncParsableCommand {
                                "vipStart": .stringConvertible(desc.loadBalancerVIPStart),
                                "vipEnd": .stringConvertible(desc.loadBalancerVIPEnd)])
 
-        // HostPortProxy: 全ノードの extraPortMappings を集約し、空なら起動しない。
+        // HostPortProxy: aggregate extraPortMappings from all nodes; skip startup if empty.
         let allExtraPortMappings = desc.nodes.flatMap { $0.extraPortMappings }
         let capturedPodRuntime = podRuntime
         let hostPortProxy: HostPortProxy?
@@ -959,16 +961,16 @@ struct RunNode: AsyncParsableCommand {
                         metadata: ["mappings": .stringConvertible(allExtraPortMappings.count)])
         } else {
             hostPortProxy = nil
-            logger.info("kanata: HostPortProxy skipped (extraPortMappings なし)")
+            logger.info("kanata: HostPortProxy skipped (no extraPortMappings)")
         }
 
-        // MARK: - per-node + 共有: TaskGroup で全コンポーネントを並行起動
+        // MARK: - Per-node + shared: launch all components concurrently in a TaskGroup
 
-        // NodeController / PodController / KubeletServer / CSRManager / StaticPodSource を
-        // 全ノード分まとめて並行起動する。gateway boot は上のバックグラウンド Task に委ねる。
+        // Launch NodeController / PodController / KubeletServer / CSRManager / StaticPodSource
+        // for all nodes concurrently. Gateway boot is delegated to the background Tasks above.
         let capturedPerNodeCSRMap = perNodeCSRMap
         try await withThrowingTaskGroup(of: Void.self) { group in
-            // per-node スタックを全て起動する
+            // Launch all per-node stacks
             for stack in perNodeStacks {
                 let capturedNodeController = stack.nodeController
                 let capturedPodController = stack.podController
@@ -976,24 +978,24 @@ struct RunNode: AsyncParsableCommand {
                 let capturedSps = stack.staticPodSource
 
                 group.addTask {
-                    // N-8 対応済み: NodeController は config.kubeletPort(= nodeDesc.kubeletPort)を
-                    // daemonEndpoints 広告に使い、Logger に node=<name> を付与して起動する。
+                    // N-8 compliant: NodeController uses config.kubeletPort (= nodeDesc.kubeletPort)
+                    // for daemonEndpoints advertisement and attaches node=<name> to Logger on startup.
                     try await capturedNodeController.start()
                 }
                 group.addTask {
-                    // N-7 対応済み: PodController は init 時に注入された nodeNetworkContext を
-                    // startPod へ渡す。Logger label も "kanata.podcontroller.<node>" で分離済み。
+                    // N-7 compliant: PodController passes the nodeNetworkContext injected at init to startPod.
+                    // Logger label is also separated as "kanata.podcontroller.<node>".
                     try await capturedPodController.start()
                 }
                 group.addTask {
-                    // N-9: KubeletServer は KubeletServerConfig.port で listen する。
-                    // per-node で nodeDesc.kubeletPort が設定済みのため、別ポート listen が実現される。
+                    // N-9: KubeletServer listens on KubeletServerConfig.port.
+                    // nodeDesc.kubeletPort is set per-node, so separate-port listening is achieved.
                     try await capturedKubeletServer.start()
                 }
 
-                // static pod ソースの FSEvents 監視ループ(ホストノードのみ有効)。
-                // PodController 内の runStaticPodLoop がイベントを消費するが、
-                // ソース側の run() もここで起動して manifest ディレクトリの watch を開始する。
+                // FSEvents monitoring loop for the static pod source (active on the host node only).
+                // While runStaticPodLoop inside PodController consumes events,
+                // the source's run() is also started here to begin watching the manifest directory.
                 if let source = capturedSps, let sps = source as? StaticPodSource {
                     group.addTask {
                         await sps.run()
@@ -1001,7 +1003,7 @@ struct RunNode: AsyncParsableCommand {
                 }
             }
 
-            // N-9: CSRManager は per-node で renewal ループを起動する。
+            // N-9: Each CSRManager starts a per-node renewal loop.
             for (_, nodeCSR) in capturedPerNodeCSRMap {
                 let capturedMgr = nodeCSR.manager
                 group.addTask {
@@ -1010,19 +1012,19 @@ struct RunNode: AsyncParsableCommand {
             }
 
             // SIGTERM / SIGINT graceful shutdown:
-            //   launchd bootout が SIGTERM を送る。受信時に管理下の全 pod VM を停止してから
-            //   メインループをキャンセルする。これにより pod-shim が vmnet を解放した後に
-            //   netd を停止できる(DeleteCluster の bootout 順序: node → netd)。
-            // signal(SIG*, SIG_IGN) で default disposition(即終了)を先に無効化してから
-            // DispatchSource でハンドルする (kanata-netd と同一パターン)。
+            //   launchd bootout sends SIGTERM. Upon receipt, stop all managed pod VMs then
+            //   cancel the main loop. This allows netd to be stopped after pod-shim releases vmnet
+            //   (DeleteCluster bootout order: node → netd).
+            // Disable the default disposition (immediate exit) with signal(SIG*, SIG_IGN) first,
+            // then handle via DispatchSource (same pattern as kanata-netd).
             group.addTask {
                 signal(SIGTERM, SIG_IGN)
                 signal(SIGINT, SIG_IGN)
-                // .global() を使う理由: 起動タスク群が main queue をブロックすると
-                // .main で SIGTERM ハンドラが滞留し launchd ExitTimeout(300s)を超過して
-                // SIGKILL → vmnet leak になりうる。.global() で即時配送を保証する。
-                // cont.resume() は一度だけ呼ばれる: handler 内で両 source を cancel() した後に
-                // resume() するため二重呼び出しは起きない。
+                // Why .global(): if startup tasks block the main queue, SIGTERM handlers queued
+                // on .main may stall, causing launchd's ExitTimeout (300s) to be exceeded,
+                // leading to SIGKILL → vmnet leak. Using .global() guarantees immediate delivery.
+                // cont.resume() is called exactly once: the handler cancels both sources before
+                // calling resume(), so double invocation cannot happen.
                 let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
                 let sigintSource  = DispatchSource.makeSignalSource(signal: SIGINT,  queue: .global())
                 await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -1047,23 +1049,24 @@ struct RunNode: AsyncParsableCommand {
             }
         }
 
-        // graceful shutdown: クラスタ単位コンポーネントを先に停止する。
-        // HostPortProxy は即時キャンセル (accept ループ終了 + 進行中 relay 閉鎖)。
+        // Graceful shutdown: stop cluster-level components first.
+        // HostPortProxy is cancelled immediately (terminates the accept loop + closes in-flight relays).
         hostPortProxy?.stop()
-        // ServiceStatusReconciler の Task をキャンセルして reconcile ループを終了する。
+        // Cancel the ServiceStatusReconciler Task to terminate the reconcile loop.
         serviceStatusTask.cancel()
         logger.info("kanata: ServiceStatusReconciler / HostPortProxy stopped")
 
-        // graceful shutdown: 全 pod VM を停止してから終了する。
-        // launchd の ExitTimeout(300s、nodePlistContent の nodeExitTimeoutSeconds 参照)内に収まるよう
-        // gracePeriodSeconds=30 で停止する。pod-host 統合により 1 プロセスが多数の pod VM を抱えるが、
-        // stopAllPods 内部は並列 stop のため pod 数増でも 300s 以内に収まる前提。
-        // これにより vmnet network を CFRelease した後に DeleteCluster が終了できる。
+        // Graceful shutdown: stop all pod VMs before exiting.
+        // Use gracePeriodSeconds=30 to complete within launchd's ExitTimeout
+        // (300s; see nodeExitTimeoutSeconds in nodePlistContent).
+        // pod-host integration means one process hosts many pod VMs, but stopAllPods stops them in parallel,
+        // so even with many pods, completion within 300s is assumed.
+        // This ensures DeleteCluster can finish after CFRelease of the vmnet network.
         logger.info("kanata: graceful shutdown — stopping all pod VMs")
         await podRuntime.stopAllPods(gracePeriodSeconds: 30)
         logger.info("kanata: all pod VMs stopped")
 
-        // 全ノードのコントローラを shutdown する
+        // Shutdown all node controllers
         for stack in perNodeStacks {
             await stack.nodeController.shutdown()
         }
@@ -1071,15 +1074,15 @@ struct RunNode: AsyncParsableCommand {
     }
 }
 
-// MARK: - CoreDNS config dir 準備 (M18: CoreDNS static pod 移設)
+// MARK: - CoreDNS config dir preparation (M18: CoreDNS static pod relocation)
 
-/// CoreDNS 設定ディレクトリを作成し、Corefile と空の cluster.hosts を書く。
-/// `ControlPlaneStaticPods.materialize()` より前に呼ぶこと。
-/// virtiofs は startPod 時点のディレクトリスナップショットをマウントするため、
-/// CoreDNS Pod の startPod より前にディレクトリとファイルを用意しておく必要がある。
+/// Creates the CoreDNS config directory and writes a Corefile and an empty cluster.hosts.
+/// Must be called before `ControlPlaneStaticPods.materialize()`.
+/// virtiofs mounts a directory snapshot at startPod time, so the directory and files
+/// must be in place before the CoreDNS Pod's startPod is called.
 ///
-/// Corefile 内容は GatewayVM.prepareCoreDNSConfigDir() と同一。
-/// forward / fallthrough を省く理由は GatewayVM のコメント参照(ADR-0011)。
+/// The Corefile content is identical to GatewayVM.prepareCoreDNSConfigDir().
+/// For why forward / fallthrough are omitted, see the GatewayVM comment (ADR-0011).
 private func prepareCoreDNSConfigDir(at configDir: String, logger: Logger) throws {
     let fm = FileManager.default
     try fm.createDirectory(atPath: configDir, withIntermediateDirectories: true)
@@ -1087,14 +1090,14 @@ private func prepareCoreDNSConfigDir(at configDir: String, logger: Logger) throw
     let corefilePath = "\(configDir)/Corefile"
     let hostsPath = "\(configDir)/cluster.hosts"
 
-    // Corefile: cluster.hosts を hosts プラグインで読む (cluster DNS 専用)。
-    // forward / fallthrough は意図的に省く:
-    //   - ゲートウェイ VM の default route は .1(自分自身)のため 8.8.8.8 等に到達不可。
-    //   - forward を残すと non-cluster 名(curl/musl の search 反復クエリ)が転送されて
-    //     タイムアウトし、curl が解決を諦める(T3 失敗の根因)。
-    //   - fallthrough を省くことで hosts に無い名前は即 NXDOMAIN を返す。
-    //     musl の search 反復が速く回り FQDN(hosts にある)に到達できる。
-    // 外部名前解決は M8 エグレス課題(ADR-0011)で対応予定。
+    // Corefile: read cluster.hosts via the hosts plugin (cluster DNS only).
+    // forward / fallthrough are intentionally omitted:
+    //   - The gateway VM's default route is .1 (itself), so 8.8.8.8 etc. are unreachable.
+    //   - Keeping forward causes non-cluster names (curl/musl search-domain repeat queries) to be
+    //     forwarded and time out, causing curl to give up resolution (root cause of T3 failures).
+    //   - Omitting fallthrough means names not in hosts immediately return NXDOMAIN.
+    //     musl's search-domain iteration cycles faster and can reach the FQDN (which is in hosts).
+    // External name resolution is planned as part of the M8 egress work (ADR-0011).
     let corefile = """
     . {
         hosts /etc/coredns/cluster.hosts {
@@ -1108,7 +1111,7 @@ private func prepareCoreDNSConfigDir(at configDir: String, logger: Logger) throw
     """
     try corefile.write(toFile: corefilePath, atomically: true, encoding: .utf8)
 
-    // 空の hosts ファイル (まだ ClusterIP エントリがない初期状態)
+    // Empty hosts file (initial state with no ClusterIP entries yet)
     if !fm.fileExists(atPath: hostsPath) {
         try "".write(toFile: hostsPath, atomically: true, encoding: .utf8)
     }

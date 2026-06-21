@@ -1,53 +1,53 @@
 // Sources/ClusterManager/LaunchdJobStatus.swift
 //
-// launchd ジョブの生死と最終終了コードを問い合わせ、crash-loop 判定に使うヘルパー。
-// `launchctl print gui/<uid>/<label>` の出力をパースして `LaunchdJobStatus` を返す。
-// `parse` は純粋関数なのでユニットテスト可能。`query` が実プロセス実行を担う。
+// Helper for querying launchd job liveness and last exit code, used for crash-loop detection.
+// Parses `launchctl print gui/<uid>/<label>` output and returns `LaunchdJobStatus`.
+// `parse` is a pure function and therefore unit-testable. `query` handles actual process execution.
 
 import Foundation
 
-/// launchd ジョブの特定時点の状態を表す。
+/// Represents the state of a launchd job at a specific point in time.
 ///
-/// `parse(_:)` か `query(label:userID:)` で生成する。
-/// crash-loop の最終判定(複数回ポーリングして毎回 `hasFailed` か、等)は
-/// 呼び出し側のループに委ねる。
+/// Created by `parse(_:)` or `query(label:userID:)`.
+/// The final crash-loop determination (e.g., checking whether `hasFailed` on every poll across
+/// multiple attempts) is delegated to the caller's polling loop.
 public struct LaunchdJobStatus: Sendable {
-    /// ジョブが現在稼働中であるか (`pid` 行が存在すれば `true`)。
+    /// Whether the job is currently running (`true` if a `pid` line is present).
     public let isRunning: Bool
 
-    /// 現在の PID。停止中の場合は `nil`。
+    /// Current PID. `nil` when the job is stopped.
     public let pid: Int?
 
-    /// 直近の終了コード。
-    /// `last exit code = N` 行をパースした値。行がない場合や
-    /// `(never exited)` などパース不可な場合は `nil`。
+    /// Last exit code.
+    /// Parsed from the `last exit code = N` line. `nil` if the line is absent or
+    /// unparseable (e.g., `(never exited)`).
     public let lastExitCode: Int?
 
-    /// デバッグ用に `launchctl print` の生出力を保持する。
+    /// Retains the raw `launchctl print` output for debugging.
     public let raw: String
 
-    // MARK: - 判定
+    // MARK: - Evaluation
 
-    /// `pid` が無く(= 今は走っていない)、かつ直近の終了コードが非ゼロなら `true`。
+    /// `true` if there is no `pid` (= not currently running) and the last exit code is non-zero.
     ///
-    /// crash-loop の「ある時点での失敗」判定に使う。
-    /// 連続失敗かどうかの判断は呼び出し側のポーリングループが行う。
+    /// Used for the "failed at a given point in time" determination for crash-loop detection.
+    /// Whether the failures are consecutive is determined by the caller's polling loop.
     public var hasFailed: Bool {
         !isRunning && (lastExitCode ?? 0) != 0
     }
 
-    // MARK: - 生成
+    // MARK: - Construction
 
-    /// `launchctl print` の出力文字列をパースして `LaunchdJobStatus` を返す。
+    /// Parses the output string from `launchctl print` and returns a `LaunchdJobStatus`.
     ///
-    /// フォーマットは macOS バージョン依存なので、行頭/含有の緩いマッチで堅牢に処理する。
-    /// 代表的な行:
-    /// - `pid = 12345`         — 稼働中
-    /// - `last exit code = 0`  — 正常終了
-    /// - `last exit code = (never exited)` — 初回起動前/パース不可 → `nil` 扱い
+    /// Because the format is macOS version-dependent, matching is done loosely
+    /// (prefix/contains) for robustness. Representative lines:
+    /// - `pid = 12345`         — running
+    /// - `last exit code = 0`  — exited normally
+    /// - `last exit code = (never exited)` — before first launch / unparseable -> treated as `nil`
     ///
-    /// - Parameter output: `/bin/launchctl print gui/<uid>/<label>` の stdout 全文。
-    /// - Returns: パース結果。
+    /// - Parameter output: Full stdout of `/bin/launchctl print gui/<uid>/<label>`.
+    /// - Returns: Parse result.
     public static func parse(_ output: String) -> LaunchdJobStatus {
         var pid: Int? = nil
         var lastExitCode: Int? = nil
@@ -55,7 +55,7 @@ public struct LaunchdJobStatus: Sendable {
         for line in output.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
-            // "pid = 12345" — 整数のみ有効
+            // "pid = 12345" — only valid if it parses as an integer
             if pid == nil, trimmed.hasPrefix("pid = ") {
                 let value = trimmed.dropFirst("pid = ".count)
                     .trimmingCharacters(in: .whitespaces)
@@ -64,10 +64,10 @@ public struct LaunchdJobStatus: Sendable {
                 }
             }
 
-            // "last exit code = N" — 整数のみ有効
-            // "(never exited)" 等の非整数文字列は nil のまま
+            // "last exit code = N" — only valid if it parses as an integer
+            // Non-integer strings like "(never exited)" remain nil
             if lastExitCode == nil, trimmed.contains("last exit code = ") {
-                // "last exit code = " 以降を取り出す
+                // Extract everything after "last exit code = "
                 if let range = trimmed.range(of: "last exit code = ") {
                     let value = String(trimmed[range.upperBound...])
                         .trimmingCharacters(in: .whitespaces)
@@ -86,21 +86,21 @@ public struct LaunchdJobStatus: Sendable {
         )
     }
 
-    /// `/bin/launchctl print gui/<uid>/<label>` を実行してジョブ状態を返す。
+    /// Runs `/bin/launchctl print gui/<uid>/<label>` and returns the job status.
     ///
     /// - Parameters:
-    ///   - label: launchd ジョブラベル (例: `"io.kanata.kanata.dev"`)。
-    ///   - userID: 対象ユーザーの UID。通常は `getuid()` の値。
-    /// - Returns: パース済み状態。ジョブ未登録など launchctl が非ゼロ終了した場合は `nil`。
+    ///   - label: launchd job label (e.g., `"io.kanata.kanata.dev"`).
+    ///   - userID: UID of the target user. Typically the value of `getuid()`.
+    /// - Returns: Parsed status. Returns `nil` if launchctl exits non-zero (e.g., job not registered).
     public static func query(label: String, userID: uid_t) -> LaunchdJobStatus? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         proc.arguments = ["print", "gui/\(userID)/\(label)"]
 
-        // stdout をキャプチャするため Pipe を使う
+        // Use Pipe to capture stdout
         let pipe = Pipe()
         proc.standardOutput = pipe
-        // stderr は捨てる(未登録時の "Bad request." 等を抑制)
+        // Discard stderr (suppresses "Bad request." messages when the job is not registered)
         proc.standardError = FileHandle.nullDevice
 
         do {
@@ -112,7 +112,7 @@ public struct LaunchdJobStatus: Sendable {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
 
-        // 非ゼロ終了 = ジョブ未登録など → nil を返す
+        // Non-zero exit = job not registered or similar -> return nil
         guard proc.terminationStatus == 0 else {
             return nil
         }

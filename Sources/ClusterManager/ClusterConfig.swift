@@ -1,33 +1,33 @@
 // Sources/ClusterManager/ClusterConfig.swift
 //
-// kind 互換 YAML クラスタ設定パーサ。
-// 受理: kind: Cluster, apiVersion(緩く許容), nodes[].role(必須: control-plane|worker)。
-// 未知キーは警告ログを出して無視する(kind の設定をそのまま貼れる体験を優先)。
+// kind-compatible YAML cluster configuration parser.
+// Accepts: kind: Cluster, apiVersion (loosely tolerated), nodes[].role (required: control-plane|worker).
+// Unknown keys emit a warning log and are ignored (to allow pasting kind configs as-is).
 
 import Foundation
 import Logging
 import Yams
 
-// MARK: - ClusterConfig (パース結果)
+// MARK: - ClusterConfig (parse result)
 
-/// kind 互換 YAML から読み取ったクラスタ構成の正規化結果。
+/// Normalized cluster configuration read from a kind-compatible YAML.
 ///
-/// パース結果は「control-plane の有無 + worker の個数 + ノードごとの extraPortMappings」
-/// に正規化される純粋な値型。
-/// ノード名・ポート・IP の割当は呼び出し側が行う(本型は関知しない)。
+/// The parse result is a pure value type normalized to:
+/// "presence of control-plane + number of workers + per-node extraPortMappings".
+/// Node name, port, and IP assignment are handled by the caller; this type is not concerned with them.
 public struct ClusterConfig: Sendable, Equatable {
-    /// control-plane ロールのノードが1つ以上存在するか。
-    /// - Note: ADR-0023 D-1 通り、v1 では高々1つ。複数あっても 1 とみなす。
+    /// Whether at least one node with the control-plane role exists.
+    /// - Note: Per ADR-0023 D-1, v1 supports at most one; multiple are treated as one.
     public var hasControlPlane: Bool
 
-    /// worker ロールのノード数。
+    /// Number of worker-role nodes.
     public var workerCount: Int
 
-    /// ノードごとの extraPortMappings。
+    /// Per-node extraPortMappings.
     ///
-    /// インデックスは YAML の `nodes[]` の並び順に対応する:
-    /// control-plane が先頭、以降は worker の出現順。
-    /// YAML の `extraPortMappings` が省略されたノードは空配列となる。
+    /// Index corresponds to the order of `nodes[]` in the YAML:
+    /// control-plane comes first, followed by workers in order of appearance.
+    /// Nodes that omit `extraPortMappings` in the YAML result in an empty array.
     public var nodePortMappings: [[ExtraPortMapping]]
 
     public init(
@@ -43,7 +43,7 @@ public struct ClusterConfig: Sendable, Equatable {
 
 // MARK: - ClusterConfigParser
 
-/// kind 互換 YAML 文字列を `ClusterConfig` に変換するパーサ。
+/// Parser that converts a kind-compatible YAML string into `ClusterConfig`.
 public struct ClusterConfigParser {
 
     private let logger: Logger
@@ -52,15 +52,16 @@ public struct ClusterConfigParser {
         self.logger = logger
     }
 
-    /// YAML 文字列をパースして `ClusterConfig` を返す。
+    /// Parses a YAML string and returns a `ClusterConfig`.
     ///
-    /// - `kind` が "Cluster" 以外の場合は `ClusterConfigError.unexpectedKind` を throw する。
-    /// - `nodes[].role` が "control-plane"/"worker" 以外の場合は `ClusterConfigError.unknownRole` を throw する。
-    /// - 未知のキーは警告ログを出して無視する。
+    /// - Throws `ClusterConfigError.unexpectedKind` if `kind` is not "Cluster".
+    /// - Throws `ClusterConfigError.unknownRole` if `nodes[].role` is not "control-plane" or "worker".
+    /// - Unknown keys emit a warning log and are ignored.
     public func parse(_ yaml: String) throws -> ClusterConfig {
-        // Yams で任意 YAML → [String: Any] にデコードする。
-        // ClusterConfig は kind 互換スキーマの最小サブセットのみ使用するため、
-        // 強型 Decodable ではなく辞書経由でパースし、未知キーを自然に無視する。
+        // Decode arbitrary YAML via Yams into [String: Any].
+        // ClusterConfig uses only a minimal subset of the kind-compatible schema, so
+        // parsing goes through a dictionary rather than strongly-typed Decodable,
+        // naturally ignoring unknown keys.
         let raw: Any
         do {
             raw = try Yams.load(yaml: yaml) ?? [String: Any]()
@@ -70,44 +71,44 @@ public struct ClusterConfigParser {
 
         guard let dict = raw as? [String: Any] else {
             throw ClusterConfigError.parseFailure(
-                ClusterConfigInternalError("YAML ルートがマッピングではありません"))
+                ClusterConfigInternalError("YAML root is not a mapping"))
         }
 
-        // kind 検証
+        // kind validation
         if let kind = dict["kind"] as? String {
             guard kind == "Cluster" else {
                 throw ClusterConfigError.unexpectedKind(kind)
             }
         } else {
-            // kind キー欠如は警告のみ(緩く許容)
-            logger.warning("ClusterConfig: 'kind' キーがありません。'Cluster' とみなします")
+            // Missing kind key: warn only (tolerated loosely)
+            logger.warning("ClusterConfig: 'kind' key is absent; assuming 'Cluster'")
         }
 
-        // apiVersion は緩く許容。ログだけ出す
+        // apiVersion is tolerated loosely; just log it
         if let apiVersion = dict["apiVersion"] as? String {
             logger.debug("ClusterConfig: apiVersion=\(apiVersion)")
         }
 
-        // 未知のトップレベルキーを警告
+        // Warn about unknown top-level keys
         let knownTopLevelKeys: Set<String> = ["kind", "apiVersion", "name", "nodes"]
         for key in dict.keys where !knownTopLevelKeys.contains(key) {
-            logger.warning("ClusterConfig: 未知のキーを無視します",
+            logger.warning("ClusterConfig: ignoring unknown key",
                            metadata: ["key": .string(key)])
         }
 
-        // nodes パース
+        // Parse nodes
         var hasControlPlane = false
         var workerCount = 0
         var nodePortMappings: [[ExtraPortMapping]] = []
 
         if let nodes = dict["nodes"] as? [[String: Any]] {
             for (index, node) in nodes.enumerated() {
-                // 未知の node キーを警告
+                // Warn about unknown node keys
                 let knownNodeKeys: Set<String> = [
                     "role", "labels", "kubeadmConfigPatches", "extraMounts", "extraPortMappings",
                 ]
                 for key in node.keys where !knownNodeKeys.contains(key) {
-                    logger.warning("ClusterConfig: nodes[\(index)] の未知のキーを無視します",
+                    logger.warning("ClusterConfig: ignoring unknown key in nodes[\(index)]",
                                    metadata: ["key": .string(key)])
                 }
 
@@ -124,7 +125,7 @@ public struct ClusterConfigParser {
                     throw ClusterConfigError.unknownRole(role, index: index)
                 }
 
-                // extraPortMappings パース (省略時は空配列)
+                // Parse extraPortMappings (empty array if omitted)
                 let mappings = parseExtraPortMappings(
                     node["extraPortMappings"],
                     nodeIndex: index
@@ -132,8 +133,8 @@ public struct ClusterConfigParser {
                 nodePortMappings.append(mappings)
             }
         } else if dict["nodes"] != nil {
-            // nodes が存在するが配列でない
-            logger.warning("ClusterConfig: 'nodes' の型が想定外です。無視します")
+            // nodes exists but is not an array
+            logger.warning("ClusterConfig: 'nodes' has an unexpected type; ignoring")
         }
 
         return ClusterConfig(
@@ -144,20 +145,20 @@ public struct ClusterConfigParser {
     }
 }
 
-// MARK: - エラー型
+// MARK: - Error types
 
-/// `ClusterConfigParser` が throw するエラー。
+/// Errors thrown by `ClusterConfigParser`.
 public enum ClusterConfigError: Error, Equatable {
-    /// YAML パースに失敗した(Yams レベルのエラー)。
+    /// YAML parse failed (Yams-level error).
     case parseFailure(any Error)
 
-    /// `kind` フィールドが "Cluster" 以外だった。
+    /// The `kind` field was something other than "Cluster".
     case unexpectedKind(String)
 
-    /// `nodes[index].role` が存在しない。
+    /// `nodes[index].role` is absent.
     case missingRole(index: Int)
 
-    /// `nodes[index].role` が未知の値だった。
+    /// `nodes[index].role` had an unknown value.
     case unknownRole(String, index: Int)
 
     public static func == (lhs: ClusterConfigError, rhs: ClusterConfigError) -> Bool {
@@ -172,7 +173,7 @@ public enum ClusterConfigError: Error, Equatable {
     }
 }
 
-// MARK: - 内部ユーティリティ
+// MARK: - Internal utilities
 
 private struct ClusterConfigInternalError: Error, CustomStringConvertible {
     let description: String
@@ -180,19 +181,19 @@ private struct ClusterConfigInternalError: Error, CustomStringConvertible {
 }
 
 extension ClusterConfigParser {
-    /// YAML の `extraPortMappings` 配列をパースして `[ExtraPortMapping]` を返す。
+    /// Parses the `extraPortMappings` array from YAML and returns `[ExtraPortMapping]`.
     ///
     /// - Parameters:
-    ///   - raw: `nodes[nodeIndex]["extraPortMappings"]` の生値。`nil` または配列でない場合は `[]` を返す。
-    ///   - nodeIndex: ログ用ノードインデックス。
-    /// - Returns: パース結果。不正なエントリは警告を出してスキップする。
+    ///   - raw: Raw value of `nodes[nodeIndex]["extraPortMappings"]`. Returns `[]` if `nil` or not an array.
+    ///   - nodeIndex: Node index used for log messages.
+    /// - Returns: Parse result. Malformed entries emit a warning and are skipped.
     fileprivate func parseExtraPortMappings(_ raw: Any?, nodeIndex: Int) -> [ExtraPortMapping] {
         guard let rawArray = raw else {
             return []
         }
         guard let entries = rawArray as? [[String: Any]] else {
             logger.warning(
-                "ClusterConfig: nodes[\(nodeIndex)].extraPortMappings の型が想定外です。無視します"
+                "ClusterConfig: nodes[\(nodeIndex)].extraPortMappings has an unexpected type; ignoring"
             )
             return []
         }
@@ -201,13 +202,13 @@ extension ClusterConfigParser {
         for (entryIndex, entry) in entries.enumerated() {
             guard let containerPort = entry["containerPort"] as? Int else {
                 logger.warning(
-                    "ClusterConfig: nodes[\(nodeIndex)].extraPortMappings[\(entryIndex)]: containerPort が不正または欠如しています。このエントリを無視します"
+                    "ClusterConfig: nodes[\(nodeIndex)].extraPortMappings[\(entryIndex)]: containerPort is invalid or missing; skipping this entry"
                 )
                 continue
             }
             guard let hostPort = entry["hostPort"] as? Int else {
                 logger.warning(
-                    "ClusterConfig: nodes[\(nodeIndex)].extraPortMappings[\(entryIndex)]: hostPort が不正または欠如しています。このエントリを無視します"
+                    "ClusterConfig: nodes[\(nodeIndex)].extraPortMappings[\(entryIndex)]: hostPort is invalid or missing; skipping this entry"
                 )
                 continue
             }

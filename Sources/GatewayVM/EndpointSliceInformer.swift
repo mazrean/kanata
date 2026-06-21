@@ -12,18 +12,18 @@ enum EndpointSliceWatchEvent: Sendable {
 
 // MARK: - K8sEndpointSliceClient
 
-/// EndpointSlice の list 操作を抽象化するプロトコル。
-/// SwiftkubeModel の EndpointSlice デコードバグを回避するため、
-/// 生 JSON から RawEndpointSlice へのデコードに特化した設計。
+/// Protocol abstracting the EndpointSlice list operation.
+/// Designed specifically to decode raw JSON into RawEndpointSlice in order to
+/// work around a decoding bug in SwiftkubeModel's EndpointSlice.
 public protocol K8sEndpointSliceClient: Sendable {
     func listEndpointSlices() async throws -> (slices: [RawEndpointSlice], resourceVersion: String)
 }
 
 // MARK: - RawEndpointSliceClient
 
-/// RawRestClient を使って `GET /apis/discovery.k8s.io/v1/endpointslices` を叩き、
-/// 最小 struct RawEndpointSlice にデコードする実装。
-/// SwiftkubeClient の typed API (discoveryV1.endpointSlices) はデコードエラーを起こすため使用しない。
+/// Implementation that calls `GET /apis/discovery.k8s.io/v1/endpointslices` via RawRestClient
+/// and decodes the response into the minimal struct RawEndpointSlice.
+/// SwiftkubeClient's typed API (discoveryV1.endpointSlices) causes decoding errors and is not used.
 public struct RawEndpointSliceClient: K8sEndpointSliceClient, Sendable {
     private let rawRestClient: any RawRestClient
 
@@ -47,20 +47,18 @@ enum EndpointSliceClientError: Error {
 
 // MARK: - EndpointSliceInformer
 
-/// クラスタ全体の EndpointSlice をポーリングで list する informer。
+/// Informer that lists all cluster EndpointSlices via polling.
 ///
-/// SwiftkubeClient の typed watch API は EndpointSlice のデコードに失敗するため、
-/// RawRestClient で生 JSON を取得して最小 struct にデコードする方式を採用。
-/// watch の代わりに pollInterval(デフォルト 10s)間隔で relist し、
-/// キャッシュ差分からイベントを emit する。
+/// Because SwiftkubeClient's typed watch API fails to decode EndpointSlices,
+/// this implementation fetches raw JSON via RawRestClient and decodes it into a minimal struct.
+/// Instead of watching, it relists on a pollInterval (default 10s) and emits events from cache diffs.
 ///
-/// e2e T4 は endpoint 削除後 10s 待つため、10s ポーリングでも許容範囲内。
-/// ProxyReconciler の冪等スキップと組み合わせることで、ポーリング後に内容変化が
-/// なければ gRPC exec は走らず apiserver 負荷を最小化できる。
+/// e2e T4 waits 10s after endpoint deletion, so 10s polling is within acceptable bounds.
+/// Combined with ProxyReconciler's idempotency skip, polls that produce no state change
+/// do not trigger gRPC execs, minimizing apiserver load.
 ///
-/// TODO: 将来的には `?watch=true` ストリームを使った watch 化に移行することで
-/// apiserver→etcd の LIST 負荷をさらに削減できる。現状は RawRestClient の
-/// watch デコード問題があるため、ポーリング間隔の緩和で対応する。
+/// TODO: Migrate to a `?watch=true` stream in the future to further reduce LIST load on apiserver→etcd.
+/// The current polling interval workaround is used because RawRestClient has watch decoding issues.
 actor EndpointSliceInformer {
     private let endpointSliceClient: any K8sEndpointSliceClient
     private let logger: Logger
@@ -91,12 +89,12 @@ actor EndpointSliceInformer {
         while !Task.isCancelled {
             do {
                 try await poll()
-                // list 成功 → 連続失敗カウントをリセットし、通常の pollInterval で待機
+                // list succeeded → reset consecutive failure count and wait for the normal pollInterval
                 failures = 0
                 try? await Task.sleep(for: pollInterval)
             } catch {
                 if Task.isCancelled { break }
-                // list 連続エラー時のみ backoff を適用。正常ポーリング間隔(pollInterval)は変えない
+                // Backoff is applied only on consecutive list errors; the normal polling interval (pollInterval) is unchanged.
                 failures += 1
                 let delay = min(baseDelay * pow(2.0, Double(failures - 1)), maxDelay)
                 let delayInt = Int(delay)
@@ -124,15 +122,15 @@ actor EndpointSliceInformer {
             }
         )
 
-        // 削除検知
+        // Detect deletions.
         for (uid, old) in cache where newCache[uid] == nil {
             logger.debug("EndpointSliceInformer: deleted", metadata: ["uid": .string(uid)])
             eventContinuation.yield(.deleted(old))
         }
 
-        // 追加・変更検知
-        // resourceVersion は null/欠落のケースがあるため、内容全体の Equatable 比較を使う。
-        // これにより endpoint 数変化(0→N)を確実に検知できる。
+        // Detect additions and modifications.
+        // resourceVersion may be null or absent, so Equatable comparison over the full content is used.
+        // This reliably detects endpoint count changes (0→N).
         for (uid, new) in newCache {
             if let old = cache[uid] {
                 if old != new {

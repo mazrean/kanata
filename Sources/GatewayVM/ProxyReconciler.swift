@@ -1,35 +1,37 @@
 import Foundation
 import Logging
-import SwiftkubeModel  // core.v1.Service / IntOrString は SwiftkubeModel 依存が残る
+import SwiftkubeModel  // core.v1.Service / IntOrString dependency remains on SwiftkubeModel
 
 // MARK: - ProxyReconciler
 
-/// Service + EndpointSlice キャッシュから nft ルールセットを計算し GatewayControl に push する actor。
+/// Actor that computes an nft ruleset from the Service + EndpointSlice cache and pushes it to GatewayControl.
 ///
-/// 対象: type=ClusterIP / NodePort / LoadBalancer の Service × Ready な endpoint。
-/// スコープ外(繰り延べ): ExternalName / sessionAffinity / headless / topology。
+/// Targets: Services of type ClusterIP / NodePort / LoadBalancer × Ready endpoints.
+/// Out of scope (deferred): ExternalName / sessionAffinity / headless / topology.
 ///
-/// DNS 特別扱い: clusterDNS(通常 10.96.0.10)の clusterIP を持つ Service は endpoint ベースの
-/// DNAT を生成せず、代わりに coreDNSIP:53 への固定 DNAT を生成する。
-/// これにより CoreDNS static pod (podSubnet.4) へクエリを届ける。
+/// DNS special case: a Service whose clusterIP matches clusterDNS (typically 10.96.0.10)
+/// does not generate endpoint-based DNAT; instead it generates a fixed DNAT to coreDNSIP:53.
+/// This delivers queries to the CoreDNS static pod (podSubnet.4).
 ///
-/// NodePort/LoadBalancer 拡張:
-///   NodePort  : `spec.ports[].nodePort` 番号帯(30000-32767)で `fib daddr type local` 条件付きの
-///               DNAT を生成する。daddr を特定 gateway IP に固定しないのは「全 gateway に同一
-///               ルールセット」前提を守るため。`fib daddr type local` により gateway VM 自身宛の
-///               通信のみ DNAT し、Pod が外部 IP の同番号帯ポートへ出る通信は横取りしない。
-///   LoadBalancer: clusterIP DNAT(ClusterIP と同様) + nodePort DNAT + VIP DNAT を生成する。
-///               VIP は `status.loadBalancer.ingress[].ip` から読む。
-///               status 未設定・空の場合は VIP 分をスキップし、次回 reconcile で乗せる。
+/// NodePort/LoadBalancer extensions:
+///   NodePort     : Generates DNAT conditioned on `fib daddr type local` for the nodePort range (30000-32767).
+///                  daddr is not pinned to a specific gateway IP, to preserve the invariant that
+///                  all gateways share the same ruleset. `fib daddr type local` limits DNAT to traffic
+///                  destined for the gateway VM itself, so Pod egress to an external IP in the nodePort
+///                  range is not intercepted.
+///   LoadBalancer : Generates clusterIP DNAT (same as ClusterIP) + nodePort DNAT + VIP DNAT.
+///                  VIPs are read from `status.loadBalancer.ingress[].ip`.
+///                  If status is absent or empty, the VIP rules are skipped and will be added on the
+///                  next reconcile once status is populated.
 ///
-/// nft ルールセット形式(アトミック自己完結な差し替えイディオム):
+/// nft ruleset format (atomic, self-contained replace idiom):
 /// ```
 /// table ip kanata_proxy
 /// delete table ip kanata_proxy
 /// table ip kanata_proxy {
 ///     chain prerouting {
 ///         type nat hook prerouting priority -100; policy accept;
-///         # <VIP> <proto> dport <port> → ct state new でゲートし numgen inc で endpoint に DNAT (round-robin)
+///         # <VIP> <proto> dport <port> → gate on ct state new, DNAT to endpoint via numgen inc (round-robin)
 ///         ip daddr <VIP> tcp dport <svcPort> ct state new dnat to numgen inc mod 1 map { 0 : <ep>:<targetPort> }
 ///     }
 ///     chain postrouting {
@@ -38,14 +40,14 @@ import SwiftkubeModel  // core.v1.Service / IntOrString は SwiftkubeModel 依�
 ///     }
 /// }
 /// ```
-/// 先頭 2 行(create→delete)により `nft -f` の単一トランザクション内で旧ルールがクリアされる。
-/// Service が 0 件でも完全な table/chain 骨格を生成する。
+/// The first two lines (create→delete) clear old rules within a single `nft -f` transaction.
+/// A complete table/chain skeleton is always emitted even when there are zero Services.
 public actor ProxyReconciler {
 
     // MARK: Dependencies
 
-    /// nft ルールセット適用先の gateway 群(ADR-0023 D-5 fan-out)。
-    /// シングルノード時は1要素。マルチノード時は N 要素(各ノードの GatewayVM)。
+    /// The set of gateways to which the nft ruleset is pushed (ADR-0023 D-5 fan-out).
+    /// Single-node: one element. Multi-node: N elements (GatewayVM per node).
     private let gatewayControls: [any GatewayControl]
     private let clusterDNS: String   // e.g. "10.96.0.10"
     private let coreDNSIP: String    // e.g. "192.168.210.4" (podSubnet.4)
@@ -53,22 +55,23 @@ public actor ProxyReconciler {
 
     // MARK: - Idempotency cache
 
-    /// 前回 applyNftRuleset に渡したルールセット文字列。
-    /// 次回 reconcile 時に生成した文字列と一致すれば gRPC exec をスキップする。
-    /// 初回は nil → 必ず適用。
-    /// fan-out 先が N 個でも生成するルールセットは全 gateway で同一なのでキャッシュは1つ。
+    /// The ruleset string passed to applyNftRuleset on the previous call.
+    /// If the next reconcile produces an identical string, the gRPC exec is skipped.
+    /// nil on first call — always apply.
+    /// Even with N fan-out targets, the generated ruleset is identical across all gateways,
+    /// so a single cached value is sufficient.
     private var lastAppliedRuleset: String? = nil
 
     // MARK: - init
 
     /// - Parameters:
-    ///   - gatewayControls: nft ルールセットの送信先 gateway 群。全てに並行 apply する。
-    ///   - clusterDNS: クラスタ DNS の ClusterIP (デフォルト: `10.96.0.10`)。
-    ///     この IP を clusterIP とする Service には endpoint ベース DNAT を生成せず、
-    ///     `coreDNSIP:53` への固定 DNAT を生成する。
-    ///   - coreDNSIP: CoreDNS static pod の固定 IP (podSubnet の .4、例: `192.168.210.4`)。
-    ///     clusterDNS 向けの DNAT 先として使う。
-    ///   - logger: ロガー
+    ///   - gatewayControls: Gateways to which the nft ruleset is pushed. Applied concurrently to all.
+    ///   - clusterDNS: ClusterIP of the cluster DNS (default: `10.96.0.10`).
+    ///     Services whose clusterIP matches this address do not get endpoint-based DNAT;
+    ///     instead they get a fixed DNAT to `coreDNSIP:53`.
+    ///   - coreDNSIP: Fixed IP of the CoreDNS static pod (podSubnet .4, e.g. `192.168.210.4`).
+    ///     Used as the DNAT destination for clusterDNS traffic.
+    ///   - logger: Logger.
     public init(
         gatewayControls: [any GatewayControl],
         clusterDNS: String = "10.96.0.10",
@@ -83,31 +86,33 @@ public actor ProxyReconciler {
 
     // MARK: - Reconcile
 
-    /// Service + EndpointSlice の全スナップショットを受け取り、nft ルールセットを計算して push する。
+    /// Receives a full snapshot of Services and EndpointSlices, computes the nft ruleset, and pushes it.
     ///
-    /// reconcile は毎回フルセットを受け取って全文を再計算するアトミック差し替え方式。
-    /// 差分計算はせず、常に `nft -f` で全ルールを上書きする。
+    /// Reconcile uses an atomic replace strategy: it receives a full set every time and
+    /// recomputes the entire ruleset from scratch. No diff is computed; `nft -f` always
+    /// overwrites all rules.
     ///
-    /// 冪等スキップ: 生成したルールセット文字列が前回適用時と同一であれば
-    /// `applyNftRuleset`(GatewayVM への gRPC exec)を呼ばずスキップする。
-    /// 比較キーは**出力(生成 ruleset 文字列)**であり、入力スナップショットではない。
-    /// 入力比較ではマップのキー順序等で偽一致・偽不一致が起きうるため出力比較を採用。
-    /// 初回(lastAppliedRuleset == nil)は必ず適用。
+    /// Idempotency skip: if the generated ruleset string is identical to the last applied string,
+    /// `applyNftRuleset` (gRPC exec to GatewayVM) is skipped.
+    /// The comparison key is the **output** (generated ruleset string), not the input snapshot.
+    /// Input comparison would risk false positives/negatives due to map key ordering, so output
+    /// comparison is used instead.
+    /// On the first call (lastAppliedRuleset == nil) the ruleset is always applied.
     public func reconcile(
         services: [String: core.v1.Service],
         endpointSlices: [String: RawEndpointSlice]
     ) async {
         let ruleset = buildNftRuleset(services: services, endpointSlices: endpointSlices)
 
-        // 冪等スキップ: 前回と同一ルールセットなら apply を省略する
-        // 全 gateway に同一ルールを push するため、ルールセット文字列1つでキャッシュが成立する。
+        // Idempotency skip: omit apply if the ruleset is identical to the last applied one.
+        // All gateways receive the same ruleset, so a single cached string is sufficient.
         if ruleset == lastAppliedRuleset {
             logger.debug("ProxyReconciler: nft ruleset unchanged, skipping apply")
             return
         }
 
-        // N 個の gateway に並行 apply する(ADR-0023 D-5 fan-out)。
-        // 1つでも失敗したらキャッシュを更新しない(次回 reconcile で全 gateway に再試行する)。
+        // Concurrently apply to all N gateways (ADR-0023 D-5 fan-out).
+        // If any gateway fails, the cache is not updated so all gateways will be retried on the next reconcile.
         let ruleCount = ruleset.components(separatedBy: "\n").count
         var applyFailed = false
         await withTaskGroup(of: (String, Error?).self) { group in
@@ -141,21 +146,21 @@ public actor ProxyReconciler {
         }
     }
 
-    // MARK: - nft ルールセット生成
+    // MARK: - nft ruleset generation
 
-    /// Service × EndpointSlice から nft ルールセット文字列を生成する。
+    /// Generates an nft ruleset string from Services and EndpointSlices.
     ///
-    /// - Parameter services: UID → Service のキャッシュスナップショット
-    /// - Parameter endpointSlices: UID → EndpointSlice のキャッシュスナップショット
-    /// - Returns: `nft -f -` に渡せるルールセット全文
+    /// - Parameter services: Cache snapshot of UID → Service
+    /// - Parameter endpointSlices: Cache snapshot of UID → EndpointSlice
+    /// - Returns: Full ruleset text suitable for piping to `nft -f -`
     public func buildNftRuleset(
         services: [String: core.v1.Service],
         endpointSlices: [String: RawEndpointSlice]
     ) -> String {
         var preroutingRules: [String] = []
 
-        // EndpointSlice を kubernetes.io/service-name ラベルでグループ化
-        // キー: "<namespace>/<service-name>"
+        // Group EndpointSlices by the kubernetes.io/service-name label.
+        // Key: "<namespace>/<service-name>"
         var slicesByService: [String: [RawEndpointSlice]] = [:]
         for slice in endpointSlices.values {
             guard
@@ -171,21 +176,21 @@ public actor ProxyReconciler {
                 let ns = svc.metadata?.namespace,
                 let name = svc.metadata?.name,
                 let spec = svc.spec,
-                // nil は ClusterIP 扱い / NodePort / LoadBalancer を対象とする
-                // ExternalName は除外(clusterIP が "None" または空になるケースは下で除外される)
+                // nil is treated as ClusterIP; NodePort and LoadBalancer are also included.
+                // ExternalName is excluded (cases where clusterIP is "None" or empty are filtered below).
                 spec.type == "ClusterIP" || spec.type == nil
                     || spec.type == "NodePort" || spec.type == "LoadBalancer",
                 let clusterIP = spec.clusterIP,
                 !clusterIP.isEmpty,
-                clusterIP != "None"                              // headless は除外
+                clusterIP != "None"                              // exclude headless services
             else { continue }
 
             let svcType = spec.type ?? "ClusterIP"
 
-            // clusterDNS は endpoint ベース DNAT を生成せず、coreDNSIP:53 への固定 DNAT を使う。
-            // CoreDNS static pod (podSubnet.4) は vmnet セグメント内に固定 IP で存在するため、
-            // GatewayVM ルート netns から UDP/TCP 53 ポートへの到達が成立する (ADR-0014 案 B と同経路)。
-            // ct state new で新規コネクションのみゲート。established/related は conntrack が処理する。
+            // clusterDNS does not get endpoint-based DNAT; it uses a fixed DNAT to coreDNSIP:53.
+            // The CoreDNS static pod (podSubnet.4) has a fixed IP within the vmnet segment, so
+            // UDP/TCP port 53 is reachable from the GatewayVM root netns (same path as ADR-0014 option B).
+            // ct state new gates only new connections; established/related are handled by conntrack.
             if clusterIP == clusterDNS {
                 preroutingRules.append(
                     "        ip daddr \(clusterDNS) udp dport 53 ct state new dnat to \(coreDNSIP):53"
@@ -199,11 +204,11 @@ public actor ProxyReconciler {
             let svcKey = "\(ns)/\(name)"
             let slices = slicesByService[svcKey] ?? []
 
-            // Ready な IPv4 endpoint アドレスを収集
+            // Collect Ready IPv4 endpoint addresses.
             let readyAddresses: [String] = slices.flatMap { (slice: RawEndpointSlice) -> [String] in
                 guard slice.addressType == "IPv4" else { return [] }
                 return slice.endpoints.flatMap { ep -> [String] in
-                    // conditions.ready が nil の場合は "true" と解釈 (K8s 仕様)
+                    // conditions.ready == nil is interpreted as "true" per the K8s spec.
                     guard ep.conditions?.ready != false else { return [] }
                     return ep.addresses
                 }
@@ -211,8 +216,8 @@ public actor ProxyReconciler {
 
             guard !readyAddresses.isEmpty else { continue }
 
-            // LoadBalancer の VIP: status.loadBalancer.ingress[].ip を収集する。
-            // status が未設定・空の場合はスキップ(別担当 ServiceStatusReconciler が後から書き戻す)。
+            // VIPs for LoadBalancer: collect from status.loadBalancer.ingress[].ip.
+            // If status is absent or empty, skip (ServiceStatusReconciler will populate it later).
             let loadBalancerVIPs: [String]
             if svcType == "LoadBalancer" {
                 loadBalancerVIPs = svc.status?.loadBalancer?.ingress?.compactMap { $0.ip } ?? []
@@ -220,15 +225,15 @@ public actor ProxyReconciler {
                 loadBalancerVIPs = []
             }
 
-            // Service の各ポートに対してルールを生成
+            // Generate rules for each Service port.
             let ports = spec.ports ?? []
             for svcPort in ports {
                 let port = svcPort.port
                 let protoStr = (svcPort.protocol ?? "TCP").lowercased()
                 guard protoStr == "tcp" || protoStr == "udp" else {
-                    // SCTP など未対応プロトコルは nft ルール生成のスコープ外としてスキップする。
-                    // 無音スキップを避けるため警告ログを出す。
-                    logger.warning("ProxyReconciler: 未対応プロトコルのポートをスキップ",
+                    // Protocols such as SCTP are outside the scope of nft rule generation and are skipped.
+                    // A warning is logged to avoid silent skips.
+                    logger.warning("ProxyReconciler: skipping port with unsupported protocol",
                                    metadata: [
                                        "proto": .string(protoStr),
                                        "port": .stringConvertible(svcPort.port),
@@ -236,8 +241,8 @@ public actor ProxyReconciler {
                     continue
                 }
 
-                // targetPort: EndpointSlice の port リストから name で照合する
-                // EndpointSlice の ports[].name は Service.ports[].name と対応する
+                // targetPort: resolved by matching on name in the EndpointSlice port list.
+                // EndpointSlice ports[].name corresponds to Service.ports[].name.
                 let targetPort = resolveTargetPort(
                     svcPortName: svcPort.name,
                     svcTargetPort: svcPort.targetPort,
@@ -247,8 +252,8 @@ public actor ProxyReconciler {
 
                 guard let targetPort else { continue }
 
-                // 1. clusterIP DNAT: ClusterIP / NodePort / LoadBalancer 共通
-                //    ip daddr <clusterIP> <proto> dport <port> → endpoints へ DNAT
+                // 1. clusterIP DNAT: common to ClusterIP / NodePort / LoadBalancer.
+                //    ip daddr <clusterIP> <proto> dport <port> → DNAT to endpoints
                 let clusterIPRules = buildDNATRule(
                     clusterIP: clusterIP,
                     proto: protoStr,
@@ -258,10 +263,10 @@ public actor ProxyReconciler {
                 )
                 preroutingRules.append(contentsOf: clusterIPRules)
 
-                // 2. NodePort DNAT: NodePort / LoadBalancer で nodePort フィールドが設定されている場合
-                //    daddr 指定なし で <proto> dport <nodePort> → endpoints へ DNAT。
-                //    daddr を特定 gateway IP に固定しないのは「全 gateway に同一ルールセット」前提のため。
-                //    nodePort 番号帯(30000-32767)で clusterIP port との衝突は起きない。
+                // 2. NodePort DNAT: when nodePort is set for NodePort / LoadBalancer.
+                //    <proto> dport <nodePort> without daddr → DNAT to endpoints.
+                //    daddr is not pinned to a specific gateway IP to preserve the all-gateways-same-ruleset invariant.
+                //    The nodePort range (30000-32767) never conflicts with clusterIP ports.
                 if (svcType == "NodePort" || svcType == "LoadBalancer"),
                    let nodePort = svcPort.nodePort, nodePort > 0 {
                     let nodePortRules = buildNodePortDNATRule(
@@ -273,9 +278,9 @@ public actor ProxyReconciler {
                     preroutingRules.append(contentsOf: nodePortRules)
                 }
 
-                // 3. VIP DNAT: LoadBalancer のみ。status に VIP が設定されている場合。
-                //    ip daddr <VIP> <proto> dport <port> → endpoints へ DNAT。
-                //    VIP が複数ある場合は各 VIP ごとにルールを生成する。
+                // 3. VIP DNAT: LoadBalancer only, when VIPs are present in status.
+                //    ip daddr <VIP> <proto> dport <port> → DNAT to endpoints.
+                //    When multiple VIPs exist, a separate rule is generated for each.
                 for vip in loadBalancerVIPs {
                     let vipRules = buildDNATRule(
                         clusterIP: vip,
@@ -294,24 +299,24 @@ public actor ProxyReconciler {
 
     // MARK: - Private helpers
 
-    /// EndpointSlice の ports から targetPort (Int) を解決する。
+    /// Resolves the targetPort (Int) from an EndpointSlice's ports list.
     ///
-    /// EndpointSlice の port エントリは Service の ports[].name と対応する。
-    /// targetPort は EndpointSlice の port.port が実際のコンテナポート。
+    /// EndpointSlice port entries correspond to Service ports[].name.
+    /// The actual container port is EndpointSlice port.port.
     private func resolveTargetPort(
         svcPortName: String?,
         svcTargetPort: IntOrString?,
         slices: [RawEndpointSlice],
         proto: String
     ) -> Int32? {
-        // EndpointSlice の ports リストから name が一致するものを探す
+        // Search the EndpointSlice ports list for an entry whose name matches.
         for slice in slices {
             guard let slicePorts = slice.ports else { continue }
             for ep in slicePorts {
                 let epProto = (ep.protocol ?? "TCP").lowercased()
                 guard epProto == proto else { continue }
 
-                // name が一致、または両方 nil/空 のとき採用
+                // Accept when names match, or when both are nil/empty.
                 let nameMatch: Bool
                 if let svcName = svcPortName, let epName = ep.name, !svcName.isEmpty, !epName.isEmpty {
                     nameMatch = svcName == epName
@@ -325,17 +330,18 @@ public actor ProxyReconciler {
             }
         }
 
-        // EndpointSlice に port 情報がない場合、Service の targetPort をフォールバックとして使う
-        // IntOrString は Codable struct。JSON 経由で数値を取り出す。
+        // If no port information is found in the EndpointSlice, fall back to Service targetPort.
+        // IntOrString is a Codable struct; extract the integer value via JSON round-trip.
         if let targetPort = svcTargetPort,
            let data = try? JSONEncoder().encode(targetPort),
            let intVal = try? JSONDecoder().decode(Int32.self, from: data) {
             return intVal
         }
 
-        // targetPort が named string (例: "http") かつ EndpointSlice に ports 情報がない場合、
-        // ポートを解決できずスキップされる。設定ミスや EndpointSlice 遅延の可能性があるため警告を出す。
-        logger.warning("ProxyReconciler: targetPort を解決できずスキップ",
+        // If targetPort is a named string (e.g. "http") and the EndpointSlice has no port info,
+        // the port cannot be resolved and the entry is skipped. A warning is logged as this may
+        // indicate a misconfiguration or an EndpointSlice that has not yet propagated.
+        logger.warning("ProxyReconciler: could not resolve targetPort, skipping",
                        metadata: [
                            "svcPortName": .string(svcPortName ?? "(nil)"),
                            "svcTargetPort": .string(svcTargetPort.map { "\($0)" } ?? "(nil)"),
@@ -344,20 +350,20 @@ public actor ProxyReconciler {
         return nil
     }
 
-    /// 1 つのポートマッピングに対する DNAT ルール文字列群を生成する。
+    /// Generates the DNAT rule strings for a single port mapping.
     ///
-    /// endpoint が 1 つの場合: `ct state new dnat to <ep>:<port>` を 1 要素で返す。
+    /// Single endpoint: returns one element: `ct state new dnat to <ep>:<port>`.
     ///
-    /// endpoint が複数の場合: mark ベース round-robin を N+1 要素で返す。
-    ///   [0] `ct state new meta mark set numgen inc mod N`
-    ///       — 新規コネクションのみ mark を 0..N-1 に設定(接続ごとに 1 回)
+    /// Multiple endpoints: returns N+1 elements for mark-based round-robin.
+    ///   [0]   `ct state new meta mark set numgen inc mod N`
+    ///         — Sets mark to 0..N-1 for new connections only (once per connection).
     ///   [1..N] `ct state new meta mark <i> dnat to <ep_i>:<port>`
-    ///       — mark 値ごとに対応 backend へ DNAT
+    ///         — DNATs to the corresponding backend based on the mark value.
     ///
-    /// `dnat to numgen map {...}` 形式はゲートウェイ VM で per-connection 分散しない
-    /// (ct state new 付きでも spike-gw-diag で実測確認)。
-    /// numgen → mark → mark 別 dnat の 2 段方式が test1 実測で 5/5 分散した
-    /// 勝ちパターン(ADR-0011 follow-up 参照)。
+    /// The `dnat to numgen map {...}` form does not distribute per-connection on the gateway VM
+    /// (confirmed by measurement in spike-gw-diag, even with ct state new).
+    /// The two-stage numgen → mark → per-mark dnat pattern achieved 5/5 distribution in test1
+    /// (see ADR-0011 follow-up).
     private func buildDNATRule(
         clusterIP: String,
         proto: String,
@@ -371,9 +377,9 @@ public actor ProxyReconciler {
             return ["\(prefix) dnat to \(endpoints[0]):\(targetPort)"]
         }
 
-        // mark ベース round-robin: N+1 ルール
-        // 1. mark set: numgen inc で mark を 0..N-1 に設定(ct state new = 新規接続のみ)
-        // 2. mark 別 dnat: mark 値に対応した backend へ転送
+        // Mark-based round-robin: N+1 rules.
+        // 1. mark set: numgen inc sets mark to 0..N-1 (ct state new = new connections only).
+        // 2. per-mark dnat: forward to the backend corresponding to the mark value.
         let n = endpoints.count
         var rules: [String] = []
         rules.append("\(prefix) meta mark set numgen inc mod \(n)")
@@ -383,38 +389,39 @@ public actor ProxyReconciler {
         return rules
     }
 
-    /// NodePort / LoadBalancer 用の nodePort DNAT ルール文字列群を生成する。
+    /// Generates nodePort DNAT rule strings for NodePort / LoadBalancer.
     ///
-    /// `buildDNATRule` と異なり `ip daddr` の代わりに `fib daddr type local` 条件を使う。
-    /// 理由:
-    ///   - `fib daddr type local` は「宛先 IP が自ノード(gateway VM 自身)のローカルアドレス」の
-    ///     場合にのみマッチする nft の fib 式。kube-proxy の KUBE-NODEPORTS チェーンが使う
-    ///     iptables `-m addrtype --dst-type LOCAL` と同等。
-    ///   - daddr を特定 gateway IP に固定しないため「全 gateway に同一ルールセット」前提(ADR-0023)を守れる。
-    ///     各 gateway で local が個別に解決されるので、N ノード構成でも同一ルールが成立する。
-    ///   - gateway VM はデフォルトゲートウェイであるため、Pod が外部ホストの nodePort 帯ポートへ
-    ///     出ようとする通信も prerouting に到達する。`fib daddr type local` なしでは外部 IP:nodePort
-    ///     宛の通信まで横取りして Pod 内の endpoint に化けてしまう(外部接続が壊れるバグ)。
-    ///     この条件により「gateway VM 自身宛」のみ DNAT し、Pod の外部向け通信は素通りさせる。
+    /// Unlike `buildDNATRule`, uses `fib daddr type local` instead of `ip daddr`. Rationale:
+    ///   - `fib daddr type local` matches only when the destination IP is a local address of
+    ///     the node (the gateway VM itself). This is the nft equivalent of iptables
+    ///     `-m addrtype --dst-type LOCAL` used by kube-proxy's KUBE-NODEPORTS chain.
+    ///   - Since daddr is not pinned to a specific gateway IP, the all-gateways-same-ruleset
+    ///     invariant (ADR-0023) is preserved. Each gateway resolves "local" independently,
+    ///     so the same rules work across all N nodes.
+    ///   - Because the gateway VM is the default gateway, Pod traffic destined for an external
+    ///     host's nodePort-range port also reaches prerouting. Without `fib daddr type local`,
+    ///     that traffic would be intercepted and redirected to an in-cluster endpoint, breaking
+    ///     external connectivity. This condition limits DNAT to traffic destined for the gateway
+    ///     VM itself, letting Pod egress pass through unmodified.
     ///
-    /// endpoint が 1 つの場合:
+    /// Single endpoint:
     ///   `fib daddr type local <proto> dport <nodePort> ct state new dnat to <ep>:<targetPort>`
-    /// endpoint が複数の場合: mark ベース round-robin (N+1 要素) — buildDNATRule と同方式。
+    /// Multiple endpoints: mark-based round-robin (N+1 elements) — same approach as buildDNATRule.
     private func buildNodePortDNATRule(
         proto: String,
         nodePort: Int32,
         endpoints: [String],
         targetPort: Int32
     ) -> [String] {
-        // fib daddr type local: 宛先が自ノード(gateway VM)の IP の場合のみ DNAT する。
-        // これにより Pod が外部 IP の nodePort 帯ポートへ出る通信を横取りしない。
+        // fib daddr type local: only DNAT when the destination is the node's own IP (the gateway VM).
+        // This prevents intercepting Pod egress traffic to external IPs in the nodePort range.
         let prefix = "        fib daddr type local \(proto) dport \(nodePort) ct state new"
 
         if endpoints.count == 1 {
             return ["\(prefix) dnat to \(endpoints[0]):\(targetPort)"]
         }
 
-        // mark ベース round-robin: N+1 ルール
+        // Mark-based round-robin: N+1 rules.
         let n = endpoints.count
         var rules: [String] = []
         rules.append("\(prefix) meta mark set numgen inc mod \(n)")
@@ -424,23 +431,23 @@ public actor ProxyReconciler {
         return rules
     }
 
-    /// prerouting ルール群を受け取り、完全な nft ルールセット文字列にフォーマットする。
+    /// Formats a list of prerouting rules into a complete nft ruleset string.
     ///
-    /// アトミック自己完結な差し替えイディオムを使う:
-    ///   1. `table ip kanata_proxy`           — テーブルが無ければ no-op で作成
-    ///   2. `delete table ip kanata_proxy`    — 確実に削除して旧ルールをクリア
-    ///   3. `table ip kanata_proxy { ... }`   — 新ルールセットで再定義
+    /// Uses the atomic, self-contained replace idiom:
+    ///   1. `table ip kanata_proxy`           — no-op creation if the table does not exist
+    ///   2. `delete table ip kanata_proxy`    — reliably delete it to clear old rules
+    ///   3. `table ip kanata_proxy { ... }`   — redefine with the new ruleset
     ///
-    /// `nft -f` は単一トランザクションで処理するため全体がアトミック。
-    /// 初回適用(テーブル未存在)でも落ちない。
-    /// Service が 0 件でも prerouting/postrouting chain を含む完全な table を必ず生成する。
+    /// `nft -f` processes the file as a single transaction, making the whole operation atomic.
+    /// Safe even on first apply when the table does not yet exist.
+    /// A complete table including prerouting/postrouting chains is always emitted, even with zero Services.
     private func formatRuleset(preroutingRules: [String]) -> String {
         var lines: [String] = []
-        // フェーズ 1: テーブルを確実に存在させる (未存在時の delete エラーを防ぐ)
+        // Phase 1: ensure the table exists (prevents a delete error if it is absent)
         lines.append("table ip kanata_proxy")
-        // フェーズ 2: 旧ルールを削除してクリーンな状態にする
+        // Phase 2: delete existing rules for a clean slate
         lines.append("delete table ip kanata_proxy")
-        // フェーズ 3: 新ルールセットで再定義
+        // Phase 3: redefine with the new ruleset
         lines.append("table ip kanata_proxy {")
         lines.append("    chain prerouting {")
         lines.append("        type nat hook prerouting priority -100; policy accept;")

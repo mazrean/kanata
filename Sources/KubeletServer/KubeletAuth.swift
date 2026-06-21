@@ -5,35 +5,35 @@ import NIOSSL
 
 // MARK: - AuthPolicy
 
-/// ハンドラごとの認証ポリシー。
+/// Per-handler authentication policy.
 enum AuthPolicy {
-    /// 認証不要(healthz / readyz)。
+    /// No authentication required (healthz / readyz).
     case anonymous
-    /// Bearer token が必要(トークン認証のみ)。
+    /// Bearer token required (token authentication only).
     case authenticated
-    /// Bearer token 認証 + SubjectAccessReview による認可が必要。
+    /// Bearer token authentication + SubjectAccessReview authorization required.
     case authorized(ResourceAttributesQuery)
 }
 
 // MARK: - AuthDecision
 
-/// authorize() の判定結果。
+/// Result of an authorize() decision.
 enum AuthDecision {
-    /// アクセス許可。
+    /// Access granted.
     case allow
-    /// 401 Unauthorized — token が無い or 不正。
+    /// 401 Unauthorized — no token or invalid token.
     case unauthorized
-    /// 403 Forbidden — token は有効だが権限が不足。
+    /// 403 Forbidden — valid token but insufficient permissions.
     case forbidden
 }
 
 // MARK: - Bearer token extraction
 
-/// `Authorization: Bearer <token>` ヘッダーからトークン文字列を抽出する。
+/// Extracts the token string from an `Authorization: Bearer <token>` header.
 ///
-/// - `Authorization` ヘッダーが無い場合は nil
-/// - `Bearer ` プレフィックスが無い場合(Basic 等)は nil
-/// - `Bearer ` の後が空文字の場合は nil
+/// - Returns nil if there is no `Authorization` header
+/// - Returns nil if there is no `Bearer ` prefix (e.g., Basic)
+/// - Returns nil if the string after `Bearer ` is empty
 func extractBearerToken(from headers: HTTPFields) -> String? {
     guard let authorization = headers[.authorization] else {
         return nil
@@ -47,26 +47,26 @@ func extractBearerToken(from headers: HTTPFields) -> String? {
 
 // MARK: - authorize
 
-/// `policy` に従いリクエストを認可する。
+/// Authorizes a request according to `policy`.
 ///
-/// ## ポリシー別ルール
+/// ## Per-policy rules
 ///
-/// - `anonymous`: 常に `.allow`
-/// - `authenticated`: peer cert → token の順に試みる。どちらもなければ `.unauthorized`
-///   - reviewer nil(= `--auth-mode none`)→ `.allow`(回帰防止、peer cert/token に関わらず)
-/// - `authorized(attrs)`: peer cert → token の順に試みて SAR → allow/forbidden
-///   - reviewer nil → `.allow`(回帰防止)
-///   - accessReviewer nil(= `--auth-mode enforce`) → authenticated のみで allow(m9 互換)
+/// - `anonymous`: always returns `.allow`
+/// - `authenticated`: tries peer cert then token in order. Returns `.unauthorized` if neither is present.
+///   - reviewer nil (= `--auth-mode none`) → `.allow` (regression guard, regardless of peer cert/token)
+/// - `authorized(attrs)`: tries peer cert then token in order; runs SAR → allow/forbidden
+///   - reviewer nil → `.allow` (regression guard)
+///   - accessReviewer nil (= `--auth-mode enforce`) → allow with authenticated check only (m9 compatible)
 ///
-/// ## peer cert 認証(M11 mTLS)
-/// - `peerCertificate` が非 nil かつ reviewer が非 nil の場合: CN をユーザ、O[] をグループとして SAR に渡す。
-///   - CN が空文字の場合は peer cert 認証を使わず token にフォールバック。
-/// - peer cert が nil の場合: 既存の token ロジック(Bearer token → TokenReview → SAR)。
+/// ## peer cert authentication (M11 mTLS)
+/// - If `peerCertificate` is non-nil and reviewer is non-nil: passes CN as user and O[] as groups to SAR.
+///   - Falls back to token if CN is empty.
+/// - If peer cert is nil: existing token logic (Bearer token → TokenReview → SAR).
 ///
-/// ## 回帰防止デフォルト
-/// - `reviewer` nil: 全ポリシーで `.allow`(m9 以前との互換)
-/// - `accessReviewer` nil + `.authorized`: authenticated のみ確認(m9 モード = `enforce`)
-/// - peer cert なし + token なし: `.unauthorized`(401)
+/// ## Regression-guard defaults
+/// - `reviewer` nil: `.allow` for all policies (compatibility with pre-m9)
+/// - `accessReviewer` nil + `.authorized`: authenticated check only (m9 mode = `enforce`)
+/// - no peer cert + no token: `.unauthorized` (401)
 func authorize(
     headers: HTTPFields,
     policy: AuthPolicy,
@@ -75,8 +75,8 @@ func authorize(
     peerCertificate: NIOSSLCertificate? = nil,
     logger: Logger? = nil
 ) async -> AuthDecision {
-    // M11 mTLS 診断ログ: peer cert の存在・CN・O を debug 出力する。
-    // 本実装安定後に削除する。
+    // M11 mTLS diagnostic log: outputs presence, CN, and O of the peer cert at debug level.
+    // Remove once the implementation stabilizes.
     if let logger {
         let present = peerCertificate != nil
         let cn = peerCertificate?.subjectCN ?? ""
@@ -97,13 +97,13 @@ func authorize(
         return .allow
 
     case .authenticated:
-        // reviewer nil = auth-mode none → 無認証通過(回帰防止、peer cert/token に関わらず)
+        // reviewer nil = auth-mode none → pass without authentication (regression guard, regardless of peer cert/token)
         guard let reviewer else {
             return .allow
         }
 
-        // peer cert 認証: CN を user として使う(O は authenticated のみでは不要)。
-        // CN が空文字でなければ peer cert 認証が成立 → .allow。
+        // peer cert auth: use CN as the user (O is not needed for authenticated-only check).
+        // If CN is non-empty, peer cert authentication succeeds → .allow.
         if let cert = peerCertificate,
            let cn = cert.subjectCN,
            !cn.isEmpty
@@ -111,7 +111,7 @@ func authorize(
             return .allow
         }
 
-        // token フォールバック
+        // token fallback
         guard let token = extractBearerToken(from: headers) else {
             return .unauthorized
         }
@@ -119,18 +119,18 @@ func authorize(
         return result.authenticated ? .allow : .unauthorized
 
     case .authorized(let attrs):
-        // reviewer nil = auth-mode none → 無認証通過(回帰防止)
+        // reviewer nil = auth-mode none → pass without authentication (regression guard)
         guard let reviewer else {
             return .allow
         }
 
-        // peer cert 認証: CN/O を user/groups として SAR に渡す。
-        // CN が空文字でなければ peer cert パスを使う。
+        // peer cert auth: pass CN/O as user/groups to SAR.
+        // Use the peer cert path if CN is non-empty.
         if let cert = peerCertificate,
            let cn = cert.subjectCN,
            !cn.isEmpty
         {
-            // accessReviewer nil = enforce モード → authenticated のみで allow(m9 互換)
+            // accessReviewer nil = enforce mode → allow with authenticated check only (m9 compatible)
             guard let accessReviewer else {
                 return .allow
             }
@@ -143,7 +143,7 @@ func authorize(
             return allowed ? .allow : .forbidden
         }
 
-        // token フォールバック: Bearer token → TokenReview → SAR
+        // token fallback: Bearer token → TokenReview → SAR
         guard let token = extractBearerToken(from: headers) else {
             return .unauthorized
         }
@@ -153,13 +153,13 @@ func authorize(
             return .unauthorized
         }
 
-        // accessReviewer nil = enforce モード → authenticated のみで allow(m9 互換)
+        // accessReviewer nil = enforce mode → allow with authenticated check only (m9 compatible)
         guard let accessReviewer else {
             return .allow
         }
 
         guard let username = reviewResult.username else {
-            // username なし = SAR 不能 → 403
+            // no username = SAR not possible → 403
             return .forbidden
         }
 

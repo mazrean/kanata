@@ -30,24 +30,24 @@ enum ClientCSRBootstrapError: Error, CustomStringConvertible {
 
 // MARK: - clientCSRBootstrap
 
-/// bootstrap token を使って client CSR を提出し、csrapprover の自動承認を待って
-/// node client cert を取得する独立前段関数。
+/// Standalone pre-initialization function that submits a client CSR using a bootstrap token,
+/// waits for automatic approval by csrapprover, and retrieves the node client certificate.
 ///
-/// 取得した (NIOSSLCertificate, NIOSSLPrivateKey) で x509 authentication の
-/// RawRestClient を再生成し、以降の全コンポーネントに渡すことで
-/// apiserver アクセスが system:node:<nodeName> identity になる。
+/// The returned (NIOSSLCertificate, NIOSSLPrivateKey) is used to recreate the RawRestClient
+/// with x509 authentication so that all subsequent API server accesses use the
+/// system:node:<nodeName> identity.
 ///
-/// bootstrap 失敗時は throws して kanata 起動を fail させる
-/// (admin kubeconfig への暗黙フォールバック禁止 — M10 哲学)。
+/// On bootstrap failure, this function throws and causes the kanata startup to fail.
+/// (Silent fallback to the admin kubeconfig is forbidden — M10 philosophy.)
 ///
 /// - Parameters:
-///   - bootstrapToken: `kubeadm token create --ttl=0` で発行したトークン文字列
-///   - nodeName: 登録 node 名(CN=system:node:<nodeName> に使用)
-///   - baseConfig: kubeconfig から取得した KubernetesClientConfig(masterURL/trustRoots 等を流用)
-///   - runDir: node-client.crt / node-client.key の保存先ディレクトリ
-///   - approvalTimeoutSeconds: csrapprover による承認を待つ最大秒数(デフォルト 120s)
-///   - logger: ログ出力先
-/// - Returns: (NIOSSLCertificate, NIOSSLPrivateKey) — x509 RawRestClient の生成に使う
+///   - bootstrapToken: Token string issued by `kubeadm token create --ttl=0`
+///   - nodeName: Registered node name (used as CN=system:node:<nodeName>)
+///   - baseConfig: KubernetesClientConfig from the kubeconfig (masterURL/trustRoots etc. are reused)
+///   - runDir: Directory in which to save node-client.crt / node-client.key
+///   - approvalTimeoutSeconds: Maximum seconds to wait for csrapprover approval (default 120s)
+///   - logger: Logger
+/// - Returns: (NIOSSLCertificate, NIOSSLPrivateKey) — used to create an x509 RawRestClient
 public func clientCSRBootstrap(
     bootstrapToken: String,
     nodeName: String,
@@ -56,9 +56,9 @@ public func clientCSRBootstrap(
     approvalTimeoutSeconds: Int = 120,
     logger: Logger
 ) async throws -> (NIOSSLCertificate, NIOSSLPrivateKey) {
-    // 1. bootstrap token 用の一時 RawRestClient を生成(.bearer)
-    //    masterURL / trustRoots / timeout はベース config から流用して apiserver に繋ぐ。
-    //    この client は bootstrap 完了後に捨てる(スコープ外で解放)。
+    // 1. Create a temporary RawRestClient for the bootstrap token (.bearer).
+    //    Reuse masterURL / trustRoots / timeout from the base config to reach the apiserver.
+    //    This client is discarded after bootstrap completes (released when it goes out of scope).
     let bootstrapConfig = KubernetesClientConfig(
         masterURL: baseConfig.masterURL,
         namespace: baseConfig.namespace,
@@ -70,14 +70,14 @@ public func clientCSRBootstrap(
     )
     let bootstrapClient = try KubernetesRawRestClient(config: bootstrapConfig, logger: logger)
 
-    // 2. client CSR と秘密鍵を生成(SAN なし — client cert には SAN 不要)
+    // 2. Generate the client CSR and private key (no SAN — client certs do not require it).
     let (csrPEM, keyPEM) = try generateClientCSR(nodeName: nodeName)
     logger.info(
         "ClientCSRBootstrapper: client CSR generated",
         metadata: ["node": .string(nodeName)]
     )
 
-    // 3. CSR を apiserver に提出
+    // 3. Submit the CSR to the apiserver.
     let csrName = "kanata-node-\(nodeName)-\(Int(Date().timeIntervalSince1970))"
     try await submitClientCSR(
         csrName: csrName,
@@ -90,7 +90,7 @@ public func clientCSRBootstrap(
         metadata: ["name": .string(csrName), "timeout": .stringConvertible(approvalTimeoutSeconds)]
     )
 
-    // 4. csrapprover による自動承認 + certificate をポーリング待ち
+    // 4. Wait for automatic approval by csrapprover and poll for the certificate.
     let certPEM = try await pollForClientCertificate(
         csrName: csrName,
         rawRestClient: bootstrapClient,
@@ -101,16 +101,16 @@ public func clientCSRBootstrap(
         "ClientCSRBootstrapper: client cert approved and issued",
         metadata: ["name": .string(csrName)]
     )
-    // bootstrapClient はここでスコープ外になり解放される
+    // bootstrapClient goes out of scope here and is released.
 
-    // 5. PEM をパース
+    // 5. Parse the PEM.
     let certs = try NIOSSLCertificate.fromPEMBytes(Array(certPEM.utf8))
     guard let cert = certs.first else {
         throw ClientCSRBootstrapError.certDecodeFailed
     }
     let key = try NIOSSLPrivateKey(bytes: Array(keyPEM.utf8), format: .pem)
 
-    // 6. node-client.crt / node-client.key をディスクに保存(e2e がパスで検証する)
+    // 6. Save node-client.crt / node-client.key to disk (verified by e2e tests via path).
     saveClientCertAndKey(certPEM: certPEM, keyPEM: keyPEM, runDir: runDir, logger: logger)
 
     return (cert, key)
@@ -118,11 +118,11 @@ public func clientCSRBootstrap(
 
 // MARK: - Private helpers
 
-/// openssl で client auth 向け CSR と秘密鍵を生成する。
+/// Generates a client-auth CSR and private key using openssl.
 ///
-/// serving CSR(CSRManager.generateCSR)との違い:
-///   - `-addext subjectAltName` を付けない(client cert に SAN は不要)
-///   - 一時ファイルは UUID 名を使い並行テストの競合を防ぐ(M10 知見)
+/// Differences from the serving CSR (CSRManager.generateCSR):
+///   - Does not pass `-addext subjectAltName` (client certs do not require SANs)
+///   - Uses UUID-named temporary files to prevent conflicts in parallel tests (M10 lesson)
 private func generateClientCSR(nodeName: String) throws -> (csrPEM: String, keyPEM: String) {
     let tmpDir = FileManager.default.temporaryDirectory
     let uid = UUID().uuidString
@@ -130,7 +130,7 @@ private func generateClientCSR(nodeName: String) throws -> (csrPEM: String, keyP
     let csrPath = tmpDir.appendingPathComponent("kanata-node-client-\(uid).csr").path
 
     defer {
-        // 一時ファイルを確実に削除する(テスト flaky 回避、M10 知見)
+        // Always delete temporary files (prevents test flakiness — M10 lesson).
         try? FileManager.default.removeItem(atPath: keyPath)
         try? FileManager.default.removeItem(atPath: csrPath)
     }
@@ -142,7 +142,7 @@ private func generateClientCSR(nodeName: String) throws -> (csrPEM: String, keyP
         "-keyout", keyPath, "-out", csrPath,
         "-nodes",
         "-subj", "/O=system:nodes/CN=system:node:\(nodeName)",
-        // SAN なし: client cert は CN/O で認証され SAN は不要
+        // No SAN: client certs authenticate via CN/O and do not require SANs.
     ]
     proc.standardOutput = FileHandle.nullDevice
     proc.standardError = FileHandle.nullDevice
@@ -157,13 +157,13 @@ private func generateClientCSR(nodeName: String) throws -> (csrPEM: String, keyP
     return (csrPEM, keyPEM)
 }
 
-// MARK: - buildClientCSRBody (internal, テスト可能)
+// MARK: - buildClientCSRBody (internal, testable)
 
-/// client CSR POST body を組み立てる純粋関数。テスト可能。
+/// Pure function that builds the client CSR POST body. Testable.
 ///
-/// signerName は固定で `kubernetes.io/kube-apiserver-client-kubelet`。
-/// usages は `["digital signature", "client auth"]`。
-/// CSRManager.buildCSRBody と同構造だが、KubeletServer モジュールに依存しない。
+/// signerName is fixed to `kubernetes.io/kube-apiserver-client-kubelet`.
+/// usages are `["digital signature", "client auth"]`.
+/// Same structure as CSRManager.buildCSRBody but without a dependency on the KubeletServer module.
 func buildClientCSRBody(csrName: String, csrPEM: String) throws -> Data {
     let csrBase64 = Data(csrPEM.utf8).base64EncodedString()
     let body: [String: Any] = [
@@ -179,11 +179,11 @@ func buildClientCSRBody(csrName: String, csrPEM: String) throws -> Data {
     return try JSONSerialization.data(withJSONObject: body)
 }
 
-/// client CSR を apiserver に POST する。
+/// POSTs the client CSR to the apiserver.
 ///
-/// signerName=kubernetes.io/kube-apiserver-client-kubelet + usages=[digital signature, client auth]
-/// で提出すると kube-controller-manager の csrapprover が
-/// requestor(system:bootstrappers グループ)を確認して自動承認する。
+/// Submitting with signerName=kubernetes.io/kube-apiserver-client-kubelet and
+/// usages=[digital signature, client auth] causes the csrapprover in
+/// kube-controller-manager to verify the requestor (system:bootstrappers group) and auto-approve.
 private func submitClientCSR(
     csrName: String,
     csrPEM: String,
@@ -207,10 +207,10 @@ private func submitClientCSR(
     }
 }
 
-/// CSR が承認されて `status.certificate` が埋まるまで 2s 間隔でポーリングする。
+/// Polls at 2-second intervals until the CSR is approved and `status.certificate` is populated.
 ///
-/// approvalTimeoutSeconds を超えたらエラー(フェイルファースト)。
-/// どの段階で失敗したかをログに出力する。
+/// Throws an error (fail-fast) if approvalTimeoutSeconds is exceeded.
+/// Logs the failure stage if any step fails.
 private func pollForClientCertificate(
     csrName: String,
     rawRestClient: any RawRestClient,
@@ -228,14 +228,14 @@ private func pollForClientCertificate(
            let data = response.body,
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         {
-            // 承認/拒否の conditions を確認してログに出す
+            // Inspect approval/denial conditions and log them.
             if let status = json["status"] as? [String: Any] {
                 if let conditions = status["conditions"] as? [[String: Any]] {
                     for cond in conditions {
                         let condType = cond["type"] as? String ?? ""
                         let reason = cond["reason"] as? String ?? ""
                         if condType == "Denied" {
-                            // 拒否された場合は即座に失敗(タイムアウト待ち不要)
+                            // Denied — fail immediately without waiting for timeout.
                             logger.error(
                                 "ClientCSRBootstrapper: client CSR was Denied",
                                 metadata: [
@@ -249,8 +249,8 @@ private func pollForClientCertificate(
                 }
                 if let certBase64 = status["certificate"] as? String,
                    !certBase64.isEmpty,
-                   // Kubernetes は PEM をそのまま base64 エンコードするため
-                   // 改行文字が含まれる。.ignoreUnknownCharacters で許容する。
+                   // Kubernetes base64-encodes the raw PEM, which contains newlines.
+                   // Use .ignoreUnknownCharacters to tolerate them.
                    let certData = Data(base64Encoded: certBase64, options: .ignoreUnknownCharacters),
                    let certPEM = String(data: certData, encoding: .utf8)
                 {
@@ -280,8 +280,8 @@ private func pollForClientCertificate(
     throw ClientCSRBootstrapError.approvalTimeout(csrName: csrName)
 }
 
-/// node-client.crt / node-client.key を runDir に保存する(e2e が検証する)。
-/// key は 0600 で保護する。
+/// Saves node-client.crt / node-client.key to runDir (verified by e2e tests).
+/// The key is protected with 0600 permissions.
 private func saveClientCertAndKey(
     certPEM: String,
     keyPEM: String,
@@ -299,7 +299,7 @@ private func saveClientCertAndKey(
             metadata: ["cert": .string(certPath), "key": .string(keyPath)]
         )
     } catch {
-        // 保存失敗はログ警告のみ(cert はメモリ内で有効なので起動は継続)
+        // A save failure only emits a warning log. The cert remains valid in memory, so startup continues.
         logger.warning(
             "ClientCSRBootstrapper: failed to save node client cert/key",
             metadata: ["error": .string("\(error)")]

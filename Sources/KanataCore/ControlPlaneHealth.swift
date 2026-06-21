@@ -144,11 +144,11 @@ public struct ControlPlaneHealthClient: Sendable {
 
     // MARK: - Single pod GET
 
-    /// 単一 mirror pod を名前で取得する(小レスポンス)。
+    /// Fetches a single mirror pod by name (small response).
     ///
-    /// GET /api/v1/namespaces/<ns>/pods/<name>。
-    /// 404 (NotFound) は「まだ存在しない」として nil を返す(throw しない)。
-    /// それ以外の非2xx / デコード失敗は throw(呼び出し側が transient として poll 継続する)。
+    /// GET /api/v1/namespaces/<ns>/pods/<name>.
+    /// A 404 (NotFound) is treated as "does not exist yet" and returns nil (does not throw).
+    /// Any other non-2xx or decode failure throws (the caller treats it as transient and continues polling).
     public func getPod(name: String, namespace: String) async throws -> PodReadinessInfo? {
         let path = "/api/v1/namespaces/\(namespace)/pods/\(name)"
         let response = try await client.get(path: path)
@@ -164,7 +164,7 @@ public struct ControlPlaneHealthClient: Sendable {
         }
 
         guard let data = response.body else {
-            // 2xx だが body 無し
+            // 2xx but no body
             return nil
         }
 
@@ -174,16 +174,16 @@ public struct ControlPlaneHealthClient: Sendable {
 
     // MARK: - ServiceAccount existence
 
-    /// 指定 ServiceAccount の存在を確認する(body はデコードしない)。
+    /// Checks whether the specified ServiceAccount exists (does not decode the body).
     ///
-    /// GET /api/v1/namespaces/<ns>/serviceaccounts/<name>。
-    /// 200 → true(存在)、404 → false(まだ未作成)。
-    /// それ以外の非2xx は throw(呼び出し側が transient として poll 継続する)。
+    /// GET /api/v1/namespaces/<ns>/serviceaccounts/<name>.
+    /// 200 → true (exists), 404 → false (not yet created).
+    /// Any other non-2xx throws (the caller treats it as transient and continues polling).
     ///
-    /// 用途: `default/default` SA は kube-controller-manager の serviceaccount controller が
-    /// 各 namespace に作成する。これが無いと pod 作成が
-    /// "error looking up service account default/default" で Forbidden になるため、
-    /// クラスタ readiness の最終ゲートとして存在を待つ。
+    /// Purpose: the `default/default` SA is created per namespace by the serviceaccount controller
+    /// in kube-controller-manager. Without it, pod creation fails with
+    /// "error looking up service account default/default" (Forbidden), so we wait for its
+    /// existence as the final gate for cluster readiness.
     public func serviceAccountExists(name: String, namespace: String) async throws -> Bool {
         let path = "/api/v1/namespaces/\(namespace)/serviceaccounts/\(name)"
         let response = try await client.get(path: path)

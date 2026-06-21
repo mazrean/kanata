@@ -1,7 +1,7 @@
 // Sources/kanata/Commands/Kubeconfig.swift
 //
 // kanata kubeconfig [<name>] [--merge]
-// ADR-0021 §C-5: kubeconfig 操作サブコマンド。
+// ADR-0021 §C-5: Subcommand for kubeconfig operations.
 
 import ArgumentParser
 import ClusterManager
@@ -9,11 +9,11 @@ import ControlPlane
 import Foundation
 import Logging
 
-/// `kanata kubeconfig [<name>]` — kubeconfig を操作する。
+/// `kanata kubeconfig [<name>]` — Manages kubeconfig for kanata clusters.
 ///
-/// 引数なし: 全 kanata context を `~/.kube/config` に再マージ(冪等)。
-/// 引数あり: 指定クラスタの admin.kubeconfig を stdout に出力する。
-/// --merge: 指定クラスタの admin.kubeconfig を ~/.kube/config にマージする。
+/// No argument: re-merges all kanata contexts into `~/.kube/config` (idempotent).
+/// With argument: prints the admin.kubeconfig for the specified cluster to stdout.
+/// --merge: merges the specified cluster's admin.kubeconfig into ~/.kube/config.
 struct Kubeconfig: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "kubeconfig",
@@ -31,7 +31,7 @@ struct Kubeconfig: AsyncParsableCommand {
         let userKubeconfig = "\(NSHomeDirectory())/.kube/config"
 
         if let clusterName = name {
-            // 名前指定あり: 存在確認
+            // Cluster name specified: verify it exists
             let registry = ClusterRegistry()
             guard try await registry.get(name: clusterName) != nil else {
                 throw ValidationError("no such cluster: '\(clusterName)'")
@@ -39,7 +39,7 @@ struct Kubeconfig: AsyncParsableCommand {
             let paths = try ClusterPaths(name: clusterName)
 
             if merge {
-                // --merge: admin.kubeconfig を ~/.kube/config にマージ
+                // --merge: merge admin.kubeconfig into ~/.kube/config
                 try KubeconfigMerger.mergeNonDestructive(
                     adminKubeconfigPath: paths.adminKubeconfigPath,
                     into: userKubeconfig,
@@ -47,14 +47,14 @@ struct Kubeconfig: AsyncParsableCommand {
                 )
                 print("Merged '\(clusterName)' into \(userKubeconfig)")
             } else {
-                // --merge なし: admin.kubeconfig の内容を stdout に出力
+                // No --merge: print the contents of admin.kubeconfig to stdout
                 guard let content = try? String(contentsOfFile: paths.adminKubeconfigPath, encoding: .utf8) else {
                     throw ValidationError("admin.kubeconfig not found for cluster '\(clusterName)': \(paths.adminKubeconfigPath)")
                 }
                 print(content, terminator: "")
             }
         } else {
-            // 名前指定なし: 全クラスタを ~/.kube/config に再マージ
+            // No cluster name specified: re-merge all clusters into ~/.kube/config
             let registry = ClusterRegistry()
             let clusters = try await registry.list()
 
@@ -67,7 +67,7 @@ struct Kubeconfig: AsyncParsableCommand {
                 let paths = try ClusterPaths(name: descriptor.name)
                 guard FileManager.default.fileExists(atPath: paths.adminKubeconfigPath) else {
                     logger.warning(
-                        "admin.kubeconfig が見つからないためスキップ",
+                        "admin.kubeconfig not found — skipping",
                         metadata: ["cluster": "\(descriptor.name)", "path": "\(paths.adminKubeconfigPath)"]
                     )
                     continue

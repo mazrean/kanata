@@ -1,32 +1,32 @@
-// ProbeRunner.swift — liveness / readiness / startup probe 実装
+// ProbeRunner.swift — liveness / readiness / startup probe implementation
 //
-// K8s probe の種類:
-//   - exec:      コンテナ内でコマンドを実行し exit code 0 で成功
-//   - httpGet:   Pod の netns 内から host:port に HTTP GET し 200-399 で成功
-//   - tcpSocket: Pod の netns 内から host:port に TCP 接続し、接続確立で成功
+// K8s probe types:
+//   - exec:      Execute a command inside the container; exit code 0 = success
+//   - httpGet:   HTTP GET to host:port from within the Pod's netns; 200-399 = success
+//   - tcpSocket: TCP connect to host:port from within the Pod's netns; connection established = success
 //
 // M14: in-VM-netns probe
-//   Pod は vmnet 上の独立 VM 内で動くため、macOS host から podIP へは直接到達できない
-//   (ADR-0005: 非対称ルーティングで reply が戻らない)。したがって httpGet / tcpSocket は
-//   host 側の URLSession / NWConnection ではなく、対象コンテナ内 (= VM root netns を共有)
-//   で exec したシェルコマンドとして実行する。これにより exec probe と同じ in-VM 経路に統一する。
-//   httpGet の https は kubelet と同様に TLS 検証をスキップする (--insecure)。
+//   Pods run inside an isolated VM on vmnet, so the macOS host cannot reach podIP directly
+//   (ADR-0005: asymmetric routing prevents replies from returning). Therefore httpGet / tcpSocket
+//   are executed as shell commands inside the target container (= shares the VM root netns)
+//   rather than via host-side URLSession / NWConnection. This unifies them with the exec probe path.
+//   https in httpGet skips TLS verification (--insecure), matching kubelet behavior.
 //
-// M15: コンテナイメージ内ツール依存の剥離
-//   httpGet / tcpSocket は virtiofs で注入した kanata-probe バイナリを execve 直叩きで呼び出す。
-//   sh / curl / wget / nc への依存を完全に排除し、distroless / scratch ベースのイメージでも動作する。
+// M15: Eliminating dependency on in-container tools
+//   httpGet / tcpSocket invoke the kanata-probe binary injected via virtiofs using direct execve.
+//   All dependency on sh / curl / wget / nc is eliminated, enabling distroless / scratch-based images.
 //
-// probe の種類:
-//   - startup:   成功するまで liveness/readiness を抑止する
-//   - liveness:  失敗すると コンテナを再起動する (ContainerRestarter 経由)
-//   - readiness: 失敗すると Pod の Ready condition を False にする
+// Probe types:
+//   - startup:   Suppresses liveness/readiness until it succeeds
+//   - liveness:  Triggers a container restart on failure (via ContainerRestarter)
+//   - readiness: Sets the Pod's Ready condition to False on failure
 //
-// 各 probe の設定値:
-//   initialDelaySeconds (デフォルト 0)
-//   periodSeconds       (デフォルト 10)
-//   timeoutSeconds      (デフォルト 1)
-//   successThreshold    (デフォルト 1)
-//   failureThreshold    (デフォルト 3)
+// Probe configuration fields:
+//   initialDelaySeconds (default 0)
+//   periodSeconds       (default 10)
+//   timeoutSeconds      (default 1)
+//   successThreshold    (default 1)
+//   failureThreshold    (default 3)
 
 import Foundation
 import KanataCore
@@ -44,13 +44,13 @@ enum ProbeType: Sendable {
 
 // MARK: - ProbeSpec
 
-/// probe の実行方法を定義する。SwiftkubeModel の Probe から変換する。
+/// Defines how a probe is executed. Converted from a SwiftkubeModel Probe.
 enum ProbeSpec: Sendable {
     case exec(command: [String])
     case httpGet(host: String, port: Int, path: String, scheme: String, headers: [(String, String)])
     case tcpSocket(host: String, port: Int)
 
-    /// SwiftkubeModel の `core.v1.Probe` から変換する。podIP は httpGet/tcpSocket のデフォルトホスト。
+    /// Converts from a SwiftkubeModel `core.v1.Probe`. podIP is the default host for httpGet/tcpSocket.
     static func from(_ probe: core.v1.Probe, podIP: String, containerPort: Int?) -> ProbeSpec? {
         if let exec = probe.exec {
             let cmd = exec.command ?? []
@@ -76,19 +76,19 @@ enum ProbeSpec: Sendable {
 
 // MARK: - IntOrString helper
 
-/// SwiftkubeModel の IntOrString を Int に変換する。
-/// IntOrString は private な内部値を持つため、JSON encode 経由で文字列化する。
+/// Converts a SwiftkubeModel IntOrString to Int.
+/// IntOrString holds a private internal value, so it is stringified via JSON encoding.
 private func intOrStringToInt(_ value: IntOrString) -> Int? {
     guard let data = try? JSONEncoder().encode(value),
           let str = String(data: data, encoding: .utf8) else { return nil }
-    // int の場合: "80"、string の場合: "\"http\""
+    // int case: "80", string case: "\"http\""
     let trimmed = str.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
     return Int(trimmed)
 }
 
 // MARK: - ProbeConfig
 
-/// probe の閾値設定。
+/// Threshold configuration for a probe.
 struct ProbeConfig: Sendable {
     let initialDelaySeconds: Int
     let periodSeconds: Int
@@ -109,22 +109,22 @@ struct ProbeConfig: Sendable {
 
 // MARK: - ProbeState
 
-/// 1 probe の状態。スレッドセーフでない — ProbeRunner actor 内でのみ変更する。
+/// State of a single probe. Not thread-safe — only modified within the ProbeRunner actor.
 struct ProbeState {
     var successCount: Int = 0
     var failureCount: Int = 0
-    /// 直近の成功/失敗。nil は未実行。
+    /// Most recent success/failure. nil means not yet executed.
     var lastSuccess: Bool? = nil
 }
 
 // MARK: - ProbeRunner
 
-/// 1コンテナの全 probe を管理する actor。
-/// PodController が Pod 起動後に作成し、停止時にキャンセルする。
+/// Actor that manages all probes for a single container.
+/// Created by PodController after Pod startup and cancelled on Pod stop.
 actor ProbeRunner {
-    /// 切り分けトグル: KANATA_DISABLE_PROBES=1 のとき全 probe を実行せず常に success 扱いにする。
-    /// startExec を一切張らないため loopback gRPC 負荷を完全に排除できる。
-    /// 未設定 (デフォルト) は従来どおり probe を実行する。
+    /// Triage toggle: when KANATA_DISABLE_PROBES=1, skip all probes and always treat them as success.
+    /// No startExec calls are made, completely eliminating loopback gRPC load.
+    /// When unset (default), probes run as normal.
     private static let probesDisabled =
         ProcessInfo.processInfo.environment["KANATA_DISABLE_PROBES"] == "1"
 
@@ -136,10 +136,10 @@ actor ProbeRunner {
     private let readinessCallback: @Sendable (Bool) async -> Void
     private let logger: Logger
 
-    /// startup probe が通過したか。通過前は liveness/readiness を抑止する。
+    /// Whether the startup probe has passed. Liveness/readiness are suppressed until it does.
     private var startupPassed: Bool
 
-    /// 現在実行中の Task ハンドル。cancel() で停止する。
+    /// Handles of currently running Tasks. Stopped via cancel().
     private var tasks: [Task<Void, Never>] = []
 
     init(
@@ -158,10 +158,10 @@ actor ProbeRunner {
         self.restarter = restarter
         self.readinessCallback = readinessCallback
         self.logger = logger
-        self.startupPassed = true  // startup probe がない場合は最初から通過済み
+        self.startupPassed = true  // If there is no startup probe, treat as already passed
     }
 
-    /// probe を開始する。同時に startup / liveness / readiness を追加できる。
+    /// Starts the probes. startup / liveness / readiness can all be added at once.
     func start(
         startup: (spec: ProbeSpec, config: ProbeConfig)? = nil,
         liveness: (spec: ProbeSpec, config: ProbeConfig)? = nil,
@@ -194,7 +194,7 @@ actor ProbeRunner {
         }
     }
 
-    /// 全 probe を停止する。
+    /// Stops all probes.
     func stop() {
         for t in tasks { t.cancel() }
         tasks.removeAll()
@@ -211,7 +211,7 @@ actor ProbeRunner {
         var state = ProbeState()
 
         while !Task.isCancelled {
-            // startup が通過するまで liveness/readiness を待機
+            // Wait until startup passes before running liveness/readiness
             if type != .startup {
                 while !startupPassed && !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(1))
@@ -244,14 +244,14 @@ actor ProbeRunner {
 
                 if state.failureCount >= config.failureThreshold {
                     await handleFailure(type: type, state: &state, config: config)
-                    // liveness/startup 失敗後は再起動されるため、このループは終了
+                    // Container is restarted after liveness/startup failure, so exit this loop
                     if type == .liveness || type == .startup { return }
-                    // readiness 失敗後はカウントをリセットして継続
+                    // After readiness failure, reset count and continue
                     state.failureCount = 0
                 }
             }
 
-            // periodSeconds 待機
+            // Wait for periodSeconds
             try? await Task.sleep(for: .seconds(config.periodSeconds))
         }
     }
@@ -262,7 +262,7 @@ actor ProbeRunner {
             logger.info("probe: startup passed",
                         metadata: ["pod": .string(podUID), "container": .string(containerName)])
             startupPassed = true
-            // startup 成功後はカウントをリセット(再チェック不要)
+            // Reset count after startup succeeds (no need to re-check)
             state.successCount = 0
 
         case .readiness:
@@ -272,7 +272,7 @@ actor ProbeRunner {
             state.successCount = 0
 
         case .liveness:
-            // liveness 成功は記録のみ
+            // liveness success is only recorded
             state.successCount = 0
         }
     }
@@ -302,10 +302,10 @@ actor ProbeRunner {
     // MARK: - Probe execution
 
     private func executeProbe(spec: ProbeSpec, timeoutSeconds: Int) async -> Bool {
-        // 切り分けトグル: probe 無効化時は startExec を張らず常に success 扱い。
+        // Triage toggle: when probes are disabled, skip startExec and always return success.
         if Self.probesDisabled { return true }
 
-        // M14: httpGet / tcpSocket は対象コンテナ内 (VM netns) で exec する。
+        // M14: httpGet / tcpSocket are exec'd inside the target container (VM netns).
         let command: [String]
         switch spec {
         case .exec(let cmd):
@@ -347,7 +347,7 @@ actor ProbeRunner {
             return false
         }
 
-        // タイムアウト付きで exit code を待つ
+        // Wait for the exit code with a timeout
         let result = await withTaskGroup(of: Bool.self) { group in
             group.addTask {
                 for await event in session.serverEvents {
@@ -369,17 +369,17 @@ actor ProbeRunner {
         return result
     }
 
-    // MARK: - httpGet / tcpSocket probe コマンド生成 (M15: kanata-probe execve 直叩き)
+    // MARK: - httpGet / tcpSocket probe command generation (M15: direct kanata-probe execve)
 
-    /// virtiofs で注入した kanata-probe バイナリの絶対パス。
-    /// shim-inject 側の destination と一致させること。
+    /// Absolute path to the kanata-probe binary injected via virtiofs.
+    /// Must match the destination on the shim-inject side.
     static let kanataProbePath = "/run/kanata/bin/kanata-probe"
 
-    /// httpGet probe を Pod netns 内で実行するコマンド配列を生成する。
+    /// Generates the command array to run an httpGet probe inside the Pod's netns.
     ///
-    /// kanata-probe バイナリを execve 直叩きする。sh を介さないためクォート不要。
-    /// HTTP ステータス 200-399 を成功とする。
-    /// https の場合は kubelet と同様に TLS 検証をスキップする (--insecure)。
+    /// Invokes the kanata-probe binary directly via execve. No quoting needed since sh is not used.
+    /// HTTP status 200-399 is considered success.
+    /// https skips TLS verification (--insecure), matching kubelet behavior.
     static func httpGetProbeCommand(
         host: String, port: Int, path: String, scheme: String,
         headers: [(String, String)], timeoutSeconds: Int
@@ -399,9 +399,9 @@ actor ProbeRunner {
         return args
     }
 
-    /// tcpSocket probe を Pod netns 内で実行するコマンド配列を生成する。
+    /// Generates the command array to run a tcpSocket probe inside the Pod's netns.
     ///
-    /// kanata-probe バイナリを execve 直叩きする。sh を介さないためクォート不要。
+    /// Invokes the kanata-probe binary directly via execve. No quoting needed since sh is not used.
     static func tcpSocketProbeCommand(host: String, port: Int, timeoutSeconds: Int) -> [String] {
         [kanataProbePath, "tcp", "--host", host, "--port", "\(port)", "--timeout", "\(timeoutSeconds)"]
     }
@@ -409,9 +409,9 @@ actor ProbeRunner {
 
 // MARK: - PodProbeController
 
-/// Pod ごとの ProbeRunner 群を管理する。PodController が保持する。
+/// Manages the set of ProbeRunners per Pod. Owned by PodController.
 actor PodProbeController {
-    private var runners: [String: ProbeRunner] = [:]  // podUID → runner
+    private var runners: [String: ProbeRunner] = [:]  // podUID → ProbeRunner
 
     func startProbes(
         for pod: core.v1.Pod,
@@ -426,13 +426,13 @@ actor PodProbeController {
 
         guard let containers = pod.spec?.containers else { return }
 
-        // 1 Pod に複数コンテナがある場合も、readiness は全コンテナの AND。
-        // ここでは コンテナ単位の runner を作り、PodController 側で集約する。
+        // Even when a Pod has multiple containers, readiness is the AND of all containers.
+        // Create a per-container runner here; PodController aggregates them.
         var hasAnyProbe = false
 
         for container in containers {
             let containerName = container.name
-            // containerPort は Int32 (non-optional) — optional chaining で nil になる場合のみ nil
+            // containerPort is Int32 (non-optional) — nil only when optional chaining results in nil
             let containerPort: Int? = container.ports?.first.map { Int($0.containerPort) }
 
             var startupDef: (ProbeSpec, ProbeConfig)?

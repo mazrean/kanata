@@ -1,8 +1,8 @@
 // Sources/ClusterManager/SubnetAllocator.swift
 //
-// 192.168.100.0/24 〜 192.168.199.0/24 の範囲でサブネットを排他的に割り当てる。
-// kubelet ポート (10250〜10349) の割り当ても同一ファイルで管理する。
-// 呼び出し側 (ClusterRegistry actor) が使用済み集合を収集して渡す純粋関数。
+// Exclusively allocates subnets in the range 192.168.100.0/24 - 192.168.199.0/24.
+// kubelet port (10250-10349) allocation is also managed in this file.
+// Pure functions that receive the used set from the caller (ClusterRegistry actor).
 
 #if canImport(Darwin)
 import Darwin
@@ -10,24 +10,24 @@ import Darwin
 import Glibc
 #endif
 
-/// 192.168.<N>.0/24 形式のサブネットを N=100〜199 の範囲から割り当てる。
-/// ClusterRegistry に依存せず、使用済み集合を受け取って純粋に最小空き値を決定する。
+/// Allocates subnets in "192.168.<N>.0/24" format in the range N=100-199.
+/// Does not depend on ClusterRegistry; receives a used set and purely determines the minimum free value.
 public struct SubnetAllocator: Sendable {
 
-    /// 使用中サブネット ("192.168.<N>.0" 形式) の集合をもとに、
-    /// 次の空きサブネットを返す。N の走査範囲は 100〜199。
+    /// Returns the next free subnet based on the set of in-use subnets (in "192.168.<N>.0" format).
+    /// The scan range for N is 100-199.
     ///
-    /// `isAvailable` クロージャを差し替えることで、OS/vmnet レベルの probe を注入できる。
-    /// デフォルト実装は `{ _ in true }` (registry check のみ) であり、
-    /// vmnet probe を行う場合は呼び出し側で `VmnetNetworkOwner.isSubnetAvailable` を渡す。
+    /// The `isAvailable` closure can be replaced to inject OS/vmnet-level probing.
+    /// The default implementation is `{ _ in true }` (registry check only);
+    /// pass `VmnetNetworkOwner.isSubnetAvailable` from the caller to perform vmnet probing.
     ///
     /// - Parameters:
-    ///   - usedSubnets: 登録済みクラスタの subnet 文字列の集合。
-    ///   - isAvailable: subnet が OS/vmnet レベルで使用可能か判定するクロージャ。
-    ///     デフォルトは常に `true` を返す(registry check のみ)。
-    ///     テスト時は差し替えることで vmnet に依存しない検証が可能。
-    /// - Returns: "192.168.<N>.0" 形式の最小空きサブネット文字列。
-    /// - Throws: `SubnetExhaustedError` — N=100〜199 がすべて registry/probe で埋まった場合。
+    ///   - usedSubnets: Set of subnet strings for registered clusters.
+    ///   - isAvailable: Closure that determines whether a subnet is available at the OS/vmnet level.
+    ///     Defaults to always returning `true` (registry check only).
+    ///     Can be replaced in tests to verify without depending on vmnet.
+    /// - Returns: The smallest available subnet string in "192.168.<N>.0" format.
+    /// - Throws: `SubnetExhaustedError` — when N=100-199 are all occupied by registry/probe.
     public static func allocate(
         usedSubnets: Set<String>,
         isAvailable: (String) -> Bool = { _ in true }
@@ -43,20 +43,20 @@ public struct SubnetAllocator: Sendable {
         )
     }
 
-    /// サブネット文字列を使用中集合から除去する。
+    /// Removes a subnet string from the in-use set.
     ///
-    /// 実際の解放は ClusterRegistry から該当クラスタが消えた時点で自動的に反映されるため、
-    /// このメソッドは主にテスト用途。
+    /// Because actual release is automatically reflected when the cluster is removed from ClusterRegistry,
+    /// this method is primarily for test use.
     ///
     /// - Parameters:
-    ///   - subnet: 解放するサブネット文字列 (例: "192.168.105.0")。
-    ///   - usedSubnets: 更新対象の使用中集合。
+    ///   - subnet: Subnet string to release (e.g., "192.168.105.0").
+    ///   - usedSubnets: The in-use set to update.
     public static func free(subnet: String, from usedSubnets: inout Set<String>) {
         usedSubnets.remove(subnet)
     }
 }
 
-/// `SubnetAllocator.allocate(usedSubnets:)` が空き領域を見つけられなかった場合に throw されるエラー。
+/// Error thrown when `SubnetAllocator.allocate(usedSubnets:)` cannot find a free subnet.
 public struct SubnetExhaustedError: Error, CustomStringConvertible {
     public let description: String
 
@@ -67,19 +67,19 @@ public struct SubnetExhaustedError: Error, CustomStringConvertible {
 
 // MARK: - KubeletPortAllocator
 
-/// kubelet HTTPS ポートを 10250〜10349 の範囲から割り当てる。
-/// クラスタは `nodeCount` 個の連続ポート帯 `[base, base+nodeCount)` を占有する。
-/// ClusterRegistry に依存せず、使用済み集合を受け取って純粋に最小空き帯を決定する。
+/// Allocates kubelet HTTPS ports in the range 10250-10349.
+/// Each cluster occupies a contiguous port band `[base, base+nodeCount)` of `nodeCount` ports.
+/// Does not depend on ClusterRegistry; receives a used set and purely determines the minimum free band.
 public struct KubeletPortAllocator: Sendable {
 
-    /// 指定ポートが OS レベルで使用可能か確認する。
+    /// Checks whether the specified port is available at the OS level.
     ///
-    /// POSIX TCP ソケットで `0.0.0.0:port` への bind を試みる。
-    /// `SO_REUSEADDR` は付けないため、既に LISTEN しているプロセスがいれば false を返す。
-    /// kubelet は `0.0.0.0` で listen するので `INADDR_ANY` で probe する。
+    /// Attempts to bind to `0.0.0.0:port` with a POSIX TCP socket.
+    /// `SO_REUSEADDR` is not set, so returns false if another process is already listening.
+    /// kubelet listens on `0.0.0.0`, so the probe uses `INADDR_ANY`.
     ///
-    /// - Parameter port: 確認対象のポート番号。
-    /// - Returns: bind 成功(ポート空き)なら `true`、`EADDRINUSE` 等ならば `false`。
+    /// - Parameter port: Port number to check.
+    /// - Returns: `true` if bind succeeds (port is free); `false` on `EADDRINUSE` or other error.
     public static func isPortAvailable(_ port: Int) -> Bool {
         let sock = socket(AF_INET, SOCK_STREAM, 0)
         guard sock >= 0 else { return false }
@@ -99,18 +99,17 @@ public struct KubeletPortAllocator: Sendable {
         return result == 0
     }
 
-    /// 使用中ポートの集合と OS 占有状況をもとに、次の空きポートを返す。走査範囲は 10250〜10349。
+    /// Returns the next free port based on the in-use port set and OS occupancy. Scan range is 10250-10349.
     ///
-    /// レジストリ登録済みポートに加え、OS レベルで既に LISTEN しているポート
-    /// (旧シングルトン launchd ジョブ等)も避けて割り当てる。
+    /// In addition to registry-registered ports, also avoids ports already listening at the OS level
+    /// (e.g., old singleton launchd jobs).
     ///
     /// - Parameters:
-    ///   - usedPorts: 登録済みクラスタの kubeletPort 値の集合。
-    ///   - isAvailable: ポートが OS 上で使用可能か判定するクロージャ。
-    ///     デフォルトは `isPortAvailable(_:)` を使う実装になっており、
-    ///     テスト時は差し替えることで OS に依存しない検証が可能。
-    /// - Returns: 最小空きポート番号。
-    /// - Throws: `PortExhaustedError` — 10250〜10349 がレジストリ使用済みまたは OS 占有で全滅の場合。
+    ///   - usedPorts: Set of kubeletPort values for registered clusters.
+    ///   - isAvailable: Closure that determines whether a port is available on the OS.
+    ///     Defaults to using `isPortAvailable(_:)`; can be replaced in tests to avoid OS dependency.
+    /// - Returns: The smallest free port number.
+    /// - Throws: `PortExhaustedError` — when 10250-10349 are all occupied by the registry or the OS.
     public static func allocate(
         usedPorts: Set<Int>,
         isAvailable: (Int) -> Bool = { isPortAvailable($0) }
@@ -121,24 +120,24 @@ public struct KubeletPortAllocator: Sendable {
             }
         }
         throw PortExhaustedError(
-            description: "all kubelet ports in 10250–10349 are in use (100 clusters maximum); OS 上で使用中のポートも除外した結果、空きポートが見つかりませんでした"
+            description: "all kubelet ports in 10250–10349 are in use (100 clusters maximum); no free port found after excluding OS-occupied ports"
         )
     }
 
-    /// クラスタが占有する `nodeCount` 個の連続ポート帯 `[base, base+nodeCount)` の base を割り当てる。
+    /// Allocates the base of a contiguous port band `[base, base+nodeCount)` of `nodeCount` ports for a cluster.
     ///
-    /// 既存クラスタが占有するポート帯と重ならない最小 base を 10250 から走査して返す。
-    /// 各クラスタは base を `ClusterDescriptor.kubeletPort` として永続化し、
-    /// ノード i のポートは `base + i`(control-plane=base, worker1=base+1, …) で導出する。
+    /// Scans from 10250 and returns the smallest base that does not overlap any existing cluster's band.
+    /// Each cluster persists the base as `ClusterDescriptor.kubeletPort`;
+    /// node i's port is derived as `base + i` (control-plane=base, worker1=base+1, …).
     ///
     /// - Parameters:
-    ///   - usedPorts: 登録済みクラスタの kubeletPort (= base) 値の集合。
-    ///     帯の幅は `usedNodeCounts[base]` で引く。指定がない base は count=1 とみなす(後方互換)。
-    ///   - usedNodeCounts: base → そのクラスタの nodeCount の辞書。省略時は全クラスタ 1 扱い。
-    ///   - count: 新たに確保したい連続ポート数(= クラスタの nodeCount)。デフォルト 1。
-    ///   - isAvailable: ポートが OS 上で使用可能か判定するクロージャ。テスト時に差し替え可能。
-    /// - Returns: 割り当て帯の base ポート番号。
-    /// - Throws: `PortExhaustedError` — 10250〜10349 の範囲で `count` 個の連続空き帯が見つからない場合。
+    ///   - usedPorts: Set of kubeletPort (= base) values for registered clusters.
+    ///     Band width is determined by `usedNodeCounts[base]`; bases without an entry are treated as count=1 (backward compatibility).
+    ///   - usedNodeCounts: Dictionary of base -> nodeCount for each cluster. Defaults to treating all clusters as count=1.
+    ///   - count: Number of consecutive ports to reserve (= cluster nodeCount). Default 1.
+    ///   - isAvailable: Closure that determines whether a port is available on the OS. Replaceable in tests.
+    /// - Returns: The base port number of the allocated band.
+    /// - Throws: `PortExhaustedError` — when no contiguous free band of `count` ports can be found in 10250-10349.
     public static func allocateBand(
         usedPorts: Set<Int>,
         usedNodeCounts: [Int: Int] = [:],
@@ -147,26 +146,26 @@ public struct KubeletPortAllocator: Sendable {
     ) throws -> Int {
         var candidate = 10250
         while candidate + count - 1 <= 10349 {
-            // candidate..candidate+count-1 の帯が既存クラスタ帯と重ならないか確認する。
-            // 既存クラスタは [base, base+nodeCount) を占有する。
+            // Check whether the band candidate..candidate+count-1 overlaps any existing cluster's band.
+            // Each existing cluster occupies [base, base+nodeCount).
             let bandEnd = candidate + count  // exclusive
 
-            // 既存クラスタの帯と重なるかチェック
+            // Check for overlap with each existing cluster's band
             var conflicts = false
             for existingBase in usedPorts {
                 let existingCount = usedNodeCounts[existingBase] ?? 1
                 let existingEnd = existingBase + existingCount  // exclusive
-                // 区間 [candidate, bandEnd) と [existingBase, existingEnd) が重なる条件
+                // Overlap condition for intervals [candidate, bandEnd) and [existingBase, existingEnd)
                 if candidate < existingEnd && bandEnd > existingBase {
                     conflicts = true
-                    // 重なる場合は既存帯の末尾まで飛ばす
+                    // On conflict, jump to the end of the existing band
                     candidate = existingEnd
                     break
                 }
             }
             if conflicts { continue }
 
-            // OS probe: 帯内の全ポートが空きか確認
+            // OS probe: verify all ports in the band are free
             let allAvailable = (candidate..<bandEnd).allSatisfy { isAvailable($0) }
             if allAvailable {
                 return candidate
@@ -174,12 +173,12 @@ public struct KubeletPortAllocator: Sendable {
             candidate += 1
         }
         throw PortExhaustedError(
-            description: "cannot find \(count) consecutive free kubelet ports in 10250–10349; 既存クラスタのポート帯と OS 占有を除外した結果、空き帯が見つかりませんでした"
+            description: "cannot find \(count) consecutive free kubelet ports in 10250–10349; no free band found after excluding existing cluster bands and OS-occupied ports"
         )
     }
 }
 
-/// `KubeletPortAllocator.allocate(usedPorts:)` が空きポートを見つけられなかった場合に throw されるエラー。
+/// Error thrown when `KubeletPortAllocator.allocate(usedPorts:)` cannot find a free port.
 public struct PortExhaustedError: Error, CustomStringConvertible {
     public let description: String
 

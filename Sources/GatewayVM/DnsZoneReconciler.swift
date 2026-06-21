@@ -4,21 +4,21 @@ import SwiftkubeModel
 
 // MARK: - DnsZoneReconciler
 
-/// Service キャッシュから CoreDNS 用ゾーンデータを生成し GatewayControl に push する actor。
+/// Actor that generates CoreDNS zone data from the Service cache and pushes it to GatewayControl.
 ///
-/// 生成するレコード:
-/// - `<svc>.<ns>.svc.cluster.local` → ClusterIP (FQDN のみ)
+/// Records generated:
+/// - `<svc>.<ns>.svc.cluster.local` → ClusterIP (FQDN only)
 ///
-/// 短縮名(`<svc>.<ns>` 等)は Pod の resolv.conf `search` ドメインがクライアント側で展開するため
-/// CoreDNS 側は出力しない。
+/// Short names (e.g. `<svc>.<ns>`) are not emitted on the CoreDNS side because the Pod's
+/// resolv.conf `search` domains expand them on the client side.
 ///
-/// kube-dns (10.96.0.10) も通常の ClusterIP Service として含まれるため、
-/// 特別扱いは不要。Service キャッシュに存在すれば自動的に生成される。
+/// kube-dns (10.96.0.10) is included as an ordinary ClusterIP Service, so no special handling
+/// is needed; it is generated automatically when present in the Service cache.
 ///
-/// スコープ外(繰り延べ): SRV レコード / headless サービス / PTR レコード / ExternalName。
+/// Out of scope (deferred): SRV records / headless services / PTR records / ExternalName.
 ///
-/// 生成形式: CoreDNS `hosts` プラグインが読む /etc/hosts 互換形式(全置換・冪等)。
-/// CoreDNS Corefile 側は `hosts /etc/coredns/cluster.hosts { ttl 30; reload 5s; fallthrough }` で受ける。
+/// Output format: /etc/hosts-compatible format read by the CoreDNS `hosts` plugin (full replace, idempotent).
+/// The CoreDNS Corefile side accepts it with: `hosts /etc/coredns/cluster.hosts { ttl 30; reload 5s; fallthrough }`.
 /// ```
 /// 10.96.1.1 my-svc.default.svc.cluster.local
 /// 10.96.1.2 other-svc.kube-system.svc.cluster.local
@@ -34,9 +34,9 @@ public actor DnsZoneReconciler {
     // MARK: - init
 
     /// - Parameters:
-    ///   - gatewayControl: ゾーンデータの送信先
-    ///   - clusterDomain: クラスタのドメイン名 (デフォルト: `cluster.local`)
-    ///   - logger: ロガー
+    ///   - gatewayControl: Destination for zone data
+    ///   - clusterDomain: Cluster domain name (default: `cluster.local`)
+    ///   - logger: Logger
     public init(
         gatewayControl: any GatewayControl,
         clusterDomain: String = "cluster.local",
@@ -49,10 +49,10 @@ public actor DnsZoneReconciler {
 
     // MARK: - Reconcile
 
-    /// Service スナップショットを受け取り、DNS ゾーンデータを計算して push する。
+    /// Receives a Service snapshot, computes DNS zone data, and pushes it.
     ///
-    /// 毎回フルセットを受け取って全文を再計算するアトミック差し替え方式。
-    /// Service の追加・変更・削除どれが起きても全体を再生成して applyDNSZone を呼ぶ。
+    /// Uses atomic full-replace: receives the full set every time and recomputes the entire content.
+    /// Calls applyDNSZone with the regenerated data regardless of whether a Service was added, modified, or deleted.
     public func reconcile(services: [String: core.v1.Service]) async {
         let zoneData = buildZoneData(services: services)
         do {
@@ -65,16 +65,16 @@ public actor DnsZoneReconciler {
         }
     }
 
-    // MARK: - ゾーンデータ生成
+    // MARK: - Zone data generation
 
-    /// Service スナップショットから CoreDNS hosts 形式のゾーンデータを生成する。
+    /// Generates CoreDNS hosts-format zone data from a Service snapshot.
     ///
-    /// - Parameter services: UID → Service のキャッシュスナップショット
-    /// - Returns: CoreDNS `hosts` プラグインに渡せる /etc/hosts 互換形式の文字列
+    /// - Parameter services: Cache snapshot of UID → Service
+    /// - Returns: /etc/hosts-compatible string suitable for the CoreDNS `hosts` plugin
     public func buildZoneData(services: [String: core.v1.Service]) -> String {
         var lines: [String] = []
 
-        // 決定論的な出力順序のため、ソートして処理する
+        // Sort for deterministic output order.
         let sortedServices = services.values.sorted {
             let key0 = "\($0.metadata?.namespace ?? "").\($0.metadata?.name ?? "")"
             let key1 = "\($1.metadata?.namespace ?? "").\($1.metadata?.name ?? "")"
@@ -88,11 +88,11 @@ public actor DnsZoneReconciler {
                 let spec = svc.spec,
                 let clusterIP = spec.clusterIP,
                 !clusterIP.isEmpty,
-                clusterIP != "None"         // headless は除外
+                clusterIP != "None"         // exclude headless services
             else { continue }
 
-            // type=ExternalName は ClusterIP を持たないため除外される(上の clusterIP チェックで弾かれる)
-            // ClusterIP が空文字または "None" 以外は ClusterIP / NodePort / LoadBalancer のいずれか
+            // type=ExternalName has no ClusterIP and is filtered out by the clusterIP check above.
+            // Any clusterIP that is neither empty nor "None" belongs to ClusterIP / NodePort / LoadBalancer.
 
             let fqdn = "\(name).\(ns).svc.\(clusterDomain)"
             lines.append("\(clusterIP) \(fqdn)")

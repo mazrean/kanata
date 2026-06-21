@@ -1,29 +1,29 @@
-// ControlPlaneReadiness — コントロールプレーンが完全に起動するまで待機するコンポーネント。
+// ControlPlaneReadiness — Component that waits until the control plane is fully started.
 //
-// 責務:
-//   Phase A: apiserver の /readyz が ok を返すまでポーリングする。
-//            接続拒否 / TLS 未準備は「まだ待つ」扱いにし、throw しない。
-//   Phase B: kube-system 名前空間の 5 つのコントロールプレーン mirror pod が
-//            すべて Running かつ Ready==True になるまでポーリングする。
-//   各ステップの進捗を onProgress コールバックで呼び出し元に通知する。
-//   タイムアウト時は ReadinessResult に未準備コンポーネント一覧を入れて返す。
+// Responsibilities:
+//   Phase A: Polls /readyz on the apiserver until it returns ok.
+//            Connection refused / TLS not yet ready are treated as "keep waiting", not thrown.
+//   Phase B: Polls until all 5 control-plane mirror pods in the kube-system namespace
+//            are Running and Ready==True.
+//   Notifies the caller of progress at each step via an onProgress callback.
+//   On timeout, returns a ReadinessResult containing the list of unready components.
 //
-// 設計メモ:
-//   - stdout には何も出力しない。進捗通知は onProgress クロージャ経由のみ。
-//   - ControlPlaneHealthClient (Task 1 / api) を使い HTTP と JSON デコードを委譲する。
-//   - Sendable / actor-safe: actor 隔離なし、状態なし、純粋な async 関数のみ。
+// Design notes:
+//   - Nothing is written to stdout; progress is reported exclusively via the onProgress closure.
+//   - Delegates HTTP and JSON decoding to ControlPlaneHealthClient (Task 1 / api).
+//   - Sendable / actor-safe: no actor isolation, no state, pure async functions only.
 //
-// mirror pod 名前規則:
-//   kubelet 準拠 `<component>-<nodeName>` (StaticPodSource.mirrorPodName に準拠)
+// Mirror pod naming convention:
+//   kubelet-compatible `<component>-<nodeName>` (matches StaticPodSource.mirrorPodName)
 //
-// 参照: docs/adr/0021-multi-cluster.md, Sources/StaticPodSource/StaticPodSource.swift
+// References: docs/adr/0021-multi-cluster.md, Sources/StaticPodSource/StaticPodSource.swift
 
 import Foundation
 import Logging
 
 // MARK: - ControlPlaneComponent
 
-/// コントロールプレーンを構成する 5 コンポーネント。
+/// The 5 components that make up the control plane.
 public enum ControlPlaneComponent: String, CaseIterable, Sendable, Hashable, CustomStringConvertible {
     case etcd                  = "etcd"
     case kubeApiserver         = "kube-apiserver"
@@ -31,7 +31,7 @@ public enum ControlPlaneComponent: String, CaseIterable, Sendable, Hashable, Cus
     case kubeScheduler         = "kube-scheduler"
     case coredns               = "coredns"
 
-    /// kube-system に登録される mirror pod 名の prefix (nodeName は caller が付加する)。
+    /// Prefix of the mirror pod name registered in kube-system (nodeName is appended by the caller).
     public var staticPodName: String { rawValue }
 
     public var description: String { rawValue }
@@ -39,44 +39,44 @@ public enum ControlPlaneComponent: String, CaseIterable, Sendable, Hashable, Cus
 
 // MARK: - ReadinessProgress
 
-/// onProgress コールバックで呼び出し元に渡す進捗イベント。
+/// Progress event passed to the caller via the onProgress callback.
 public enum ReadinessProgress: Sendable {
-    /// Phase A: apiserver のヘルスチェック中。`attempt` は試行回数(1 起算)。
+    /// Phase A: apiserver health check in progress. `attempt` is the attempt count (1-based).
     case apiserverWaiting(attempt: Int)
-    /// Phase A: apiserver が /readyz ok を返した。
+    /// Phase A: apiserver returned /readyz ok.
     case apiserverReady
-    /// Phase B: 指定コンポーネントの Ready 状態が変化した。
+    /// Phase B: the Ready state of the specified component changed.
     case componentReady(ControlPlaneComponent)
-    /// Phase B: 現時点で何個が Ready か。
+    /// Phase B: the current number of ready components.
     case progress(ready: Int, total: Int)
-    /// Phase C: default ServiceAccount を待機中。`attempt` は試行回数(1 起算)。
+    /// Phase C: waiting for the default ServiceAccount. `attempt` is the attempt count (1-based).
     case serviceAccountWaiting(attempt: Int)
-    /// Phase C: default/default ServiceAccount が作成された(pod 作成可能)。
+    /// Phase C: the default/default ServiceAccount has been created (pod creation is now possible).
     case defaultServiceAccountReady
 }
 
 // MARK: - ComponentStatus
 
-/// Phase B で各コンポーネントの最終状態を表す。
+/// Final state of each component in Phase B.
 public struct ComponentStatus: Sendable {
     public let component: ControlPlaneComponent
     public let isReady: Bool
-    /// 発見できた pod 名 (存在しない場合は nil)。
+    /// Pod name if found, or nil if the pod does not exist.
     public let podName: String?
 }
 
 // MARK: - ReadinessResult
 
-/// wait() の返り値。
+/// Return value of `wait()`.
 public struct ReadinessResult: Sendable {
-    /// コントロールプレーンがすべて Ready だった場合 true。
+    /// True if all control-plane components were Ready.
     public let success: Bool
-    /// 各コンポーネントの最終状態。
+    /// Final state of each component.
     public let components: [ComponentStatus]
-    /// タイムアウトまでに経過した時間。
+    /// Time elapsed before timeout or completion.
     public let elapsed: Duration
 
-    /// 未準備のコンポーネント一覧(エラーメッセージ生成用)。
+    /// List of unready components (for error message generation).
     public var notReady: [ControlPlaneComponent] {
         components.filter { !$0.isReady }.map { $0.component }
     }
@@ -84,35 +84,35 @@ public struct ReadinessResult: Sendable {
 
 // MARK: - ControlPlaneReadiness
 
-/// コントロールプレーンの起動完了を待機する。
+/// Waits until the control plane has finished starting.
 ///
-/// スレッドセーフ: 状態を持たない struct + async 関数のみ。Sendable。
+/// Thread-safe: stateless struct with async functions only. Sendable.
 public struct ControlPlaneReadiness: Sendable {
 
-    // MARK: 設定
+    // MARK: Configuration
 
-    /// apiserver ヘルスプローブと pod 一覧取得に使うクライアント。
+    /// Client used for the apiserver health probe and pod list requests.
     private let health: ControlPlaneHealthClient
 
-    /// mirror pod を検索する際の node 名 (mirror pod 名 = `<component>-<nodeName>`)。
+    /// Node name used when searching for mirror pods (mirror pod name = `<component>-<nodeName>`).
     private let nodeName: String
 
-    /// Phase A + Phase B 合計のタイムアウト。デフォルト 300 秒。
+    /// Combined timeout for Phase A + Phase B. Default is 300 seconds.
     public let timeout: Duration
 
-    /// ポーリング間隔。デフォルト 3 秒。
+    /// Polling interval. Default is 3 seconds.
     public let pollInterval: Duration
 
     private let logger: Logger
 
-    // MARK: - 初期化
+    // MARK: - Initialization
 
     /// - Parameters:
-    ///   - client: `/readyz` および `/api/v1/namespaces/kube-system/pods` を GET できるクライアント。
-    ///   - nodeName: コントロールプレーンが動く VM のノード名。mirror pod 名の解決に使う。
-    ///   - timeout: 全フェーズ合計のタイムアウト (デフォルト: 300 秒)。
-    ///   - pollInterval: ポーリング間隔 (デフォルト: 3 秒)。
-    ///   - logger: ロガー。
+    ///   - client: Client capable of GETing `/readyz` and `/api/v1/namespaces/kube-system/pods`.
+    ///   - nodeName: Node name of the VM running the control plane. Used to resolve mirror pod names.
+    ///   - timeout: Combined timeout for all phases (default: 300 seconds).
+    ///   - pollInterval: Polling interval (default: 3 seconds).
+    ///   - logger: Logger.
     public init(
         client: any RawRestClient,
         nodeName: String,
@@ -132,10 +132,10 @@ public struct ControlPlaneReadiness: Sendable {
 
     // MARK: - Public API
 
-    /// コントロールプレーンが完全に起動するまでブロックする。
+    /// Blocks until the control plane has fully started.
     ///
-    /// - Parameter onProgress: 進捗イベントを受け取るクロージャ。呼び出しはシリアル。
-    /// - Returns: 成功 / タイムアウトを含む `ReadinessResult`。throw しない。
+    /// - Parameter onProgress: Closure that receives progress events. Calls are serialized.
+    /// - Returns: A `ReadinessResult` indicating success or timeout. Never throws.
     public func wait(onProgress: @Sendable (ReadinessProgress) async -> Void) async -> ReadinessResult {
         let started = ContinuousClock.now
 
@@ -156,15 +156,16 @@ public struct ControlPlaneReadiness: Sendable {
         await onProgress(.apiserverReady)
         logger.info("ControlPlaneReadiness: apiserver /readyz ok")
 
-        // Phase B: mirror pod 準備確認
+        // Phase B: check mirror pod readiness
         let phaseB = await waitForComponents(started: started, onProgress: onProgress)
         guard phaseB.success else { return phaseB }
 
-        // Phase C: default ServiceAccount 待機。
-        // kube-controller-manager の serviceaccount controller が default/default SA を
-        // 作成するまで待つ。これが無いと直後の `kubectl run` が
-        // "error looking up service account default/default" で Forbidden になる。
-        // CP コンポーネントが全 Ready でも SA 作成にはラグがあるため、ここで latch する。
+        // Phase C: wait for the default ServiceAccount.
+        // Waits until the serviceaccount controller in kube-controller-manager creates the
+        // default/default SA. Without it, the immediately following `kubectl run` fails with
+        // "error looking up service account default/default" (Forbidden).
+        // There is a lag between all CP components being Ready and the SA being created,
+        // so we latch here.
         let phaseCOk = await waitForDefaultServiceAccount(started: started, onProgress: onProgress)
         let elapsed = ContinuousClock.now - started
         guard phaseCOk else {
@@ -172,7 +173,7 @@ public struct ControlPlaneReadiness: Sendable {
                 "ControlPlaneReadiness: timed out waiting for default ServiceAccount",
                 metadata: ["elapsed": .string("\(elapsed)")]
             )
-            // CP は Ready だが SA 未作成 → pod 作成不能なので success=false で返す。
+            // CP is Ready but SA not yet created → pod creation is impossible, return success=false.
             return ReadinessResult(success: false, components: phaseB.components, elapsed: elapsed)
         }
 
@@ -186,7 +187,7 @@ public struct ControlPlaneReadiness: Sendable {
 
     // MARK: - Phase A
 
-    /// `/readyz` が ok を返すまでポーリングする。到達したら true、タイムアウトで false。
+    /// Polls `/readyz` until it returns ok. Returns true on success, false on timeout.
     private func waitForApiserver(
         started: ContinuousClock.Instant,
         onProgress: @Sendable (ReadinessProgress) async -> Void
@@ -218,9 +219,9 @@ public struct ControlPlaneReadiness: Sendable {
 
     // MARK: - Phase B
 
-    /// kube-system の mirror pod がすべて Ready になるまでポーリングする。
-    /// 1回の大きな listPods ではなく、コンポーネントごとに個別 GET(小レスポンス)を使う。
-    /// 各 GET が成功するたびに readySet へ latch を累積させる。
+    /// Polls until all mirror pods in kube-system are Ready.
+    /// Uses an individual GET per component (small response) rather than one large listPods call.
+    /// Accumulates successful GETs as latched entries in readySet.
     private func waitForComponents(
         started: ContinuousClock.Instant,
         onProgress: @Sendable (ReadinessProgress) async -> Void
@@ -232,7 +233,7 @@ public struct ControlPlaneReadiness: Sendable {
             guard ContinuousClock.now - started < timeout else { break }
             guard !Task.isCancelled else { break }
 
-            // コンポーネントごとに個別 GET。latch 済みはスキップして負荷削減。
+            // Individual GET per component. Skip already-latched ones to reduce load.
             for component in ControlPlaneComponent.allCases where !readySet.contains(component) {
                 let mirrorName = "\(component.staticPodName)-\(nodeName)"
                 do {
@@ -247,7 +248,7 @@ public struct ControlPlaneReadiness: Sendable {
                         )
                     }
                 } catch {
-                    // transient エラー: 警告ログして未確認のまま poll 継続
+                    // Transient error: log a warning and continue polling without marking ready.
                     logger.warning(
                         "ControlPlaneReadiness: getPod error (keep waiting)",
                         metadata: ["component": .string(component.rawValue),
@@ -280,7 +281,7 @@ public struct ControlPlaneReadiness: Sendable {
             try? await Task.sleep(for: sleep)
         }
 
-        // タイムアウト: readySet を真として最終 status を組む(余計な大 LIST は打たない)
+        // Timed out: build the final status using readySet as ground truth (no extra large LIST request).
         let elapsed = ContinuousClock.now - started
         let finalStatuses: [ComponentStatus] = ControlPlaneComponent.allCases.map { component in
             let isReady = readySet.contains(component)
@@ -307,9 +308,9 @@ public struct ControlPlaneReadiness: Sendable {
 
     // MARK: - Phase C
 
-    /// `default` namespace の `default` ServiceAccount が作成されるまでポーリングする。
-    /// 到達したら true、共有タイムアウト超過 / キャンセルで false。
-    /// 404 (未作成) と transient エラーはどちらも「まだ待つ」として継続する。
+    /// Polls until the `default` ServiceAccount in the `default` namespace is created.
+    /// Returns true on success, false on shared-timeout expiry or cancellation.
+    /// Both 404 (not yet created) and transient errors are treated as "keep waiting".
     private func waitForDefaultServiceAccount(
         started: ContinuousClock.Instant,
         onProgress: @Sendable (ReadinessProgress) async -> Void
@@ -331,7 +332,7 @@ public struct ControlPlaneReadiness: Sendable {
                     metadata: ["attempt": .string("\(attempt)")]
                 )
             } catch {
-                // transient エラー: 警告ログして poll 継続
+                // Transient error: log and continue polling.
                 logger.debug(
                     "ControlPlaneReadiness: serviceAccount check error (keep waiting)",
                     metadata: ["attempt": .string("\(attempt)"), "error": .string("\(error)")]

@@ -1,17 +1,17 @@
 // Sources/ClusterManager/ProbePathResolver.swift
 //
-// kanata-probe バイナリを含むホスト側ディレクトリの絶対パスを解決する。
-// brew レイアウトと dev レイアウトの両方に対応し、
-// explicit 指定がある場合はその検証を行う。
+// Resolves the absolute path of the host-side directory containing the kanata-probe binary.
+// Supports both brew and dev layouts.
+// When an explicit path is provided, validates it instead of auto-detecting.
 
 import Foundation
 
-// MARK: - エラー定義
+// MARK: - Error definitions
 
-/// ProbePathResolver が発生させるエラー。
+/// Errors raised by ProbePathResolver.
 public enum ProbePathError: Error, CustomStringConvertible {
 
-    /// kanata-probe バイナリがいずれのパスにも見つからなかった。
+    /// The kanata-probe binary was not found at any of the searched paths.
     case notFound(searched: [String])
 
     public var description: String {
@@ -19,9 +19,9 @@ public enum ProbePathError: Error, CustomStringConvertible {
         case .notFound(let searched):
             let list = searched.map { "  - \($0)" }.joined(separator: "\n")
             return """
-            kanata-probe バイナリが見つかりません。以下のパスを探索しました:
+            kanata-probe binary not found. Searched the following paths:
             \(list)
-            brew インストールが正しいか、または .build/kanata-probe が存在するか確認してください。
+            Verify that the brew installation is correct or that .build/kanata-probe exists.
             """
         }
     }
@@ -29,29 +29,30 @@ public enum ProbePathError: Error, CustomStringConvertible {
 
 // MARK: - ProbePathResolver
 
-/// kanata-probe バイナリを含むホスト側ディレクトリの絶対パスを解決・検証するユーティリティ。
+/// Utility that resolves and validates the absolute path of the host-side directory
+/// containing the kanata-probe binary.
 ///
-/// 純粋関数的に設計されており、FileManager を注入可能にすることで
-/// ユニットテストを容易にしている。
+/// Designed as a pure function; FileManager is injectable to facilitate unit testing.
 public enum ProbePathResolver {
 
-    /// kanata-probe バイナリを含むホスト側ディレクトリの絶対パスを解決・検証して返す。
+    /// Resolves, validates, and returns the absolute path of the host-side directory
+    /// containing the kanata-probe binary.
     ///
-    /// - explicit が非空: baseDir 基準で絶対化し、その中に kanata-probe が
-    ///   在ることを検証してディレクトリの絶対パスを返す。
-    /// - explicit が空: 次の順で kanata-probe の実在を確認し、見つかった
-    ///   ディレクトリの絶対パスを返す。
-    ///   ① `<kanataBinaryPath の親>/../share/kanata/probe` (brew レイアウト)
-    ///   ② `baseDir/.build/kanata-probe` (dev レイアウト、Makefile 出力先)
-    ///   どちらにも無ければ `ProbePathError.notFound(searched:)` を throw する。
+    /// - When explicit is non-empty: resolves it relative to baseDir, verifies that
+    ///   kanata-probe exists inside it, and returns the directory's absolute path.
+    /// - When explicit is empty: checks for kanata-probe in the following order and
+    ///   returns the absolute path of the first directory found.
+    ///   1. `<parent of kanataBinaryPath>/../share/kanata/probe` (brew layout)
+    ///   2. `baseDir/.build/kanata-probe` (dev layout, Makefile output location)
+    ///   Throws `ProbePathError.notFound(searched:)` if neither is found.
     ///
     /// - Parameters:
-    ///   - explicit: 明示的に指定された probe ディレクトリパス。空文字列なら自動検出。
-    ///   - kanataBinaryPath: kanata バイナリの絶対パス。brew レイアウト検出に使用。
-    ///   - baseDir: 相対パスの基準ディレクトリ(通常はクラスタ起動時の cwd)。
-    ///   - fileManager: ファイル実在確認に使う FileManager。テスト注入用。
-    /// - Returns: kanata-probe バイナリを含むディレクトリの絶対パス。
-    /// - Throws: `ProbePathError.notFound` — いずれのパスにも見つからない場合。
+    ///   - explicit: Explicitly specified probe directory path. Auto-detects if empty string.
+    ///   - kanataBinaryPath: Absolute path to the kanata binary. Used for brew layout detection.
+    ///   - baseDir: Base directory for relative path resolution (typically the cwd at cluster startup).
+    ///   - fileManager: FileManager used for file existence checks. Injectable for tests.
+    /// - Returns: Absolute path of the directory containing the kanata-probe binary.
+    /// - Throws: `ProbePathError.notFound` — when the binary is not found at any path.
     public static func resolve(
         explicit: String,
         kanataBinaryPath: String,
@@ -59,7 +60,7 @@ public enum ProbePathResolver {
         fileManager: FileManager = .default
     ) throws -> String {
         if !explicit.isEmpty {
-            // explicit 指定: baseDir 基準で絶対化し kanata-probe の実在を検証
+            // Explicit path: resolve relative to baseDir and verify kanata-probe exists
             let dir = absolute(path: explicit, baseDir: baseDir)
             let probe = (dir as NSString).appendingPathComponent("kanata-probe")
             guard fileManager.fileExists(atPath: probe) else {
@@ -68,10 +69,10 @@ public enum ProbePathResolver {
             return dir
         }
 
-        // 自動検出: brew レイアウト → dev レイアウトの順に探索
+        // Auto-detect: search in order of brew layout -> dev layout
         var searched: [String] = []
 
-        // ① brew レイアウト: <binDir>/../share/kanata/probe/kanata-probe
+        // 1. brew layout: <binDir>/../share/kanata/probe/kanata-probe
         let binDir = (kanataBinaryPath as NSString).deletingLastPathComponent
         let brewDir = URL(fileURLWithPath: "\(binDir)/../share/kanata/probe")
             .standardized.path
@@ -81,7 +82,7 @@ public enum ProbePathResolver {
             return brewDir
         }
 
-        // ② dev レイアウト: baseDir/.build/kanata-probe/kanata-probe
+        // 2. dev layout: baseDir/.build/kanata-probe/kanata-probe
         let devDir = "\(baseDir)/.build/kanata-probe"
         let devProbe = (devDir as NSString).appendingPathComponent("kanata-probe")
         searched.append(devProbe)
@@ -89,13 +90,13 @@ public enum ProbePathResolver {
             return devDir
         }
 
-        // 全滅
+        // Nothing found
         throw ProbePathError.notFound(searched: searched)
     }
 
     // MARK: - Private
 
-    /// "/" 始まりなら変更なし。そうでなければ baseDir + "/" + path で絶対化する。
+    /// Returns path unchanged if it starts with "/"; otherwise prepends baseDir + "/".
     private static func absolute(path: String, baseDir: String) -> String {
         guard !path.hasPrefix("/") else { return path }
         return "\(baseDir)/\(path)"

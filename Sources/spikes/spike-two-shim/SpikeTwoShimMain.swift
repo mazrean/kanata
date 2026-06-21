@@ -1,21 +1,21 @@
-// spike-two-shim — ADR-0008 実プロセス境界ゲート + #17 二 shim プローブ
+// spike-two-shim — ADR-0008 cross-process boundary gate + #17 dual-shim probe
 //
-// 検証シナリオ:
-//   前提: kanata-netd が launchd Mach service (io.kanata.netd) として起動済み
-//         サブネット 192.168.200.0/24
+// Verification scenario:
+//   Prerequisites: kanata-netd running as a launchd Mach service (io.kanata.netd)
+//                  Subnet 192.168.200.0/24
 //
-//   1. kanata-pod-shim を 2 プロセス spawn
-//      - Shim-A: nginx:alpine、IP 192.168.200.10
-//      - Shim-B: alpine:3.21、コマンド "wget -qO- http://192.168.200.10"、IP 192.168.200.11
-//   2. 両 shim の READY を待ち、CreatePod RPC を送信
-//   3. Shim-B の CreatePod 応答 + Status 確認 (container state / exit code)
+//   1. Spawn 2 kanata-pod-shim processes:
+//      - Shim-A: nginx:alpine, IP 192.168.200.10
+//      - Shim-B: alpine:3.21, command "wget -qO- http://192.168.200.10", IP 192.168.200.11
+//   2. Wait for READY from both shims, then send CreatePod RPC
+//   3. Check Shim-B's CreatePod response + Status (container state / exit code)
 //
-// 判定:
-//   - Shim-B の CreatePod が完了 (boot_time > 0)
-//   - Shim-B の Status に container が terminated かつ exit_code == 0
-//   → 別プロセスで deserialize した 2 VM が同一 L2 で疎通した証明
+// Pass criteria:
+//   - Shim-B's CreatePod completes (boot_time > 0)
+//   - Shim-B's Status shows container terminated with exit_code == 0
+//   → Proof that 2 VMs deserialized in separate processes communicate over the same L2
 //
-// ADR-0008 PASS 条件: exit_code == 0 (wget が Pod-A の nginx に到達)
+// ADR-0008 PASS condition: exit_code == 0 (wget reaches Pod-A's nginx)
 
 import ArgumentParser
 import Darwin
@@ -25,7 +25,7 @@ import GRPCNIOTransportHTTP2
 import KanataShimAPI
 import Logging
 
-// LoggingSystem.bootstrap は一度だけ
+// LoggingSystem.bootstrap called only once
 private let _bootstrapOnce: Void = {
     LoggingSystem.bootstrap { label in
         var h = StreamLogHandler.standardError(label: label)
@@ -43,25 +43,25 @@ private func makeLogger(label: String) -> Logger {
 struct SpikeTwoShim: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "spike-two-shim",
-        abstract: "ADR-0008 実プロセス境界ゲート: 2 独立 shim プロセス + VM 間 wget プローブ"
+        abstract: "ADR-0008 cross-process boundary gate: 2 independent shim processes + inter-VM wget probe"
     )
 
-    @Option(help: "kanata-pod-shim バイナリパス")
+    @Option(help: "Path to the kanata-pod-shim binary")
     var shimBinary: String
 
-    @Option(help: "アーティファクトディレクトリ (.artifacts)")
+    @Option(help: "Artifacts directory (.artifacts)")
     var artifactsDir: String = ".artifacts"
 
-    @Option(help: "カーネルパス")
+    @Option(help: "Kernel path")
     var kernelPath: String = ".artifacts/kernel/vmlinux"
 
-    @Option(help: "サブネット (netd-install の --subnet と一致)")
+    @Option(help: "Subnet (must match --subnet used for netd-install)")
     var subnet: String = "192.168.200.0"
 
-    @Option(help: "結果ファイルパス")
+    @Option(help: "Path to the result file")
     var resultPath: String = "/tmp/two-shim-result.txt"
 
-    @Option(help: "ソケットディレクトリ")
+    @Option(help: "Socket directory")
     var runDir: String = "/tmp/kanata-two-shim"
 
     mutating func run() async throws {
@@ -86,32 +86,32 @@ struct SpikeTwoShim: AsyncParsableCommand {
         let kernelAbs = URL(fileURLWithPath: kernelPath)
             .standardizedFileURL.path
 
-        log.info("=== spike-two-shim 開始 ===", metadata: [
+        log.info("=== spike-two-shim start ===", metadata: [
             "subnet": .string(subnet),
             "ip_a": .string(ipA),
             "ip_b": .string(ipB),
         ])
 
-        // ---- Shim-A 起動 ----
-        log.info("Shim-A 起動 (nginx, IP=\(ipA))")
+        // ---- Start Shim-A ----
+        log.info("Starting Shim-A (nginx, IP=\(ipA))")
         let procA = try spawnShim(binary: shimBinary, socketPath: sockA,
                                   podUID: "probe-pod-a", pidFile: pidA, logger: log)
         defer { procA.terminate(); procA.waitUntilExit() }
 
         guard let readyA = await waitForReady(process: procA, timeout: 30, logger: log) else {
-            log.error("Shim-A が READY を返さなかった")
+            log.error("Shim-A did not return READY")
             throw ExitCode.failure
         }
         log.info("Shim-A READY: \(readyA)")
 
-        // ---- Shim-B 起動 ----
-        log.info("Shim-B 起動 (alpine wget, IP=\(ipB))")
+        // ---- Start Shim-B ----
+        log.info("Starting Shim-B (alpine wget, IP=\(ipB))")
         let procB = try spawnShim(binary: shimBinary, socketPath: sockB,
                                   podUID: "probe-pod-b", pidFile: pidB, logger: log)
         defer { procB.terminate(); procB.waitUntilExit() }
 
         guard let readyB = await waitForReady(process: procB, timeout: 30, logger: log) else {
-            log.error("Shim-B が READY を返さなかった")
+            log.error("Shim-B did not return READY")
             throw ExitCode.failure
         }
         log.info("Shim-B READY: \(readyB)")
@@ -129,7 +129,7 @@ struct SpikeTwoShim: AsyncParsableCommand {
             artifactsDir: artifactsAbs,
             logger: log
         )
-        log.info("Shim-A CreatePod 完了", metadata: [
+        log.info("Shim-A CreatePod complete", metadata: [
             "assigned_ip": .string(createA.assignedIP),
             "boot_time": "\(createA.bootTime)",
         ])
@@ -147,23 +147,23 @@ struct SpikeTwoShim: AsyncParsableCommand {
             artifactsDir: artifactsAbs,
             logger: log
         )
-        log.info("Shim-B CreatePod 完了", metadata: [
+        log.info("Shim-B CreatePod complete", metadata: [
             "assigned_ip": .string(createB.assignedIP),
             "boot_time": "\(createB.bootTime)",
         ])
 
-        // ---- Shim-B Status 確認 ----
-        log.info("Shim-B Status 確認 (container exit code を待つ)")
+        // ---- Check Shim-B Status ----
+        log.info("Checking Shim-B Status (waiting for container exit code)")
         var statusB: ShimV1_StatusResponse?
         var wgetExitCode: Int32 = -1
         var wgetPassed = false
 
-        // コンテナ終了まで最大 120s ポーリング
+        // Poll for up to 120s until the container exits
         let deadline = Date().addingTimeInterval(120)
         while Date() < deadline {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let s = await callStatus(socketPath: sockB, logger: log) else {
-                log.warning("Shim-B Status RPC 失敗")
+                log.warning("Shim-B Status RPC failed")
                 continue
             }
             statusB = s
@@ -178,20 +178,20 @@ struct SpikeTwoShim: AsyncParsableCommand {
             }
         }
 
-        // ---- 結果 ----
+        // ---- Results ----
         let shimARunning = createA.bootTime > 0
         let shimBBooted  = createB.bootTime > 0
 
         let summary = """
-        === spike-two-shim ADR-0008 実プロセス境界ゲート結果 ===
-        アーキテクチャ: launchd Mach service (io.kanata.netd) + 2 独立 kanata-pod-shim プロセス
+        === spike-two-shim ADR-0008 cross-process boundary gate results ===
+        Architecture: launchd Mach service (io.kanata.netd) + 2 independent kanata-pod-shim processes
         Shim-A (nginx:alpine) PID=\(procA.processIdentifier) IP=\(createA.assignedIP)  boot=\(shimARunning ? "OK" : "NG")
         Shim-B (alpine wget)  PID=\(procB.processIdentifier) IP=\(createB.assignedIP)  boot=\(shimBBooted ? "OK" : "NG")
-        wget (Pod-B→Pod-A): exit_code=\(wgetExitCode)  結果=\(wgetPassed ? "PASS" : "FAIL")
+        wget (Pod-B→Pod-A): exit_code=\(wgetExitCode)  result=\(wgetPassed ? "PASS" : "FAIL")
         Shim-B vm_state=\(statusB?.vmState ?? "N/A")
         Shim-B containers=\(statusB?.containers.map { "\($0.id):\($0.state):\($0.exitCode)" }.joined(separator: ",") ?? "N/A")
         ---
-        ADR-0008 ゲート判定: \(wgetPassed ? "PASS — 別プロセス deserialize + 同一 L2 + wget exit 0" : "FAIL")
+        ADR-0008 gate verdict: \(wgetPassed ? "PASS — cross-process deserialize + same L2 + wget exit 0" : "FAIL")
         """
 
         log.info("\(summary)")
@@ -203,11 +203,11 @@ struct SpikeTwoShim: AsyncParsableCommand {
             throw ExitCode.failure
         }
 
-        log.info("=== ADR-0008 ゲート: PASS ===")
+        log.info("=== ADR-0008 gate: PASS ===")
     }
 }
 
-// MARK: - shim spawn
+// MARK: - Shim spawn
 
 func spawnShim(
     binary: String,
@@ -309,7 +309,7 @@ func callCreatePod(
         )
     ) { grpcClient in
         let client = PodShim.Client(wrapping: grpcClient)
-        // CreatePod は VM ブートが完了するまでブロックする (最大 5 分)
+        // CreatePod blocks until VM boot completes (up to 5 minutes)
         var opts = GRPCCore.CallOptions.defaults
         opts.timeout = .seconds(300)
         return try await client.createPod(req, options: opts)

@@ -1,23 +1,24 @@
-// HostPortProxy — extraPortMappings ごとに host ポートを listen し、
-//                 Service の NodePort 経由で endpoint pod へ exec-based TCP relay を行う。
+// HostPortProxy — listens on a host port for each extraPortMapping entry and
+//                 performs an exec-based TCP relay to the endpoint pod via the Service's NodePort.
 //
-// 背景:
-//   kind の extraPortMappings 相当の機能 (B2a)。
-//   macOS host から VM IP への直接 TCP 到達は未確証なため、
-//   APIServerProxy と同じく exec-based portforward tunnel を使う。
-//   名前解決 (Service ClusterIP ベルト) は行わず、
-//   containerPort を「NodePort 番号」と解釈して Service を検索する。
+// Background:
+//   Equivalent to kind's extraPortMappings feature (B2a).
+//   Because direct TCP connectivity from the macOS host to a VM IP is not guaranteed,
+//   an exec-based portforward tunnel is used, identical to APIServerProxy.
+//   No DNS resolution (Service ClusterIP belt) is performed;
+//   containerPort is interpreted as the NodePort number for Service lookup.
 //
-// 動作 (per-connection):
-//   1. containerPort と一致する nodePort を持つ Service を検索。
-//   2. その Service の Ready な endpoint pod アドレスを EndpointSlice から取得。
-//   3. endpoint pod IP に対応する pod UID を findPodUID(byPodIP:) で解決。
-//   4. その pod UID に対して `kanata-probe portforward --host 127.0.0.1 --port <targetPort>`
-//      を exec し、APIServerProxy と同一の relayViaExec で双方向中継する。
+// Operation (per connection):
+//   1. Find the Service whose nodePort matches containerPort.
+//   2. Retrieve the Ready endpoint pod addresses from EndpointSlice for that Service.
+//   3. Resolve the pod UID for the endpoint pod IP via findPodUID(byPodIP:).
+//   4. Exec `kanata-probe portforward --host 127.0.0.1 --port <targetPort>` for that pod UID,
+//      and bidirectionally relay using the same relayViaExec as APIServerProxy.
 //
-// 直接到達非依存:
-//   host → VM IP の TCP が EHOSTUNREACH でも、exec tunnel は
-//   VM 内のプロセスが 127.0.0.1:targetPort に接続するため host 側の IP 到達性に依存しない。
+// No dependency on direct IP reachability:
+//   Even if host → VM IP TCP results in EHOSTUNREACH, the exec tunnel works because
+//   the process inside the VM connects to 127.0.0.1:targetPort,
+//   requiring no host-side IP reachability to the VM.
 
 import ClusterManager
 import Darwin
@@ -29,11 +30,11 @@ import SwiftkubeModel
 
 // MARK: - HostPortProxy
 
-/// extraPortMappings 各エントリに対応する exec-based host port proxy。
+/// Exec-based host port proxy, one per extraPortMappings entry.
 ///
-/// `start()` で全 mapping の listen socket を立て、
-/// 接続ごとに Service/endpoint 解決 → exec portforward で relay する。
-/// `stop()` でソケット + 進行中 relay を全てキャンセルする。
+/// `start()` opens a listen socket for each mapping.
+/// For each connection, it resolves the Service/endpoint and relays via exec portforward.
+/// `stop()` cancels all sockets and in-flight relays.
 public final class HostPortProxy: Sendable {
 
     // MARK: - Dependencies
@@ -43,14 +44,14 @@ public final class HostPortProxy: Sendable {
     private let endpointSliceClient: any K8sEndpointSliceClient
     private let execRunner: any ExecRunner
 
-    /// endpoint pod IP → pod UID 変換。
-    /// PodRuntimeImpl に `findPodUIDByIP(_:) -> String?` を実装して渡す。
-    /// (C1 担当の結線時に提供; HostPortProxy はクロージャ経由で受け取る)
+    /// Converts an endpoint pod IP to a pod UID.
+    /// Provided by implementing `findPodUIDByIP(_:) -> String?` on PodRuntimeImpl and injecting it here.
+    /// (Wired up by the C1 owner; HostPortProxy receives it via a closure.)
     private let findPodUID: @Sendable (String) async -> String?
 
-    /// endpoint pod IP → exec に使う最初のアプリコンテナ名の変換。
-    /// PodRuntimeImpl.findPodContainerNameByIP で解決する。nil なら最初のコンテナ名不明。
-    /// (C1 担当の結線時に提供; containerName="app" ハードコードを動的化する)
+    /// Converts an endpoint pod IP to the first app container name used for exec.
+    /// Resolved by PodRuntimeImpl.findPodContainerNameByIP. Returns nil if the container name is unknown.
+    /// (Wired up by the C1 owner; replaces the hardcoded containerName="app" with a dynamic lookup.)
     private let findContainerName: @Sendable (String) async -> String?
 
     private let logger: Logger
@@ -59,7 +60,7 @@ public final class HostPortProxy: Sendable {
 
     private let cancelToken: CancelToken
 
-    /// Sendable な参照型キャンセルフラグ。
+    /// A Sendable reference-type cancellation flag.
     private final class CancelToken: @unchecked Sendable {
         var isCancelled: Bool = false
         let lock = NSLock()
@@ -68,9 +69,9 @@ public final class HostPortProxy: Sendable {
         var value: Bool { lock.withLock { isCancelled } }
     }
 
-    // MARK: - Relay ターゲットキュー (APIServerProxy と同一パターン)
+    // MARK: - Relay target queue (same pattern as APIServerProxy)
 
-    /// 全 relay I/O を高 QoS の専用レーンで走らせるためのプロセス共有ターゲットキュー。
+    /// Process-shared target queue that runs all relay I/O on a dedicated high-QoS lane.
     private static let relayTargetQueue = DispatchQueue(
         label: "io.kanata.hostport.relay.pool",
         qos: .userInitiated,
@@ -80,15 +81,15 @@ public final class HostPortProxy: Sendable {
     // MARK: - init
 
     /// - Parameters:
-    ///   - mappings: NodeDescriptor.extraPortMappings。TCP のみ処理し、他は skip する。
-    ///   - serviceClient: Service 一覧を取得する K8s API クライアント。
-    ///   - endpointSliceClient: EndpointSlice 一覧を取得する K8s API クライアント。
-    ///   - execRunner: pod への exec tunnel を開始する ExecRunner。
-    ///   - findPodUID: pod IP → pod UID 変換クロージャ。PodRuntimeImpl.findPodUIDByIP から DI する。
-    ///   - findContainerName: pod IP → 最初のアプリコンテナ名変換クロージャ。
-    ///                        PodRuntimeImpl.findPodContainerNameByIP から DI する。
-    ///                        nil を返した場合は exec をスキップして接続を閉じる。
-    ///   - logger: ロガー。
+    ///   - mappings: NodeDescriptor.extraPortMappings. Only TCP entries are processed; others are skipped.
+    ///   - serviceClient: K8s API client for listing Services.
+    ///   - endpointSliceClient: K8s API client for listing EndpointSlices.
+    ///   - execRunner: ExecRunner that opens exec tunnels into pods.
+    ///   - findPodUID: Closure to convert a pod IP to a pod UID. Injected from PodRuntimeImpl.findPodUIDByIP.
+    ///   - findContainerName: Closure to convert a pod IP to the first app container name.
+    ///                        Injected from PodRuntimeImpl.findPodContainerNameByIP.
+    ///                        If nil is returned, exec is skipped and the connection is closed.
+    ///   - logger: Logger.
     public init(
         mappings: [ExtraPortMapping],
         serviceClient: any K8sServiceClient,
@@ -110,15 +111,15 @@ public final class HostPortProxy: Sendable {
 
     // MARK: - Public API
 
-    /// 各 mapping のリスナーを起動する非同期ループ。
-    /// Task キャンセルまたは `stop()` 呼び出しで終了する。
+    /// Async loop that starts a listener for each mapping.
+    /// Exits on Task cancellation or a call to `stop()`.
     public func start() async {
-        // TCP 以外は skip(UDP/SCTP は exec-based tunnel で非対応)
+        // Skip non-TCP protocols (UDP/SCTP are not supported via exec-based tunnel)
         let tcpMappings = mappings.filter {
             $0.`protocol`.uppercased() == "TCP"
         }
         guard !tcpMappings.isEmpty else {
-            logger.info("HostPortProxy: TCP extraPortMappings なし — 起動をスキップ")
+            logger.info("HostPortProxy: no TCP extraPortMappings — skipping startup")
             return
         }
 
@@ -133,21 +134,21 @@ public final class HostPortProxy: Sendable {
         }
     }
 
-    /// 全リスナーと進行中 relay を停止する (graceful)。
+    /// Stops all listeners and in-flight relays (graceful).
     public func stop() {
         cancelToken.cancel()
-        logger.info("HostPortProxy: stop() 呼び出し — 全リスナーをキャンセル")
+        logger.info("HostPortProxy: stop() called — cancelling all listeners")
     }
 
     // MARK: - Per-mapping listener
 
-    /// 1 mapping 分の listen + accept ループ。
-    /// withTaskGroup で spawned connection タスクをグループ管理し、
-    /// stop()/Task キャンセル検知時に cancelAll() で全 relay を畳む。
+    /// Listen + accept loop for one mapping.
+    /// Manages spawned connection tasks in a withTaskGroup and calls cancelAll()
+    /// to tear down all relays when stop() is called or Task cancellation is detected.
     private func runListener(mapping: ExtraPortMapping) async {
         let listenAddr = mapping.listenAddress.isEmpty ? "127.0.0.1" : mapping.listenAddress
         let hostPort = Int32(mapping.hostPort)
-        let nodePort = mapping.containerPort  // containerPort = NodePort 番号と解釈
+        let nodePort = mapping.containerPort  // containerPort is interpreted as the NodePort number
 
         guard let serverFD = makeListenSocket(address: listenAddr, port: hostPort) else {
             return
@@ -162,16 +163,16 @@ public final class HostPortProxy: Sendable {
             ]
         )
 
-        // withTaskGroup で accept と各 connection タスクをまとめて管理する。
-        // stop() → cancelToken.value == true を accept ループが検知すると
-        // group.cancelAll() を呼び、グループ内の全 relay タスクを協調キャンセルする。
+        // Manage the accept loop and each connection task together in a withTaskGroup.
+        // When the accept loop detects stop() → cancelToken.value == true,
+        // it calls group.cancelAll() to cooperatively cancel all relay tasks in the group.
         await withTaskGroup(of: Void.self) { group in
             while !Task.isCancelled && !cancelToken.value {
                 let clientFD = Darwin.accept(serverFD, nil, nil)
                 if clientFD < 0 {
                     if errno == EAGAIN || errno == EWOULDBLOCK {
                         try? await Task.sleep(for: .milliseconds(20))
-                        // スリープ後にキャンセル状態を再チェックする
+                        // Re-check cancellation state after sleeping
                         if Task.isCancelled || cancelToken.value {
                             break
                         }
@@ -199,11 +200,11 @@ public final class HostPortProxy: Sendable {
                 let findContainerName = self.findContainerName
                 let connLogger = self.logger
                 let cancelToken = self.cancelToken
-                // Task.detached ではなく group.addTask で管理下に置く。
-                // accept ループが break した後も group.waitForAll() で
-                // 全 relay 完了を待ち、キャンセル時は cancelAll() で畳む。
+                // Use group.addTask instead of Task.detached to keep tasks under group management.
+                // After the accept loop breaks, group.waitForAll() waits for all relays to finish;
+                // on cancellation, cancelAll() tears them down.
                 group.addTask {
-                    // Task キャンセルまたは cancelToken を早期チェック
+                    // Early check for Task cancellation or cancelToken
                     guard !Task.isCancelled && !cancelToken.value else {
                         Darwin.close(clientFD)
                         return
@@ -221,16 +222,16 @@ public final class HostPortProxy: Sendable {
                 }
             }
 
-            // accept ループを抜けた(stop() または Task キャンセル)ので
-            // 進行中の全 connection タスクをキャンセルして畳む。
+            // The accept loop has exited (via stop() or Task cancellation),
+            // so cancel and tear down all in-flight connection tasks.
             group.cancelAll()
         }
     }
 
-    // MARK: - Socket 生成
+    // MARK: - Socket creation
 
-    /// `address:port` で listen するソケットを作成し、fd を返す。
-    /// 失敗時は nil を返す(致命エラーにしない)。
+    /// Creates a socket that listens on `address:port` and returns the file descriptor.
+    /// Returns nil on failure (non-fatal).
     private func makeListenSocket(address: String, port: Int32) -> Int32? {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -259,7 +260,7 @@ public final class HostPortProxy: Sendable {
         }
         if bindResult != 0 {
             logger.warning(
-                "HostPortProxy: bind \(address):\(port) failed — proxy 無しで継続",
+                "HostPortProxy: bind \(address):\(port) failed — continuing without proxy",
                 metadata: ["errno": .string("\(errno)")]
             )
             Darwin.close(fd)
@@ -280,9 +281,9 @@ public final class HostPortProxy: Sendable {
 
     // MARK: - Per-connection handler
 
-    /// clientFD に対して Service/endpoint 解決 → exec portforward → 双方向 relay を行う。
-    /// Task キャンセル検知時は早期 return し、fd close は relayViaExec 内の
-    /// DispatchSource cancel handler に委ねる(直接 open の場合は defer で close)。
+    /// Performs Service/endpoint resolution → exec portforward → bidirectional relay for clientFD.
+    /// On Task cancellation, returns early; fd closing is delegated to the
+    /// DispatchSource cancel handler inside relayViaExec (or to defer if relayViaExec was not reached).
     private static func handleConnection(
         clientFD: Int32,
         nodePort: Int,
@@ -293,8 +294,8 @@ public final class HostPortProxy: Sendable {
         findContainerName: @Sendable (String) async -> String?,
         logger: Logger
     ) async {
-        // relayViaExec に到達する前にキャンセルされた場合はここで close して返す。
-        // relayViaExec に入った場合は DispatchSource cancel handler が close を担う。
+        // If cancelled before reaching relayViaExec, close the fd here and return.
+        // If relayViaExec is entered, the DispatchSource cancel handler takes responsibility for closing.
         var reachedRelay = false
         defer {
             if !reachedRelay {
@@ -302,13 +303,13 @@ public final class HostPortProxy: Sendable {
             }
         }
 
-        // Task キャンセル早期チェック
+        // Early Task cancellation check
         guard !Task.isCancelled else { return }
 
         let flags = Darwin.fcntl(clientFD, F_GETFL)
         _ = Darwin.fcntl(clientFD, F_SETFL, flags | O_NONBLOCK)
 
-        // Service / endpoint 解決
+        // Service / endpoint resolution
         guard let (podUID, podIP, targetPort) = await resolveEndpoint(
             nodePort: nodePort,
             serviceClient: serviceClient,
@@ -317,26 +318,26 @@ public final class HostPortProxy: Sendable {
             logger: logger
         ) else {
             logger.warning(
-                "HostPortProxy: endpoint 解決失敗 — 接続を閉じます",
+                "HostPortProxy: endpoint resolution failed — closing connection",
                 metadata: ["nodePort": .string("\(nodePort)")]
             )
             return
         }
 
-        // pod IP からコンテナ名を動的解決する。
-        // kanata-probe portforward は任意コンテナの VM 内 loopback に転送するため、
-        // 最初のアプリコンテナ名を使う (pod は通常 1 コンテナ構成が多い)。
+        // Dynamically resolve the container name from the pod IP.
+        // Since kanata-probe portforward forwards to the VM-internal loopback of any container,
+        // the first app container name is used (pods typically have a single container).
         guard let containerName = await findContainerName(podIP) else {
             logger.warning(
-                "HostPortProxy: コンテナ名を解決できず — 接続を閉じます",
+                "HostPortProxy: could not resolve container name — closing connection",
                 metadata: ["podUID": .string(podUID), "nodePort": .string("\(nodePort)")]
             )
             return
         }
 
-        // exec portforward tunnel 確立 + relay
-        // `kanata-probe portforward` は 127.0.0.1:targetPort へ接続する
-        // (VM 内 loopback を使うため host→VM の直接 IP 到達性に依存しない)
+        // Establish exec portforward tunnel + relay.
+        // `kanata-probe portforward` connects to 127.0.0.1:targetPort
+        // (uses VM-internal loopback, so no direct IP reachability from host to VM is needed).
         let session: any ExecSession
         do {
             guard let s = try await execRunner.startExec(
@@ -374,28 +375,28 @@ public final class HostPortProxy: Sendable {
             return
         }
 
-        // relay に入る前にキャンセル状態を再チェック
+        // Re-check cancellation state before entering the relay
         guard !Task.isCancelled else { return }
 
-        // relayViaExec に fd の close を委ねる(DispatchSource cancel handler 内で実施)。
-        // ここ以降は defer の Darwin.close(clientFD) を無効化する。
+        // Delegate fd closing to relayViaExec (performed inside the DispatchSource cancel handler).
+        // From this point on, the defer { Darwin.close(clientFD) } is disabled.
         reachedRelay = true
         let connected = await relayViaExec(clientFD: clientFD, session: session)
         if !connected {
             logger.debug(
-                "HostPortProxy: portforward tunnel に upstream から応答なし",
+                "HostPortProxy: no response from upstream via portforward tunnel",
                 metadata: ["podUID": .string(podUID), "nodePort": .string("\(nodePort)")]
             )
         }
     }
 
-    // MARK: - Service / endpoint 解決
+    // MARK: - Service / endpoint resolution
 
-    /// nodePort と一致する Service を見つけ、Ready endpoint の pod UID / pod IP / targetPort を返す。
+    /// Finds the Service matching nodePort and returns the pod UID, pod IP, and targetPort for a Ready endpoint.
     ///
-    /// - 取得する API は list(オンデマンド)。レイテンシは接続ごとに発生するが、
-    ///   常駐 informer との依存結合を避けてシンプルさを優先する。
-    /// - nodePort を持つ Service が見つからない / endpoint が 0 件の場合は nil を返す。
+    /// - The API call is a list (on-demand). Per-connection latency is incurred, but this is preferred
+    ///   to avoid coupling to a resident informer; simplicity takes priority.
+    /// - Returns nil if no Service with the given nodePort is found, or if there are no endpoints.
     private static func resolveEndpoint(
         nodePort: Int,
         serviceClient: any K8sServiceClient,
@@ -404,27 +405,27 @@ public final class HostPortProxy: Sendable {
         logger: Logger
     ) async -> (podUID: String, podIP: String, targetPort: Int32)? {
 
-        // Service 一覧を取得
+        // Fetch the Service list
         let services: [core.v1.Service]
         do {
             (services, _) = try await serviceClient.listServices()
         } catch {
             logger.warning(
-                "HostPortProxy: Service list 取得失敗",
+                "HostPortProxy: failed to list Services",
                 metadata: ["error": .string("\(error)")]
             )
             return nil
         }
 
-        // nodePort が一致する Service を検索
-        // Service.spec.ports[].nodePort と照合する
+        // Find the Service whose nodePort matches.
+        // Compared against Service.spec.ports[].nodePort.
         guard let (targetSvc, targetPort) = findServiceByNodePort(
             services: services,
             nodePort: nodePort,
             logger: logger
         ) else {
             logger.debug(
-                "HostPortProxy: nodePort に一致する Service が見つからない",
+                "HostPortProxy: no Service matching nodePort",
                 metadata: ["nodePort": .string("\(nodePort)")]
             )
             return nil
@@ -435,19 +436,19 @@ public final class HostPortProxy: Sendable {
             let name = targetSvc.metadata?.name
         else { return nil }
 
-        // EndpointSlice 一覧を取得
+        // Fetch the EndpointSlice list
         let slices: [RawEndpointSlice]
         do {
             (slices, _) = try await endpointSliceClient.listEndpointSlices()
         } catch {
             logger.warning(
-                "HostPortProxy: EndpointSlice list 取得失敗",
+                "HostPortProxy: failed to list EndpointSlices",
                 metadata: ["error": .string("\(error)")]
             )
             return nil
         }
 
-        // Service に対応する EndpointSlice を絞り込む
+        // Filter EndpointSlices that correspond to the target Service
         let svcKey = "\(ns)/\(name)"
         let svcSlices = slices.filter { slice in
             guard
@@ -457,11 +458,11 @@ public final class HostPortProxy: Sendable {
             return "\(sliceNS)/\(svcName)" == svcKey
         }
 
-        // Ready な IPv4 endpoint アドレスを収集
+        // Collect Ready IPv4 endpoint addresses
         let readyAddresses: [String] = svcSlices.flatMap { slice -> [String] in
             guard slice.addressType == "IPv4" else { return [] }
             return slice.endpoints.flatMap { ep -> [String] in
-                // conditions.ready が nil の場合は true と解釈 (K8s 仕様)
+                // A nil conditions.ready is treated as true (per K8s spec)
                 guard ep.conditions?.ready != false else { return [] }
                 return ep.addresses
             }
@@ -469,17 +470,17 @@ public final class HostPortProxy: Sendable {
 
         guard !readyAddresses.isEmpty else {
             logger.debug(
-                "HostPortProxy: Ready endpoint が見つからない",
+                "HostPortProxy: no Ready endpoints found",
                 metadata: ["service": .string(svcKey), "nodePort": .string("\(nodePort)")]
             )
             return nil
         }
 
-        // Ready endpoint の中から pod UID を解決できる最初の1件を使う
+        // Use the first Ready endpoint for which a pod UID can be resolved
         for podIP in readyAddresses {
             if let uid = await findPodUID(podIP) {
                 logger.debug(
-                    "HostPortProxy: endpoint 解決",
+                    "HostPortProxy: endpoint resolved",
                     metadata: [
                         "service": .string(svcKey),
                         "podIP": .string(podIP),
@@ -492,7 +493,7 @@ public final class HostPortProxy: Sendable {
         }
 
         logger.debug(
-            "HostPortProxy: Ready endpoint はあるが pod UID 変換できず",
+            "HostPortProxy: Ready endpoints exist but pod UID could not be resolved",
             metadata: [
                 "service": .string(svcKey),
                 "addresses": .string(readyAddresses.joined(separator: ",")),
@@ -501,7 +502,7 @@ public final class HostPortProxy: Sendable {
         return nil
     }
 
-    /// Service 一覧から nodePort に一致するものを見つけ、(Service, targetPort) を返す。
+    /// Finds the Service in the list that matches nodePort and returns (Service, targetPort).
     private static func findServiceByNodePort(
         services: [core.v1.Service],
         nodePort: Int,
@@ -518,20 +519,20 @@ public final class HostPortProxy: Sendable {
                     Int(np) == nodePort
                 else { continue }
 
-                // targetPort を解決する:
-                //   - IntOrString は Codable struct。ProxyReconciler と同じく JSON 経由で数値を取り出す。
-                //   - 名前付き targetPort の場合は JSON デコードが失敗するため svcPort.port にフォールバック。
+                // Resolve targetPort:
+                //   - IntOrString is a Codable struct. Extract the integer value via JSON, same as ProxyReconciler.
+                //   - If targetPort is named, JSON decoding fails and we fall back to svcPort.port.
                 let resolvedTarget: Int32
                 if let tv = svcPort.targetPort,
                    let data = try? JSONEncoder().encode(tv),
                    let intVal = try? JSONDecoder().decode(Int32.self, from: data) {
                     resolvedTarget = intVal
                 } else {
-                    // 名前付き targetPort または targetPort 未指定: svcPort.port にフォールバック
+                    // Named targetPort or no targetPort specified: fall back to svcPort.port
                     resolvedTarget = svcPort.port
                     if svcPort.targetPort != nil {
                         logger.debug(
-                            "HostPortProxy: 名前付き targetPort — svcPort にフォールバック",
+                            "HostPortProxy: named targetPort — falling back to svcPort",
                             metadata: ["svcPort": .string("\(svcPort.port)")]
                         )
                     }
@@ -543,41 +544,41 @@ public final class HostPortProxy: Sendable {
         return nil
     }
 
-    // MARK: - relayViaExec (APIServerProxy と同一パターン)
+    // MARK: - relayViaExec (same pattern as APIServerProxy)
 
-    /// clientFD ↔ exec session の双方向中継。
-    /// exec stdout に 1 バイト以上受信した (upstream に接続できた) 場合は true を返す。
+    /// Bidirectional relay between clientFD and an exec session.
+    /// Returns true if at least 1 byte was received on exec stdout (proving upstream connectivity).
     ///
-    /// fd close の責任:
-    ///   この関数は clientFD の close を「必ず」担う。
-    ///   handleConnection の defer { Darwin.close(clientFD) } は
-    ///   relayViaExec 呼び出し前に reachedRelay = true で無効化されているため、
-    ///   ここでの close が唯一の close となる。
+    /// Responsibility for closing fd:
+    ///   This function is always responsible for closing clientFD.
+    ///   The defer { Darwin.close(clientFD) } in handleConnection is disabled by setting
+    ///   reachedRelay = true before calling relayViaExec, so this function performs the only close.
     ///
-    ///   DispatchSource のキャンセルと fd close の順序:
-    ///     relayTargetQueue は concurrent キューなため event handler と cancel handler の
-    ///     実行順は保証されない。これを解決するため、各 source に専用のシリアルキューを作成し、
-    ///     それを DispatchSource のターゲットキューとして使う。
-    ///     シリアルキュー上では event handler と cancel handler は逐次実行されるため、
-    ///     cancel handler 実行時点で event handler(Darwin.read) は完了済みが保証される。
-    ///     cancel handler で cont.finish() → Darwin.close(clientFD) の順で実施することで
-    ///     close 済み fd への read が起きない。
+    ///   Ordering of DispatchSource cancellation and fd close:
+    ///     Because relayTargetQueue is a concurrent queue, the execution order of the event handler
+    ///     and cancel handler is not guaranteed. To address this, a dedicated serial queue is created
+    ///     for each source and used as that source's target queue.
+    ///     On a serial queue, event handler and cancel handler execute sequentially,
+    ///     guaranteeing that the event handler (Darwin.read) has completed by the time
+    ///     the cancel handler runs.
+    ///     The cancel handler calls cont.finish() → Darwin.close(clientFD) in that order,
+    ///     preventing reads against an already-closed fd.
     private static func relayViaExec(
         clientFD: Int32,
         session: any ExecSession
     ) async -> Bool {
         let (clientStream, cont) = AsyncStream<Data>.makeStream()
 
-        // 接続ごとに専用シリアルキューを作成する。
-        // event handler と cancel handler が同一シリアルキュー上で逐次実行されることを保証し、
-        // cancel handler 実行時に event handler の Darwin.read が完了済みであることを確実にする。
-        // relayTargetQueue を targetQueue に指定することで QoS は共有プールに引き継がれる。
+        // Create a dedicated serial queue per connection.
+        // This guarantees that the event handler and cancel handler execute sequentially on the same serial queue,
+        // ensuring that Darwin.read in the event handler has completed before the cancel handler runs.
+        // Specifying relayTargetQueue as the targetQueue inherits QoS from the shared pool.
         let srcQueue = DispatchQueue(
             label: "io.kanata.hostport.relay.conn",
             target: relayTargetQueue
         )
 
-        // clientFD → AsyncStream ブリッジ (DispatchSource ベース・ノンブロッキング)
+        // clientFD → AsyncStream bridge (DispatchSource-based, non-blocking)
         let src = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: srcQueue)
         src.setEventHandler {
             var buf = [UInt8](repeating: 0, count: 65536)
@@ -588,41 +589,40 @@ public final class HostPortProxy: Sendable {
                 cont.finish()
             }
         }
-        // cancel handler: srcQueue(シリアル)上で event handler の後に実行されることが保証される。
-        // そのため cont.finish() → Darwin.close(clientFD) の順で close 済み fd への read は起きない。
+        // cancel handler: guaranteed to run after the event handler on srcQueue (serial).
+        // Therefore, cont.finish() → Darwin.close(clientFD) order ensures no reads against a closed fd.
         src.setCancelHandler {
             cont.finish()
             Darwin.close(clientFD)
         }
         src.activate()
 
-        // 全終了パス(正常終了・片側EOF・Task キャンセル・exec 失敗後)で
-        // 必ず DispatchSource を閉じるための同期 cleanup。
-        //   src.cancel() → cancel handler が cont.finish() → Darwin.close(clientFD) を実行。
-        //   cont.finish() は stdin タスク側 clientStream の終端も保証する(冪等)。
+        // Synchronous cleanup to ensure DispatchSource is closed on every exit path
+        // (normal exit, half-closed EOF, Task cancellation, exec failure).
+        //   src.cancel() → cancel handler runs cont.finish() → Darwin.close(clientFD).
+        //   cont.finish() also terminates clientStream on the stdin task side (idempotent).
         func teardownSource() {
             cont.finish()
             src.cancel()
         }
 
-        // 全終了パスで必ず exec session を閉じるための非同期 cleanup。
-        // session.cancel() は async のため defer(同期)からは呼べない。
-        // また stop() でこの Task 自身がキャンセルされている場合、
-        // キャンセル済み Task 内の `await session.cancel()` は中断され得るため、
-        // キャンセルから切り離した Task.detached 上で確実に完遂させる。
+        // Async cleanup to ensure the exec session is closed on every exit path.
+        // session.cancel() is async and cannot be called from a synchronous defer.
+        // If this Task itself has been cancelled by stop(), `await session.cancel()` inside a
+        // cancelled Task may be interrupted, so it is run on a Task.detached to guarantee completion.
         func teardownSession() async {
             let s = session
             await Task.detached { await s.cancel() }.value
         }
 
         // withTaskGroup(of: Bool.self):
-        //   - exec stdout タスクが "upstream から受信した" (Bool) を返す。
-        //   - 先に完了した側の結果を取り、他方をキャンセルして終了。
-        // withTaskGroup は structured concurrency により全子タスクの完了を待ってから戻る。
-        // したがって正常終了でも、stop()→cancelAll() による Task キャンセルでも、
-        // ここを抜けた時点で双方向 relay ループは確実に終了している。
+        //   - The exec stdout task returns "received from upstream" (Bool).
+        //   - Collect the result of whichever task finishes first, cancel the other, and exit.
+        // withTaskGroup waits for all child tasks to complete before returning (structured concurrency).
+        // Therefore, after this block exits — whether via normal completion or Task cancellation
+        // from stop() → cancelAll() — the bidirectional relay loop is guaranteed to have finished.
         let gotData = await withTaskGroup(of: Bool.self) { group in
-            // client → exec stdin (受信判定に無関係 → 常に false を返す)
+            // client → exec stdin (irrelevant to data-received detection → always returns false)
             group.addTask {
                 for await data in clientStream {
                     await session.send(.stdin(data))
@@ -631,7 +631,7 @@ public final class HostPortProxy: Sendable {
                 return false
             }
 
-            // exec stdout → client (upstream から 1 バイトでも届いたら true を返す)
+            // exec stdout → client (returns true if at least 1 byte is received from upstream)
             group.addTask {
                 var received = false
                 for await event in session.serverEvents {
@@ -665,15 +665,15 @@ public final class HostPortProxy: Sendable {
                 return received
             }
 
-            // どちらか一方が終了したら他方もキャンセルして中継を閉じる。
-            // group.next() は Task キャンセル時に nil を返し得る(子が cancel で早期終了)。
+            // When either side finishes, cancel the other and close the relay.
+            // group.next() may return nil on Task cancellation (child exits early due to cancel).
             let result = (await group.next()) ?? false
             group.cancelAll()
             return result
         }
 
-        // 正常終了・片側EOF・キャンセル・exec 失敗後 — 全パスがここを必ず通る。
-        // (withTaskGroup は子完了を待って戻るため、Task キャンセル時もここに到達する)
+        // Normal exit, half-closed EOF, cancellation, or exec failure — all paths pass through here.
+        // (withTaskGroup waits for children to complete before returning, so this is always reached even on Task cancellation.)
         teardownSource()
         await teardownSession()
 

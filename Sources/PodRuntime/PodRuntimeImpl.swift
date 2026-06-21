@@ -1,19 +1,19 @@
-// PodRuntimeImpl — PodRuntime プロトコルの本実装
+// PodRuntimeImpl — concrete implementation of the PodRuntime protocol
 //
-// 責務:
-//   - PodShimService をプロセス内で直接保持して VM を起動する (in-process モード)
-//   - run-dir (default ~/.kanata/run) に socket/ip ファイルを永続化
-//   - IP プールを podSubnet から管理 (.2 〜 .254)
+// Responsibilities:
+//   - Holds a PodShimService in-process to launch VMs (in-process mode)
+//   - Persists socket/ip files in run-dir (default ~/.kanata/run)
+//   - Manages the IP pool from podSubnet (.2 through .254)
 //
-// run-dir のデフォルトは ~/.kanata/run (非 root で書ける)。
-// M8 で launchd 化して root 運用する際は /var/run/kanata に変更すること。
+// The run-dir default is ~/.kanata/run (writable without root).
+// When running as root under launchd (M8), change this to /var/run/kanata.
 //
-// 起動フロー (in-process):
-//   1. IP を割り当て
-//   2. VmnetNetworkOwner から ref を取得し PodShimService を生成
-//   3. createPodCore を直接 await して VM をブート
-//   4. socketPath 上に Exec loopback gRPC server を立てる
-//   5. run-dir にメタデータを永続化
+// Startup flow (in-process):
+//   1. Allocate an IP
+//   2. Obtain a ref from VmnetNetworkOwner and create a PodShimService
+//   3. Directly await createPodCore to boot the VM
+//   4. Start the Exec loopback gRPC server on socketPath
+//   5. Persist metadata to run-dir
 
 import Containerization
 import Foundation
@@ -31,103 +31,105 @@ import VmnetSupport
 // MARK: - PodRuntimeImpl
 
 public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
-    /// ゲートウェイ擬似 Pod の固定 UID (シングルノード後方互換)。
-    /// マルチノードでは "kanata-gateway-<nodeName>" 形式になるが、
-    /// 単一ノード時の GatewayVM が引き続きこの値を使う。
-    /// recoverPods / getPodStatus の status 報告から除外するために gatewayUIDs に登録する。
+    /// Fixed UID for the gateway pseudo-Pod (single-node backward compatibility).
+    /// In multi-node configurations this takes the form "kanata-gateway-<nodeName>",
+    /// but the GatewayVM in single-node mode continues to use this value.
+    /// Registered in gatewayUIDs so that recoverPods / getPodStatus exclude it from status reports.
     public static let gatewayUID = "kanata-gateway"
 
-    /// 起動中または起動済みの全 gateway VM の UID セット。
-    /// getPodStatus / collectMetrics が gateway エントリを除外するために使う。
-    /// GatewayVM が ensureRunning → startPod を呼ぶ前に registerGatewayUID を呼ぶ。
+    /// Set of UIDs for all gateway VMs that are starting or have started.
+    /// Used by getPodStatus / collectMetrics to exclude gateway entries from status reports.
+    /// GatewayVM calls registerGatewayUID before calling ensureRunning → startPod.
     private var gatewayUIDs: Set<String> = []
 
     private let kernelPath: String
     private let artifactsDir: String
-    /// kanata-probe バイナリを含む host 側ディレクトリ (例: .build/kanata-probe)。
-    /// PodShimService が VM 内 /run/kanata/bin に ro virtiofs share でマウントする。
+    /// Host-side directory containing the kanata-probe binary (e.g. .build/kanata-probe).
+    /// PodShimService mounts this into the VM at /run/kanata/bin as a read-only virtiofs share.
     private let probeBinDir: String
     private let runDir: String
     private let podSubnet: String   // e.g. "192.168.200.0"
-    /// ClusterFirst 時に使用するクラスタ DNS サーバー IP (デフォルト: 10.96.0.10)
+    /// Cluster DNS server IP used with ClusterFirst (default: 10.96.0.10)
     private let clusterDNS: String
-    /// クラスタドメイン (デフォルト: cluster.local)
+    /// Cluster domain (default: cluster.local)
     private let clusterDomain: String
     let logger: Logger
 
-    // 生存中の shim 情報
+    // Live shim state
     var runningShims: [String: ShimEntry] = [:]  // uid → entry
-    // 起動中 (startPod が進行中) の Pod UID セット。
-    // getPodStatus が nil を返すとPodController が再起動を試みるのを防ぐため、
-    // startPod 実行中は "Pending" を返す。
+    // Set of Pod UIDs whose startPod is in progress.
+    // Returns "Pending" while startPod is running to prevent PodController
+    // from attempting a double-start when getPodStatus returns nil.
     private var startingPods: Set<String> = []
-    // 再起動中 (restartPod が進行中) の Pod UID セット。二重再起動を防ぐ。
+    // Set of Pod UIDs whose restartPod is in progress. Prevents double-restarts.
     private var restartingPods: Set<String> = []
-    // 割り当て済み IP セット
+    // Set of allocated IP addresses
     private var allocatedIPs: Set<String> = []
-    // shim exit 時に PodController へ通知するコールバック
+    // Callback to notify PodController when a shim exits
     private var exitCallback: (@Sendable (String) async -> Void)?
 
-    // MARK: - M23 Stage B: in-process pod-host モード
+    // MARK: - M23 Stage B: in-process pod-host mode
 
-    /// in-process モードで vmnet network を作るときの hint subnet (x.x.x.0)。
+    /// Hint subnet (x.x.x.0) used when creating the vmnet network in in-process mode.
     private let vmnetSubnet: String
-    /// in-process モードで vmnet network を作るときの mask。
+    /// Mask used when creating the vmnet network in in-process mode.
     private let vmnetMask: String
-    /// クラスタで 1 つだけ所有する vmnet network。全 pod の NATNetworkInterface がこの ref を共有する。
-    /// 初回 ensureNetworkOwner() で遅延生成し、release() は stopAllPods / deinit で 1 回だけ。
-    /// 型は AnyObject (VmnetSupport.VmnetNetworkOwner) で保持し、利用側で macOS 26 ガード下にキャストする。
+    /// The single vmnet network owned per cluster. All pod NATNetworkInterfaces share this ref.
+    /// Lazily created on the first call to ensureNetworkOwner(); released exactly once in stopAllPods / deinit.
+    /// Stored as AnyObject (VmnetSupport.VmnetNetworkOwner); callers cast it under a macOS 26 availability guard.
     private var networkOwnerBox: AnyObject?
-    /// network 解放済みフラグ (二重解放ガード)。
+    /// Guard flag against double-release of the network.
     private var networkReleased: Bool = false
 
-    // MARK: - M23 CP 収束修正: loopback gRPC 専用 ELG
+    // MARK: - M23 CP convergence fix: dedicated ELG for loopback gRPC
     //
-    // 1 プロセス内に N 個の loopback Exec gRPC server と全 probe/exec client が同居する。
-    // これらが grpc-swift の singleton ELG を奪い合うと、N 個目の VM 起動で ELG が飽和し、
-    // probe と host→apiserver client が同時 timeout して control plane が崩壊する。
-    // そこで loopback gRPC (server/exec/probe) を singleton から隔離した専用 ELG に載せる。
+    // A single process hosts N loopback Exec gRPC servers alongside all probe/exec clients.
+    // When these compete for grpc-swift's singleton ELG, the ELG saturates on the Nth VM
+    // startup, causing probe and host→apiserver clients to time out simultaneously and
+    // collapsing the control plane.
+    // Solution: run all loopback gRPC (server/exec/probe) on a dedicated ELG isolated from the singleton.
     private var loopbackELGBox: MultiThreadedEventLoopGroup?
     private var loopbackELGShutdown: Bool = false
 
-    /// loopback gRPC が使う EventLoopGroup を返す。
-    /// 専用 MTELG を遅延生成して返す (in-process 前提)。
+    /// Returns the EventLoopGroup used by loopback gRPC.
+    /// Lazily creates a dedicated MTELG on first call (in-process only).
     public func loopbackEventLoopGroup() -> any EventLoopGroup {
         if let g = loopbackELGBox { return g }
-        // コア数連動でスレッド数を決定する。VM 数増加による ELG 飽和耐性を確保しつつ、
-        // 1-2 コア環境でも下限 4 を保証して最低限の並列度を維持する。
+        // Thread count scales with CPU count. Guarantees a minimum of 4 threads on
+        // 1-2 core systems while providing saturation headroom as the VM count grows.
         let threads = max(4, ProcessInfo.processInfo.activeProcessorCount)
         let g = MultiThreadedEventLoopGroup(numberOfThreads: threads)
         loopbackELGBox = g
-        logger.info("PodRuntime: loopback 専用 ELG を生成", metadata: ["threads": .stringConvertible(threads)])
+        logger.info("PodRuntime: loopback dedicated ELG created", metadata: ["threads": .stringConvertible(threads)])
         return g
     }
 
-    /// loopback 専用 ELG を 1 回だけ graceful shutdown する (二重 shutdown ガード)。
+    /// Gracefully shuts down the dedicated loopback ELG exactly once (double-shutdown guard).
     private func shutdownLoopbackELG() {
         guard !loopbackELGShutdown else { return }
         loopbackELGShutdown = true
         if let g = loopbackELGBox {
-            logger.info("PodRuntime: loopback 専用 ELG を解放")
+            logger.info("PodRuntime: releasing loopback dedicated ELG")
             try? g.syncShutdownGracefully()
             loopbackELGBox = nil
         }
     }
-    /// in-process モードで明示停止中の Pod UID。onPodExited による restart 誤発火を防ぐ。
+    /// Set of Pod UIDs being explicitly stopped in in-process mode. Prevents spurious restarts from onPodExited.
     private var stoppingPods: Set<String> = []
-    /// onPodExited で代表 exit code をメモリ内に保持する (in-process: ファイル経由でなく直接受け取る)。
+    /// Holds the representative exit code in memory as received from onPodExited
+    /// (in-process: received directly rather than via file).
     private var inProcessExitCodes: [String: Int32] = [:]
 
     public init(
         kernelPath: String,
         artifactsDir: String = ".artifacts",
         probeBinDir: String = ".build/kanata-probe",
-        // デフォルトは ~/.kanata/run (非 root で書ける)。M8 launchd 化後は /var/run/kanata に変更。
+        // Default is ~/.kanata/run (writable without root). Change to /var/run/kanata after M8 launchd migration.
         runDir: String = "\(NSHomeDirectory())/.kanata/run",
         podSubnet: String = "192.168.200.0",
         clusterDNS: String = "10.96.0.10",
         clusterDomain: String = "cluster.local",
-        // vmnetSubnet/vmnetMask は network 作成 hint。未指定なら podSubnet / /24 を使う。
+        // vmnetSubnet/vmnetMask are hints for network creation. Defaults to podSubnet / /24 if not specified.
         vmnetSubnet: String? = nil,
         vmnetMask: String = "255.255.255.0",
         logger: Logger
@@ -144,10 +146,10 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         self.logger = logger
     }
 
-    // MARK: - M23 Stage B: クラスタ network 所有
+    // MARK: - M23 Stage B: cluster network ownership
 
-    /// クラスタの vmnet network を遅延生成して所有する。既に生成済みならそれを返す。
-    /// 同一 ref を全 pod の NATNetworkInterface(reference:) に共有する (予約 1/クラスタ)。
+    /// Lazily creates and owns the cluster's vmnet network. Returns the existing one if already created.
+    /// The same ref is shared across all pod NATNetworkInterface(reference:) instances (1 reservation per cluster).
     @available(macOS 26.0, *)
     private func ensureNetworkOwner() throws -> VmnetNetworkOwner {
         if let box = networkOwnerBox as? VmnetNetworkOwner {
@@ -163,8 +165,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         return owner
     }
 
-    /// vmnet が実際に割り当てた subnet (".0" 形式) を返す。
-    /// Stage C / run-node が PKI (SAN/IP) 生成に使う surface。network 未生成なら生成してから返す。
+    /// Returns the subnet actually assigned by vmnet (in ".0" form).
+    /// Surface used by Stage C / run-node to generate PKI (SAN/IP). Creates the network if it does not yet exist.
     public func actualSubnet() async -> String? {
         guard #available(macOS 26.0, *) else { return nil }
         do {
@@ -175,7 +177,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         }
     }
 
-    /// vmnet が実際に割り当てた gateway IP (".1") を返す。Stage C surface。
+    /// Returns the gateway IP actually assigned by vmnet (".1"). Stage C surface.
     public func actualGateway() async -> String? {
         guard #available(macOS 26.0, *) else { return nil }
         do {
@@ -186,9 +188,9 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         }
     }
 
-    /// VmnetNetworkOwner.create の throw を握り潰さず、message と vmnet_return_t の
-    /// rawValue を run-node ログに完全な形で残す。どの API (configuration/set_subnet/create)
-    /// が、どの status で失敗したかを surface する。
+    /// Logs a VmnetNetworkOwner.create failure without swallowing it, preserving the message
+    /// and vmnet_return_t rawValue in the run-node log in full. Surfaces which API
+    /// (configuration/set_subnet/create) failed and with what status.
     private func logNetworkOwnerFailure(_ error: Error, context: String) {
         if let vmnetError = error as? VmnetError {
             var metadata: Logger.Metadata = [
@@ -220,33 +222,33 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     // MARK: - gatewaySocketPath / registerGatewayUID
 
-    /// ゲートウェイ擬似 Pod の shim socket パスを返す。
-    /// GatewayVM が Exec RPC を直接 UDS に送るために使う。
-    /// ゲートウェイ shim が起動済みの場合のみ非 nil。
+    /// Returns the shim socket path for the gateway pseudo-Pod.
+    /// Used by GatewayVM to send Exec RPCs directly over UDS.
+    /// Non-nil only when the gateway shim has already started.
     ///
-    /// マルチノード対応: uid 引数で任意の gateway UID を指定できる。
-    /// シングルノード後方互換のため uid を省略した場合は `Self.gatewayUID` を使う。
+    /// Multi-node support: accepts an arbitrary gateway UID via the uid argument.
+    /// When uid is omitted for single-node backward compatibility, uses `Self.gatewayUID`.
     public func gatewaySocketPath(uid: String) -> String? {
         guard let entry = runningShims[uid] else { return nil }
         return entry.socketPath
     }
 
-    /// gateway VM の UID を登録する。
-    /// getPodStatus / collectMetrics が gateway エントリを status 報告から除外するために使う。
-    /// GatewayVM が ensureRunning → startPod を呼ぶ前に呼ぶ。
+    /// Registers a gateway VM UID.
+    /// Used by getPodStatus / collectMetrics to exclude gateway entries from status reports.
+    /// Must be called before GatewayVM calls ensureRunning → startPod.
     public func registerGatewayUID(_ uid: String) {
         gatewayUIDs.insert(uid)
     }
 
-    /// ゲートウェイ擬似 Pod の IP が既に割り当て済みかどうかを確認し、
-    /// 未登録なら allocatedIPs に追加して二重払い出しを防ぐ。
-    /// GatewayVM が ensureRunning で startPod を呼ぶ前に呼ぶ。
+    /// Checks whether the gateway pseudo-Pod IP is already allocated, and if not,
+    /// adds it to allocatedIPs to prevent double-allocation.
+    /// Must be called before GatewayVM calls startPod in ensureRunning.
     public func reserveGatewayIP(_ ip: String) {
         allocatedIPs.insert(ip)
     }
 
-    /// 固定 IP を IP プールに予約する。static pod など外部で IP が決まっている場合に使う。
-    /// allocatedIPs に登録するだけで、採番は行わない(reserveGatewayIP と同じパターン)。
+    /// Reserves a fixed IP in the IP pool. Used when an IP is externally predetermined, e.g. for static pods.
+    /// Only registers it in allocatedIPs without assigning a new number (same pattern as reserveGatewayIP).
     public func reservePodIP(_ ip: String) async {
         allocatedIPs.insert(ip)
     }
@@ -267,28 +269,28 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     public func startPod(pod: PodSpec, nodeContext: NodeNetworkContext) async throws -> PodRuntimeStatus {
         try FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
 
-        // 起動中フラグをセット。getPodStatus が "Pending" を返すことで
-        // 同一 Pod の二重起動を防ぐ。
+        // Set the in-progress flag so that getPodStatus returns "Pending",
+        // preventing a double-start of the same Pod.
         startingPods.insert(pod.uid)
 
-        // pod.podIP が事前確保済みの場合はそれを使い、空の場合は新たに割り当てる。
-        // PodController が Resolver に podIP を渡すため allocatePodIP を先に呼ぶ場合は
-        // pod.podIP が非空で来る。
+        // Use pod.podIP if it was pre-allocated; otherwise allocate a new one.
+        // When PodController calls allocatePodIP first to pass the podIP to Resolver,
+        // pod.podIP arrives non-empty.
         let ip: String
         if pod.podIP.isEmpty {
             ip = try allocateIP(uid: pod.uid)
         } else {
-            // allocatePodIP 呼び出し済みのため allocatedIPs に既に登録されている。
+            // Already registered in allocatedIPs by a prior allocatePodIP call.
             ip = pod.podIP
         }
         let socketPath = "\(runDir)/\(pod.uid).sock"
         let pidFilePath = "\(runDir)/\(pod.uid).pid"
 
-        // gateway VM かどうかを判定し、適切な gateway IP を選択する。
-        // gateway VM 自身は owner.actualGateway (.1 = vmnet host bridge) を使う。
-        // pod は nodeContext.gatewayIP (自ノードの gateway VM IP) を使う。
-        // これにより pod の Linux default route が自ノードの gateway VM を向き、
-        // nft prerouting の DNAT が正しく適用される (ADR-0005 / N-0 設計)。
+        // Determine whether this is a gateway VM and select the appropriate gateway IP.
+        // The gateway VM itself uses owner.actualGateway (.1 = vmnet host bridge).
+        // Other pods use nodeContext.gatewayIP (the node's gateway VM IP),
+        // so that the pod's Linux default route points to the node's gateway VM
+        // and nft prerouting DNAT is applied correctly (ADR-0005 / N-0 design).
         let isGatewayPod = gatewayUIDs.contains(pod.uid)
 
         logger.info("PodRuntime: starting pod", metadata: [
@@ -320,7 +322,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "in-process boot: \(error)")
         }
 
-        // メタデータ永続化 (recoverPods が gateway IP 等を拾えるよう保持)
+        // Persist metadata (retained so recoverPods can read the gateway IP etc.).
         persistMeta(uid: pod.uid, ip: ip, socketPath: socketPath, pidFilePath: pidFilePath, pod: pod)
 
         let entry = ShimEntry(
@@ -359,21 +361,22 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
         let graceSeconds = UInt32((gracePeriod.components.seconds).clamped(to: 0...3600))
 
-        // 明示停止フラグ: onPodExited による restart 誤発火を防ぐ。
+        // Explicit-stop flag: prevents spurious restarts triggered by onPodExited.
         stoppingPods.insert(uid)
         defer { stoppingPods.remove(uid) }
 
         if #available(macOS 26.0, *), let svc = entry.inProcessService?.serviceIfAvailable {
-            // VM → network の順序厳守。requestStop が VM を止める (注入経路なので ref は CFRelease しない)。
+            // Strict ordering: VM before network. requestStop halts the VM
+            // (injected path — CFRelease is not called on the ref here).
             await svc.requestStop(gracePeriodSeconds: graceSeconds)
         }
-        // Exec loopback server を停止する。
+        // Stop the Exec loopback server.
         entry.serverTask?.cancel()
         cleanup(entry: entry)
 
-        // blob GC: 起動中 Pod がない場合に best-effort で孤立 blob を一掃する。
-        // 失敗は warning のみ — Pod 削除自体は成功扱い。
-        // M9 候補: imageGCHigh/Low 相当の閾値方式への移行。
+        // Blob GC: best-effort sweep of orphaned blobs when no pods are starting.
+        // Failures emit a warning only — Pod deletion itself is considered successful.
+        // M9 candidate: migrate to a high/low watermark approach similar to imageGCHigh/Low.
         if startingPods.isEmpty {
             await performBlobGC()
         }
@@ -382,40 +385,40 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     // MARK: - getPodStatus
 
     public func getPodStatus(uid: String) async throws -> PodRuntimeStatus? {
-        // startPod が進行中の場合は "Pending" を返して PodController の二重起動を防ぐ
+        // Return "Pending" while startPod is in progress to prevent PodController double-starts.
         if startingPods.contains(uid) {
             return PodRuntimeStatus(podUID: uid, phase: "Pending", containerStatuses: [])
         }
 
         guard let entry = runningShims[uid] else {
-            // in-process では再接続不可 — nil を返して PodController が再作成する
+            // In-process mode: reconnection is not possible — return nil and let PodController recreate.
             return nil
         }
 
         guard entry.isAlive else {
-            // 再起動が進行中(backoff 待機 or VM 再スポーン中)なら CrashLoopBackOff 状態を返す。
-            // ここで終端処理 / cleanup に落とすと backoff 待機中に Pod が消える。
-            // K8s では CrashLoopBackOff の Pod は phase=Running のまま・container は not-ready で
-            // restartCount が増加する。restartCount / lastState を載せた状態を返すことで
-            // PodController がそれを K8s に PUT し、kubectl から観測できる。
-            // (backoff ウィンドウは 10〜300s と長いので確実に PUT される。)
+            // If a restart is in progress (backoff wait or VM re-spawn), return CrashLoopBackOff state.
+            // Falling through to terminal cleanup here would cause the Pod to disappear during backoff.
+            // In K8s, a CrashLoopBackOff Pod stays at phase=Running with containers not-ready while
+            // restartCount increments. Returning a status with restartCount / lastState lets
+            // PodController PUT it to K8s so kubectl can observe it.
+            // (Backoff windows of 10–300s are long enough to guarantee the PUT lands.)
             if restartingPods.contains(uid) {
                 return makeBackoffStatus(entry: entry)
             }
-            // VM が終了した。exit code を取得する。
-            // in-process: onPodExited で受け取った代表 exit code をメモリから取る。
+            // VM has exited. Retrieve the exit code.
+            // In-process: take the representative exit code from memory as received via onPodExited.
             let exitCode: Int32
             if let code = inProcessExitCodes[uid] {
                 exitCode = code
             } else {
-                // メモリに無い → 不明なので正常終了扱い
+                // Not in memory — unknown, so treat as successful exit.
                 exitCode = 0
             }
             logger.info("PodRuntime: pod exited",
                         metadata: ["uid": .string(uid), "exit_code": "\(exitCode)",
                                    "mode": .string("in-process")])
 
-            // restartPolicy に応じて再起動するか終端状態を返すか判断する
+            // Decide whether to restart or return a terminal state based on restartPolicy.
             let shouldRestart: Bool
             switch entry.pod.restartPolicy {
             case .always:
@@ -430,14 +433,14 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 logger.info("PodRuntime: shim exited, scheduling restart",
                             metadata: ["uid": .string(uid),
                                        "restartPolicy": .string(entry.pod.restartPolicy.rawValue)])
-                // lastState として前インスタンスの終了情報を entry に記録しておく
+                // Record the previous instance's exit info in the entry as lastState.
                 var mutableEntry = entry
                 mutableEntry.lastExitCode = exitCode
                 mutableEntry.lastFinishedAt = Date()
                 runningShims[uid] = mutableEntry
-                // triggerRestart は restartCount/backoff を自分で管理する(restartCount を +1 する)
+                // triggerRestart manages restartCount/backoff itself (increments restartCount by 1).
                 await triggerRestart(uid: uid)
-                // restartCount を反映した entry で CrashLoopBackOff 状態を返す
+                // Return CrashLoopBackOff state using the entry with the updated restartCount.
                 let updated = runningShims[uid] ?? mutableEntry
                 return makeBackoffStatus(entry: updated)
             }
@@ -450,7 +453,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             return finalStatus
         }
 
-        // 生存中の status 取得。in-process はサービス直呼び。
+        // Fetch status for a live pod. In-process path calls the service directly.
         let statusResp: ShimV1_StatusResponse?
         if #available(macOS 26.0, *), let svc = entry.inProcessService?.serviceIfAvailable {
             statusResp = svc.statusCore()
@@ -473,8 +476,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             logger.info("PodRuntime: stopping all pods on shutdown",
                         metadata: ["count": .stringConvertible(uids.count)])
 
-            // 各 Pod を並行して停止する。
-            // StopPod RPC → grace 待機 → SIGTERM。SIGKILL は vmnet リークを起こすため使わない。
+            // Stop all pods concurrently.
+            // Order: StopPod RPC → grace wait → SIGTERM. SIGKILL is avoided to prevent vmnet leaks.
             let capturedLogger = logger
             await withTaskGroup(of: Void.self) { group in
                 for uid in uids {
@@ -492,15 +495,15 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             logger.info("PodRuntime: all pods stopped")
         }
 
-        // M23 Stage B: 全 pod VM stop 完了後に、クラスタ所有 vmnet network を 1 回だけ解放する。
-        // (VM → network の順序厳守。各 pod は注入経路なので ref を CFRelease していない。)
+        // M23 Stage B: release the cluster-owned vmnet network exactly once after all pod VMs have stopped.
+        // (Strict ordering: VM before network. Each pod is on the injected path and does not CFRelease the ref.)
         releaseClusterNetwork()
 
-        // M23 CP 収束修正: 全 pod VM stop / network 解放後に loopback 専用 ELG を解放する。
+        // M23 CP convergence fix: release the dedicated loopback ELG after all pod VMs and network are released.
         shutdownLoopbackELG()
     }
 
-    /// クラスタ所有 vmnet network を 1 回だけ解放する (二重解放ガード)。
+    /// Releases the cluster-owned vmnet network exactly once (double-release guard).
     private func releaseClusterNetwork() {
         guard !networkReleased else { return }
         networkReleased = true
@@ -517,10 +520,10 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let fm = FileManager.default
         guard fm.fileExists(atPath: runDir) else { return [] }
 
-        // in-process では pod VM が run-node プロセスと運命を共にするため、
-        // プロセス再起動後に生存 pod は存在しない。
-        // 残った *.meta / *.sock / *.exit は孤児なので一掃し、空を返す。
-        // PodController は desired state (apiserver の Pod) から全 pod を作り直す。
+        // In in-process mode, pod VMs share the lifetime of the run-node process,
+        // so no live pods exist after a process restart.
+        // Sweep any remaining *.meta / *.sock / *.exit orphans and return empty.
+        // PodController will recreate all pods from desired state (apiserver Pods).
         if let contents = try? fm.contentsOfDirectory(atPath: runDir) {
             for file in contents
             where file.hasSuffix(".meta") || file.hasSuffix(".sock") || file.hasSuffix(".exit")
@@ -534,42 +537,42 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     // MARK: - findPodUID
 
-    /// 指定コンテナ名を含む起動中 pod の UID を返す。
-    /// APIServerProxy が exec-based tunnel で apiserver pod を特定するために使う。
+    /// Returns the UID of a running pod that contains the specified container name.
+    /// Used by APIServerProxy to identify the apiserver pod for exec-based tunneling.
     public func findPodUID(containerName: String) -> String? {
         runningShims.values.first { entry in
             entry.pod.containers.contains { $0.name == containerName }
         }?.uid
     }
 
-    /// 指定 pod IP を持つ起動中 pod の UID を返す。
-    /// HostPortProxy が endpoint pod IP → pod UID 変換に使う (B2a DI クロージャ)。
+    /// Returns the UID of the running pod with the specified pod IP.
+    /// Used by HostPortProxy for endpoint pod IP → pod UID conversion (B2a DI closure).
     public func findPodUIDByIP(_ ip: String) -> String? {
         runningShims.values.first { $0.assignedIP == ip }?.uid
     }
 
-    /// 指定 pod IP を持つ起動中 pod の最初のアプリコンテナ名を返す。
-    /// HostPortProxy が exec のコンテナ名を決定するために使う。
+    /// Returns the first app container name of the running pod with the specified pod IP.
+    /// Used by HostPortProxy to determine the container name for exec.
     public func findPodContainerNameByIP(_ ip: String) -> String? {
         guard let entry = runningShims.values.first(where: { $0.assignedIP == ip }) else { return nil }
         return entry.pod.containers.first?.name
     }
 
-    // MARK: - M23 Stage B: in-process pod 起動
+    // MARK: - M23 Stage B: in-process pod startup
 
-    /// in-process モードで 1 pod の VM を起動する。
-    /// - クラスタ所有 vmnet ref を注入した PodShimService を生成
-    /// - socketPath 上に Exec loopback gRPC server を立てる (GatewayVM / KubeletServer の Exec 経路温存)
-    /// - createPodCore を直接 await 呼びして VM をブート
-    /// 戻り値: (service, serverTask, bootTime)
+    /// Starts a single pod VM in in-process mode.
+    /// - Creates a PodShimService injected with the cluster-owned vmnet ref
+    /// - Starts the Exec loopback gRPC server on socketPath (preserves the Exec path for GatewayVM / KubeletServer)
+    /// - Directly awaits createPodCore to boot the VM
+    /// Returns: (service, serverTask, bootTime)
     ///
-    /// gateway IP の選択規則 (ADR-0005 / N-0):
+    /// Gateway IP selection rules (ADR-0005 / N-0):
     ///   isGatewayPod=true  → owner.actualGateway (.1 = vmnet host bridge)
-    ///                         gateway VM 自身が default route を .1 に向けることで
-    ///                         インターネット egress が macOS vmnet NAT を経由する。
-    ///   isGatewayPod=false → nodeContext.gatewayIP (自ノードの gateway VM IP)
-    ///                         pod VM の Linux default route が gateway VM を向き、
-    ///                         ClusterIP 宛パケットが gateway VM の nft prerouting DNAT に当たる。
+    ///                         The gateway VM routes its default route to .1 so that
+    ///                         internet egress flows through macOS vmnet NAT.
+    ///   isGatewayPod=false → nodeContext.gatewayIP (the node's gateway VM IP)
+    ///                         The pod VM's Linux default route points to the gateway VM,
+    ///                         so ClusterIP-bound packets hit the gateway VM's nft prerouting DNAT.
     @available(macOS 26.0, *)
     private func bootInProcess(
         uid: String, pod: PodSpec, assignedIP: String, socketPath: String,
@@ -578,15 +581,15 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let owner = try ensureNetworkOwner()
         let refBox = owner.makeRefBox()
 
-        // gateway IP 選択:
-        //   gateway VM 自身 / useHostGateway=true (CP 静的 Pod) → host bridge (.1)
-        //   それ以外の pod → 自ノード gateway VM IP
-        // CP 静的 Pod が host bridge を使うことで vmnet DHCP が MAC→IP を正しく登録し、
-        // ホスト (APIServerProxy 等) から直接 ARP/TCP アクセスできるようになる。
+        // Gateway IP selection:
+        //   gateway VM itself / useHostGateway=true (CP static pod) → host bridge (.1)
+        //   all other pods → node's gateway VM IP
+        // When a CP static pod uses the host bridge, vmnet DHCP correctly registers
+        // the MAC→IP mapping, allowing direct ARP/TCP access from the host (APIServerProxy, etc.).
         let vmnetGateway = (isGatewayPod || nodeContext.useHostGateway) ? owner.actualGateway : nodeContext.gatewayIP
 
-        // onPodExited: VM 内 app コンテナが全終了 (自然終了/crash) したとき呼ばれる。
-        // 明示停止 (stoppingPods) でなければ exitCallback 経由で reconcile → restart 判定に回す。
+        // onPodExited: called when all app containers in the VM have exited (naturally or via crash).
+        // Unless the pod is being explicitly stopped (stoppingPods), forwards to exitCallback for reconcile → restart judgment.
         let weakSelf = self
         let service = PodHost.PodShimService(
             podUID: uid,
@@ -603,10 +606,10 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             }
         )
 
-        // Exec loopback gRPC server。socketPath を listen し、GatewayVM/KubeletServer の
-        // 既存 UDS gRPC client (Exec/Status/...) をそのまま受ける。
-        // M23 CP 収束修正: singleton ELG を奪わないよう loopback 専用 ELG に載せる。
-        if loopbackELGBox == nil { _ = loopbackEventLoopGroup() }  // 生成を保証
+        // Exec loopback gRPC server: listens on socketPath and accepts existing UDS gRPC
+        // clients from GatewayVM/KubeletServer (Exec/Status/...) unchanged.
+        // M23 CP convergence fix: run on the dedicated loopback ELG to avoid competing for the singleton ELG.
+        if loopbackELGBox == nil { _ = loopbackEventLoopGroup() }  // ensure it is created
         let serverELG = loopbackELGBox!
         try? FileManager.default.removeItem(atPath: socketPath)
         let capturedLogger = logger
@@ -629,17 +632,18 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             }
         }
 
-        // CreatePod 直呼び (loopback を経由せずプロセス内で VM をブート)
+        // Direct createPodCore call (boots the VM in-process without going through the loopback).
         let req = makeCreatePodRequest(pod: pod, assignedIP: assignedIP)
         let resp = try await service.createPodCore(request: req)
         let bootTime = Date(timeIntervalSince1970: TimeInterval(resp.bootTime))
         return (service, serverTask, bootTime)
     }
 
-    /// in-process pod が自然終了/crash したときに呼ばれる (onPodExited → ここ)。
-    /// 明示停止中は無視。それ以外は restartPolicy 判定 → restart or 終端を exitCallback 経由で反映する。
+    /// Called when an in-process pod exits naturally or crashes (onPodExited → here).
+    /// No-ops if the pod is being explicitly stopped; otherwise evaluates restartPolicy
+    /// and propagates restart or terminal state via exitCallback.
     private func handleInProcessExit(uid: String, exitCode: Int32) async {
-        // 明示停止中なら何もしない (stopPod が後始末する)。
+        // No-op if the pod is being explicitly stopped (stopPod will handle cleanup).
         guard !stoppingPods.contains(uid) else { return }
         guard let entry = runningShims[uid] else { return }
 
@@ -647,7 +651,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         logger.info("PodRuntime: in-process pod exited",
                     metadata: ["uid": .string(uid), "exit_code": "\(exitCode)"])
 
-        // restartPolicy 判定
+        // Evaluate restartPolicy.
         let shouldRestart: Bool
         switch entry.pod.restartPolicy {
         case .always:    shouldRestart = true
@@ -662,13 +666,13 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             runningShims[uid] = mutableEntry
             await triggerRestart(uid: uid)
         }
-        // PodController に状態変化を通知 (Succeeded/Failed/backoff の再評価)
+        // Notify PodController of the state change (re-evaluation of Succeeded/Failed/backoff).
         await exitCallback?(uid)
     }
 
     // MARK: - Private: gRPC calls
 
-    /// CreatePod RPC リクエストを構築する。shim spawn 経路と in-process 経路で共有する。
+    /// Builds a CreatePod RPC request. Shared between the shim spawn path and the in-process path.
     private func makeCreatePodRequest(pod: PodSpec, assignedIP: String) -> ShimV1_CreatePodRequest {
         var req = ShimV1_CreatePodRequest()
         req.podUID = pod.uid
@@ -720,13 +724,13 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         return req
     }
 
-    // MARK: - Internal: テスト用
+    // MARK: - Internal: for testing
 
-    /// recoverPods 後に allocatedIPs が正しく再構築されているかテストで確認するためのアクセサ。
+    /// Accessor that lets tests verify allocatedIPs is correctly rebuilt after recoverPods.
     internal var allocatedIPsForTesting: Set<String> { allocatedIPs }
 
-    /// cleanup() の rootfs 削除スコープを検証するテスト用フック。
-    /// 本番コードでは cleanup(entry:) を経由するため、このメソッドは直接呼ばない。
+    /// Test hook for verifying the rootfs deletion scope of cleanup().
+    /// Production code goes through cleanup(entry:); do not call this method directly.
     internal func cleanupForTesting(uid: String, pod: PodSpec, socketPath: String, pidFilePath: String) {
         let dummyEntry = ShimEntry(
             uid: uid,
@@ -747,8 +751,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             throw PodRuntimeError.ipAllocationFailed(uid: uid)
         }
         let prefix = parts.prefix(3).joined(separator: ".")
-        // .1=host bridge, .2=apiserver, .3=etcd, .4=coreDNS, .5=gateway VM を予約し、
-        // .6〜.199 を Pod に割り当てる (.200〜.250 は LoadBalancer VIP プール予約)
+        // Reserve .1=host bridge, .2=apiserver, .3=etcd, .4=coreDNS, .5=gateway VM,
+        // and allocate .6–.199 for pods (.200–.250 reserved for LoadBalancer VIP pool).
         for i in 6...199 {
             let candidate = "\(prefix).\(i)"
             if !allocatedIPs.contains(candidate) {
@@ -798,7 +802,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             "containers": pod.containers.map(toContainerJSON),
             "volumes": volumesJSON,
             "restartPolicy": pod.restartPolicy.rawValue,
-            // 再起動状態。kanata 再起動をまたいで CrashLoopBackOff の restartCount/backoff を保つ。
+            // Restart state. Persists restartCount/backoff across kanata restarts for CrashLoopBackOff.
             "restartCount": restartCount,
             "backoffSeconds": backoffSeconds,
         ]
@@ -942,7 +946,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                     startedAt: bootTime
                 )
             },
-            // init コンテナは Running 時点で全て terminated 済み
+            // All init containers are already terminated by the time the pod is Running.
             initContainerStatuses: pod.initContainers.map { c in
                 ContainerRuntimeStatus(
                     name: c.name,
@@ -957,9 +961,9 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         )
     }
 
-    /// CrashLoopBackOff 中(backoff 待機 / VM 再スポーン中)の Pod 状態。
-    /// K8s 同様 phase は Running のまま、container は not-ready、restartCount が増加し、
-    /// lastState.terminated に前インスタンスの終了情報を載せる。
+    /// Pod state during CrashLoopBackOff (backoff wait or VM re-spawn).
+    /// Like K8s: phase stays Running, container is not-ready, restartCount increments,
+    /// and lastState.terminated carries the previous instance's exit info.
     private func makeBackoffStatus(entry: ShimEntry) -> PodRuntimeStatus {
         let pod = entry.pod
         func waitingStatus(_ c: ContainerSpec) -> ContainerRuntimeStatus {
@@ -1010,7 +1014,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         default: phase = "Pending"
         }
 
-        // shim の ContainerStatus を init / app に振り分ける
+        // Partition the shim's ContainerStatuses into init vs. app containers.
         let initNames = Set(pod.initContainers.map(\.name))
         let appNames = Set(pod.containers.map(\.name))
 
@@ -1034,7 +1038,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let respInitStatuses = resp.containers.filter { initNames.contains($0.id) }.map(toRuntimeStatus)
         let respAppStatuses  = resp.containers.filter { appNames.contains($0.id)  }.map(toRuntimeStatus)
 
-        // shim から情報が来ていない場合はフォールバック
+        // Fallback when no information is available from the shim.
         let fallback = makeRunningStatus(pod: pod, ip: ip, bootTime: bootTime, restartCount: restartCount)
 
         return PodRuntimeStatus(
@@ -1050,7 +1054,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     private func cleanup(entry: ShimEntry) {
         runningShims.removeValue(forKey: entry.uid)
         releaseIP(entry.assignedIP)
-        // in-process: Exec loopback server を止め、メモリ内 exit code を破棄する。
+        // In-process: stop the Exec loopback server and discard the in-memory exit code.
         entry.serverTask?.cancel()
         inProcessExitCodes.removeValue(forKey: entry.uid)
         try? FileManager.default.removeItem(atPath: entry.socketPath)
@@ -1058,11 +1062,11 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         try? FileManager.default.removeItem(atPath: entry.pidFilePath)
         try? FileManager.default.removeItem(atPath: "\(runDir)/\(entry.uid).meta")
 
-        // rootfs .img を削除する。
-        // パスは KanataPodShim.swift の命名規則と一致させる:
+        // Delete rootfs .img files.
+        // Paths match the naming convention in KanataPodShim.swift:
         //   shim-initfs-{safeUID}.img
         //   shim-rootfs-{safeUID}-{containerName}.img
-        // performRestart では呼ばない (shim 自身が removeItem→再生成するため競合する)。
+        // Not called from performRestart (the shim itself does removeItem → recreate, which would conflict).
         let safeUID = entry.uid.replacingOccurrences(of: "/", with: "_")
         let rootfsDir = "\(artifactsDir)/rootfs"
         let initfsPath = "\(rootfsDir)/shim-initfs-\(safeUID).img"
@@ -1090,12 +1094,12 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 }
             }
         }
-        // e2e-m8 T5 マーカー: grep "PodRuntime: cleanup rootfs" で rootfs GC 完了を確認する。
+        // e2e-m8 T5 marker: grep "PodRuntime: cleanup rootfs" to verify rootfs GC completion.
         logger.info("PodRuntime: cleanup rootfs",
                     metadata: ["uid": .string(entry.uid), "safe_uid": .string(safeUID)])
     }
 
-    /// 孤立 blob を ImageStore から一掃する (best-effort)。
+    /// Sweeps orphaned blobs from ImageStore (best-effort).
     private func performBlobGC() async {
         let imagesDir = "\(artifactsDir)/images"
         do {
@@ -1114,7 +1118,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     // MARK: - Statistics helper
 
-    /// in-process サービスから Statistics を取得する。
+    /// Retrieves Statistics from the in-process service.
     private func statisticsFor(entry: ShimEntry) async -> ShimV1_StatisticsResponse? {
         if #available(macOS 26.0, *), let svc = entry.inProcessService?.serviceIfAvailable {
             return try? await svc.statisticsCore()
@@ -1124,7 +1128,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     // MARK: - ContainerRestarter
 
-    /// liveness probe 失敗などで呼ばれる。ADR-0006 Case A: Pod の VM ごと再起動する。
+    /// Called on liveness probe failure etc. ADR-0006 Case A: restarts the pod together with its VM.
     public func restartContainer(podUID: String, containerName: String) async {
         logger.info("PodRuntime: restartContainer called",
                     metadata: ["uid": .string(podUID), "container": .string(containerName)])
@@ -1133,9 +1137,9 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     // MARK: - Private: restart
 
-    /// Pod を VM ごと再起動する。backoff/二重再起動チェック付き。
+    /// Restarts a pod together with its VM. Includes backoff and double-restart checks.
     private func triggerRestart(uid: String) async {
-        // 起動中・再起動中なら二重起動を防ぐ
+        // Prevent double-start if the pod is already starting or restarting.
         guard !startingPods.contains(uid), !restartingPods.contains(uid) else {
             logger.debug("PodRuntime: restart skipped (already starting/restarting)",
                          metadata: ["uid": .string(uid)])
@@ -1148,7 +1152,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             return
         }
 
-        // restartPolicy チェック
+        // Check restartPolicy.
         let policy = entry.pod.restartPolicy
         guard policy != .never else {
             logger.info("PodRuntime: restart skipped (restartPolicy: Never)",
@@ -1156,7 +1160,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             return
         }
 
-        // exit code がわかる場合 OnFailure チェック
+        // Check OnFailure when the exit code is known.
         if policy == .onFailure {
             let exitCode = inProcessExitCodes[uid] ?? 0
             guard exitCode != 0 else {
@@ -1166,17 +1170,17 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             }
         }
 
-        // CrashLoopBackOff: クラッシュごとに backoffSeconds だけ待ってから再起動する。
-        // 待機秒数は 10s → 20s → 40s → … → 300s cap で、再起動のたびに倍化する。
-        // restartCount はクラッシュごとに +1 する。
-        // (以前は backoffDeadline を performRestart が引き継がず毎回 nil リセットされ、
-        //  常に即時再起動になって backoff が一切効いていなかった。)
+        // CrashLoopBackOff: wait backoffSeconds before each restart.
+        // The wait doubles on each restart: 10s → 20s → 40s → … capped at 300s.
+        // restartCount is incremented by 1 on each crash.
+        // (Previously, performRestart did not carry backoffDeadline forward, resetting it to nil
+        //  each time and causing immediate restarts — making backoff entirely ineffective.)
         restartingPods.insert(uid)
 
         let waitSeconds = entry.backoffSeconds
         entry.restartCount += 1
         entry.backoffSeconds = min(entry.backoffSeconds * 2, 300.0)
-        // backoffDeadline は status 表示用に「再起動予定時刻」を記録する。
+        // backoffDeadline records the scheduled restart time for status display.
         entry.backoffDeadline = Date().addingTimeInterval(waitSeconds)
         runningShims[uid] = entry
 
@@ -1195,7 +1199,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         }
     }
 
-    /// 実際に VM を停止 → 再起動する。actor のコンテキストで実行される。
+    /// Actually stops and restarts the VM. Runs on the actor context.
     private func performRestart(uid: String) async {
         defer { restartingPods.remove(uid) }
 
@@ -1210,11 +1214,11 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                                "restart_count": .stringConvertible(entry.restartCount),
                                "mode": .string("in-process")])
 
-        // crash 後 VM はプロセス内サービスごと作り直す。
+        // After a crash, rebuild the VM together with its in-process service.
         await performRestartInProcess(uid: uid, entry: entry)
     }
 
-    /// in-process pod を作り直して再起動する。VM はプロセス内サービスごと再生成する。
+    /// Recreates and restarts an in-process pod. The VM is re-created together with its in-process service.
     private func performRestartInProcess(uid: String, entry: ShimEntry) async {
         let restartCount = entry.restartCount
         let pod = entry.pod
@@ -1222,7 +1226,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let socketPath = entry.socketPath
         let pidFilePath = entry.pidFilePath
 
-        // 古いサービスを停止する (明示停止扱いで onPodExited を抑制)。
+        // Stop the old service (treated as an explicit stop to suppress onPodExited).
         stoppingPods.insert(uid)
         if #available(macOS 26.0, *), let svc = entry.inProcessService?.serviceIfAvailable, !svc.isStopped {
             await svc.requestStop(gracePeriodSeconds: 0)
@@ -1230,7 +1234,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         entry.serverTask?.cancel()
         stoppingPods.remove(uid)
 
-        // 古い socket/exit を掃除し、メモリ内 exit code を破棄する。
+        // Clean up old socket/exit files and discard the in-memory exit code.
         try? FileManager.default.removeItem(atPath: socketPath)
         try? FileManager.default.removeItem(atPath: "\(socketPath).exit")
         inProcessExitCodes.removeValue(forKey: uid)
@@ -1256,7 +1260,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             return
         }
 
-        // nodeContext を引き継ぐ。再起動時もノード文脈(gateway IP/UID)は変わらない。
+        // Carry over nodeContext. The node context (gateway IP/UID) does not change on restart.
         let nodeContext = entry.nodeContext
         let isGatewayPod = gatewayUIDs.contains(uid)
 
@@ -1313,25 +1317,25 @@ struct ShimEntry: Sendable {
     let assignedIP: String
     let bootTime: Date
     let pod: PodSpec
-    /// in-process モード (M23 Stage B) の VM スーパバイザ参照。
-    /// PodShimService は @unchecked Sendable。Sendable 境界を越えるためボックスで包む。
+    /// VM supervisor reference in in-process mode (M23 Stage B).
+    /// PodShimService is @unchecked Sendable; boxed to cross the Sendable boundary.
     let inProcessService: InProcessServiceBox?
-    /// in-process モードの Exec loopback gRPC server を駆動する Task。
-    /// stopPod / cleanup でキャンセルする。
+    /// Task driving the Exec loopback gRPC server in in-process mode.
+    /// Cancelled by stopPod / cleanup.
     let serverTask: Task<Void, Never>?
-    /// 再起動回数。CrashLoopBackOff の表示と backoff 計算に使う。
+    /// Restart count. Used for CrashLoopBackOff display and backoff calculation.
     var restartCount: Int
-    /// 現在の backoff 待機秒数。10s→20s→40s→…→300s cap。再起動成功後も維持する。
+    /// Current backoff wait in seconds. 10s→20s→40s→…→300s cap. Maintained even after a successful restart.
     var backoffSeconds: Double
-    /// 次回再起動が許可される時刻。backoff 待機中は nil 以外。
+    /// Time at which the next restart is permitted. Non-nil while backoff is in progress.
     var backoffDeadline: Date?
-    /// 前インスタンスの終了 exit code。K8s lastState.terminated.exitCode に対応。再起動後のみ non-nil。
+    /// Exit code of the previous instance. Maps to K8s lastState.terminated.exitCode. Non-nil only after a restart.
     var lastExitCode: Int32?
-    /// 前インスタンスの終了時刻。K8s lastState.terminated.finishedAt に対応。
+    /// Termination time of the previous instance. Maps to K8s lastState.terminated.finishedAt.
     var lastFinishedAt: Date?
-    /// このエントリが属するノードの gateway 文脈。
-    /// startPod に渡された NodeNetworkContext をそのまま保持する。
-    /// 再起動時に bootInProcess へ引き継ぐ。
+    /// Gateway context for the node this entry belongs to.
+    /// Holds the NodeNetworkContext passed to startPod as-is.
+    /// Carried over to bootInProcess on restart.
     var nodeContext: NodeNetworkContext
 
     init(
@@ -1366,7 +1370,7 @@ struct ShimEntry: Sendable {
         self.nodeContext = nodeContext
     }
 
-    /// in-process サービスが生存しているかを確認する。サービスが stopped でなければ生存とみなす。
+    /// Returns whether the in-process service is alive. Treated as alive unless the service is stopped.
     var isAlive: Bool {
         if let box = inProcessService {
             if #available(macOS 26.0, *), let podSvc = box.serviceIfAvailable {
@@ -1374,16 +1378,16 @@ struct ShimEntry: Sendable {
             }
             return true
         }
-        // inProcessService が nil = backoff 待機中の再起動エントリ (dead)
+        // inProcessService == nil means this is a restart entry waiting in backoff (dead).
         return false
     }
 }
 
 // MARK: - InProcessServiceBox
 
-/// PodHost.PodShimService を Sendable 境界を越えて ShimEntry に持たせるためのボックス。
-/// PodShimService は @unchecked Sendable かつ @available(macOS 26.0, *) なので、
-/// 非ガードな格納のため AnyObject で保持し、ガード下のアクセサでキャストして取り出す。
+/// Box for storing PodHost.PodShimService in ShimEntry across a Sendable boundary.
+/// PodShimService is @unchecked Sendable and @available(macOS 26.0, *), so it is stored
+/// as AnyObject to allow unconditional storage and cast back under an availability guard.
 final class InProcessServiceBox: @unchecked Sendable {
     private let object: AnyObject
     init(_ object: AnyObject) { self.object = object }
@@ -1398,8 +1402,8 @@ final class InProcessServiceBox: @unchecked Sendable {
 // MARK: - MetricsProvider
 
 extension PodRuntimeImpl: MetricsProvider {
-    /// 全 shim に Statistics RPC を並行発行し、ノード+コンテナメトリクスを集約する。
-    /// gateway UID と停止済み shim は対象外。
+    /// Issues Statistics RPCs to all shims concurrently and aggregates node + container metrics.
+    /// Excludes gateway UIDs and stopped shims.
     public func collectMetrics() async -> NodeMetricsSnapshot {
         let entries = runningShims.values.filter { entry in
             !gatewayUIDs.contains(entry.uid) && entry.isAlive

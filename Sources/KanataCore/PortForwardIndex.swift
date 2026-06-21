@@ -2,11 +2,11 @@ import Foundation
 
 // MARK: - PortForwardIndex
 
-/// KubeletServer が /portForward に使う (ns, podName) → podIP ルックアップ。
+/// (ns, podName) → podIP lookup used by KubeletServer for /portForward.
 ///
-/// PodController + PodRuntime の組み合わせが実装する。
-/// KanataCore に置くことで循環依存を回避する。
+/// Implemented by the PodController + PodRuntime combination.
+/// Placed in KanataCore to avoid a circular dependency.
 public protocol PortForwardIndex: Sendable {
-    /// `(namespace, podName)` から Pod の IP アドレスを返す。見つからなければ `nil`。
+    /// Returns the IP address of the Pod for the given `(namespace, podName)`. Returns `nil` if not found.
     func podIP(namespace: String, name: String) async -> String?
 }

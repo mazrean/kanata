@@ -5,23 +5,23 @@ import NIOFoundationCompat
 import NIOPosix
 import HummingbirdWebSocket
 
-// MARK: - portforward WebSocket ブリッジ
+// MARK: - portforward WebSocket bridge
 //
-// kubelet /portForward/{ns}/{pod} エンドポイント。
-// サブプロトコル: SPDY/3.1+portforward.k8s.io
+// kubelet /portForward/{ns}/{pod} endpoint.
+// Subprotocol: SPDY/3.1+portforward.k8s.io
 //
-// WebSocket バイナリメッセージ 1 つ = SPDY フレーム 1 つ。
-// 各 SPDY ストリームはポート番号と streamType (data/error) を持つ。
-// data ストリームはホストから podIP:port に TCP 直接接続してブリッジする。
-// error ストリームはエラーメッセージ専用(通常は空)。
+// One WebSocket binary message = one SPDY frame.
+// Each SPDY stream carries a port number and a streamType (data/error).
+// The data stream is bridged via a direct TCP connection from the host to podIP:port.
+// The error stream is dedicated to error messages (normally empty).
 
-/// 1 つの port-forward リクエスト ID に対する状態
+/// State for a single port-forward request ID
 private final class PortForwardStream: @unchecked Sendable {
     let streamID: UInt32
     let port: UInt16
     let streamType: String  // "data" or "error"
     var peerDataStreamID: UInt32?
-    var tcpChannel: Channel?  // data ストリームのみ
+    var tcpChannel: Channel?  // data streams only
 
     init(streamID: UInt32, port: UInt16, streamType: String) {
         self.streamID = streamID
@@ -30,20 +30,20 @@ private final class PortForwardStream: @unchecked Sendable {
     }
 }
 
-/// portforward セッション全体の状態
+/// Full state of a portforward session
 private actor PortForwardSession {
-    /// streamID → stream 情報
+    /// streamID → stream info
     var streams: [UInt32: PortForwardStream] = [:]
-    /// portとrequestIDから対応するストリームを探す
+    /// Lookup streams by port and requestID
     var requestIDToStreams: [String: [PortForwardStream]] = [:]
 }
 
 // MARK: - Main bridge function
 
-/// SPDY/3.1+portforward.k8s.io WebSocket セッションを処理する。
+/// Handles a SPDY/3.1+portforward.k8s.io WebSocket session.
 ///
-/// 各 WebSocket メッセージ = 1 SPDY フレーム。
-/// data ストリームを TCP dial → podIP:port にブリッジする。
+/// Each WebSocket message = one SPDY frame.
+/// Bridges data streams via TCP dial to podIP:port.
 func runPortForwardBridge(
     podIP: String,
     inbound: WebSocketInboundStream,
@@ -55,22 +55,22 @@ func runPortForwardBridge(
     let parser = SPDYFrameParser(logger: logger)
     let compressor = SPDYHeaderCompressor()
     let session = PortForwardSession()
-    // NIO event loop group (TCP dial 用)
+    // NIO event loop group (for TCP dial)
     let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
     defer {
-        // async context なので syncShutdownGracefully は使えない。
-        // バックグラウンドで終了させる。
+        // Cannot use syncShutdownGracefully in an async context.
+        // Shut down in the background.
         let g = group
         Task.detached { try? await g.shutdownGracefully() }
     }
 
-    // SYN_REPLY 送信ヘルパー
+    // SYN_REPLY send helper
     func sendSynReply(streamID: UInt32, headers: [String: String]) async {
         do {
             let compressed = try compressor.compress(headers)
             if compressed.isEmpty {
-                // SPDY zlib 永続コンテキストが Z_BUF_ERROR で 0 バイト返した。
-                // Z_SYNC_FLUSH + 空でない入力なら通常発生しない。
+                // The persistent SPDY zlib context returned 0 bytes with Z_BUF_ERROR.
+                // This normally does not occur with Z_SYNC_FLUSH and non-empty input.
                 logger.warning("portforward: SYN_REPLY compressed headers is empty",
                                metadata: ["streamID": .stringConvertible(streamID)])
             }
@@ -95,7 +95,7 @@ func runPortForwardBridge(
         }
     }
 
-    // RST_STREAM 送信ヘルパー
+    // RST_STREAM send helper
     func sendRstStream(streamID: UInt32, status: UInt32) async {
         let frame = SPDYFrameSerializer.rstStream(streamID: streamID, status: status)
         try? await outbound.write(.binary(ByteBuffer(bytes: Array(frame))))
@@ -109,8 +109,8 @@ func runPortForwardBridge(
             guard msg.opcode == .binary else { continue }
             let raw = Data(buffer: msg.data)
 
-            // feedAndParse: WebSocket メッセージ境界をまたぐフレームをバッファリングして再構成する。
-            // 1 メッセージに複数フレーム・分割フレームの両方に対応。
+            // feedAndParse: buffers and reassembles frames that span WebSocket message boundaries.
+            // Handles both multiple frames per message and frames split across messages.
             let frames = parser.feedAndParse(raw)
             for frame in frames {
 
@@ -134,11 +134,11 @@ func runPortForwardBridge(
                 let stream = PortForwardStream(streamID: streamID, port: port, streamType: streamType)
                 await session.addStream(stream, requestID: requestID)
 
-                // SYN_REPLY を即時返す
+                // Send SYN_REPLY immediately
                 await sendSynReply(streamID: streamID, headers: [:])
 
                 if streamType == portforwardStreamTypeData {
-                    // TCP コネクションを確立してブリッジ開始
+                    // Establish TCP connection and start bridging
                     let target = "\(podIP):\(port)"
                     logger.info("portforward: connecting TCP", metadata: ["target": .string(target)])
                     do {
@@ -154,7 +154,7 @@ func runPortForwardBridge(
                     } catch {
                         logger.warning("portforward: TCP connect failed",
                                        metadata: ["target": .string(target), "error": .string("\(error)")])
-                        // error ストリームにエラーを送る
+                        // Send the error to the error stream
                         let errData = "\(error)".data(using: .utf8) ?? Data()
                         if let errStreamID = await session.errorStreamID(requestID: requestID) {
                             let errFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0, payload: errData)
@@ -165,9 +165,9 @@ func runPortForwardBridge(
                         await sendRstStream(streamID: streamID, status: 1)
                     }
                 }
-                // error ストリームは TCP 接続しない
+                // error streams do not establish a TCP connection
 
-                let _ = flags  // FIN on SYN_STREAM はまれだが無視
+                let _ = flags  // FIN on SYN_STREAM is rare; ignore it
 
             case .data(let streamID, let flags, let payload):
                 if !payload.isEmpty {
@@ -177,7 +177,7 @@ func runPortForwardBridge(
                         try? await channel.writeAndFlush(buf)
                     }
                 }
-                // FIN フラグ → TCP close
+                // FIN flag → TCP close
                 if flags & 0x01 != 0 {
                     if let channel = await session.channel(streamID: streamID) {
                         try? await channel.close()
@@ -192,8 +192,8 @@ func runPortForwardBridge(
                 await session.removeStream(streamID: streamID)
 
             case .ping(let id):
-                // PING に応答 (サーバーが偶数 ID で返す)
-                // PING フレーム: [0x80, 0x03, 0x00, 0x06(type), 0x00, 0x00, 0x00, 0x04(len), id(4)]
+                // Respond to PING (server replies with an even ID)
+                // PING frame: [0x80, 0x03, 0x00, 0x06(type), 0x00, 0x00, 0x00, 0x04(len), id(4)]
                 var pingReply = Data(count: 12)
                 pingReply[0] = 0x80
                 pingReply[1] = 0x03
@@ -210,7 +210,7 @@ func runPortForwardBridge(
                 try? await outbound.write(.binary(ByteBuffer(bytes: Array(pingReply))))
 
             case .settings, .goAway, .synReply, .windowUpdate, .unknown:
-                break  // 無視
+                break  // ignore
             }
             }  // end for frame in frames
         }
@@ -218,7 +218,7 @@ func runPortForwardBridge(
         logger.warning("portforward: inbound error", metadata: ["error": .string("\(error)")])
     }
 
-    // セッション終了 → 全 TCP 接続を閉じる
+    // Session ended → close all TCP connections
     for channel in await session.allChannels() {
         try? await channel.close()
     }
@@ -263,7 +263,7 @@ extension PortForwardSession {
 
 // MARK: - TCP dial
 
-/// podIP:port へ TCP 接続を確立し、受信データを WebSocket DATA フレームとして送る。
+/// Establishes a TCP connection to podIP:port and forwards received data as WebSocket DATA frames.
 private func connectTCP(
     host: String,
     port: Int,
@@ -304,7 +304,7 @@ private final class PortForwardTCPHandler: ChannelInboundHandler, @unchecked Sen
         guard let bytes = buf.readBytes(length: buf.readableBytes) else { return }
         let payload = Data(bytes)
         let frame = SPDYFrameSerializer.dataFrame(streamID: streamID, flags: 0, payload: payload)
-        // WebSocket への書き込みは Task で非同期に
+        // Write to WebSocket asynchronously via Task
         let outbound = self.outbound
         Task {
             try? await outbound.write(.binary(ByteBuffer(bytes: Array(frame))))
@@ -312,7 +312,7 @@ private final class PortForwardTCPHandler: ChannelInboundHandler, @unchecked Sen
     }
 
     func channelInactive(context: ChannelHandlerContext) {
-        // TCP が閉じたら FIN フラグ付き DATA を送る
+        // When TCP closes, send a DATA frame with the FIN flag
         let frame = SPDYFrameSerializer.dataFrame(streamID: streamID, flags: 0x01, payload: Data())
         let outbound = self.outbound
         Task {

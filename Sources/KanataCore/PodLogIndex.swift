@@ -2,11 +2,11 @@ import Foundation
 
 // MARK: - PodLogIndex
 
-/// KubeletServer が /containerLogs パス解決に使う (ns, podName) → UID ルックアップ。
+/// (ns, podName) → UID lookup used by KubeletServer to resolve /containerLogs paths.
 ///
-/// PodController の informer キャッシュが実装する。
-/// KanataCore に置くことで PodController ↔ KubeletServer の循環依存を回避する。
+/// Implemented by the PodController informer cache.
+/// Placed in KanataCore to avoid a circular dependency between PodController and KubeletServer.
 public protocol PodLogIndex: Sendable {
-    /// `(namespace, podName)` から Pod UID を返す。Pod が見つからなければ `nil`。
+    /// Returns the Pod UID for the given `(namespace, podName)`. Returns `nil` if the Pod is not found.
     func podUID(namespace: String, name: String) async -> String?
 }

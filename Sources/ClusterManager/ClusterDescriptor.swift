@@ -1,13 +1,13 @@
 // Sources/ClusterManager/ClusterDescriptor.swift
 //
-// ディスクに永続化されるクラスタメタデータ。
-// cluster.json として ~/.kanata/clusters/<name>/cluster.json に保存される。
+// Cluster metadata persisted to disk.
+// Saved as cluster.json at ~/.kanata/clusters/<name>/cluster.json.
 
 import Foundation
 
 // MARK: - NodeRole
 
-/// 仮想ノードのロール。ADR-0023 D-7。
+/// Role of a virtual node. ADR-0023 D-7.
 public enum NodeRole: String, Codable, Sendable {
     case controlPlane
     case worker
@@ -15,24 +15,24 @@ public enum NodeRole: String, Codable, Sendable {
 
 // MARK: - NodeDescriptor
 
-/// 1ノード分のメタデータ。`ClusterDescriptor.nodes` に格納される。ADR-0023 D-7。
+/// Metadata for a single node. Stored in `ClusterDescriptor.nodes`. ADR-0023 D-7.
 public struct NodeDescriptor: Codable, Sendable, Equatable {
-    /// ノード名 (例: ホスト名, "<cluster>-worker", "<cluster>-worker2")
+    /// Node name (e.g., hostname, "<cluster>-worker", "<cluster>-worker2")
     public var name: String
 
-    /// ノードのロール
+    /// Node role
     public var role: NodeRole
 
-    /// kubelet HTTPS ポート (base, base+1, ...)
+    /// kubelet HTTPS port (base, base+1, ...)
     public var kubeletPort: Int
 
-    /// gateway VM の IP アドレス (フル IP。例: "192.168.100.5", "192.168.100.6")
+    /// Gateway VM IP address (full IP, e.g., "192.168.100.5", "192.168.100.6")
     public var gatewayIP: String
 
-    /// kind 互換の extraPortMappings。ホスト側ポート ↔ コンテナ側ポートの対応。
+    /// kind-compatible extraPortMappings. Host port <-> container port mappings.
     ///
-    /// 後方互換: このフィールドを持たない既存の cluster.json をデコードした場合、
-    /// 空配列となる。
+    /// Backward compatibility: when decoding an existing cluster.json that lacks this field,
+    /// an empty array is used.
     public var extraPortMappings: [ExtraPortMapping]
 
     public init(
@@ -49,7 +49,7 @@ public struct NodeDescriptor: Codable, Sendable, Equatable {
         self.extraPortMappings = extraPortMappings
     }
 
-    // MARK: - Codable (後方互換)
+    // MARK: - Codable (backward compatibility)
 
     private enum CodingKeys: String, CodingKey {
         case name, role, kubeletPort, gatewayIP, extraPortMappings
@@ -61,7 +61,7 @@ public struct NodeDescriptor: Codable, Sendable, Equatable {
         role              = try c.decode(NodeRole.self,  forKey: .role)
         kubeletPort       = try c.decode(Int.self,       forKey: .kubeletPort)
         gatewayIP         = try c.decode(String.self,   forKey: .gatewayIP)
-        // 後方互換: 旧 cluster.json は extraPortMappings を持たないので decodeIfPresent
+        // Backward compatibility: old cluster.json does not have extraPortMappings, so use decodeIfPresent
         extraPortMappings = try c.decodeIfPresent([ExtraPortMapping].self, forKey: .extraPortMappings) ?? []
     }
 
@@ -75,67 +75,67 @@ public struct NodeDescriptor: Codable, Sendable, Equatable {
     }
 }
 
-/// クラスタのメタデータ。`ClusterPaths.clusterMetadataPath` に JSON として永続化される。
+/// Cluster metadata. Persisted as JSON at `ClusterPaths.clusterMetadataPath`.
 public struct ClusterDescriptor: Sendable {
-    /// サニタイズ済みクラスタ名 ([a-z0-9-], 63 文字以内)
+    /// Sanitized cluster name ([a-z0-9-], up to 63 characters)
     public var name: String
 
-    /// vmnet サブネットベース (例: "192.168.100.0")
+    /// vmnet subnet base (e.g., "192.168.100.0")
     public var subnet: String
 
-    /// kubelet HTTPS ポート (10250〜10349 の範囲)
+    /// kubelet HTTPS port (in the range 10250-10349)
     public var kubeletPort: Int
 
-    /// kubeconfig context 名 (= "kanata-<name>")
+    /// kubeconfig context name (= "kanata-<name>")
     public var contextName: String
 
-    /// launchd node ラベル (= "io.kanata.kanata.<name>")
+    /// launchd node label (= "io.kanata.kanata.<name>")
     public var nodeLabel: String
 
-    /// 状態ルートディレクトリ (= "~/.kanata/clusters/<name>/")
+    /// State root directory (= "~/.kanata/clusters/<name>/")
     public var stateDir: String
 
-    /// クラスタ作成日時 (ISO 8601)
+    /// Cluster creation timestamp (ISO 8601)
     public var createdAt: Date
 
-    /// クラスタ状態
+    /// Cluster status
     public var status: ClusterStatus
 
-    // MARK: - CP 用フィールド (v1 では固定値、将来の拡張に備えて保持)
+    // MARK: - CP fields (fixed values in v1; retained for future extension)
 
-    /// Kubernetes service CIDR (v1 デフォルト: "10.96.0.0/12")
+    /// Kubernetes service CIDR (v1 default: "10.96.0.0/12")
     public var serviceCIDR: String
 
-    /// クラスタドメイン (v1 デフォルト: "cluster.local")
+    /// Cluster domain (v1 default: "cluster.local")
     public var clusterDomain: String
 
-    /// CoreDNS / kube-dns の ClusterIP (v1 デフォルト: "10.96.0.10")
+    /// CoreDNS / kube-dns ClusterIP (v1 default: "10.96.0.10")
     public var clusterDNS: String
 
-    // MARK: - LoadBalancer VIP プール
+    // MARK: - LoadBalancer VIP pool
 
-    /// LoadBalancer Service に割り当てる VIP の先頭アドレスの末尾オクテット。
+    /// Last octet of the first VIP address assigned to LoadBalancer Services.
     ///
-    /// VIP プールは podSubnet の `.loadBalancerVIPStart` 〜 `.loadBalancerVIPEnd`。
-    /// デフォルトは `.200` 〜 `.250` (51 個)。
+    /// The VIP pool spans `.loadBalancerVIPStart` to `.loadBalancerVIPEnd` of podSubnet.
+    /// Default is `.200` to `.250` (51 addresses).
     ///
-    /// 後方互換: このフィールドを持たない既存の cluster.json をデコードした場合、
-    /// デフォルト値 200 が使われる。
+    /// Backward compatibility: when decoding an existing cluster.json that lacks this field,
+    /// the default value of 200 is used.
     public var loadBalancerVIPStart: Int
 
-    /// LoadBalancer Service に割り当てる VIP の末尾アドレスの末尾オクテット。
+    /// Last octet of the final VIP address assigned to LoadBalancer Services.
     ///
-    /// 後方互換: このフィールドを持たない既存の cluster.json をデコードした場合、
-    /// デフォルト値 250 が使われる。
+    /// Backward compatibility: when decoding an existing cluster.json that lacks this field,
+    /// the default value of 250 is used.
     public var loadBalancerVIPEnd: Int
 
-    // MARK: - マルチノード (ADR-0023 D-7)
+    // MARK: - Multi-node (ADR-0023 D-7)
 
-    /// クラスタを構成するノードの配列。ADR-0023 D-7。
+    /// Array of nodes comprising the cluster. ADR-0023 D-7.
     ///
-    /// 後方互換: `nodes` フィールドを持たない既存の cluster.json をデコードした場合、
-    /// ホスト control-plane 1件 (name=name, role=.controlPlane, kubeletPort=kubeletPort) が
-    /// 自動補完される。gatewayIP は ".<subnet>.5" のデフォルト値が使われる。
+    /// Backward compatibility: when decoding an existing cluster.json that lacks the `nodes` field,
+    /// a single host control-plane entry (name=name, role=.controlPlane, kubeletPort=kubeletPort) is
+    /// automatically filled in. The gatewayIP defaults to ".<subnet>.5".
     public var nodes: [NodeDescriptor]
 
     public init(
@@ -167,17 +167,17 @@ public struct ClusterDescriptor: Sendable {
         self.clusterDNS = clusterDNS
         self.loadBalancerVIPStart = loadBalancerVIPStart
         self.loadBalancerVIPEnd = loadBalancerVIPEnd
-        // nodes が未指定の場合はホスト control-plane 1件でデフォルト化
+        // Default to a single host control-plane node when nodes is not specified
         self.nodes = nodes ?? [Self.defaultHostNode(name: name, subnet: subnet, kubeletPort: kubeletPort)]
     }
 
-    // MARK: - デフォルトノード生成ヘルパー
+    // MARK: - Default node generation helpers
 
-    /// 後方互換用のホスト control-plane ノードデスクリプタを生成する。
+    /// Generates the host control-plane node descriptor for backward compatibility.
     ///
-    /// gatewayIP は ADR-0023 D-3 の ".5" (ホスト gateway の固定 IP)。
+    /// gatewayIP is ".5" per ADR-0023 D-3 (fixed IP of the host gateway).
     public static func defaultHostNode(name: String, subnet: String, kubeletPort: Int) -> NodeDescriptor {
-        // サブネット末尾の ".0" を ".5" に置換 (例: "192.168.100.0" → "192.168.100.5")
+        // Replace the trailing ".0" of the subnet with ".5" (e.g., "192.168.100.0" -> "192.168.100.5")
         let gatewayIP = Self.gatewayIP(subnet: subnet, offset: 5)
         return NodeDescriptor(
             name: name,
@@ -187,12 +187,12 @@ public struct ClusterDescriptor: Sendable {
         )
     }
 
-    /// サブネットベースアドレスの末尾オクテットをオフセット値に置き換えた IP アドレスを返す。
+    /// Returns an IP address with the last octet of the subnet base replaced by the given offset.
     ///
     /// - Parameters:
-    ///   - subnet: "192.168.100.0" 形式のサブネットベース。
-    ///   - offset: 末尾オクテットに設定する値。
-    /// - Returns: 置換後の IP 文字列。フォーマットが不正な場合はそのまま subnet を返す。
+    ///   - subnet: Subnet base in "192.168.100.0" format.
+    ///   - offset: Value to set for the last octet.
+    /// - Returns: The resulting IP string. Returns the original subnet if the format is invalid.
     static func gatewayIP(subnet: String, offset: Int) -> String {
         var parts = subnet.split(separator: ".").map(String.init)
         guard parts.count == 4 else { return subnet }
@@ -200,25 +200,26 @@ public struct ClusterDescriptor: Sendable {
         return parts.joined(separator: ".")
     }
 
-    // MARK: - APIServer proxy ポート (per-cluster, host-side)
+    // MARK: - APIServer proxy port (per-cluster, host-side)
 
-    /// host-side APIServerProxy が bind する 127.0.0.1 のポート。
-    /// admin kubeconfig の `server:` もこの値を指す。
+    /// The 127.0.0.1 port that the host-side APIServerProxy binds to.
+    /// The `server:` field in the admin kubeconfig also points to this value.
     ///
-    /// 複数クラスタを同時に動かすと全クラスタが 6443 を奪い合い、2 つめ以降が
-    /// EADDRINUSE で proxy 不在 → kubeconfig(127.0.0.1:proxyPort)に到達できず
-    /// readiness がタイムアウトする。これを避けるため per-cluster の kubeletPort(base)
-    /// から決定的に導出して衝突をなくす。
+    /// When multiple clusters run simultaneously they all compete for port 6443; the second
+    /// and later clusters fail with EADDRINUSE, leaving no proxy and causing readiness to
+    /// time out against kubeconfig (127.0.0.1:proxyPort). To prevent this, the port is
+    /// derived deterministically from the per-cluster kubeletPort (base) to avoid conflicts.
     public var apiserverProxyPort: Int {
         Self.apiserverProxyPort(kubeletPortBase: kubeletPort)
     }
 
-    /// kubeletPort base から APIServerProxy ポートを導出する(static 版)。
-    /// ClusterDescriptor を組み立てる前(作成時など)でも使えるよう分離する。
+    /// Derives the APIServerProxy port from kubeletPort base (static variant).
+    /// Separated so it can be used before a ClusterDescriptor is assembled (e.g., at creation time).
     ///
-    /// kubeletPort base は SubnetAllocator が 10250〜10349 で一意採番するので、
-    /// `6443 + (base - 10250)` は 6443〜6542 の一意なポートになる。
-    /// 最初のクラスタ(base=10250)は 6443 となり、既存 kubeconfig と後方互換。
+    /// kubeletPort base is assigned uniquely in the range 10250-10349 by SubnetAllocator, so
+    /// `6443 + (base - 10250)` yields unique ports in the range 6443-6542.
+    /// The first cluster (base=10250) maps to 6443, maintaining backward compatibility with
+    /// existing kubeconfigs.
     public static func apiserverProxyPort(kubeletPortBase: Int) -> Int {
         6443 + (kubeletPortBase - 10250)
     }
@@ -227,9 +228,9 @@ public struct ClusterDescriptor: Sendable {
 // MARK: - ClusterDescriptor: Codable
 
 extension ClusterDescriptor: Codable {
-    // CodingKeys を明示して自動合成 Codable を制御する。
-    // `nodes` / `loadBalancerVIPStart` / `loadBalancerVIPEnd` は decodeIfPresent で読み、
-    // 欠如時はデフォルト値で補完する(後方互換)。
+    // Explicit CodingKeys to control auto-synthesized Codable.
+    // `nodes` / `loadBalancerVIPStart` / `loadBalancerVIPEnd` are read with decodeIfPresent
+    // and filled with default values when absent (backward compatibility).
     private enum CodingKeys: String, CodingKey {
         case name, subnet, kubeletPort, contextName, nodeLabel
         case stateDir, createdAt, status
@@ -253,11 +254,11 @@ extension ClusterDescriptor: Codable {
         clusterDomain = try container.decodeIfPresent(String.self, forKey: .clusterDomain) ?? "cluster.local"
         clusterDNS    = try container.decodeIfPresent(String.self, forKey: .clusterDNS)    ?? "10.96.0.10"
 
-        // 後方互換: LoadBalancer VIP レンジが無ければデフォルト値を補完
+        // Backward compatibility: fill defaults when LoadBalancer VIP range is absent
         loadBalancerVIPStart = try container.decodeIfPresent(Int.self, forKey: .loadBalancerVIPStart) ?? 200
         loadBalancerVIPEnd   = try container.decodeIfPresent(Int.self, forKey: .loadBalancerVIPEnd)   ?? 250
 
-        // 後方互換: nodes が無ければホスト control-plane 1件を補完
+        // Backward compatibility: fill a single host control-plane when nodes is absent
         if let decoded = try container.decodeIfPresent([NodeDescriptor].self, forKey: .nodes) {
             nodes = decoded
         } else {
@@ -286,8 +287,8 @@ extension ClusterDescriptor: Codable {
 }
 
 public enum ClusterStatus: String, Codable, Sendable {
-    case creating   // create cluster 実行中
-    case running    // launchd 登録済み・プロセス稼働中
-    case stopped    // launchd bootout 済み
-    case deleting   // delete cluster 実行中
+    case creating   // create cluster in progress
+    case running    // registered with launchd; process is running
+    case stopped    // launchd bootout completed
+    case deleting   // delete cluster in progress
 }

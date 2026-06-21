@@ -1,20 +1,20 @@
 // Sources/ClusterManager/ClusterPaths.swift
 //
-// クラスタ名から全パス・ラベル・名前を導出する純粋な計算プロパティ群。
-// 他モジュールは絶対にパスをハードコードせず、必ずここを通す。
+// Pure computed properties that derive all paths, labels, and names from a cluster name.
+// Other modules must never hard-code paths; always go through this type.
 
 import Foundation
 
-/// クラスタ名から全パス・ラベル・名前を導出する値型。
-/// 他モジュールは必ずこの型を経由してパスを取得する。
+/// Value type that derives all paths, labels, and names from a cluster name.
+/// Other modules must always obtain paths through this type.
 public struct ClusterPaths: Sendable {
-    /// サニタイズ済みクラスタ名
+    /// Sanitized cluster name
     public let name: String
     private let home: String
 
     /// - Parameters:
-    ///   - name: クラスタ名。`validate(name:)` を通過しなければ `ClusterNameError` を throw する。
-    ///   - home: ホームディレクトリ。デフォルトは `NSHomeDirectory()`。
+    ///   - name: Cluster name. Throws `ClusterNameError` if it does not pass `validate(name:)`.
+    ///   - home: Home directory. Defaults to `NSHomeDirectory()`.
     public init(name: String, home: String = NSHomeDirectory()) throws {
         try ClusterPaths.validate(name: name)
         self.name = name
@@ -23,57 +23,57 @@ public struct ClusterPaths: Sendable {
 
     // MARK: - launchd / Mach service
 
-    /// launchd node ラベル (= "io.kanata.kanata.<name>")
+    /// launchd node label (= "io.kanata.kanata.<name>")
     public var nodeLabel: String       { "io.kanata.kanata.\(name)" }
 
-    // MARK: - ディレクトリ / ファイルパス
+    // MARK: - Directory / file paths
 
-    /// クラスタ群のルートディレクトリ (= "~/.kanata/clusters")
+    /// Root directory for all clusters (= "~/.kanata/clusters")
     public var clustersRoot: String     { "\(home)/.kanata/clusters" }
 
-    /// このクラスタの状態ルートディレクトリ (= "~/.kanata/clusters/<name>")
+    /// State root directory for this cluster (= "~/.kanata/clusters/<name>")
     public var stateDir: String         { "\(clustersRoot)/\(name)" }
 
-    /// ランタイムファイル置き場 (= "~/.kanata/clusters/<name>/run")
+    /// Runtime file directory (= "~/.kanata/clusters/<name>/run")
     public var runDir: String           { "\(stateDir)/run" }
 
-    /// PKI ファイル置き場 (= "~/.kanata/clusters/<name>/pki")
+    /// PKI file directory (= "~/.kanata/clusters/<name>/pki")
     public var pkiDir: String           { "\(stateDir)/pki" }
 
-    /// static pod manifest 置き場 (= "~/.kanata/clusters/<name>/static-pods")
+    /// Static pod manifest directory (= "~/.kanata/clusters/<name>/static-pods")
     public var staticPodsDir: String    { "\(stateDir)/static-pods" }
 
-    /// CoreDNS 設定ディレクトリ (= "~/.kanata/clusters/<name>/run/coredns")
+    /// CoreDNS config directory (= "~/.kanata/clusters/<name>/run/coredns")
     public var coreDNSConfigDir: String { "\(runDir)/coredns" }
 
-    /// admin kubeconfig パス (= "~/.kanata/clusters/<name>/admin.kubeconfig")
+    /// Admin kubeconfig path (= "~/.kanata/clusters/<name>/admin.kubeconfig")
     public var adminKubeconfigPath: String { "\(stateDir)/admin.kubeconfig" }
 
-    /// クラスタメタデータ JSON パス (= "~/.kanata/clusters/<name>/cluster.json")
+    /// Cluster metadata JSON path (= "~/.kanata/clusters/<name>/cluster.json")
     public var clusterMetadataPath: String { "\(stateDir)/cluster.json" }
 
-    /// node launchd plist パス (= "~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist")
+    /// Node launchd plist path (= "~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist")
     public var nodePlistPath: String    { "\(stateDir)/io.kanata.kanata.\(name).plist" }
 
-    // MARK: - kubeconfig 名前
+    // MARK: - kubeconfig names
 
-    /// kubeconfig context 名 (= "kanata-<name>")
+    /// kubeconfig context name (= "kanata-<name>")
     public var contextName: String      { "kanata-\(name)" }
 
-    /// kubeconfig cluster 名 (= "kanata-<name>")
+    /// kubeconfig cluster name (= "kanata-<name>")
     public var kubeClusterName: String  { "kanata-\(name)" }
 
-    /// kubeconfig user 名 (= "kanata-<name>-admin")
+    /// kubeconfig user name (= "kanata-<name>-admin")
     public var kubeUserName: String     { "kanata-\(name)-admin" }
 
-    // MARK: - per-node 導出ヘルパ (純粋関数)
+    // MARK: - Per-node derivation helpers (pure functions)
 
-    /// kind 流のワーカーノード名を返す。
+    /// Returns a worker node name following kind convention.
     ///
-    /// 1番目は `<cluster>-worker`、2番目以降は `<cluster>-worker2`, `<cluster>-worker3`, …
+    /// The first worker is `<cluster>-worker`; subsequent ones are `<cluster>-worker2`, `<cluster>-worker3`, …
     ///
-    /// - Parameter workerIndex: 0 始まりのワーカー連番 (0 → `<cluster>-worker`, 1 → `<cluster>-worker2`, …)。
-    /// - Returns: ワーカーノード名文字列。
+    /// - Parameter workerIndex: Zero-based worker index (0 → `<cluster>-worker`, 1 → `<cluster>-worker2`, …).
+    /// - Returns: Worker node name string.
     public func workerNodeName(workerIndex: Int) -> String {
         if workerIndex == 0 {
             return "\(name)-worker"
@@ -82,48 +82,48 @@ public struct ClusterPaths: Sendable {
         }
     }
 
-    /// ノードの gateway IP を返す。
+    /// Returns the gateway IP for a node.
     ///
-    /// ADR-0023 D-3 の規則: control-plane(host)=`.5`、worker は `.6`, `.7`, …
+    /// ADR-0023 D-3 rule: control-plane (host) = `.5`, workers = `.6`, `.7`, …
     ///   - nodeIndex=0 → `.5` (control-plane/host)
-    ///   - nodeIndex=1 → `.6` (1番目 worker)
-    ///   - nodeIndex=2 → `.7` (2番目 worker)
+    ///   - nodeIndex=1 → `.6` (1st worker)
+    ///   - nodeIndex=2 → `.7` (2nd worker)
     ///
     /// - Parameters:
-    ///   - subnet: サブネット文字列 ("192.168.<N>.0" 形式)。
-    ///   - nodeIndex: 0 始まりのノード連番 (0=control-plane, 1=worker1, …)。
-    /// - Returns: gateway IP 文字列 ("192.168.<N>.<M>" 形式)。
+    ///   - subnet: Subnet string in "192.168.<N>.0" format.
+    ///   - nodeIndex: Zero-based node index (0=control-plane, 1=worker1, …).
+    /// - Returns: Gateway IP string in "192.168.<N>.<M>" format.
     public static func gatewayIP(subnet: String, nodeIndex: Int) -> String {
-        // subnet は "192.168.<N>.0" 形式。末尾の "0" を host octet に置換する。
+        // subnet is in "192.168.<N>.0" format; replace the trailing "0" with the host octet.
         let prefix = subnet.hasSuffix(".0") ? String(subnet.dropLast(1)) : subnet + "."
         let hostOctet = 5 + nodeIndex
         return "\(prefix)\(hostOctet)"
     }
 
-    /// ノードの kubelet ポートを返す。
+    /// Returns the kubelet port for a node.
     ///
     /// - Parameters:
-    ///   - base: クラスタの base kubelet ポート (`ClusterDescriptor.kubeletPort`)。
-    ///   - nodeIndex: 0 始まりのノード連番 (0=control-plane, 1=worker1, …)。
-    /// - Returns: そのノードの kubelet ポート番号。
+    ///   - base: The cluster's base kubelet port (`ClusterDescriptor.kubeletPort`).
+    ///   - nodeIndex: Zero-based node index (0=control-plane, 1=worker1, …).
+    /// - Returns: The kubelet port number for that node.
     public static func kubeletPort(base: Int, nodeIndex: Int) -> Int {
         return base + nodeIndex
     }
 
-    // MARK: - LoadBalancer VIP 導出ヘルパ (純粋関数)
+    // MARK: - LoadBalancer VIP derivation helpers (pure functions)
 
-    /// LoadBalancer Service VIP プール全体を IP 文字列の配列で返す。
+    /// Returns the full LoadBalancer Service VIP pool as an array of IP strings.
     ///
-    /// VIP プールは `subnet` の末尾オクテットを `start`〜`end` に置換したアドレス列。
-    /// デフォルト値 (start=200, end=250) は `ClusterDescriptor.loadBalancerVIPStart/End` の
-    /// デフォルトと対応している。
+    /// The VIP pool is the set of addresses formed by replacing the last octet of `subnet`
+    /// with values from `start` to `end`. The defaults (start=200, end=250) match the
+    /// defaults of `ClusterDescriptor.loadBalancerVIPStart/End`.
     ///
     /// - Parameters:
-    ///   - subnet: サブネット文字列 ("192.168.<N>.0" 形式)。
-    ///   - start:  末尾オクテットの開始値 (含む)。デフォルト 200。
-    ///   - end:    末尾オクテットの終了値 (含む)。デフォルト 250。
-    /// - Returns: VIP 文字列の配列 (start から end まで順番に)。
-    ///            `start > end` の場合や `subnet` のフォーマットが不正な場合は空配列。
+    ///   - subnet: Subnet string in "192.168.<N>.0" format.
+    ///   - start:  Inclusive start value for the last octet. Default 200.
+    ///   - end:    Inclusive end value for the last octet. Default 250.
+    /// - Returns: Array of VIP strings (in order from start to end).
+    ///            Returns an empty array if `start > end` or `subnet` format is invalid.
     public static func loadBalancerVIPs(subnet: String, start: Int = 200, end: Int = 250) -> [String] {
         guard start <= end else { return [] }
         var parts = subnet.split(separator: ".").map(String.init)
@@ -134,17 +134,17 @@ public struct ClusterPaths: Sendable {
         }
     }
 
-    /// LoadBalancer Service VIP を index 指定で返す。
+    /// Returns a single LoadBalancer Service VIP by index.
     ///
-    /// `loadBalancerVIPs(subnet:start:end:)` の要素単体アクセス版。
-    /// B1(LoadBalancer) チームが VIP を1つずつ払い出す際に使う。
+    /// Single-element access variant of `loadBalancerVIPs(subnet:start:end:)`.
+    /// Used by the B1 (LoadBalancer) team when allocating VIPs one at a time.
     ///
     /// - Parameters:
-    ///   - subnet: サブネット文字列 ("192.168.<N>.0" 形式)。
-    ///   - index:  0 始まりのプール内インデックス。
-    ///   - start:  末尾オクテットの開始値 (含む)。デフォルト 200。
-    ///   - end:    末尾オクテットの終了値 (含む)。デフォルト 250。
-    /// - Returns: VIP 文字列。`index` が範囲外の場合や `subnet` フォーマット不正の場合は `nil`。
+    ///   - subnet: Subnet string in "192.168.<N>.0" format.
+    ///   - index:  Zero-based index within the pool.
+    ///   - start:  Inclusive start value for the last octet. Default 200.
+    ///   - end:    Inclusive end value for the last octet. Default 250.
+    /// - Returns: VIP string. Returns `nil` if `index` is out of range or `subnet` format is invalid.
     public static func loadBalancerVIP(subnet: String, index: Int, start: Int = 200, end: Int = 250) -> String? {
         let octet = start + index
         guard octet <= end else { return nil }
@@ -154,17 +154,17 @@ public struct ClusterPaths: Sendable {
         return parts.joined(separator: ".")
     }
 
-    // MARK: - バリデーション
+    // MARK: - Validation
 
-    /// クラスタ名が命名規則を満たすか検証する。
+    /// Validates that a cluster name satisfies the naming rules.
     ///
-    /// 規則:
-    /// - 使用可能文字: `[a-z0-9-]`
-    /// - 長さ: 1〜63 文字
-    /// - 先頭・末尾はハイフン不可
+    /// Rules:
+    /// - Allowed characters: `[a-z0-9-]`
+    /// - Length: 1-63 characters
+    /// - Must not start or end with a hyphen
     ///
-    /// 満たさない場合は `ClusterNameError` を throw する。
-    /// 全モジュールはサニタイズ済み名前を使う唯一の検証関数。
+    /// Throws `ClusterNameError` if the name is invalid.
+    /// This is the sole validation function; all modules use sanitized names.
     public static func validate(name: String) throws {
         guard !name.isEmpty else {
             throw ClusterNameError(description: "cluster name must not be empty")
@@ -190,7 +190,7 @@ public struct ClusterPaths: Sendable {
     }
 }
 
-/// クラスタ名が命名規則を満たさない場合に throw されるエラー。
+/// Error thrown when a cluster name does not satisfy the naming rules.
 public struct ClusterNameError: Error, CustomStringConvertible {
     public let description: String
 

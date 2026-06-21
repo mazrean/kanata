@@ -1,40 +1,40 @@
 // Sources/GatewayVM/VIPAllocator.swift
 //
-// LoadBalancer Service 用 VIP 採番器。
+// VIP allocator for LoadBalancer Services.
 //
-// VIP プールは podSubnet の末尾オクテットを start〜end に置換したアドレス列。
-// 採番済み VIP の Set を管理し、二重採番を防ぐ。
+// The VIP pool is the address range produced by replacing the last octet of podSubnet with start..end.
+// Maintains a Set of allocated VIPs to prevent double-allocation.
 //
-// 使用側 (ServiceStatusReconciler) が actor コンテキスト内で呼ぶため、
-// このクラス自体はロックを持たない純粋な値管理オブジェクト。
-// actor 境界の外に晒さない前提で struct にしている。
+// Since the caller (ServiceStatusReconciler) always invokes this inside an actor context,
+// this type holds no locks and is a pure value-management object.
+// It is a struct under the assumption that it is never exposed outside actor boundaries.
 
 import Foundation
 
 // MARK: - VIPAllocator
 
-/// LoadBalancer Service VIP の採番・解放を管理する struct。
+/// Struct that manages allocation and release of LoadBalancer Service VIPs.
 ///
-/// ServiceStatusReconciler (actor) が内部で保持し、
-/// その actor の排他制御に乗って操作する。スレッド安全性は呼び出し元が保証する。
+/// Held internally by ServiceStatusReconciler (actor) and operated under that actor's
+/// exclusive access. Thread safety is guaranteed by the caller.
 public struct VIPAllocator {
 
-    // MARK: - 内部状態
+    // MARK: - Internal state
 
-    /// プールとして使える IP のフル一覧 (start〜end の順)
+    /// Full list of IPs available as the pool (in start..end order)
     private let pool: [String]
 
-    /// 現在採番済みの VIP セット
+    /// Currently allocated VIP set
     private var allocated: Set<String> = []
 
     // MARK: - init
 
     /// - Parameters:
-    ///   - subnet: サブネット文字列 ("192.168.<N>.0" 形式)。
-    ///   - start:  末尾オクテットの開始値 (含む)。デフォルト 200。
-    ///   - end:    末尾オクテットの終了値 (含む)。デフォルト 250。
+    ///   - subnet: Subnet string (format: "192.168.<N>.0").
+    ///   - start:  Start value of the last octet (inclusive). Default 200.
+    ///   - end:    End value of the last octet (inclusive). Default 250.
     public init(subnet: String, start: Int = 200, end: Int = 250) {
-        // ClusterPaths.loadBalancerVIPs と同じロジックをインライン化
+        // Inlines the same logic as ClusterPaths.loadBalancerVIPs.
         guard start <= end else {
             self.pool = []
             return
@@ -52,7 +52,7 @@ public struct VIPAllocator {
 
     // MARK: - Public API
 
-    /// プールから未使用の VIP を1つ採番して返す。プールが枯渇したら nil。
+    /// Allocates one unused VIP from the pool and returns it. Returns nil when the pool is exhausted.
     public mutating func allocate() -> String? {
         for vip in pool where !allocated.contains(vip) {
             allocated.insert(vip)
@@ -61,17 +61,17 @@ public struct VIPAllocator {
         return nil
     }
 
-    /// 採番済み VIP を解放してプールに戻す。未採番の VIP に対して呼んでも no-op。
+    /// Releases an allocated VIP back to the pool. No-op if the VIP was not allocated.
     public mutating func release(_ vip: String) {
         allocated.remove(vip)
     }
 
-    /// VIP が採番済みかどうか確認する。
+    /// Returns whether the VIP is currently allocated.
     public func isAllocated(_ vip: String) -> Bool {
         allocated.contains(vip)
     }
 
-    /// 現在採番済みの VIP セットを返す。
+    /// Returns the set of currently allocated VIPs.
     public var allocatedVIPs: Set<String> {
         allocated
     }

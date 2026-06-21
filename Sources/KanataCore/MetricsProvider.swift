@@ -2,21 +2,21 @@ import Foundation
 
 // MARK: - PodContainerMetrics
 
-/// 単一コンテナの瞬時メトリクス。
+/// Instantaneous metrics for a single container.
 ///
-/// KubeletServer が /metrics/resource エンドポイントで返す ResourceMetrics に使う。
-/// PodRuntime(vm-track) が実装し、KubeletServer(k8s-track) が消費する。
-/// KanataCore に置くことで両 track 間の循環依存を回避する。
+/// Used for the ResourceMetrics that KubeletServer returns at the /metrics/resource endpoint.
+/// Implemented by PodRuntime (vm-track) and consumed by KubeletServer (k8s-track).
+/// Placed in KanataCore to avoid a circular dependency between the two tracks.
 public struct PodContainerMetrics: Sendable {
     public let namespace: String
     public let podName: String
     public let podUID: String
     public let containerName: String
-    /// コンテナが消費した累積 CPU 使用量 (秒)。
+    /// Cumulative CPU usage consumed by the container (seconds).
     public let cpuUsageSeconds: Double
-    /// コンテナのメモリ Working Set (バイト)。
+    /// Memory Working Set of the container (bytes).
     public let memoryWorkingSetBytes: UInt64
-    /// コンテナの起動時刻。
+    /// Start time of the container.
     public let startTime: Date
 
     public init(
@@ -40,15 +40,15 @@ public struct PodContainerMetrics: Sendable {
 
 // MARK: - NodeMetricsSnapshot
 
-/// ノード全体と全コンテナのメトリクスを 1 回の収集にまとめたスナップショット。
+/// A snapshot combining node-wide and per-container metrics from a single collection pass.
 public struct NodeMetricsSnapshot: Sendable {
-    /// ノードの累積 CPU 使用量 (秒)。
+    /// Cumulative CPU usage for the node (seconds).
     public let nodeCPUUsageSeconds: Double
-    /// ノードのメモリ Working Set (バイト)。
+    /// Memory Working Set for the node (bytes).
     public let nodeMemoryWorkingSetBytes: UInt64
-    /// スナップショット採取時刻。
+    /// Time at which the snapshot was taken.
     public let timestamp: Date
-    /// この時点で稼働中の全コンテナのメトリクス。
+    /// Metrics for all containers running at the time of this snapshot.
     public let containers: [PodContainerMetrics]
 
     public init(
@@ -66,11 +66,11 @@ public struct NodeMetricsSnapshot: Sendable {
 
 // MARK: - MetricsProvider
 
-/// ノードおよびコンテナのリソースメトリクスを収集するプロトコル。
+/// Protocol for collecting node and container resource metrics.
 ///
-/// PodRuntimeImpl が実装し、KubeletServer の /metrics/resource ハンドラが呼び出す。
-/// KanataCore に置くことで PodRuntime ↔ KubeletServer の循環依存を回避する。
+/// Implemented by PodRuntimeImpl and called by KubeletServer's /metrics/resource handler.
+/// Placed in KanataCore to avoid a circular dependency between PodRuntime and KubeletServer.
 public protocol MetricsProvider: Sendable {
-    /// 現時点のノード+コンテナメトリクスを収集して返す。
+    /// Collects and returns a current snapshot of node and container metrics.
     func collectMetrics() async -> NodeMetricsSnapshot
 }

@@ -3,21 +3,21 @@ import KanataCore
 
 // MARK: - ResourceMetrics
 
-/// NodeMetricsSnapshot → Prometheus テキスト形式変換。
+/// Converts a NodeMetricsSnapshot to Prometheus text format.
 ///
-/// 純粋関数として実装し、KubeletServer から分離することでユニットテストを容易にする。
-/// /metrics/resource エンドポイントが返すフォーマット:
+/// Implemented as pure functions separated from KubeletServer for easy unit testing.
+/// Format returned by the /metrics/resource endpoint:
 ///   Content-Type: text/plain; version=0.0.4
-///   タイムスタンプ: Unix ミリ秒 (各行末尾に付与)
+///   Timestamp: Unix milliseconds (appended at the end of each line)
 ///
-/// 5 メトリクス:
+/// 5 metrics:
 ///   node_cpu_usage_seconds_total (counter)
 ///   node_memory_working_set_bytes (gauge)
-///   container_cpu_usage_seconds_total (counter, pod/container/namespace ラベル)
-///   container_memory_working_set_bytes (gauge, pod/container/namespace ラベル)
-///   container_start_time_seconds (gauge, pod/container/namespace ラベル)
+///   container_cpu_usage_seconds_total (counter, pod/container/namespace labels)
+///   container_memory_working_set_bytes (gauge, pod/container/namespace labels)
+///   container_start_time_seconds (gauge, pod/container/namespace labels)
 enum ResourceMetrics {
-    /// Prometheus テキスト形式の文字列を生成する。
+    /// Generates a Prometheus text format string.
     static func render(snapshot: NodeMetricsSnapshot) -> String {
         let tsMs = Int64(snapshot.timestamp.timeIntervalSince1970 * 1000)
         var lines: [String] = []
@@ -57,15 +57,15 @@ enum ResourceMetrics {
             lines.append("container_start_time_seconds{\(labels)} \(startSec) \(tsMs)")
         }
 
-        // 末尾改行で終わる
+        // End with a trailing newline
         lines.append("")
         return lines.joined(separator: "\n")
     }
 
     // MARK: - Private helpers
 
-    /// コンテナラベル文字列を生成する。
-    /// ラベル値内の `"`, `\`, 改行をエスケープする。
+    /// Generates the container label string.
+    /// Escapes `"`, `\`, and newlines within label values.
     private static func containerLabels(_ c: PodContainerMetrics) -> String {
         let ns        = escapeLabel(c.namespace)
         let pod       = escapeLabel(c.podName)
@@ -73,7 +73,7 @@ enum ResourceMetrics {
         return "namespace=\"\(ns)\",pod=\"\(pod)\",container=\"\(container)\""
     }
 
-    /// Prometheus ラベル値エスケープ: `\` → `\\`, `"` → `\"`, `\n` → `\n`
+    /// Prometheus label value escaping: `\` → `\\`, `"` → `\"`, `\n` → `\n`
     static func escapeLabel(_ s: String) -> String {
         s
             .replacingOccurrences(of: "\\", with: "\\\\")
@@ -81,13 +81,13 @@ enum ResourceMetrics {
             .replacingOccurrences(of: "\n", with: "\\n")
     }
 
-    /// Double を Prometheus テキスト形式 (小数点以下 9 桁) に変換する。
+    /// Converts a Double to Prometheus text format (up to 9 decimal places).
     private static func formatDouble(_ v: Double) -> String {
-        // 整数値なら整数表記、小数なら最大 9 桁 (末尾ゼロ除去)
+        // Integer values use integer notation; decimals use up to 9 digits (trailing zeros removed)
         if v == v.rounded() && !v.isInfinite {
             return String(format: "%.1f", v)
         }
-        // 有効桁を保ちつつ末尾ゼロを除去
+        // Preserve significant digits while removing trailing zeros
         var s = String(format: "%.9f", v)
         while s.hasSuffix("0") { s.removeLast() }
         if s.hasSuffix(".") { s += "0" }

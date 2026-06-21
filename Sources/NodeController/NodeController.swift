@@ -6,11 +6,11 @@ import SwiftkubeModel
 
 // MARK: - K8sNodeClient
 
-/// SwiftkubeClient の Node 操作を抽象化するプロトコル。
-/// テスト用の FakeNodeClient と実 KubernetesClient の両方に適用する。
+/// Protocol abstracting Node operations for SwiftkubeClient.
+/// Applied to both the test FakeNodeClient and the real KubernetesClient.
 ///
-/// NodeStatus の更新は SwiftkubeModel が declaredFeatures を持たないため
-/// RawRestClient 経由の raw JSON PUT で行う。このプロトコルには含まない。
+/// NodeStatus updates are performed via RawRestClient as raw JSON PUT because
+/// SwiftkubeModel does not have a declaredFeatures field. Not included in this protocol.
 public protocol K8sNodeClient: Sendable {
     func getNode(name: String) async throws -> core.v1.Node
     func createNode(_ node: core.v1.Node) async throws -> core.v1.Node
@@ -18,7 +18,7 @@ public protocol K8sNodeClient: Sendable {
 
 // MARK: - K8sLeaseClient
 
-/// SwiftkubeClient の Lease 操作を抽象化するプロトコル。
+/// Protocol abstracting Lease operations for SwiftkubeClient.
 public protocol K8sLeaseClient: Sendable {
     func getLease(namespace: String, name: String) async throws -> coordination.v1.Lease
     func createLease(namespace: String, _ lease: coordination.v1.Lease) async throws -> coordination.v1.Lease
@@ -53,13 +53,13 @@ extension KubernetesClient: K8sLeaseClient {
 
 // MARK: - NodeController
 
-/// Kubernetes Node の登録・NodeStatus 更新・Lease 管理を行うコントローラ。
+/// Controller that handles Kubernetes Node registration, NodeStatus updates, and Lease management.
 ///
-/// 責務:
-/// - 起動時に Node を作成または再利用する
-/// - NodeStatus を PUT (+ conflict リトライ) で更新する
-/// - kube-node-lease namespace の Lease を 10s 間隔で renew する
-/// - graceful shutdown で NotReady 状態に遷移する
+/// Responsibilities:
+/// - Create or reuse a Node at startup
+/// - Update NodeStatus via PUT (with conflict retry)
+/// - Renew the Lease in the kube-node-lease namespace every 10s
+/// - Transition to NotReady on graceful shutdown
 public actor NodeController {
     private let config: KanataConfig
     private let nodeClient: any K8sNodeClient
@@ -67,30 +67,32 @@ public actor NodeController {
     private let rawRestClient: any RawRestClient
     private let logger: Logger
 
-    /// ノードが control-plane ロールかどうか。
-    /// true のとき `node-role.kubernetes.io/control-plane: ""` ラベルを付与する。
-    /// ADR-0023 D-1/D-3: worker ノードは false。
+    /// Whether the node has the control-plane role.
+    /// When true, adds the `node-role.kubernetes.io/control-plane: ""` label.
+    /// ADR-0023 D-1/D-3: worker nodes are false.
     private let isControlPlane: Bool
 
-    /// control-plane taint (`node-role.kubernetes.io/control-plane:NoSchedule`) を
-    /// Node に付与するか。kind 準拠: worker が存在するクラスタの control-plane ノードでのみ true。
-    /// single-node(CP のみ)クラスタでは false にし、kind 同様 taint を外すことで
-    /// toleration を持たない通常 pod も CP ノードへスケジュール可能にする。
-    /// worker ノードには元々 taint を付けない(通常 pod がそのまま乗る)。
+    /// Whether to apply the control-plane taint
+    /// (`node-role.kubernetes.io/control-plane:NoSchedule`) to the Node.
+    /// kind-compatible: only true for control-plane nodes in clusters that have workers.
+    /// In a single-node (CP-only) cluster, set to false to omit the taint (same as kind),
+    /// allowing normal pods without tolerations to schedule on the CP node.
+    /// Worker nodes never receive this taint (normal pods run on them as-is).
     private let applyControlPlaneTaint: Bool
 
-    /// Lease の namespace (Kubernetes 規約固定)
+    /// Lease namespace (fixed by Kubernetes convention)
     private let leaseNamespace = "kube-node-lease"
-    /// Lease を renew する間隔
+    /// Interval at which the Lease is renewed
     private let leaseRenewInterval: Duration = .seconds(10)
-    /// Lease duration (これを超えると node controller manager が NotReady 判定)
+    /// Lease duration (if exceeded, the node controller manager marks the node NotReady)
     private let leaseDurationSeconds: Int32 = 40
 
-    /// 本番用イニシャライザ。rawRestClient は必須。
+    /// Production initializer. rawRestClient is required.
     ///
     /// - Parameters:
-    ///   - isControlPlane: `true` のとき `node-role.kubernetes.io/control-plane: ""`
-    ///     ラベルを Node に付与する (ADR-0023 D-3)。デフォルトは `false`(後方互換)。
+    ///   - isControlPlane: When `true`, adds the
+    ///     `node-role.kubernetes.io/control-plane: ""` label to the Node (ADR-0023 D-3).
+    ///     Defaults to `false` (backward compatible).
     public init(
         config: KanataConfig,
         nodeClient: any K8sNodeClient,
@@ -104,7 +106,7 @@ public actor NodeController {
         self.nodeClient = nodeClient
         self.leaseClient = leaseClient
         self.rawRestClient = rawRestClient
-        // Logger に nodeName を付与してノード間のログを分離する (ADR-0023 D-4)。
+        // Attach nodeName to the logger to separate logs between nodes (ADR-0023 D-4).
         var nodeLogger = logger
         nodeLogger[metadataKey: "node"] = .string(config.nodeName)
         self.logger = nodeLogger
@@ -114,19 +116,19 @@ public actor NodeController {
 
     // MARK: - Public API
 
-    /// コントローラを起動する。Node 登録・NodeStatus 初期更新・Lease 管理ループを開始する。
-    /// タスクキャンセルで graceful shutdown する。
+    /// Starts the controller: registers the Node, performs the initial NodeStatus update,
+    /// and starts the Lease management loop. Gracefully shuts down on task cancellation.
     ///
-    /// static pod モード(config.staticPodPath が non-nil)では apiserver 不在を許容する。
-    /// これは自前 CP の鶏卵問題に対応するため:
-    ///   kanata が起こす apiserver の静的 Pod が立つ前に NodeController が死なないよう、
-    ///   ensureNode/updateNodeStatus/ensureLease をリトライループで囲む。
-    /// 通常モード(staticPodPath=nil)では従来どおり即 throw(回帰防止)。
+    /// In static pod mode (config.staticPodPath is non-nil), absence of the apiserver is tolerated.
+    /// This handles the chicken-and-egg problem of the self-hosted CP:
+    ///   ensureNode/updateNodeStatus/ensureLease are wrapped in a retry loop so that
+    ///   NodeController does not die before the apiserver static Pod started by kanata comes up.
+    /// In normal mode (staticPodPath=nil), throws immediately as before (regression guard).
     public func start() async throws {
         logger.info("NodeController starting", metadata: ["node": .string(config.nodeName)])
 
-        // kanata は常に同一プロセス内で CP(apiserver/etcd 静的 pod)を起動するため、
-        // worker ノードを含む全 NodeController が apiserver 就緒まで待機する必要がある。
+        // kanata always starts the CP (apiserver/etcd static pods) in the same process,
+        // so all NodeControllers including workers must wait until the apiserver is ready.
         let tolerant = true
 
         let node: core.v1.Node
@@ -142,7 +144,7 @@ public actor NodeController {
             "resourceVersion": .string(node.metadata?.resourceVersion ?? "?"),
         ])
 
-        // NodeStatus raw PUT: declaredFeatures を常にマージするため SwiftkubeClient は使わない。
+        // NodeStatus raw PUT: use RawRestClient, not SwiftkubeClient, to always merge declaredFeatures.
         if tolerant {
             try await retryUntilSucceeds(label: "updateNodeStatus") { [self] in
                 try await self.updateNodeStatus()
@@ -160,9 +162,9 @@ public actor NodeController {
         try await runLeaseRenewLoop()
     }
 
-    /// apiserver が応答するまでリトライし続けるヘルパー。
-    /// タスクキャンセルで即抜ける。リトライ間隔は 5s。
-    /// CP boot は数分かかるためタイムアウトは設けない。
+    /// Helper that keeps retrying until the apiserver responds.
+    /// Exits immediately on task cancellation. Retry interval is 5s.
+    /// No timeout is set because CP boot can take several minutes.
     @discardableResult
     private func retryUntilSucceeds<T: Sendable>(
         label: String,
@@ -189,7 +191,7 @@ public actor NodeController {
         }
     }
 
-    /// graceful shutdown: NotReady condition を PUT して終了する。
+    /// Graceful shutdown: PUTs the NotReady condition and exits.
     public func shutdown() async {
         logger.info("NodeController shutdown: setting NotReady", metadata: ["node": .string(config.nodeName)])
         do {
@@ -201,9 +203,9 @@ public actor NodeController {
 
     // MARK: - Node registration
 
-    /// Node が存在しなければ作成し、存在すれば既存を返す。
-    /// Node 作成は rawRestClient 経由の raw JSON POST で行う。
-    /// SwiftkubeClient の encode では metadata.labels が落ちることがあるため。
+    /// Creates the Node if it does not exist; returns the existing Node otherwise.
+    /// Node creation is done via rawRestClient as a raw JSON POST because
+    /// SwiftkubeClient's encoder can drop metadata.labels.
     func ensureNode() async throws -> core.v1.Node {
         do {
             let existing = try await nodeClient.getNode(name: config.nodeName)
@@ -223,13 +225,13 @@ public actor NodeController {
         }
     }
 
-    /// Node 作成用 raw JSON ボディを組み立てる。
-    /// labels / taint / spec を含む完全な Node オブジェクトを送る。
+    /// Builds the raw JSON body for Node creation.
+    /// Sends a complete Node object including labels, taints, and spec.
     ///
-    /// control-plane ノード (`isControlPlane=true`) の場合は
-    /// `node-role.kubernetes.io/control-plane: ""` ラベルを追加する (ADR-0023 D-3)。
-    /// taint は `applyControlPlaneTaint` のときだけ付与する(下記参照)。
-    /// `internal`(`private` から緩和): @testable import で create body の taint を直接検証するため。
+    /// For control-plane nodes (`isControlPlane=true`), adds the
+    /// `node-role.kubernetes.io/control-plane: ""` label (ADR-0023 D-3).
+    /// Taints are only added when `applyControlPlaneTaint` is true (see below).
+    /// `internal` (relaxed from `private`): allows direct taint verification of the create body via @testable import.
     func buildNodeCreateBody() throws -> Data {
         var labels: [String: String] = [
             "kubernetes.io/os": "linux",
@@ -237,17 +239,18 @@ public actor NodeController {
             "type": "virtual-kubelet",
         ]
         if isControlPlane {
-            // control-plane ロールラベル。空文字が Kubernetes の慣例。
+            // control-plane role label. Empty string is the Kubernetes convention.
             labels["node-role.kubernetes.io/control-plane"] = ""
         }
-        // taint 方針 (kind/kubeadm 準拠、ADR-0023):
-        //   - worker ノード: taint なし → toleration を持たない通常 pod がそのまま乗る。
-        //   - control-plane ノード: worker が存在するクラスタでのみ
-        //     node-role.kubernetes.io/control-plane:NoSchedule を付与する。
-        //     single-node(CP のみ)クラスタでは kind 同様 taint を外し、
-        //     通常 pod も CP ノードへスケジュール可能にする(applyControlPlaneTaint で制御)。
-        // 旧実装は全ノードに virtual-kubelet.io/provider:NoSchedule を無条件付与しており、
-        // 純 kanata クラスタ(M24)で通常 pod が一切スケジュールできない不具合があった。
+        // Taint policy (kind/kubeadm compatible, ADR-0023):
+        //   - Worker nodes: no taint → normal pods without tolerations schedule on them as-is.
+        //   - Control-plane nodes: add node-role.kubernetes.io/control-plane:NoSchedule only
+        //     in clusters that have workers. In a single-node (CP-only) cluster, omit the taint
+        //     (same as kind) so normal pods can also schedule on the CP node (controlled by
+        //     applyControlPlaneTaint).
+        // The old implementation unconditionally added virtual-kubelet.io/provider:NoSchedule to
+        // all nodes, which caused a bug in pure kanata clusters (M24) where normal pods could
+        // not schedule at all.
         var taints: [[String: String]] = []
         if applyControlPlaneTaint {
             taints.append([
@@ -271,12 +274,12 @@ public actor NodeController {
 
     // MARK: - NodeStatus update (raw JSON PUT + conflict retry)
     //
-    // SwiftkubeModel は declaredFeatures フィールドを持たないため、
-    // NodeStatus の PUT は常に RawRestClient 経由で行う。
-    // declaredFeatures を毎回マージすることで、PUT による上書き消去を防ぐ。
+    // SwiftkubeModel does not have a declaredFeatures field, so NodeStatus PUT always
+    // goes through RawRestClient. Merging declaredFeatures on every PUT prevents it
+    // from being erased by the overwrite.
 
-    /// NodeStatus を raw JSON PUT で更新する。409 Conflict が返ったら GET → PUT をリトライする。
-    /// `declaredFeatures: ["ExtendWebSocketsToKubelet"]` を常にマージして送る。
+    /// Updates NodeStatus via raw JSON PUT. On 409 Conflict, retries with GET → PUT.
+    /// Always merges and sends `declaredFeatures: ["ExtendWebSocketsToKubelet"]`.
     public func updateNodeStatus(ready: Bool = true) async throws {
         let path = "/api/v1/nodes/\(config.nodeName)/status"
         let maxRetries = 5
@@ -317,12 +320,12 @@ public actor NodeController {
         }
     }
 
-    /// graceful shutdown 用: NotReady condition を raw JSON PUT で設定する。
+    /// For graceful shutdown: sets the NotReady condition via raw JSON PUT.
     private func setNodeNotReady() async throws {
         try await updateNodeStatus(ready: false)
     }
 
-    /// NodeStatus を組み立てる。
+    /// Builds the NodeStatus object.
     private func buildNodeStatus(ready: Bool) -> core.v1.NodeStatus {
         let totalCPUs = ProcessInfo.processInfo.activeProcessorCount
         let allocatableCPUs = max(1, totalCPUs - config.reservedCPUs)
@@ -417,12 +420,12 @@ public actor NodeController {
         )
     }
 
-    /// NodeStatus の raw JSON ボディを組み立てる。
-    /// `declaredFeatures: ["ExtendWebSocketsToKubelet"]` を常にマージする。
-    /// SwiftkubeModel がエンコードした既存フィールド(addresses/capacity 等)も保持する。
+    /// Builds the raw JSON body for a NodeStatus update.
+    /// Always merges `declaredFeatures: ["ExtendWebSocketsToKubelet"]`.
+    /// Preserves existing fields encoded by SwiftkubeModel (addresses, capacity, etc.).
     func buildNodeStatusBody(ready: Bool, node: core.v1.Node, resourceVersion: String) throws -> Data {
-        // SwiftkubeModel でビルドした NodeStatus をベースにする。
-        // これにより capacity / allocatable / addresses / nodeInfo 等が含まれる。
+        // Use the NodeStatus built by SwiftkubeModel as the base.
+        // This ensures capacity / allocatable / addresses / nodeInfo etc. are included.
         let newStatus = buildNodeStatus(ready: ready)
 
         let encoder = JSONEncoder()
@@ -430,12 +433,12 @@ public actor NodeController {
         let statusData = try encoder.encode(newStatus)
         var statusDict = (try JSONSerialization.jsonObject(with: statusData) as? [String: Any]) ?? [:]
 
-        // declaredFeatures を常にマージ(上書きではなく確保)
+        // Always merge declaredFeatures (ensure presence, not overwrite)
         statusDict["declaredFeatures"] = ["ExtendWebSocketsToKubelet"]
 
-        // allocatable を明示的に組み立てる。
-        // SwiftkubeModel の Quantity エンコード + JSONSerialization 往復で
-        // pods エントリが欠落する場合があるため、直接辞書で設定する。
+        // Build allocatable explicitly.
+        // The round-trip of SwiftkubeModel's Quantity encoding through JSONSerialization
+        // can drop the pods entry, so set it directly as a dictionary.
         let totalCPUs = ProcessInfo.processInfo.activeProcessorCount
         let allocatableCPUs = max(1, totalCPUs - config.reservedCPUs)
         let totalMemBytes = totalPhysicalMemoryBytes()
@@ -446,20 +449,20 @@ public actor NodeController {
             "pods": "110",
         ] as [String: String]
 
-        // /status サブリソースへの PUT でも metadata.labels は body の内容で
-        // 上書きされるため、labels を明示的に含める。
+        // Even PUT to the /status subresource overwrites metadata.labels with the body,
+        // so include labels explicitly.
         var metadata: [String: Any] = [
             "name": config.nodeName,
             "resourceVersion": resourceVersion,
         ]
         if var labels = node.metadata?.labels, !labels.isEmpty {
-            // 既存 Node の labels を引き継ぎつつ、control-plane ラベルが欠落していれば補完する。
+            // Carry over existing Node labels and fill in the control-plane label if missing.
             if isControlPlane {
                 labels["node-role.kubernetes.io/control-plane"] = ""
             }
             metadata["labels"] = labels as [String: String]
         } else {
-            // Node に labels がない場合でも kanata の既定 labels を付与する (ADR-0023 D-3)。
+            // If the Node has no labels, still add kanata's default labels (ADR-0023 D-3).
             var defaultLabels: [String: String] = [
                 "kubernetes.io/os": "linux",
                 "kubernetes.io/arch": "arm64",
@@ -471,10 +474,10 @@ public actor NodeController {
             metadata["labels"] = defaultLabels
         }
 
-        // NodeRestriction 有効時、spec.taints を body に含めないと
-        // NodeRestriction が「taint 削除」と解釈して 403 を返す。
-        // fetch した node の taints を verbatim で含める(auto 管理の
-        // node.kubernetes.io/not-ready 等も含めて全部を写す)。
+        // When NodeRestriction is enabled, omitting spec.taints from the body causes
+        // NodeRestriction to interpret it as "remove taints" and return 403.
+        // Include the fetched node's taints verbatim (copying everything including
+        // auto-managed taints such as node.kubernetes.io/not-ready).
         var spec: [String: Any] = [:]
         if let taints = node.spec?.taints, !taints.isEmpty {
             let taintsData = try encoder.encode(taints)
@@ -497,11 +500,12 @@ public actor NodeController {
 
     // MARK: - Lease management
 
-    /// Lease が存在しなければ raw JSON POST で作成する。
-    /// SwiftkubeClient の `createLease` は MicroTime フォーマット (`2006-01-02T15:04:05.000000Z`) を
-    /// 送れない(`.iso8601` → `Z` 末尾のみ)ため、raw REST で POST する。
+    /// Creates the Lease via raw JSON POST if it does not exist.
+    /// SwiftkubeClient's `createLease` cannot send the MicroTime format
+    /// (`2006-01-02T15:04:05.000000Z`) because `.iso8601` only appends `Z`,
+    /// so POST is done via raw REST instead.
     func ensureLease() async throws {
-        // GET: resourceVersion 取得に SwiftkubeClient を使う(decode は問題ない)
+        // GET: use SwiftkubeClient to retrieve resourceVersion (decoding is fine)
         do {
             _ = try await leaseClient.getLease(namespace: leaseNamespace, name: config.nodeName)
             logger.debug("Existing lease found")
@@ -522,7 +526,7 @@ public actor NodeController {
         }
     }
 
-    /// Lease を renew し続けるループ。タスクキャンセルで終了する。
+    /// Loop that continuously renews the Lease. Exits on task cancellation.
     private func runLeaseRenewLoop() async throws {
         while !Task.isCancelled {
             try await Task.sleep(for: leaseRenewInterval)
@@ -535,12 +539,12 @@ public actor NodeController {
         }
     }
 
-    /// Lease の renewTime を現在時刻に更新する (raw JSON PUT + conflict retry)。
+    /// Updates the Lease's renewTime to the current time (raw JSON PUT + conflict retry).
     func renewLease() async throws {
         let maxRetries = 3
         let path = "/apis/coordination.k8s.io/v1/namespaces/\(leaseNamespace)/leases/\(config.nodeName)"
         for attempt in 1...maxRetries {
-            // GET で現在の resourceVersion を取得する
+            // GET to retrieve the current resourceVersion
             let existing = try await leaseClient.getLease(namespace: leaseNamespace, name: config.nodeName)
             guard let rv = existing.metadata?.resourceVersion else {
                 throw NodeControllerError.missingResourceVersion
@@ -562,8 +566,8 @@ public actor NodeController {
         }
     }
 
-    /// MicroTime フォーマット文字列を生成する。
-    /// Kubernetes が要求する形式: `2006-01-02T15:04:05.000000Z`
+    /// Generates a MicroTime format string.
+    /// Required format for Kubernetes: `2006-01-02T15:04:05.000000Z`
     private func microTimeString(_ date: Date) -> String {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: "UTC")!
@@ -577,7 +581,7 @@ public actor NodeController {
         )
     }
 
-    /// Lease の raw JSON ボディを組み立てる。
+    /// Builds the raw JSON body for the Lease.
     private func buildLeaseBody(resourceVersion: String?, acquireTime: Date, renewTime: Date) throws -> Data {
         var metadata: [String: Any] = [
             "name": config.nodeName,
@@ -619,8 +623,8 @@ public actor NodeController {
     }
 
     private func bootID() -> String {
-        // macOS には /proc/sys/kernel/random/boot_id がない。
-        // カーネルブート UUID の代替として kern.bootsessionuuid を使う。
+        // macOS does not have /proc/sys/kernel/random/boot_id.
+        // Use kern.bootsessionuuid as a substitute for the kernel boot UUID.
         var name = [CTL_KERN, 58]  // 58 = KERN_BOOTSESSIONUUID (macOS specific)
         var buf = [UInt8](repeating: 0, count: 64)
         var size = buf.count
@@ -644,12 +648,12 @@ public actor NodeController {
     }
 
     private func machineID() -> String {
-        // IOPlatformUUID として Hardware UUID を使う (man sysctl に相当する固定値)
+        // Use the Hardware UUID as IOPlatformUUID (a stable value equivalent to man sysctl)
         var name = [CTL_KERN, KERN_HOSTNAME]
         var buf = [UInt8](repeating: 0, count: 256)
         var size = buf.count
         sysctl(&name, 2, &buf, &size, nil, 0)
-        // hostname を seed にした deterministic UUID でも可だが、ここは IOKit が使えない環境向けに hostname ベースにする
+        // A deterministic UUID seeded from the hostname would also work, but hostname-based is used here for environments where IOKit is unavailable
         let hostnameStr = String(decoding: buf.prefix(size - 1), as: UTF8.self)
         return UUID(uuidString: hostnameStr)?.uuidString ?? UUID().uuidString
     }

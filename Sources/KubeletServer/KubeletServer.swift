@@ -13,19 +13,19 @@ import NIOSSL
 
 // MARK: - KubeletServerConfig
 
-/// KubeletServer の起動設定。
+/// Startup configuration for KubeletServer.
 public struct KubeletServerConfig: Sendable {
-    /// バインドホスト(デフォルト: 0.0.0.0)
+    /// Bind host (default: 0.0.0.0)
     public let host: String
-    /// バインドポート(デフォルト: 10250)
+    /// Bind port (default: 10250)
     public let port: Int
-    /// 証明書の SAN に含める IP アドレス。nil の場合は en0/en1 から自動取得
+    /// IP address to include in the certificate SAN. If nil, auto-detected from en0/en1.
     public let certIP: String?
-    /// 証明書の有効日数
+    /// Number of days the certificate is valid.
     public let certValidDays: Int
-    /// 自己署名証明書の SAN に追加する DNS 名のリスト。
-    /// マルチノード時に全ノード名を SAN に含めることで、apiserver が各 kubelet ポートへ
-    /// TLS 接続する際の証明書検証をパスできるようにする(ADR-0023 N-9/N-12)。
+    /// List of DNS names to add to the self-signed certificate SAN.
+    /// Including all node names in the SAN for multi-node setups allows the apiserver to pass
+    /// TLS certificate verification when connecting to each kubelet port (ADR-0023 N-9/N-12).
     public let additionalDNSNames: [String]
 
     public init(
@@ -45,7 +45,7 @@ public struct KubeletServerConfig: Sendable {
 
 // MARK: - KubeletServer
 
-/// `/healthz` エンドポイントと自己署名 TLS を持つ最小限の HTTPS サーバ。
+/// Minimal HTTPS server with a `/healthz` endpoint and self-signed TLS.
 ///
 /// M1: /healthz, /readyz
 /// M4: /containerLogs/{ns}/{pod}/{container}
@@ -54,41 +54,41 @@ public actor KubeletServer {
     private let config: KubeletServerConfig
     private let logger: Logger
 
-    /// Pod (ns, name) → UID 解決。nil なら logs / exec エンドポイントは 404 を返す。
+    /// Resolves Pod (ns, name) → UID. If nil, the logs/exec endpoints return 404.
     private let podLogIndex: (any PodLogIndex)?
 
-    /// shim ログファイルのベースディレクトリ。
-    /// ログファイルパス: `<logsBaseDir>/pods/<uid>/logs/<container>.log`
+    /// Base directory for shim log files.
+    /// Log file path: `<logsBaseDir>/pods/<uid>/logs/<container>.log`
     private let logsBaseDir: String?
 
-    /// exec / attach セッションを shim に委譲するランナー。nil なら /exec, /attach は 503 を返す。
+    /// Runner that delegates exec/attach sessions to the shim. If nil, /exec and /attach return 503.
     private let execRunner: (any ExecRunner)?
 
-    /// portforward で (ns, podName) → podIP を引く。nil なら /portForward は 503 を返す。
+    /// Resolves (ns, podName) → podIP for port-forward. If nil, /portForward returns 503.
     private let portForwardIndex: (any PortForwardIndex)?
 
-    /// ノード+コンテナメトリクスを収集する。nil なら /metrics/resource は 503 を返す。
+    /// Collects node and container metrics. If nil, /metrics/resource returns 503.
     private let metricsProvider: (any MetricsProvider)?
 
-    /// Bearer token を Kubernetes TokenReview API で検証する。
-    /// nil の場合は認証を行わない(--auth-mode none / デフォルト。回帰防止)。
+    /// Validates Bearer tokens via the Kubernetes TokenReview API.
+    /// If nil, authentication is skipped (--auth-mode none / default; regression guard).
     private let tokenReviewer: (any TokenReviewer)?
 
-    /// SubjectAccessReview API でリソース操作の認可を判定する。
-    /// nil の場合は authenticated のみ確認(--auth-mode enforce = m9 互換)。
+    /// Determines resource operation authorization via the SubjectAccessReview API.
+    /// If nil, only the authenticated check is performed (--auth-mode enforce = m9 compatible).
     private let accessReviewer: (any AccessReviewer)?
 
-    /// Node 名。/metrics/resource の SAR で `name=<nodeName>` に使用。
+    /// Node name. Used as `name=<nodeName>` in the SAR for /metrics/resource.
     private let nodeName: String
 
-    /// TLS serving cert ホルダー。
-    /// nil の場合は generateSelfSignedCert を使う(--csr-mode off / デフォルト、回帰防止)。
+    /// TLS serving cert holder.
+    /// If nil, generateSelfSignedCert is used (--csr-mode off / default; regression guard).
     private let servingCertHolder: ServingCertHolder?
 
-    /// mTLS client cert 検証に使う cluster CA 証明書(PEM バイト列)。
-    /// nil の場合は client cert 検証を行わない(デフォルト、回帰防止)。
-    /// M11: apiserver の client cert(CN=kube-apiserver-kubelet-client)を SAR に渡すために使用。
-    /// kubeconfig の certificate-authority-data(base64 デコード後の PEM バイト列)を渡す。
+    /// Cluster CA certificate (PEM bytes) used to verify mTLS client certs.
+    /// If nil, client cert verification is skipped (default; regression guard).
+    /// M11: used to pass the apiserver client cert (CN=kube-apiserver-kubelet-client) to SAR.
+    /// Pass the certificate-authority-data from kubeconfig (base64-decoded PEM bytes).
     private let clusterCAPEMBytes: [UInt8]?
 
     public init(
@@ -121,17 +121,18 @@ public actor KubeletServer {
 
     // MARK: - Public API
 
-    /// サーバを起動する。ServiceLifecycle 管理下で runService() を呼ぶ。
+    /// Starts the server. Calls runService() under ServiceLifecycle management.
     public func start() async throws {
         let ip = config.certIP ?? primaryIPv4Address() ?? "127.0.0.1"
 
         var tlsConfig: TLSConfiguration
         if let holder = servingCertHolder {
-            // F3(CSR モード): ServingCertHolder から初期 cert を取り出し、
-            // sslContextCallback で handshake ごとに最新 cert を供給する。
-            // 自己署名生成をスキップ(renewal による TLS hot-swap が有効)。
+            // F3 (CSR mode): Retrieves the initial cert from ServingCertHolder and
+            // supplies the latest cert on each handshake via sslContextCallback.
+            // Skips self-signed cert generation (TLS hot-swap via renewal is active).
             logger.info("KubeletServer TLS via ServingCertHolder (CSR mode)", metadata: ["ip": .string(ip)])
-            // 初期 TLS 設定: holder の現在値で初期化し sslContextCallback で毎回上書き。
+            // Initial TLS configuration: initialized with the holder's current value;
+            // sslContextCallback overrides it on each handshake.
             let (initCert, initKey) = holder.currentCertAndKey()
             tlsConfig = TLSConfiguration.makeServerConfiguration(
                 certificateChain: [.certificate(initCert)],
@@ -139,8 +140,8 @@ public actor KubeletServer {
             )
             tlsConfig.sslContextCallback = holder.sslContextCallback
         } else {
-            // デフォルト(自己署名): --csr-mode off で回帰防止。
-            // additionalDNSNames が指定されている場合は SAN に追加する(N-9/N-12: マルチノード対応)。
+            // Default (self-signed): regression guard for --csr-mode off.
+            // If additionalDNSNames are specified, they are added to the SAN (N-9/N-12: multi-node support).
             let (cert, key) = try generateSelfSignedCert(
                 ip: ip,
                 additionalDNSNames: config.additionalDNSNames,
@@ -159,10 +160,10 @@ public actor KubeletServer {
             )
         }
 
-        // M11 mTLS: cluster CA が注入されている場合は client cert を任意検証する。
-        // optionalVerification = cert があれば検証、なければ素通し(後段で nil チェック)。
-        // 回帰防止: clusterCAPEMBytes == nil のときは何も変えない。
-        // clusterCAPEMBytes は kubeconfig の certificate-authority-data(PEM)を main.swift が渡す。
+        // M11 mTLS: if a cluster CA is injected, client certs are verified optionally.
+        // optionalVerification = verify if a cert is present, pass through otherwise (nil check downstream).
+        // Regression guard: leave TLS config unchanged when clusterCAPEMBytes == nil.
+        // clusterCAPEMBytes is the certificate-authority-data (PEM) from kubeconfig, passed by main.swift.
         var mtlsEnabled = false
         if let pemBytes = clusterCAPEMBytes {
             do {
@@ -189,15 +190,15 @@ public actor KubeletServer {
         }
 
         let router = buildRouter()
-        // M12 instrumentation: actor isolation 回避のため logger をローカルにキャプチャ。
+        // M12 instrumentation: capture logger locally to work around actor isolation.
         let captureLogger = logger
 
-        // M5: WebSocket (exec/attach) と通常 HTTP (logs/healthz) を同一サーバで処理する。
-        // M12 WS peer cert 修正: kubectl exec は HTTP とは別の TCP 接続で WS を張るため、
-        // additionalChannelHandlers は WS 接続に適用されない。
-        // → PeerCertCaptureTLSChannel を使い、TLS handshake 中に
-        //   additionalPeerCertificateVerificationCallback で Channel ごとに peer cert を捕捉する。
-        //   これは HTTP/WS 分岐より前(TLS レイヤー)で発火するため両接続をカバーできる。
+        // M5: WebSocket (exec/attach) and regular HTTP (logs/healthz) are served on the same server.
+        // M12 WS peer cert fix: kubectl exec opens a separate TCP connection for WebSocket,
+        // so additionalChannelHandlers are not applied to WS connections.
+        // → Use PeerCertCaptureTLSChannel to capture the peer cert per Channel during the
+        //   TLS handshake via additionalPeerCertificateVerificationCallback.
+        //   This fires before the HTTP/WS split (at the TLS layer), covering both connection types.
         let wsChannelConfig = HTTP1WebSocketUpgradeChannel.Configuration(
             http1: HTTP1Channel.Configuration(additionalChannelHandlers: []),
             ws: WebSocketServerConfiguration(
@@ -251,21 +252,21 @@ public actor KubeletServer {
         }
 
         // M4: /containerLogs/{namespace}/{pod}/{container}
-        // kubectl は GET /containerLogs/{ns}/{pod}/{container}?follow=&tailLines=&... を送る
+        // kubectl sends GET /containerLogs/{ns}/{pod}/{container}?follow=&tailLines=&...
         let podLogIndex = self.podLogIndex
         let logsBaseDir = self.logsBaseDir
         let logger = self.logger
         let tokenReviewer = self.tokenReviewer
         let accessReviewer = self.accessReviewer
-        // 認可 SAR の node name(nodes/proxy SAR で使用)
+        // Node name for the authorization SAR (used in the nodes/proxy SAR)
         let capturedNodeName = self.nodeName
 
         router.get("/containerLogs/{namespace}/{pod}/{container}") { request, context -> Response in
-            // F5: Bearer token 認証 + SAR 認可
-            // accessReviewer nil(enforce モード) → authenticated のみで通過(m9 互換)
-            // 本物の kubelet と同じ認可モデル: kubectl logs → apiserver proxy → nodes/proxy get。
-            // CN=kube-apiserver-kubelet-client の ClusterRole system:kubelet-api-admin は
-            // nodes/proxy を許可するが pods/log は不可。M11 の pods/log 設計を訂正(M12)。
+            // F5: Bearer token authentication + SAR authorization
+            // accessReviewer nil (enforce mode) → pass with authenticated check only (m9 compatible)
+            // Same authorization model as a real kubelet: kubectl logs → apiserver proxy → nodes/proxy get.
+            // ClusterRole system:kubelet-api-admin for CN=kube-apiserver-kubelet-client allows
+            // nodes/proxy but not pods/log. Corrects the pods/log design from M11 (M12).
             let ns = context.parameters.get("namespace") ?? ""
             let podName = context.parameters.get("pod") ?? ""
             let logsAttrs = ResourceAttributesQuery(
@@ -300,7 +301,7 @@ public actor KubeletServer {
 
             let containerName = context.parameters.get("container") ?? ""
 
-            // クエリパラメータ解析
+            // Parse query parameters
             let query = parseLogsQuery(request)
 
             logger.debug(
@@ -313,7 +314,7 @@ public actor KubeletServer {
                 ]
             )
 
-            // パス解決: (ns, podName) → UID
+            // Path resolution: (ns, podName) → UID
             guard let index = podLogIndex else {
                 return Response(status: .serviceUnavailable, body: .init(byteBuffer: .init(string: "log index not available\n")))
             }
@@ -326,13 +327,13 @@ public actor KubeletServer {
 
             let logFilePath = "\(baseDir)/pods/\(uid)/logs/\(containerName).log"
 
-            // previous フラグ: M4 では未実装(ローテート旧世代があれば返す、なければ 404)
+            // previous flag: not implemented in M4 (returns the rotated previous generation if available, 404 otherwise)
             if query.previous {
                 let prevPath = "\(logFilePath).1"
                 if !FileManager.default.fileExists(atPath: prevPath) {
                     return Response(status: .notFound, body: .init(byteBuffer: .init(string: "previous log not found\n")))
                 }
-                // 旧世代がある場合は通常読み込みで返す(follow 不可)
+                // If a previous generation exists, return it via a normal read (follow not supported)
                 let prevQuery = ContainerLogsQuery(
                     tailLines: query.tailLines,
                     sinceSeconds: query.sinceSeconds,
@@ -358,14 +359,14 @@ public actor KubeletServer {
                 )
             }
 
-            // ログファイルの存在確認
+            // Verify log file existence
             guard FileManager.default.fileExists(atPath: logFilePath) else {
                 return Response(status: .notFound, body: .init(byteBuffer: .init(string: "log file not found: \(containerName)\n")))
             }
 
             let reader = LogReader(logFilePath: logFilePath, logger: logger)
 
-            // non-follow: 全行を一括返却
+            // non-follow: return all lines at once
             if !query.follow {
                 let lines: [String]
                 do {
@@ -383,7 +384,7 @@ public actor KubeletServer {
             }
 
             // follow: chunked streaming
-            // Hummingbird の AsyncSequence body を使ってストリーミングする
+            // Stream using Hummingbird's AsyncSequence body
             let logStream = reader.stream(query: query)
             let responseBody = ResponseBody { writer in
                 for await line in logStream {
@@ -401,18 +402,18 @@ public actor KubeletServer {
         }
 
         // M5: /exec/{namespace}/{pod}/{container} — WebSocket v5.channel.k8s.io
-        // M5: /attach/{namespace}/{pod}/{container} — 同じブリッジを流用
+        // M5: /attach/{namespace}/{pod}/{container} — reuses the same bridge
         let execRunner = self.execRunner
         let podLogIndexForExec = self.podLogIndex
-        // M11-A: exec/attach/portforward 認可に使う reviewer を capture する。
-        // reviewer==nil(auth-mode none)では authorize が .allow を返すため素通し(回帰防止)。
+        // M11-A: capture the reviewers used for exec/attach/portforward authorization.
+        // When reviewer==nil (auth-mode none), authorize returns .allow and all requests pass through (regression guard).
         let wsTokenReviewer = self.tokenReviewer
         let wsAccessReviewer = self.accessReviewer
 
-        // shouldUpgrade クロージャ: subprotocol 判定のみ(M5 元形式に戻す)。
-        // M11-A 認可は onUpgrade 冒頭で行う。
-        // Hummingbird の WebSocket upgrade パスでは throw が 400 に潰されるため
-        // shouldUpgrade では throw しない(F1 実機検証で確認)。
+        // shouldUpgrade closure: subprotocol check only (reverted to M5 original form).
+        // M11-A authorization is performed at the start of onUpgrade.
+        // Do not throw in shouldUpgrade because throws in the Hummingbird WebSocket upgrade path
+        // are swallowed as 400 (confirmed in F1 live testing).
         func shouldUpgradeExec(request: Request, context: some RequestContext) -> RouterShouldUpgrade {
             let protocols = request.headers[.secWebSocketProtocol]?
                 .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
@@ -432,8 +433,8 @@ public actor KubeletServer {
             inbound: WebSocketInboundStream, outbound: WebSocketOutboundWriter,
             context: WebSocketRouterContext<KubeletRequestContext>
         ) async {
-            // path パターン: /{verb}/{namespace}/{pod}/{container}
-            // URI から直接パスコンポーネントを分解する
+            // Path pattern: /{verb}/{namespace}/{pod}/{container}
+            // Decompose path components directly from the URI
             let components = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
             // components[0]=verb, [1]=ns, [2]=pod, [3]=container
             let ns = components.count > 1 ? String(components[1]) : ""
@@ -448,10 +449,10 @@ public actor KubeletServer {
                 ]
             )
 
-            // M11-A: onUpgrade 冒頭で認可チェック。
-            // 認可エラー → ch3(metav1.Status)に Failure を書いて Close → return。
-            // reviewer==nil(auth-mode none)では .allow が返るため素通し(回帰防止)。
-            // M11 mTLS: peer cert(apiserver client cert)が提示された場合は CN/O を SAR に渡す。
+            // M11-A: authorization check at the start of onUpgrade.
+            // On authorization error → write Failure to ch3 (metav1.Status) and close → return.
+            // When reviewer==nil (auth-mode none), .allow is returned and the request passes through (regression guard).
+            // M11 mTLS: if a peer cert (apiserver client cert) is presented, pass CN/O to the SAR.
             let execAttrs = websocketAttrs(nodeName: capturedNodeName)
             let execDecision = await authorize(
                 headers: context.request.headers,
@@ -511,8 +512,8 @@ public actor KubeletServer {
                   shouldUpgrade: shouldUpgradeExec,
                   onUpgrade: onUpgradeExec)
 
-        // M5: /attach — stdout/stderr は CRI ログ tail で実装。
-        // stdin は vminitd に PID1 stdin 再接続 API がないため非対応 (ADR-M5-attach)。
+        // M5: /attach — stdout/stderr implemented via CRI log tail.
+        // stdin is not supported because vminitd has no API to reconnect PID1 stdin after the fact (ADR-M5-attach).
         let podLogIndexForAttach = self.podLogIndex
         let logsDirForAttach = self.logsBaseDir
 
@@ -533,8 +534,8 @@ public actor KubeletServer {
                 ]
             )
 
-            // M11-A: onUpgrade 冒頭で認可チェック。
-            // M11 mTLS: peer cert(apiserver client cert)が提示された場合は CN/O を SAR に渡す。
+            // M11-A: authorization check at the start of onUpgrade.
+            // M11 mTLS: if a peer cert (apiserver client cert) is presented, pass CN/O to the SAR.
             let attachAttrs = websocketAttrs(nodeName: capturedNodeName)
             let attachDecision = await authorize(
                 headers: context.request.headers,
@@ -578,7 +579,7 @@ public actor KubeletServer {
                 return
             }
 
-            // クエリパラメータから stdout/stderr を取得
+            // Read stdout/stderr from query parameters
             let qp = context.request.uri.queryParameters
             let wantStdout = qp.get("stdout") != "false" && qp.get("stdout") != "0"
             let wantStderr = qp.get("stderr") != "false" && qp.get("stderr") != "0"
@@ -599,10 +600,10 @@ public actor KubeletServer {
                   shouldUpgrade: shouldUpgradeExec,
                   onUpgrade: onUpgradeAttach)
 
-        // F3: /metrics/resource — Prometheus テキスト形式でノード+コンテナメトリクスを返す
-        // metrics-server は --kubelet-insecure-tls + SA token で読む。
-        // F5: Bearer token 認証 + SAR(nodes/metrics get name=<nodeName>)認可。
-        // accessReviewer nil(enforce モード) → authenticated のみで通過(m9 互換)。
+        // F3: /metrics/resource — returns node and container metrics in Prometheus text format
+        // metrics-server reads this with --kubelet-insecure-tls + SA token.
+        // F5: Bearer token authentication + SAR (nodes/metrics get name=<nodeName>) authorization.
+        // accessReviewer nil (enforce mode) → pass with authenticated check only (m9 compatible).
         let metricsProvider = self.metricsProvider
         router.get("/metrics/resource") { request, context -> Response in
             let metricsAttrs = ResourceAttributesQuery(
@@ -651,11 +652,11 @@ public actor KubeletServer {
         }
 
         // M5: /portForward/{namespace}/{pod} — SPDY/3.1+portforward.k8s.io over WebSocket
-        // kubectl はパスに /{containerPort} を付けないことがある。
-        // 実際には /portForward/{ns}/{pod} または /portForward/{ns}/{pod}/{port} の両形式が来る。
+        // kubectl may omit /{containerPort} from the path.
+        // Both /portForward/{ns}/{pod} and /portForward/{ns}/{pod}/{port} forms are expected.
         let portForwardIdx = self.portForwardIndex
 
-        // shouldUpgradePF: subprotocol 判定のみ(M5 元形式)。認可は onUpgradePF 冒頭で行う。
+        // shouldUpgradePF: subprotocol check only (M5 original form). Authorization is handled at the start of onUpgradePF.
         func shouldUpgradePF(request: Request, context: some RequestContext) -> RouterShouldUpgrade {
             let protocols = request.headers[.secWebSocketProtocol]?
                 .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
@@ -673,7 +674,7 @@ public actor KubeletServer {
             context: WebSocketRouterContext<KubeletRequestContext>
         ) async {
             let comps = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
-            // /portForward/{ns}/{pod} → comps[0]=portForward, [1]=ns, [2]=pod
+            // /portForward/{ns}/{pod} → comps[0]=portForward, [1]=ns, [2]=pod (path layout)
             let ns      = comps.count > 1 ? String(comps[1]) : ""
             let podName = comps.count > 2 ? String(comps[2]) : ""
 
@@ -682,10 +683,10 @@ public actor KubeletServer {
                 metadata: ["ns": .string(ns), "pod": .string(podName)]
             )
 
-            // M11-A: onUpgrade 冒頭で認可チェック。
-            // portforward は ch3(metav1.Status)ではなく WebSocket close で通知する
-            // (SPDY/3.1+portforward.k8s.io は ch3 status フォーマットを使わない)。
-            // 認可エラー時は即 return(upgrade 済みなので接続は切れる)。
+            // M11-A: authorization check at the start of onUpgrade.
+            // portforward notifies via WebSocket close, not via ch3 (metav1.Status)
+            // (SPDY/3.1+portforward.k8s.io does not use the ch3 status format).
+            // On authorization error, return immediately (the connection drops since the upgrade already happened).
             let pfAttrs = websocketAttrs(nodeName: capturedNodeName)
             let pfDecision = await authorize(
                 headers: context.request.headers,
@@ -734,7 +735,7 @@ public actor KubeletServer {
 
 // MARK: - Query parsing
 
-/// HTTP リクエストから `ContainerLogsQuery` を構築する。
+/// Builds a `ContainerLogsQuery` from an HTTP request.
 private func parseLogsQuery(_ request: Request) -> ContainerLogsQuery {
     let qp = request.uri.queryParameters
 
@@ -761,17 +762,17 @@ private func parseLogsQuery(_ request: Request) -> ContainerLogsQuery {
     )
 }
 
-// MARK: - WebSocket 認可ヘルパー (M11-A, M12 修正)
+// MARK: - WebSocket authorization helper (M11-A, M12 fix)
 
-/// exec/attach/portforward の WebSocket upgrade で使う `ResourceAttributesQuery` を組み立てる。
+/// Builds the `ResourceAttributesQuery` used during WebSocket upgrade for exec/attach/portforward.
 ///
-/// 本物の kubelet と同じ認可モデル:
-///   kubectl exec/attach/pf → apiserver → nodes/proxy get(kubelet endpoint)
-/// CN=kube-apiserver-kubelet-client の ClusterRole system:kubelet-api-admin は
-/// nodes/proxy を許可しているが pods/exec・pods/attach 等は不可。
-/// M11 の pods/<sub> create 設計を nodes/proxy get に訂正(M12)。
+/// Same authorization model as a real kubelet:
+///   kubectl exec/attach/pf → apiserver → nodes/proxy get (kubelet endpoint)
+/// ClusterRole system:kubelet-api-admin for CN=kube-apiserver-kubelet-client allows
+/// nodes/proxy but not pods/exec, pods/attach, etc.
+/// Corrects the pods/<sub> create design from M11 to nodes/proxy get (M12).
 ///
-/// テスト可能な純粋関数として切り出す。
+/// Extracted as a pure function for testability.
 func websocketAttrs(nodeName: String) -> ResourceAttributesQuery {
     ResourceAttributesQuery(
         verb: "get",
@@ -783,9 +784,9 @@ func websocketAttrs(nodeName: String) -> ResourceAttributesQuery {
 
 // MARK: - Exec query parsing
 
-/// HTTP/WebSocket リクエストから `ExecParams` を構築する。
-/// kubectl exec は query string で command を繰り返しキーとして渡す。
-/// S3 と同じ formDecode を使う。
+/// Builds `ExecParams` from an HTTP/WebSocket request.
+/// kubectl exec passes command as repeated keys in the query string.
+/// Uses formDecode, the same as S3.
 func formDecode(_ s: Substring) -> String {
     let plusReplaced = s.replacingOccurrences(of: "+", with: "%20")
     return plusReplaced.removingPercentEncoding ?? String(s)
@@ -823,19 +824,19 @@ func parseExecQuery(_ request: Request, containerName: String) -> ExecParams {
 
 // MARK: - Exec bridge
 
-/// v5.channel.k8s.io WebSocket ↔ shim Exec ストリーム のブリッジ。
+/// Bridge between the v5.channel.k8s.io WebSocket and the shim Exec stream.
 ///
-/// 上り (WebSocket → shim):
-///   ch0(stdin) → ExecClientEvent.stdin
-///   ch4(resize) → ExecClientEvent.resize
-///   ch255(StreamClose stdin) → ExecClientEvent.stdinClose
+/// Uplink (WebSocket → shim):
+///   ch0 (stdin)             → ExecClientEvent.stdin
+///   ch4 (resize)            → ExecClientEvent.resize
+///   ch255 (StreamClose stdin) → ExecClientEvent.stdinClose
 ///
-/// 下り (shim → WebSocket):
-///   ExecServerEvent.stdout → ch1
-///   ExecServerEvent.stderr → ch2
+/// Downlink (shim → WebSocket):
+///   ExecServerEvent.stdout   → ch1
+///   ExecServerEvent.stderr   → ch2
 ///   ExecServerEvent.exitCode → ch3 (metav1.Status)
 ///
-/// クライアント切断時は ExecSession.cancel() でプロセスを kill する。
+/// On client disconnect, kill the process via ExecSession.cancel().
 private func runExecBridge(
     uid: String,
     params: ExecParams,
@@ -860,7 +861,7 @@ private func runExecBridge(
         ]
     )
 
-    // 上り: WebSocket → shim (別 Task で並行受信)
+    // Uplink: WebSocket → shim (concurrent receive in a separate Task)
     let inboundTask = Task {
         do {
             for try await msg in inbound {
@@ -882,14 +883,14 @@ private func runExecBridge(
                 }
             }
         } catch {
-            // クライアント切断
+            // client disconnected
         }
         await session.cancel()
     }
 
     defer { inboundTask.cancel() }
 
-    // 下り: shim → WebSocket
+    // Downlink: shim → WebSocket
     for await event in session.serverEvents {
         switch event {
         case .stdout(let data):
@@ -914,32 +915,32 @@ private func runExecBridge(
 
 // MARK: - Self-signed certificate generation
 
-/// openssl コマンドで自己署名証明書を生成して返す。
+/// Generates and returns a self-signed certificate using the openssl command.
 ///
 /// - Parameters:
-///   - ip: 証明書の SAN に含める主 IP アドレス。
-///   - additionalDNSNames: 追加する DNS SAN エントリ(マルチノード時の全ノード名など)。
-///   - validDays: 証明書の有効日数。
+///   - ip: Primary IP address to include in the certificate SAN.
+///   - additionalDNSNames: Additional DNS SAN entries (e.g., all node names for multi-node setups).
+///   - validDays: Number of days the certificate is valid.
 func generateSelfSignedCert(
     ip: String,
     additionalDNSNames: [String] = [],
     validDays: Int = 3650
 ) throws -> (cert: NIOSSLCertificate, key: NIOSSLPrivateKey) {
-    // UUID を使ってユニークな一時ファイル名を生成する。
-    // swift-testing は並行実行するため固定名だと複数テストが同じファイルに
-    // 書き込んで cert/key が不整合になる(flaky 原因)。
+    // Generate unique temporary file names using UUID.
+    // swift-testing runs tests concurrently, so fixed names could cause multiple tests to
+    // write to the same file, resulting in cert/key mismatches (source of flakiness).
     let tmpDir = FileManager.default.temporaryDirectory
     let unique = UUID().uuidString
     let keyPath  = tmpDir.appendingPathComponent("kanata-kubelet-key-\(unique).pem").path
     let certPath = tmpDir.appendingPathComponent("kanata-kubelet-cert-\(unique).pem").path
 
-    // cert/key を読み込んだ後に一時ファイルを削除する。
+    // Delete temporary files after reading cert/key.
     defer {
         try? FileManager.default.removeItem(atPath: keyPath)
         try? FileManager.default.removeItem(atPath: certPath)
     }
 
-    // SAN エントリを構築する。追加 DNS 名は先頭 DNS: を付与して連結する。
+    // Build SAN entries. Prepend "DNS:" to each additional DNS name before joining.
     var sanParts = ["IP:\(ip)", "IP:127.0.0.1"]
     for dns in additionalDNSNames where !dns.isEmpty {
         sanParts.append("DNS:\(dns)")

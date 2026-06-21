@@ -5,14 +5,14 @@ import Logging
 
 // MARK: - TokenReviewResult
 
-/// Kubernetes TokenReview API の結果。
+/// Result of the Kubernetes TokenReview API.
 public struct TokenReviewResult: Sendable {
     public let authenticated: Bool
-    /// 認証されたユーザー名("system:serviceaccount:kube-system:metrics-server" 等)。
-    /// `authenticated` が false のとき nil。
+    /// Authenticated username (e.g., "system:serviceaccount:kube-system:metrics-server").
+    /// nil when `authenticated` is false.
     public let username: String?
-    /// 認証されたユーザーが属するグループ("system:serviceaccounts" 等)。
-    /// `authenticated` が false のとき空配列。
+    /// Groups the authenticated user belongs to (e.g., "system:serviceaccounts").
+    /// Empty array when `authenticated` is false.
     public let groups: [String]
 
     public init(authenticated: Bool, username: String?, groups: [String] = []) {
@@ -24,20 +24,20 @@ public struct TokenReviewResult: Sendable {
 
 // MARK: - TokenReviewer
 
-/// Kubernetes TokenReview API でトークンを検証するプロトコル。
+/// Protocol for validating tokens via the Kubernetes TokenReview API.
 ///
-/// テスト用スタブと本番の KubeTokenReviewer を同一 DI ポイントで差し替える。
+/// Allows swapping between a test stub and the production KubeTokenReviewer at the same DI point.
 public protocol TokenReviewer: Sendable {
     func review(token: String) async -> TokenReviewResult
 }
 
 // MARK: - KubeTokenReviewer
 
-/// Kubernetes TokenReview API (POST /apis/authentication.k8s.io/v1/tokenreviews) を呼び出す
-/// 本番実装。
+/// Production implementation that calls the Kubernetes TokenReview API
+/// (POST /apis/authentication.k8s.io/v1/tokenreviews).
 ///
-/// SHA256(token) → TokenReviewResult の短期キャッシュ(TTL 10s)で同一トークンの
-/// 連続リクエストによる API 過負荷を防ぐ。
+/// Short-lived cache of SHA256(token) → TokenReviewResult (TTL 10s) prevents
+/// API overload from consecutive requests with the same token.
 public actor KubeTokenReviewer: TokenReviewer {
 
     // MARK: - Types
@@ -53,7 +53,7 @@ public actor KubeTokenReviewer: TokenReviewer {
     private let logger: Logger
     private let ttl: TimeInterval
 
-    /// SHA256(token hex) → CacheEntry
+    /// SHA256(token hex) → CacheEntry cache
     private var cache: [String: CacheEntry] = [:]
 
     // MARK: - Init
@@ -73,22 +73,22 @@ public actor KubeTokenReviewer: TokenReviewer {
     public func review(token: String) async -> TokenReviewResult {
         let cacheKey = sha256Hex(token)
 
-        // キャッシュヒット確認
+        // Check cache hit
         if let entry = cache[cacheKey], entry.expiresAt > Date() {
             logger.debug("TokenReviewer: cache hit", metadata: ["key": .string(String(cacheKey.prefix(8)))])
             return entry.result
         }
 
-        // キャッシュミス → TokenReview API 呼び出し
+        // Cache miss → call TokenReview API
         let result = await callTokenReview(token: token)
 
-        // キャッシュ更新
+        // Update cache
         cache[cacheKey] = CacheEntry(
             result: result,
             expiresAt: Date().addingTimeInterval(ttl)
         )
 
-        // 期限切れエントリを掃除(サイズ無制限防止)
+        // Evict expired entries (prevent unbounded growth)
         let now = Date()
         cache = cache.filter { $0.value.expiresAt > now }
 

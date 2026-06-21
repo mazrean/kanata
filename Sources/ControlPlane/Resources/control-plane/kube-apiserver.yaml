@@ -38,8 +38,8 @@ spec:
     - --service-cluster-ip-range=10.96.0.0/12
     - --tls-cert-file=/etc/kubernetes/pki/apiserver.crt
     - --tls-private-key-file=/etc/kubernetes/pki/apiserver.key
-    # etcd 側の heartbeat/election 緩和に合わせ、ヘルスチェック猶予を延長
-    - --etcd-healthcheck-timeout=15s  # default 2s → 15s: /readyz etcd-readiness 誤 fail 吸収
+    # Extend the health check grace period to match the etcd heartbeat/election relaxation.
+    - --etcd-healthcheck-timeout=15s  # default 2s → 15s: absorbs spurious /readyz etcd-readiness failures
     livenessProbe:
       failureThreshold: 8
       httpGet:
@@ -51,13 +51,13 @@ spec:
       periodSeconds: 10
       timeoutSeconds: 15
     readinessProbe:
-      failureThreshold: 6   # 3 → 6: periodSeconds=5 と合わせて 30秒猶予(負荷スパイク誤検知抑制)
+      failureThreshold: 6   # 3 → 6: combined with periodSeconds=5 gives 30 s grace (suppresses false positives under load spikes)
       httpGet:
         host: {{CP_APISERVER_IP}}
         path: /readyz
         port: 6443
         scheme: HTTPS
-      periodSeconds: 5      # 1 → 5: 高頻度ポーリングによる CPU 圧迫を軽減
+      periodSeconds: 5      # 1 → 5: reduces CPU pressure from high-frequency polling
       timeoutSeconds: 15
     resources:
       requests:

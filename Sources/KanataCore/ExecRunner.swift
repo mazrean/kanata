@@ -2,19 +2,19 @@ import Foundation
 
 // MARK: - ExecParams
 
-/// KubeletServer が /exec, /attach エンドポイントから受け取る実行パラメータ。
+/// Execution parameters received by KubeletServer from /exec and /attach endpoints.
 public struct ExecParams: Sendable {
-    /// 対象コンテナ ID (= K8s container name)
+    /// Target container ID (= Kubernetes container name)
     public let containerName: String
-    /// 実行するコマンドとその引数 (kubectl exec の --command/-c に対応)
+    /// Command and arguments to execute (corresponds to kubectl exec --command / -c)
     public let command: [String]
-    /// PTY を割り当てるか (kubectl exec -t / -it)
+    /// Whether to allocate a PTY (kubectl exec -t / -it)
     public let tty: Bool
-    /// stdin を接続するか
+    /// Whether to attach stdin
     public let stdin: Bool
-    /// stdout を接続するか
+    /// Whether to attach stdout
     public let stdout: Bool
-    /// stderr を接続するか
+    /// Whether to attach stderr
     public let stderr: Bool
 
     public init(
@@ -36,7 +36,7 @@ public struct ExecParams: Sendable {
 
 // MARK: - ExecServerEvent
 
-/// shim Exec RPC の下り(サーバ→クライアント)イベント。
+/// Downstream (server → client) events for the shim Exec RPC.
 public enum ExecServerEvent: Sendable {
     case stdout(Data)
     case stderr(Data)
@@ -45,7 +45,7 @@ public enum ExecServerEvent: Sendable {
 
 // MARK: - ExecClientEvent
 
-/// KubeletServer が WebSocket から受け取り shim に転送する上り(クライアント→サーバ)イベント。
+/// Upstream (client → server) events that KubeletServer receives from WebSocket and forwards to the shim.
 public enum ExecClientEvent: Sendable {
     case stdin(Data)
     case resize(rows: UInt32, cols: UInt32)
@@ -54,30 +54,30 @@ public enum ExecClientEvent: Sendable {
 
 // MARK: - ExecSession
 
-/// shim Exec RPC のセッションを抽象化する。
+/// Abstracts a shim Exec RPC session.
 ///
-/// - `serverEvents`: shim からの出力(stdout / stderr / exit code)を流す AsyncStream。
-/// - `send(_:)`: stdin / resize / stdinClose を shim に送る。
-/// - `cancel()`: セッションを強制終了する(クライアント切断時など)。
+/// - `serverEvents`: AsyncStream that delivers output from the shim (stdout / stderr / exit code).
+/// - `send(_:)`: Sends stdin / resize / stdinClose events to the shim.
+/// - `cancel()`: Forcibly terminates the session (e.g., on client disconnect).
 public protocol ExecSession: Sendable {
-    /// shim からの出力イベントを流す。exit code を受信したら終了する。
+    /// Streams output events from the shim. Terminates after receiving an exit code.
     var serverEvents: AsyncStream<ExecServerEvent> { get }
 
-    /// クライアント側イベントを shim に送る。
+    /// Sends a client-side event to the shim.
     func send(_ event: ExecClientEvent) async
 
-    /// セッションをキャンセルする(shim プロセスを kill)。
+    /// Cancels the session (kills the shim process).
     func cancel() async
 }
 
 // MARK: - ExecRunner
 
-/// KubeletServer が /exec + /attach エンドポイントで shim Exec RPC を呼ぶためのプロトコル。
+/// Protocol used by KubeletServer to call the shim Exec RPC from /exec and /attach endpoints.
 ///
-/// `PodRuntime` が実装し、KanataCore を介して KubeletServer に依存注入する。
-/// PodLogIndex と同じパターン。
+/// Implemented by `PodRuntime` and dependency-injected into KubeletServer via KanataCore.
+/// Same pattern as PodLogIndex.
 public protocol ExecRunner: Sendable {
-    /// 指定 UID の shim に対して exec セッションを開始する。
-    /// shim が見つからなければ `nil` を返す。
+    /// Starts an exec session against the shim with the given UID.
+    /// Returns `nil` if the shim is not found.
     func startExec(podUID: String, params: ExecParams) async throws -> (any ExecSession)?
 }

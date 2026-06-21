@@ -1,22 +1,22 @@
 // Sources/GatewayVM/ServiceStatusReconciler.swift
 //
-// クラウドコントローラ相当。type=LoadBalancer の Service に VIP を採番し、
-// status.loadBalancer.ingress に書き戻す。
+// Cloud controller equivalent. Allocates VIPs for type=LoadBalancer Services
+// and writes them back to status.loadBalancer.ingress.
 //
-// 責務:
-//   - ServiceInformer からのイベントを購読する
-//   - status.loadBalancer.ingress が空の LoadBalancer Service を見つけたら
-//     VIPAllocator から未使用 VIP を採番する
-//   - /api/v1/namespaces/<ns>/services/<name>/status に
-//     strategic-merge-patch で書き戻す (NodeController パターン: 409 リトライ)
-//   - Service 削除時は VIP を解放してプールに戻す
-//   - 既に VIP 採番済み (status.loadBalancer.ingress 設定済み) の Service は冪等スキップ
+// Responsibilities:
+//   - Subscribe to events from ServiceInformer.
+//   - When a LoadBalancer Service has an empty status.loadBalancer.ingress,
+//     allocate an unused VIP from VIPAllocator.
+//   - Write back to /api/v1/namespaces/<ns>/services/<name>/status
+//     via strategic-merge-patch (NodeController pattern: retry on 409).
+//   - Release the VIP back to the pool on Service deletion.
+//   - Idempotently skip Services that already have a VIP (status.loadBalancer.ingress set).
 //
-// スコープ外:
-//   - gateway VM への VIP 付与 (ip addr add) ← B1a(ProxyReconciler) 担当
-//   - nft DNAT ルール生成 ← ProxyReconciler 担当
+// Out of scope:
+//   - Assigning VIPs to gateway VMs (ip addr add) — handled by B1a (ProxyReconciler)
+//   - nft DNAT rule generation — handled by ProxyReconciler
 //
-// 参照: docs/adr/ADR-0024-loadbalancer-vip.md (未作成; 実装先行)
+// See: docs/adr/ADR-0024-loadbalancer-vip.md (not yet created; implementation ahead of doc)
 
 import Foundation
 import KanataCore
@@ -33,26 +33,26 @@ enum ServiceStatusReconcilerError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case .vipPoolExhausted:
-            return "ServiceStatusReconciler: VIP プールが枯渇しました"
+            return "ServiceStatusReconciler: VIP pool exhausted"
         case .missingResourceVersion(let ns, let name):
-            return "ServiceStatusReconciler: resourceVersion が取得できません (\(ns)/\(name))"
+            return "ServiceStatusReconciler: could not obtain resourceVersion (\(ns)/\(name))"
         case .patchFailed(let ns, let name, let code):
-            return "ServiceStatusReconciler: status PATCH が失敗 (\(ns)/\(name)) statusCode=\(code)"
+            return "ServiceStatusReconciler: status PATCH failed (\(ns)/\(name)) statusCode=\(code)"
         }
     }
 }
 
 // MARK: - ServiceStatusReconciler
 
-/// LoadBalancer VIP ライフサイクルを管理する actor (クラウドコントローラ相当)。
+/// Actor managing the LoadBalancer VIP lifecycle (cloud controller equivalent).
 ///
-/// - `run()` を呼ぶと ServiceInformer を起動し、イベント駆動で VIP 採番・解放を行う。
-/// - 起動は C1(結線)担当が `Task { await reconciler.run() }` で行う。
-/// - `subnet` / `vipStart` / `vipEnd` は init で受け取り、VIPAllocator に渡す。
+/// - Calling `run()` starts the ServiceInformer and performs event-driven VIP allocation/release.
+/// - Startup is performed by the C1 (wiring) owner as: `Task { await reconciler.run() }`.
+/// - `subnet`, `vipStart`, and `vipEnd` are accepted in init and forwarded to VIPAllocator.
 ///
-/// ## status PATCH フォーマット
+/// ## status PATCH format
 ///
-/// path: `GET /api/v1/namespaces/<ns>/services/<name>` → resourceVersion 取得
+/// path: `GET /api/v1/namespaces/<ns>/services/<name>` → obtain resourceVersion
 ///       `PATCH /api/v1/namespaces/<ns>/services/<name>/status`
 /// content-type: `application/strategic-merge-patch+json`
 /// body:
@@ -67,50 +67,50 @@ enum ServiceStatusReconcilerError: Error, CustomStringConvertible {
 /// }
 /// ```
 ///
-/// 409 Conflict が返った場合は GET → PATCH を最大 5 回リトライする。
+/// On 409 Conflict, retries GET → PATCH up to 5 times.
 public actor ServiceStatusReconciler {
 
-    // MARK: - 依存
+    // MARK: - Dependencies
 
     private let serviceClient: any K8sServiceClient
     private let rawRestClient: any RawRestClient
     private let logger: Logger
 
-    /// VIP 集合が変化した (採番/解放) 後に呼ばれるコールバック。
-    /// control-plane gateway への ip addr add (B1a) を繋ぐために C1(結線) が渡す。
-    /// デフォルト nil = 後方互換 (コールバックなし)。
+    /// Callback invoked after the VIP set changes (allocation or release).
+    /// Passed by C1 (wiring) to wire up ip addr add on the control-plane gateway (B1a).
+    /// Default nil = no callback (backward compatibility).
     private let onVIPsChanged: (@Sendable ([String]) async -> Void)?
 
-    // MARK: - 状態
+    // MARK: - State
 
-    /// VIP 採番器
+    /// VIP allocator
     private var vipAllocator: VIPAllocator
 
-    /// Service UID → 採番済み VIP のマッピング
-    /// 削除時の解放と冪等チェックに使う
+    /// Mapping of Service UID → allocated VIP.
+    /// Used for release tracking on deletion and idempotency checks.
     private var uidToVIP: [String: String] = [:]
 
-    // MARK: - AsyncStream ハンドル
+    // MARK: - AsyncStream handles
 
     private let serviceStream: AsyncStream<ServiceWatchEvent>
     private let serviceInformer: ServiceInformer
 
-    // MARK: - 定数
+    // MARK: - Constants
 
     private static let maxRetries = 5
 
     // MARK: - init
 
     /// - Parameters:
-    ///   - serviceClient:   K8s Service API クライアント (list + watch)
-    ///   - rawRestClient:   status PATCH 用の raw REST クライアント
-    ///   - subnet:          podSubnet 文字列 ("192.168.<N>.0" 形式)
-    ///   - vipStart:        VIP プール末尾オクテットの開始値 (デフォルト: 200)
-    ///   - vipEnd:          VIP プール末尾オクテットの終了値 (デフォルト: 250)
-    ///   - onVIPsChanged:   VIP 集合が変化したとき現在の全 VIP リストで呼ばれるコールバック。
-    ///                      nil(デフォルト)なら何もしない(後方互換)。
-    ///                      C1(結線) は control-plane gateway への applyVirtualIPs を渡す。
-    ///   - logger:          ロガー
+    ///   - serviceClient:   K8s Service API client (list + watch)
+    ///   - rawRestClient:   Raw REST client for status PATCH
+    ///   - subnet:          podSubnet string (format: "192.168.<N>.0")
+    ///   - vipStart:        Start value of the VIP pool last octet (default: 200)
+    ///   - vipEnd:          End value of the VIP pool last octet (default: 250)
+    ///   - onVIPsChanged:   Callback invoked with the current full VIP list when the VIP set changes.
+    ///                      nil (default) = no-op (backward compatible).
+    ///                      C1 (wiring) passes applyVirtualIPs on the control-plane gateway.
+    ///   - logger:          Logger
     public init(
         serviceClient: any K8sServiceClient,
         rawRestClient: any RawRestClient,
@@ -125,7 +125,7 @@ public actor ServiceStatusReconciler {
         self.onVIPsChanged = onVIPsChanged
         self.vipAllocator = VIPAllocator(subnet: subnet, start: vipStart, end: vipEnd)
 
-        // ServiceInformer 用のストリームを用意する
+        // Set up the stream for ServiceInformer.
         var continuation: AsyncStream<ServiceWatchEvent>.Continuation!
         let stream = AsyncStream<ServiceWatchEvent> { continuation = $0 }
         self.serviceStream = stream
@@ -140,9 +140,9 @@ public actor ServiceStatusReconciler {
 
     // MARK: - Public API
 
-    /// 制御ループを起動する。Task がキャンセルされるまで実行し続ける。
+    /// Starts the control loop. Runs until the Task is cancelled.
     ///
-    /// C1(結線)担当は以下のように呼ぶ:
+    /// Called by the C1 (wiring) owner as:
     /// ```swift
     /// Task { await serviceStatusReconciler.run() }
     /// ```
@@ -150,11 +150,11 @@ public actor ServiceStatusReconciler {
         logger.info("ServiceStatusReconciler: starting")
 
         await withTaskGroup(of: Void.self) { group in
-            // 子タスク 1: ServiceInformer の list+watch ループ
+            // Child task 1: ServiceInformer list+watch loop
             group.addTask { [self] in
                 await serviceInformer.run()
             }
-            // 子タスク 2: イベント駆動 reconcile ループ
+            // Child task 2: event-driven reconcile loop
             group.addTask { [self] in
                 await eventLoop()
             }
@@ -163,7 +163,7 @@ public actor ServiceStatusReconciler {
         logger.info("ServiceStatusReconciler: stopped")
     }
 
-    // MARK: - Private: イベントループ
+    // MARK: - Private: event loop
 
     private func eventLoop() async {
         for await event in serviceStream {
@@ -183,21 +183,21 @@ public actor ServiceStatusReconciler {
         }
     }
 
-    // MARK: - Private: 個別 reconcile
+    // MARK: - Private: individual reconcile handlers
 
-    /// Service 追加: type=LoadBalancer で status 未設定なら VIP を採番・書き戻す。
+    /// Service added: allocate and write back a VIP if type=LoadBalancer and status is not yet set.
     private func reconcileAdded(_ svc: core.v1.Service) async {
         guard isLoadBalancer(svc) else { return }
         guard let uid = svc.metadata?.uid else { return }
 
-        // 既に自分が採番済みならスキップ (relist 後の重複 added に対する冪等)
+        // Skip if we already allocated a VIP (idempotency against duplicate added events after relist).
         if uidToVIP[uid] != nil { return }
 
-        // status 設定済み (他のコントローラが先に書いた場合) もスキップ
+        // Also skip if status is already set (another controller wrote it first).
         if let existing = existingVIP(svc) {
-            // 採番済みとして記録しておく (解放追跡のため)
+            // Record as allocated so it can be tracked for release.
             uidToVIP[uid] = existing
-            logger.debug("ServiceStatusReconciler: VIP 設定済みを検知、追跡登録",
+            logger.debug("ServiceStatusReconciler: detected pre-existing VIP, registering for tracking",
                          metadata: [
                              "namespace": .string(svc.metadata?.namespace ?? ""),
                              "name": .string(svc.metadata?.name ?? ""),
@@ -209,43 +209,43 @@ public actor ServiceStatusReconciler {
         await allocateAndPatch(svc)
     }
 
-    /// Service 更新: type=LoadBalancer に変わった場合や status が消えた場合を再処理。
+    /// Service modified: re-handle when type changed to LoadBalancer or status was cleared.
     private func reconcileModified(_ svc: core.v1.Service) async {
         guard let uid = svc.metadata?.uid else { return }
 
         if !isLoadBalancer(svc) {
-            // LoadBalancer でなくなった場合は採番済み VIP を解放
+            // Release the allocated VIP when the type is no longer LoadBalancer.
             if let vip = uidToVIP.removeValue(forKey: uid) {
                 vipAllocator.release(vip)
-                logger.info("ServiceStatusReconciler: type 変更で VIP 解放",
+                logger.info("ServiceStatusReconciler: VIP released due to type change",
                             metadata: [
                                 "uid": .string(uid),
                                 "vip": .string(vip),
                             ])
-                // VIP 解放後: gateway へ変化を通知する
+                // After VIP release: notify gateway of the change.
                 await notifyVIPsChanged()
             }
             return
         }
 
-        // 採番済みの場合は status が保持されているか確認する
+        // When already allocated, verify that status still holds the VIP.
         if let vip = uidToVIP[uid] {
-            // status に VIP が設定されていれば冪等スキップ
+            // Idempotency skip if VIP is still present in status.
             if let current = existingVIP(svc), current == vip { return }
-            // status が消えていたら再書き込み
-            logger.info("ServiceStatusReconciler: status が消えたため再 PATCH",
+            // Re-write if status was cleared.
+            logger.info("ServiceStatusReconciler: status cleared, re-PATCHing",
                         metadata: [
                             "namespace": .string(svc.metadata?.namespace ?? ""),
                             "name": .string(svc.metadata?.name ?? ""),
                             "vip": .string(vip),
                         ])
             await patchStatus(svc: svc, vip: vip)
-            // VIP 集合は不変だが gateway の収束を担保するため冪等に通知する (M3)
+            // The VIP set is unchanged, but notify idempotently to guarantee gateway convergence (M3).
             await notifyVIPsChanged()
             return
         }
 
-        // 未採番 (LoadBalancer に変わったタイミング) → 採番・書き戻し
+        // Not yet allocated (type just changed to LoadBalancer) → allocate and write back.
         if existingVIP(svc) == nil {
             await allocateAndPatch(svc)
         } else if let existing = existingVIP(svc) {
@@ -253,25 +253,25 @@ public actor ServiceStatusReconciler {
         }
     }
 
-    /// Service 削除: 採番済み VIP を解放する。
+    /// Service deleted: release the allocated VIP.
     private func reconcileDeleted(_ svc: core.v1.Service) async {
         guard let uid = svc.metadata?.uid else { return }
         if let vip = uidToVIP.removeValue(forKey: uid) {
             vipAllocator.release(vip)
-            logger.info("ServiceStatusReconciler: VIP 解放",
+            logger.info("ServiceStatusReconciler: VIP released",
                         metadata: [
                             "namespace": .string(svc.metadata?.namespace ?? ""),
                             "name": .string(svc.metadata?.name ?? ""),
                             "uid": .string(uid),
                             "vip": .string(vip),
                         ])
-            // VIP 解放後: gateway へ VIP セットの変化を通知する
-            // unstructured Task を廃止し、構造化並行性の中で直接 await する
+            // After VIP release: notify gateway of the VIP set change.
+            // Replaced unstructured Task with a direct await inside structured concurrency.
             await notifyVIPsChanged()
         }
     }
 
-    // MARK: - Private: VIP 採番 + status PATCH
+    // MARK: - Private: VIP allocation + status PATCH
 
     private func allocateAndPatch(_ svc: core.v1.Service) async {
         guard let uid = svc.metadata?.uid else { return }
@@ -279,12 +279,12 @@ public actor ServiceStatusReconciler {
         let name = svc.metadata?.name ?? ""
 
         guard let vip = vipAllocator.allocate() else {
-            logger.error("ServiceStatusReconciler: VIP プールが枯渇",
+            logger.error("ServiceStatusReconciler: VIP pool exhausted",
                          metadata: ["namespace": .string(ns), "name": .string(name)])
             return
         }
 
-        logger.info("ServiceStatusReconciler: VIP 採番",
+        logger.info("ServiceStatusReconciler: VIP allocated",
                     metadata: [
                         "namespace": .string(ns),
                         "name": .string(name),
@@ -295,12 +295,12 @@ public actor ServiceStatusReconciler {
 
         await patchStatus(svc: svc, vip: vip)
 
-        // VIP 採番後: gateway へ VIP セットの変化を通知する
+        // After VIP allocation: notify gateway of the VIP set change.
         await notifyVIPsChanged()
     }
 
-    /// status.loadBalancer.ingress を PATCH する。
-    /// NodeController パターン: GET で resourceVersion を取得し、PATCH。409 なら最大 5 回リトライ。
+    /// PATCHes status.loadBalancer.ingress.
+    /// NodeController pattern: GET to obtain resourceVersion, then PATCH. Retries up to 5 times on 409.
     private func patchStatus(svc: core.v1.Service, vip: String) async {
         let ns = svc.metadata?.namespace ?? "default"
         let name = svc.metadata?.name ?? ""
@@ -311,7 +311,7 @@ public actor ServiceStatusReconciler {
 
         for attempt in 1...Self.maxRetries {
             do {
-                // GET で最新 resourceVersion を取得する
+                // GET to obtain the latest resourceVersion.
                 let getResp = try await rawRestClient.get(path: getPath)
                 guard (200..<300).contains(getResp.statusCode),
                       let body = getResp.body,
@@ -319,21 +319,21 @@ public actor ServiceStatusReconciler {
                       let meta = json["metadata"] as? [String: Any],
                       let rv = meta["resourceVersion"] as? String
                 else {
-                    logger.warning("ServiceStatusReconciler: GET resourceVersion 取得失敗",
+                    logger.warning("ServiceStatusReconciler: failed to obtain resourceVersion from GET",
                                    metadata: [
                                        "namespace": .string(ns),
                                        "name": .string(name),
                                        "attempt": .stringConvertible(attempt),
                                    ])
-                    // リトライしない (Service が消えた可能性)
-                    // 採番済み VIP を解放し、gateway へ VIP セットの変化を通知する
+                    // Do not retry (the Service may have been deleted).
+                    // Release the allocated VIP and notify the gateway of the VIP set change.
                     vipAllocator.release(vip)
                     uidToVIP.removeValue(forKey: uid)
                     await notifyVIPsChanged()
                     return
                 }
 
-                // PATCH ボディを構築する
+                // Build the PATCH body.
                 // content-type: application/strategic-merge-patch+json
                 let patchBody: [String: Any] = [
                     "metadata": ["resourceVersion": rv],
@@ -352,17 +352,17 @@ public actor ServiceStatusReconciler {
                 )
 
                 if patchResp.statusCode == 409 {
-                    // Conflict: 次の試行で再 GET する
-                    logger.debug("ServiceStatusReconciler: PATCH 409 Conflict、リトライ",
+                    // Conflict: re-GET on the next attempt.
+                    logger.debug("ServiceStatusReconciler: PATCH 409 Conflict, retrying",
                                  metadata: [
                                      "namespace": .string(ns),
                                      "name": .string(name),
                                      "attempt": .stringConvertible(attempt),
                                  ])
                     if attempt < Self.maxRetries { continue }
-                    logger.error("ServiceStatusReconciler: PATCH リトライ上限超過",
+                    logger.error("ServiceStatusReconciler: PATCH retry limit exceeded",
                                  metadata: ["namespace": .string(ns), "name": .string(name)])
-                    // 採番したが永続化できなかったので VIP を解放し、gateway へ変化を通知する
+                    // VIP was allocated but could not be persisted; release it and notify the gateway.
                     vipAllocator.release(vip)
                     uidToVIP.removeValue(forKey: uid)
                     await notifyVIPsChanged()
@@ -371,7 +371,7 @@ public actor ServiceStatusReconciler {
 
                 guard (200..<300).contains(patchResp.statusCode) else {
                     let bodyStr = patchResp.body.flatMap { String(data: $0, encoding: .utf8) } ?? "(empty)"
-                    logger.error("ServiceStatusReconciler: PATCH 失敗",
+                    logger.error("ServiceStatusReconciler: PATCH failed",
                                  metadata: [
                                      "namespace": .string(ns),
                                      "name": .string(name),
@@ -381,7 +381,7 @@ public actor ServiceStatusReconciler {
                     return
                 }
 
-                logger.info("ServiceStatusReconciler: status.loadBalancer.ingress を書き戻し完了",
+                logger.info("ServiceStatusReconciler: status.loadBalancer.ingress write-back succeeded",
                             metadata: [
                                 "namespace": .string(ns),
                                 "name": .string(name),
@@ -391,7 +391,7 @@ public actor ServiceStatusReconciler {
                 return
 
             } catch {
-                logger.error("ServiceStatusReconciler: PATCH 中にエラー",
+                logger.error("ServiceStatusReconciler: error during PATCH",
                              metadata: [
                                  "namespace": .string(ns),
                                  "name": .string(name),
@@ -403,22 +403,22 @@ public actor ServiceStatusReconciler {
         }
     }
 
-    // MARK: - Private: ヘルパ
+    // MARK: - Private: helpers
 
-    /// Service の type が LoadBalancer かどうか判定する。
+    /// Returns true if the Service type is LoadBalancer.
     private func isLoadBalancer(_ svc: core.v1.Service) -> Bool {
         svc.spec?.type == "LoadBalancer"
     }
 
-    /// status.loadBalancer.ingress の先頭 IP を返す。設定されていなければ nil。
+    /// Returns the first IP in status.loadBalancer.ingress, or nil if not set.
     private func existingVIP(_ svc: core.v1.Service) -> String? {
         svc.status?.loadBalancer?.ingress?.first?.ip
     }
 
-    // MARK: - Private: VIP 変化通知
+    // MARK: - Private: VIP change notification
 
-    /// 現在の全 VIP リストを onVIPsChanged コールバックに渡す。
-    /// VIP 採番 / 解放後に呼ぶこと (actor 隔離内での呼び出しなのでコピーは安全)。
+    /// Passes the current full VIP list to the onVIPsChanged callback.
+    /// Call this after VIP allocation or release (copy is safe as this runs inside actor isolation).
     private func notifyVIPsChanged() async {
         guard let callback = onVIPsChanged else { return }
         let currentVIPs = Array(uidToVIP.values)

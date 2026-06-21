@@ -1,31 +1,31 @@
 // Sources/ClusterManager/ExtraPortMapping.swift
 //
-// kind 互換の extraPortMappings エントリ。
-// host 側ポート ↔ コンテナ側ポートの対応を記述する。
-// B1(LoadBalancer)/B2(host port-forward) チームが参照するので
-// フィールド名・デフォルト値を kind v1alpha4 仕様に厳密に合わせる。
+// kind-compatible extraPortMappings entry.
+// Describes the host port <-> container port mapping.
+// Consumed by the B1 (LoadBalancer) / B2 (host port-forward) subsystems,
+// so field names and default values strictly follow the kind v1alpha4 spec.
 
 import Foundation
 
 // MARK: - ExtraPortMapping
 
-/// kind 互換の extraPortMappings エントリ。ADR 未定義。
+/// kind-compatible extraPortMappings entry. No ADR defined.
 ///
-/// kind YAML の `nodes[].extraPortMappings[]` と 1:1 対応する。
-/// デフォルト値は kind v1alpha4 の仕様に準拠:
-///   - `protocol`      → "TCP"
-///   - `listenAddress` → "127.0.0.1"
+/// Maps 1:1 to `nodes[].extraPortMappings[]` in a kind YAML.
+/// Default values follow the kind v1alpha4 spec:
+///   - `protocol`      -> "TCP"
+///   - `listenAddress` -> "127.0.0.1"
 public struct ExtraPortMapping: Codable, Sendable, Equatable {
-    /// コンテナ内(Pod 側)のポート番号。
+    /// Port number inside the container (Pod side).
     public var containerPort: Int
 
-    /// ホスト側のポート番号。
+    /// Port number on the host side.
     public var hostPort: Int
 
-    /// プロトコル。"TCP"(デフォルト) / "UDP" / "SCTP"。
+    /// Protocol. "TCP" (default) / "UDP" / "SCTP".
     public var `protocol`: String
 
-    /// ホスト側のリッスンアドレス。デフォルト "127.0.0.1"。
+    /// Listen address on the host side. Default "127.0.0.1".
     public var listenAddress: String
 
     public init(

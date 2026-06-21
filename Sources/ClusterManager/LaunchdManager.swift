@@ -1,40 +1,42 @@
 // Sources/ClusterManager/LaunchdManager.swift
 //
-// クラスタ per-cluster plist の生成と launchd への登録・削除を担う。
-// plist XML は文字列補間で構築し、bootstrap/bootout は Foundation.Process で
-// launchctl を呼ぶ(Makefile の bootout-then-bootstrap 冪等パターンに準拠)。
+// Generates per-cluster plist files and handles launchd registration and removal.
+// plist XML is built via string interpolation; bootstrap/bootout invoke launchctl
+// via Foundation.Process (following the idempotent bootout-then-bootstrap pattern from the Makefile).
 
 import Foundation
 
-/// クラスタ per-cluster plist の生成と launchd への登録・削除を行う。
+/// Generates per-cluster plist files and handles launchd registration and removal.
 public struct LaunchdManager: Sendable {
 
-    // MARK: - Plist 生成
+    // MARK: - Plist generation
 
-    /// node (kanata run-node) plist の XML 文字列を生成して返す。
+    /// Generates and returns the plist XML string for a node (kanata run-node).
     ///
-    /// `--pod-subnet` / `--kubelet-port` / `--run-dir` 等の per-cluster 値は
-    /// `run-node` 起動時に `ClusterDescriptor` から直接ロードするため、
-    /// ProgramArguments には含めない (ADR-0021 §D-1 注意参照)。
+    /// Per-cluster values such as `--pod-subnet` / `--kubelet-port` / `--run-dir` are loaded
+    /// directly from `ClusterDescriptor` at run-node startup and are therefore not included in
+    /// ProgramArguments (see ADR-0021 §D-1 note).
     ///
     /// - Parameters:
-    ///   - paths: `ClusterPaths` — ラベル・stateDir の導出元。
-    ///   - descriptor: `ClusterDescriptor` — クラスタ固有値 (WorkingDirectory に stateDir を使用)。
-    ///   - kanataBinaryPath: kanata バイナリの絶対パス。
-    ///   - probeBinDir: kanata-probe バイナリを含むディレクトリの絶対パス。
-    ///     `ProbePathResolver.resolve(...)` で導出した値を渡す。virtiofs 経由で VM 内に注入される。
-    ///   - kernelPath: Linux カーネルイメージの絶対パス。
-    ///   - natKernelPath: NAT カーネルイメージの絶対パス。
-    ///   - artifactsDir: OCI イメージキャッシュ/rootfs を書き出す書込可能ディレクトリ。
-    ///   - gwImageDir: gw-image OCI Layout ディレクトリの絶対パス。
-    ///     `GwImagePathResolver.resolve(...)` で導出した値を渡す。空文字列なら run-node が起動時に自動検出する。
-    ///   - homeDir: ホームディレクトリ (環境変数 HOME に設定)。
-    /// - Returns: plist XML 文字列。呼び出し元が `ClusterPaths.nodePlistPath` に書き出す。
+    ///   - paths: `ClusterPaths` — source for label and stateDir derivation.
+    ///   - descriptor: `ClusterDescriptor` — cluster-specific values (stateDir used as WorkingDirectory).
+    ///   - kanataBinaryPath: Absolute path to the kanata binary.
+    ///   - probeBinDir: Absolute path to the directory containing the kanata-probe binary.
+    ///     Pass the value derived by `ProbePathResolver.resolve(...)`. Injected into the VM via virtiofs.
+    ///   - kernelPath: Absolute path to the Linux kernel image.
+    ///   - natKernelPath: Absolute path to the NAT kernel image.
+    ///   - artifactsDir: Writable directory where OCI image cache / rootfs are written.
+    ///   - gwImageDir: Absolute path to the gw-image OCI Layout directory.
+    ///     Pass the value derived by `GwImagePathResolver.resolve(...)`. An empty string lets run-node auto-detect at startup.
+    ///   - homeDir: Home directory (set as the HOME environment variable).
+    /// - Returns: plist XML string. The caller writes it to `ClusterPaths.nodePlistPath`.
 
-    /// node (run-node) が SIGTERM 受信から全 pod VM stop + vmnet network 解放までに使える猶予秒数。
-    /// pod-host 統合により 1 プロセスが多数の pod VM を抱えるため、graceful 停止時間が
-    /// pod 数に比例して伸びる。SIGKILL に格上げされると vmnet がリークし reboot が必要になるため、
-    /// pod 数を見込んだ十分大きい固定値を取る (ADR-0022 §vmnet ライフサイクルと安全性)。
+    /// Grace period in seconds available to a node (run-node) between receiving SIGTERM
+    /// and completing all pod VM stops and vmnet network release.
+    /// Because pod-host consolidation means one process hosts many pod VMs, graceful
+    /// shutdown time grows proportionally to pod count. Upgrading to SIGKILL leaks vmnet
+    /// and requires a reboot, so a sufficiently large fixed value is used to accommodate
+    /// the expected pod count (ADR-0022 §vmnet lifecycle and safety).
     public static let nodeExitTimeoutSeconds: Int = 300
 
     public static func nodePlistContent(
@@ -100,53 +102,53 @@ public struct LaunchdManager: Sendable {
         """
     }
 
-    // MARK: - launchd 操作
+    // MARK: - launchd operations
 
-    /// node を bootstrap する。事前に bootout を試みることで冪等性を確保する。
+    /// Bootstraps the node. Attempts a bootout first to ensure idempotency.
     ///
     /// - Parameters:
-    ///   - paths: `ClusterPaths` — `nodePlistPath` の導出元。
-    ///   - userID: 対象ユーザーの UID。
-    /// - Throws: `launchctl bootstrap` が非ゼロ終了した場合 `LaunchdError`。
+    ///   - paths: `ClusterPaths` — source for `nodePlistPath` derivation.
+    ///   - userID: UID of the target user.
+    /// - Throws: `LaunchdError` if `launchctl bootstrap` exits with a non-zero code.
     public static func bootstrapNode(paths: ClusterPaths, userID: uid_t) throws {
         let domain = "gui/\(userID)"
         try launchctlBootout(domain: domain, plistPath: paths.nodePlistPath)
         try launchctlBootstrap(domain: domain, plistPath: paths.nodePlistPath)
     }
 
-    /// node を bootout する。未登録の場合は何もしない。
+    /// Boots out the node. Does nothing if the node is not registered.
     ///
     /// - Parameters:
-    ///   - paths: `ClusterPaths` — `nodePlistPath` の導出元。
-    ///   - userID: 対象ユーザーの UID。
-    /// - Throws: `launchctl bootout` が plist 未登録以外の理由で失敗した場合 `LaunchdError`。
+    ///   - paths: `ClusterPaths` — source for `nodePlistPath` derivation.
+    ///   - userID: UID of the target user.
+    /// - Throws: `LaunchdError` if `launchctl bootout` fails for a reason other than the plist not being registered.
     public static func bootoutNode(paths: ClusterPaths, userID: uid_t) throws {
         try launchctlBootout(domain: "gui/\(userID)", plistPath: paths.nodePlistPath)
     }
 
     // MARK: - Private helpers
 
-    /// `launchctl bootstrap <domain> <plistPath>` を実行する。
-    /// 非ゼロ終了コードを `LaunchdError` として throw する。
+    /// Runs `launchctl bootstrap <domain> <plistPath>`.
+    /// Throws `LaunchdError` on a non-zero exit code.
     private static func launchctlBootstrap(domain: String, plistPath: String) throws {
-        // stdout/stderr は親プロセスに引き継ぐ(デバッグしやすさ優先)
+        // Inherit stdout/stderr from the parent process (to aid debugging)
         try runLaunchctl(arguments: ["bootstrap", domain, plistPath])
     }
 
-    /// `launchctl bootout <domain> <plistPath>` を実行する。
-    /// 未登録などで非ゼロ終了しても無視する(冪等 bootout のため)。
+    /// Runs `launchctl bootout <domain> <plistPath>`.
+    /// Non-zero exit due to the job not being registered is silently ignored (for idempotent bootout).
     private static func launchctlBootout(domain: String, plistPath: String) throws {
-        // bootout は未登録なら非ゼロを返すが、それは正常。無視して続行する。
-        // 出力も抑制する(未登録時の "Boot-out failed" メッセージをコンソールに漏らさない)。
+        // bootout returns non-zero when the job is not registered, which is normal; ignore and continue.
+        // Output is also suppressed (to avoid leaking "Boot-out failed" messages when not registered).
         try? runLaunchctl(arguments: ["bootout", domain, plistPath], suppressOutput: true)
     }
 
-    /// Foundation.Process で `/bin/launchctl <arguments>` を実行する。
-    /// 非ゼロ終了コードを `LaunchdError.nonZeroExit` として throw する。
+    /// Runs `/bin/launchctl <arguments>` via Foundation.Process.
+    /// Throws `LaunchdError.nonZeroExit` on a non-zero exit code.
     ///
     /// - Parameters:
-    ///   - arguments: launchctl に渡す引数。
-    ///   - suppressOutput: `true` のとき stdout/stderr を `/dev/null` へリダイレクトする。
+    ///   - arguments: Arguments passed to launchctl.
+    ///   - suppressOutput: When `true`, redirects stdout/stderr to `/dev/null`.
     private static func runLaunchctl(arguments: [String], suppressOutput: Bool = false) throws {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -170,9 +172,9 @@ public struct LaunchdManager: Sendable {
 
 // MARK: - Error
 
-/// `LaunchdManager` が throw するエラー。
+/// Errors thrown by `LaunchdManager`.
 public enum LaunchdError: Error, CustomStringConvertible {
-    /// `launchctl` が非ゼロ終了コードを返した。
+    /// `launchctl` returned a non-zero exit code.
     case nonZeroExit(command: String, exitCode: Int32)
 
     public var description: String {

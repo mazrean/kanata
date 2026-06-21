@@ -3,7 +3,7 @@ import Logging
 
 // MARK: - kanataVersion
 
-/// Kanata バージョン文字列 — nodeInfo.kubeletVersion に使用する。
+/// Kanata version string — used for nodeInfo.kubeletVersion.
 public let kanataVersion = "v0.1.0-m1"
 
 // MARK: - KanataConfig

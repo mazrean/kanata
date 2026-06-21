@@ -4,7 +4,7 @@ import Yams
 
 // MARK: - KubeconfigMerger
 
-/// admin kubeconfig を ユーザーの kubeconfig に非破壊マージする。
+/// Performs a non-destructive merge of the admin kubeconfig into the user's kubeconfig.
 public enum KubeconfigMerger {
 
     // MARK: - Errors
@@ -20,54 +20,54 @@ public enum KubeconfigMerger {
         var description: String {
             switch self {
             case .readFailure(let path, let err):
-                return "KubeconfigMerger: \(path) の読み込みに失敗: \(err)"
+                return "KubeconfigMerger: failed to read \(path): \(err)"
             case .parseFailure(let path, let err):
-                return "KubeconfigMerger: \(path) の YAML パースに失敗: \(err)"
+                return "KubeconfigMerger: failed to parse YAML at \(path): \(err)"
             case .serializeFailure(let err):
-                return "KubeconfigMerger: YAML シリアライズに失敗: \(err)"
+                return "KubeconfigMerger: failed to serialize YAML: \(err)"
             case .writeFailure(let path, let err):
-                return "KubeconfigMerger: \(path) への書き込みに失敗: \(err)"
+                return "KubeconfigMerger: failed to write to \(path): \(err)"
             case .mkdirFailure(let path, let err):
-                return "KubeconfigMerger: ディレクトリ \(path) の作成に失敗: \(err)"
+                return "KubeconfigMerger: failed to create directory \(path): \(err)"
             case .renameFailure(let src, let dst, let err):
-                return "KubeconfigMerger: \(src) → \(dst) のリネームに失敗: \(err)"
+                return "KubeconfigMerger: failed to rename \(src) to \(dst): \(err)"
             }
         }
     }
 
     // MARK: - Public API
 
-    /// adminKubeconfigPath の cluster/user/context を userKubeconfigPath に非破壊マージする。
+    /// Non-destructively merges the cluster/user/context entries from adminKubeconfigPath into userKubeconfigPath.
     ///
-    /// - 同名の既存エントリは上書き（再インストール冪等）、それ以外は温存。
-    /// - current-context は変更しない。userKubeconfigPath が完全新規の場合も未設定のまま。
-    /// - userKubeconfigPath が存在しない場合は新規作成。親ディレクトリも自動生成。
-    /// - パーミッション 0600、atomic write（一時ファイル + rename）。
+    /// - Existing entries with the same name are overwritten (idempotent on reinstall); all other entries are preserved.
+    /// - current-context is never modified. If userKubeconfigPath is entirely new, it is left unset.
+    /// - If userKubeconfigPath does not exist, it is created along with any missing parent directories.
+    /// - Written with permission 0600 via atomic write (temp file + rename).
     ///
     /// - Parameters:
-    ///   - adminKubeconfigPath: マージ元の admin kubeconfig パス。
-    ///   - userKubeconfigPath:  マージ先（通常 `~/.kube/config`）。
-    ///   - logger:              ロガー。
+    ///   - adminKubeconfigPath: Path to the source admin kubeconfig.
+    ///   - userKubeconfigPath:  Destination path (typically `~/.kube/config`).
+    ///   - logger:              Logger.
     public static func mergeNonDestructive(
         adminKubeconfigPath: String,
         into userKubeconfigPath: String,
         logger: Logger
     ) throws {
-        // --- 1. admin kubeconfig をパース ---
+        // --- 1. Parse the admin kubeconfig ---
         let adminYAML = try loadYAML(path: adminKubeconfigPath)
 
         let adminClusters = namedList(from: adminYAML, key: "clusters")
         let adminUsers    = namedList(from: adminYAML, key: "users")
         let adminContexts = namedList(from: adminYAML, key: "contexts")
 
-        // --- 2. ユーザー kubeconfig を読み込む（無ければ空構造） ---
+        // --- 2. Load the user kubeconfig (empty skeleton if absent) ---
         var userYAML: [String: Any]
         let userExists = FileManager.default.fileExists(atPath: userKubeconfigPath)
 
         if userExists {
             userYAML = try loadYAML(path: userKubeconfigPath)
         } else {
-            // 最小限の kubeconfig 骨格（current-context は設定しない）
+            // Minimal kubeconfig skeleton (current-context is intentionally left unset)
             userYAML = [
                 "apiVersion": "v1",
                 "kind": "Config",
@@ -78,7 +78,7 @@ public enum KubeconfigMerger {
             ]
         }
 
-        // --- 3. 各セクションをマージ（同名上書き、他温存） ---
+        // --- 3. Merge each section (overwrite same-named entries, preserve all others) ---
         userYAML["clusters"] = mergeNamedList(
             base: namedList(from: userYAML, key: "clusters"),
             incoming: adminClusters
@@ -92,11 +92,11 @@ public enum KubeconfigMerger {
             incoming: adminContexts
         )
 
-        // current-context は変更しない:
-        // - userExists == true なら既存値をそのまま（キーが無い場合も保持）
-        // - userExists == false（完全新規）なら未設定のまま → 何もしない
+        // Do not modify current-context:
+        // - If userExists == true, keep the existing value as-is (even if the key is absent).
+        // - If userExists == false (brand new file), leave it unset — no action needed.
 
-        // --- 4. YAML シリアライズ ---
+        // --- 4. Serialize to YAML ---
         let outputYAML: String
         do {
             outputYAML = try Yams.dump(object: userYAML)
@@ -104,7 +104,7 @@ public enum KubeconfigMerger {
             throw Error.serializeFailure(underlying: error)
         }
 
-        // --- 5. 出力先ディレクトリを作成 ---
+        // --- 5. Create the output directory ---
         let outDir = (userKubeconfigPath as NSString).deletingLastPathComponent
         if !outDir.isEmpty {
             do {
@@ -118,7 +118,7 @@ public enum KubeconfigMerger {
             }
         }
 
-        // --- 6. アトミック書き込み: 一時ファイルに書いてリネーム ---
+        // --- 6. Atomic write: write to a temp file, then rename ---
         let tmpPath = userKubeconfigPath + ".tmp.\(ProcessInfo.processInfo.processIdentifier)"
         guard let data = outputYAML.data(using: .utf8) else {
             throw Error.writeFailure(path: tmpPath, underlying: CocoaError(.fileWriteUnknown))
@@ -130,13 +130,13 @@ public enum KubeconfigMerger {
             throw Error.writeFailure(path: tmpPath, underlying: error)
         }
 
-        // パーミッション 0600
+        // Permission 0600
         guard chmod(tmpPath, 0o600) == 0 else {
             let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
             throw Error.writeFailure(path: tmpPath, underlying: err)
         }
 
-        // リネーム（アトミック置換）
+        // Rename (atomic replacement)
         do {
             try FileManager.default.moveItem(atPath: tmpPath, toPath: userKubeconfigPath)
         } catch {
@@ -152,15 +152,14 @@ public enum KubeconfigMerger {
             }
         }
 
-        // replaceItemAt は既存ファイルのパーミッションを引き継ぐ場合があるため
-        // 置換後も 0600 を保証する。
+        // replaceItemAt may inherit the existing file's permissions, so re-apply 0600 after the swap.
         guard chmod(userKubeconfigPath, 0o600) == 0 else {
             let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
             throw Error.writeFailure(path: userKubeconfigPath, underlying: err)
         }
 
         logger.info(
-            "KubeconfigMerger: マージ完了",
+            "KubeconfigMerger: merge complete",
             metadata: [
                 "admin": "\(adminKubeconfigPath)",
                 "dest":  "\(userKubeconfigPath)",
@@ -170,19 +169,19 @@ public enum KubeconfigMerger {
 
     // MARK: - Public API (remove)
 
-    /// kubeconfigPath から指定の cluster / user / context エントリを除去する。
+    /// Removes the specified cluster / user / context entries from kubeconfigPath.
     ///
-    /// - エントリが存在しない場合は何もしない（冪等）。
-    /// - `current-context` が contextName と一致する場合は空文字列 `""` に設定する。
-    /// - ファイルが存在しない場合はログを残して即返り（no-op）。
-    /// - 書き込みは `mergeNonDestructive` と同じ atomic write + chmod 0600。
+    /// - If an entry does not exist, it is silently ignored (idempotent).
+    /// - If `current-context` matches contextName, it is set to the empty string `""`.
+    /// - If the file does not exist, a log message is emitted and the function returns immediately (no-op).
+    /// - Write uses the same atomic write + chmod 0600 approach as `mergeNonDestructive`.
     ///
     /// - Parameters:
-    ///   - contextName:     削除する context の名前。
-    ///   - clusterName:     削除する cluster の名前。
-    ///   - userName:        削除する user の名前。
-    ///   - kubeconfigPath:  操作対象の kubeconfig パス（通常 `~/.kube/config`）。
-    ///   - logger:          ロガー。
+    ///   - contextName:     Name of the context to remove.
+    ///   - clusterName:     Name of the cluster to remove.
+    ///   - userName:        Name of the user to remove.
+    ///   - kubeconfigPath:  Path to the target kubeconfig (typically `~/.kube/config`).
+    ///   - logger:          Logger.
     public static func removeCluster(
         contextName: String,
         clusterName: String,
@@ -190,19 +189,19 @@ public enum KubeconfigMerger {
         from kubeconfigPath: String,
         logger: Logger
     ) throws {
-        // --- 1. ファイル不在チェック ---
+        // --- 1. Check whether the file exists ---
         guard FileManager.default.fileExists(atPath: kubeconfigPath) else {
             logger.info(
-                "KubeconfigMerger: ファイルが存在しないためスキップ",
+                "KubeconfigMerger: file not found, skipping",
                 metadata: ["path": "\(kubeconfigPath)"]
             )
             return
         }
 
-        // --- 2. 読み込み・パース ---
+        // --- 2. Load and parse ---
         var yaml = try loadYAML(path: kubeconfigPath)
 
-        // --- 3. 各セクションから対象エントリを除去 ---
+        // --- 3. Remove the target entries from each section ---
         yaml["clusters"] = removeNamed(
             from: namedList(from: yaml, key: "clusters"),
             name: clusterName
@@ -216,13 +215,13 @@ public enum KubeconfigMerger {
             name: contextName
         )
 
-        // --- 4. current-context が削除対象なら空文字列に ---
+        // --- 4. Clear current-context if it matches the removed context ---
         if let currentContext = yaml["current-context"] as? String,
            currentContext == contextName {
             yaml["current-context"] = ""
         }
 
-        // --- 5. YAML シリアライズ ---
+        // --- 5. Serialize to YAML ---
         let outputYAML: String
         do {
             outputYAML = try Yams.dump(object: yaml)
@@ -230,7 +229,7 @@ public enum KubeconfigMerger {
             throw Error.serializeFailure(underlying: error)
         }
 
-        // --- 6. アトミック書き込み: 一時ファイルに書いてリネーム ---
+        // --- 6. Atomic write: write to a temp file, then rename ---
         let tmpPath = kubeconfigPath + ".tmp.\(ProcessInfo.processInfo.processIdentifier)"
         guard let data = outputYAML.data(using: .utf8) else {
             throw Error.writeFailure(path: tmpPath, underlying: CocoaError(.fileWriteUnknown))
@@ -242,13 +241,13 @@ public enum KubeconfigMerger {
             throw Error.writeFailure(path: tmpPath, underlying: error)
         }
 
-        // パーミッション 0600
+        // Permission 0600
         guard chmod(tmpPath, 0o600) == 0 else {
             let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
             throw Error.writeFailure(path: tmpPath, underlying: err)
         }
 
-        // リネーム（アトミック置換）
+        // Rename (atomic replacement)
         do {
             try FileManager.default.moveItem(atPath: tmpPath, toPath: kubeconfigPath)
         } catch {
@@ -264,15 +263,14 @@ public enum KubeconfigMerger {
             }
         }
 
-        // replaceItemAt は既存ファイルのパーミッションを引き継ぐ場合があるため
-        // 置換後も 0600 を保証する。
+        // replaceItemAt may inherit the existing file's permissions, so re-apply 0600 after the swap.
         guard chmod(kubeconfigPath, 0o600) == 0 else {
             let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
             throw Error.writeFailure(path: kubeconfigPath, underlying: err)
         }
 
         logger.info(
-            "KubeconfigMerger: エントリ削除完了",
+            "KubeconfigMerger: entry removal complete",
             metadata: [
                 "context": "\(contextName)",
                 "cluster": "\(clusterName)",
@@ -284,7 +282,7 @@ public enum KubeconfigMerger {
 
     // MARK: - Private Helpers
 
-    /// ファイルを読み込み、Yams でパースして `[String: Any]` として返す。
+    /// Reads the file at `path` and returns it parsed as `[String: Any]` via Yams.
     private static func loadYAML(path: String) throws -> [String: Any] {
         let content: String
         do {
@@ -295,7 +293,7 @@ public enum KubeconfigMerger {
 
         do {
             guard let parsed = try Yams.load(yaml: content) as? [String: Any] else {
-                // 空ファイル等は空の辞書として扱う
+                // Empty file or similar — treat as an empty dictionary.
                 return [:]
             }
             return parsed
@@ -304,8 +302,8 @@ public enum KubeconfigMerger {
         }
     }
 
-    /// YAML オブジェクトから名前付きリスト（clusters / users / contexts）を取り出す。
-    /// 各要素は `[String: Any]` 形式。取り出せなければ空配列を返す。
+    /// Extracts a named list (clusters / users / contexts) from a YAML object.
+    /// Each element is a `[String: Any]`. Returns an empty array if the key is absent or malformed.
     private static func namedList(
         from yaml: [String: Any],
         key: String
@@ -314,16 +312,16 @@ public enum KubeconfigMerger {
         return list
     }
 
-    /// 同名エントリ上書き・他温存で 2 つのリストをマージする。
+    /// Merges two named lists, overwriting same-named entries and preserving all others.
     ///
-    /// - `base`:     ユーザー kubeconfig の既存エントリ群。
-    /// - `incoming`: admin kubeconfig のエントリ群（同名なら base を置換）。
-    /// - Returns:    マージ済みリスト。元の base の順序を保ち、incoming の新規 entry を末尾追加。
+    /// - `base`:     Existing entries from the user kubeconfig.
+    /// - `incoming`: Entries from the admin kubeconfig (replace base entries with the same name).
+    /// - Returns:    Merged list preserving the original order of `base`, with new entries from `incoming` appended at the end.
     private static func mergeNamedList(
         base: [[String: Any]],
         incoming: [[String: Any]]
     ) -> [[String: Any]] {
-        // incoming のエントリを name → entry の辞書にする
+        // Build a name → entry dictionary from the incoming entries.
         var incomingByName: [String: [String: Any]] = [:]
         for entry in incoming {
             if let name = entry["name"] as? String {
@@ -331,7 +329,7 @@ public enum KubeconfigMerger {
             }
         }
 
-        // base を走査して同名エントリを incoming で上書き
+        // Walk base and overwrite same-named entries with those from incoming.
         var result: [[String: Any]] = []
         var mergedNames: Set<String> = []
 
@@ -347,7 +345,7 @@ public enum KubeconfigMerger {
             }
         }
 
-        // base に存在しなかった incoming エントリを末尾追加
+        // Append incoming entries that did not exist in base.
         for entry in incoming {
             if let name = entry["name"] as? String, !mergedNames.contains(name) {
                 result.append(entry)
@@ -357,8 +355,8 @@ public enum KubeconfigMerger {
         return result
     }
 
-    /// 名前付きリストから指定名のエントリを除去して返す。
-    /// 対象が存在しない場合は元のリストをそのまま返す（冪等）。
+    /// Returns the named list with the entry matching `name` removed.
+    /// If no matching entry exists the original list is returned unchanged (idempotent).
     private static func removeNamed(
         from list: [[String: Any]],
         name: String

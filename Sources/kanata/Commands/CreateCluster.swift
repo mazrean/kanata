@@ -1,8 +1,8 @@
 // Sources/kanata/Commands/CreateCluster.swift
 //
 // kanata create cluster <name> [flags]
-// ADR-0021 §C-2: クラスタ作成サブコマンド。
-// ADR-0023 N-11: --config <yaml> でマルチノードクラスタを宣言できるよう拡張。
+// ADR-0021 §C-2: Subcommand for creating a cluster.
+// ADR-0023 N-11: Extended so that --config <yaml> can declare a multi-node cluster.
 
 import ArgumentParser
 import ClusterManager
@@ -13,7 +13,7 @@ import Logging
 import SwiftkubeClient
 import VmnetSupport
 
-/// `kanata create cluster <name>` — 新規クラスタを作成し launchd に登録する。
+/// `kanata create cluster <name>` — Creates a new cluster and registers it with launchd.
 struct CreateCluster: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "cluster",
@@ -23,16 +23,16 @@ struct CreateCluster: AsyncParsableCommand {
     @Argument(help: "Cluster name ([a-z0-9-], max 63 chars).")
     var name: String
 
-    /// kind 互換 YAML 設定ファイル。省略時は 1 ノード(ホスト control-plane のみ)。
-    /// ADR-0023 D-2: kind: Cluster / nodes[].role: control-plane|worker を受理する。
+    /// kind-compatible YAML config file. If omitted, defaults to a single node (host control-plane only).
+    /// ADR-0023 D-2: Accepts kind: Cluster / nodes[].role: control-plane|worker.
     @Option(name: .customLong("config"), help: "Path to a kind-compatible cluster config YAML (optional). Omit for single-node (host control-plane only).")
     var configPath: String = ""
 
-    /// Pod サブネット。省略時は SubnetAllocator が 192.168.100.0〜199.0 から自動割当。
+    /// Pod subnet. If omitted, SubnetAllocator auto-allocates from the 192.168.100.0–199.0 range.
     @Option(help: "Pod subnet base (default: auto-allocate from 192.168.100.0/24 range).")
     var podSubnet: String = ""
 
-    /// kubelet ポート。省略時は 10250〜10349 から最小空きポートを自動割当。
+    /// kubelet port. If omitted, the smallest available port is auto-allocated from the 10250–10349 range.
     @Option(help: "kubelet port (default: auto-allocate from 10250+).")
     var kubeletPort: Int = 0
 
@@ -48,28 +48,29 @@ struct CreateCluster: AsyncParsableCommand {
     @Option(help: "Node name (default: hostname).")
     var nodeName: String = ProcessInfo.processInfo.hostName
 
-    /// コントロールプレーンの起動を待機するかどうか。
-    /// --no-wait を渡すと旧来の fire-and-forget 動作になる。
+    /// Whether to wait for the control plane to start.
+    /// Pass --no-wait to use the legacy fire-and-forget behavior.
     @Flag(inversion: .prefixedNo, help: "Wait for control plane to be ready before returning (default: true). Use --no-wait for fire-and-forget.")
     var wait: Bool = true
 
-    /// コントロールプレーン待機のタイムアウト秒数。
+    /// Timeout in seconds for waiting for the control plane.
     @Option(help: "Timeout in seconds to wait for control plane readiness (default: 300).")
     var timeout: Int = 300
 
-    /// kanata-probe バイナリを含むディレクトリの絶対パス。省略時は brew/dev レイアウトから自動検出。
+    /// Absolute path to the directory containing the kanata-probe binary. Auto-detected from brew/dev layout if omitted.
     @Option(help: "Directory containing the kanata-probe binary (default: auto-detect brew/dev layout).")
     var probeBinDir: String = ""
 
-    /// gw-image OCI Layout ディレクトリの絶対パス。省略時は brew/dev レイアウトから自動検出。
+    /// Absolute path to the gw-image OCI Layout directory. Auto-detected from brew/dev layout if omitted.
     @Option(help: "Directory containing the gw-image OCI layout (default: auto-detect brew/dev layout).")
     var gwImageDir: String = ""
 
     mutating func run() async throws {
-        // root ガード: gui/<uid> ドメインと ~/.kanata はログインセッションを必要とする。
-        // root (uid 0) には GUI セッションがないため launchctl bootstrap gui/0 が失敗する。
-        // また PKI/kubeconfig が /var/root/ に書かれてしまい通常ユーザーから参照できなくなる。
-        // Makefile が sudo を剥がして呼び出す責務を持つ: `make install-dev` (sudo) → `make create-cluster` (非 sudo)。
+        // Root guard: the gui/<uid> domain and ~/.kanata require a login session.
+        // root (uid 0) has no GUI session, so `launchctl bootstrap gui/0` would fail.
+        // Additionally, PKI/kubeconfig would be written to /var/root/ and become inaccessible to normal users.
+        // The Makefile is responsible for stripping sudo before calling this:
+        // `make install-dev` (with sudo) → `make create-cluster` (without sudo).
         if getuid() == 0 {
             throw ValidationError(
                 "create cluster must run as your normal user, not root. "
@@ -80,18 +81,18 @@ struct CreateCluster: AsyncParsableCommand {
 
         let logger = Logger(label: "kanata.create-cluster")
 
-        // 1. バリデーション + ClusterPaths 構築
+        // 1. Validation + ClusterPaths construction
         try ClusterPaths.validate(name: name)
         let paths = try ClusterPaths(name: name)
 
-        // 2. 重複確認
+        // 2. Duplicate check
         let registry = ClusterRegistry()
         if try await registry.get(name: name) != nil {
             throw ValidationError("cluster '\(name)' already exists")
         }
 
-        // 3. --config YAML パース → ClusterConfig (hasControlPlane + workerCount)
-        //    省略時は 1 ノード(ホスト control-plane のみ)とみなす(後方互換)。
+        // 3. Parse --config YAML → ClusterConfig (hasControlPlane + workerCount).
+        //    If omitted, defaults to 1 node (host control-plane only) for backward compatibility.
         let clusterConfig: ClusterConfig
         if !configPath.isEmpty {
             let yamlContent: String
@@ -107,15 +108,15 @@ struct CreateCluster: AsyncParsableCommand {
                 throw ValidationError("invalid cluster config '\(configPath)': \(error)")
             }
         } else {
-            // --config 省略 = 1 ノード(後方互換)
+            // --config omitted = 1 node (backward compatible)
             clusterConfig = ClusterConfig(hasControlPlane: true, workerCount: 0)
         }
 
-        // config から論理ノード数を決定する。
-        // control-plane は常に 1 件(ホストノード)。worker は workerCount 件。
+        // Determine the logical node count from the config.
+        // There is always exactly 1 control-plane (the host node). Workers = workerCount.
         let totalNodeCount = 1 + clusterConfig.workerCount
 
-        // 4. サブネット確定
+        // 4. Finalize subnet
         let subnet: String
         if !podSubnet.isEmpty {
             subnet = podSubnet
@@ -131,12 +132,12 @@ struct CreateCluster: AsyncParsableCommand {
             )
         }
 
-        // 5. kubelet ポート帯確定
-        //    マルチノードでは totalNodeCount 個の連続ポートが必要(base〜base+nodeCount-1)。
+        // 5. Finalize the kubelet port band.
+        //    Multi-node requires totalNodeCount consecutive ports (base through base+nodeCount-1).
         //    ADR-0023 D-3: control-plane=base, worker1=base+1, worker2=base+2, …
         let resolvedKubeletPort: Int
         if kubeletPort != 0 {
-            // 明示指定: 帯内の全ポートが OS レベルで空いているか確認する。
+            // Explicitly specified: verify all ports in the band are available at the OS level.
             for offset in 0..<totalNodeCount {
                 let port = kubeletPort + offset
                 guard KubeletPortAllocator.isPortAvailable(port) else {
@@ -150,15 +151,15 @@ struct CreateCluster: AsyncParsableCommand {
         } else {
             let existing = try await registry.list()
             let usedPorts = Set(existing.map(\.kubeletPort))
-            // usedNodeCounts: 各クラスタの base → nodeCount の辞書
+            // usedNodeCounts: dictionary mapping each cluster's base port → node count
             let usedNodeCounts: [Int: Int] = existing.reduce(into: [:]) { dict, desc in
                 dict[desc.kubeletPort] = desc.nodes.count
             }
             if totalNodeCount == 1 {
-                // 単一ノード: 既存の allocate でポートを 1 個割当(後方互換)
+                // Single node: allocate 1 port using the existing allocate (backward compatible)
                 resolvedKubeletPort = try KubeletPortAllocator.allocate(usedPorts: usedPorts)
             } else {
-                // マルチノード: allocateBand で連続ポート帯を確保
+                // Multi-node: reserve a contiguous port band with allocateBand
                 resolvedKubeletPort = try KubeletPortAllocator.allocateBand(
                     usedPorts: usedPorts,
                     usedNodeCounts: usedNodeCounts,
@@ -167,23 +168,23 @@ struct CreateCluster: AsyncParsableCommand {
             }
         }
 
-        // 5b. NodeDescriptor 配列を構築する (ADR-0023 D-3 / D-7)
-        //    - control-plane (ホスト): name=nodeName, role=.controlPlane, port=base, gateway=subnet.5
+        // 5b. Build the NodeDescriptor array (ADR-0023 D-3 / D-7).
+        //    - control-plane (host): name=nodeName, role=.controlPlane, port=base, gateway=subnet.5
         //    - worker i (1-indexed): name=<cluster>-worker[i], role=.worker, port=base+i, gateway=subnet.(5+i)
         //
-        // extraPortMappings 分配:
-        //   clusterConfig.nodePortMappings は YAML nodes[] 出現順(control-plane=0, worker1=1, ...) に対応。
-        //   範囲外のインデックスは空配列とみなす(--config 省略時や省略ノードへの安全な fallback)。
+        // extraPortMappings distribution:
+        //   clusterConfig.nodePortMappings corresponds to YAML nodes[] order (control-plane=0, worker1=1, ...).
+        //   Out-of-range indices are treated as empty arrays (safe fallback when --config is omitted or node is absent).
         let subnetPrefix = subnet.split(separator: ".").prefix(3).map(String.init).joined(separator: ".")
         var nodeDescriptors: [NodeDescriptor] = []
 
-        /// nodePortMappings の安全なアクセサ。範囲外は [] を返す。
+        /// Safe accessor for nodePortMappings. Returns [] for out-of-range indices.
         func portMappings(at index: Int) -> [ExtraPortMapping] {
             guard index < clusterConfig.nodePortMappings.count else { return [] }
             return clusterConfig.nodePortMappings[index]
         }
 
-        // control-plane ノード (nodePortMappings インデックス 0)
+        // control-plane node (nodePortMappings index 0)
         nodeDescriptors.append(NodeDescriptor(
             name: nodeName,
             role: .controlPlane,
@@ -192,7 +193,7 @@ struct CreateCluster: AsyncParsableCommand {
             extraPortMappings: portMappings(at: 0)
         ))
 
-        // worker ノード (nodePortMappings インデックス i, i=1,2,...)
+        // worker nodes (nodePortMappings index i, i=1,2,...)
         for i in 1...max(1, clusterConfig.workerCount) where i <= clusterConfig.workerCount {
             let workerName = i == 1 ? "\(name)-worker" : "\(name)-worker\(i)"
             nodeDescriptors.append(NodeDescriptor(
@@ -204,26 +205,26 @@ struct CreateCluster: AsyncParsableCommand {
             ))
         }
 
-        // 5c. 同一クラスタ内の hostPort 衝突検出
-        //    listenAddress:hostPort の組が重複する場合はクラスタ作成を失敗させる。
-        //    TODO: 複数クラスタ間の衝突検出は将来課題 (HostPortProxy 起動時の EADDRINUSE で検知される)。
+        // 5c. Detect hostPort conflicts within the same cluster.
+        //    Fail cluster creation if any listenAddress:hostPort pair is duplicated.
+        //    TODO: Cross-cluster conflict detection is a future task (detected by EADDRINUSE when HostPortProxy starts).
         var seenHostPorts: [String: String] = [:]  // "listenAddr:hostPort" → "nodeName"
         for node in nodeDescriptors {
             for mapping in node.extraPortMappings {
                 let key = "\(mapping.listenAddress):\(mapping.hostPort)"
                 if let conflict = seenHostPorts[key] {
                     throw ValidationError(
-                        "extraPortMappings に hostPort 衝突があります: "
-                        + "\(mapping.listenAddress):\(mapping.hostPort) が "
-                        + "'\(conflict)' と '\(node.name)' の両方に指定されています。"
-                        + "同一クラスタ内で listenAddress:hostPort の組は一意にしてください。"
+                        "extraPortMappings has a hostPort conflict: "
+                        + "\(mapping.listenAddress):\(mapping.hostPort) is specified in both "
+                        + "'\(conflict)' and '\(node.name)'. "
+                        + "The listenAddress:hostPort pair must be unique within a cluster."
                     )
                 }
                 seenHostPorts[key] = node.name
             }
         }
 
-        // 6a. ClusterDescriptor 構築 + 永続化 (status: .creating)
+        // 6a. Build ClusterDescriptor + persist (status: .creating)
         var descriptor = ClusterDescriptor(
             name: name,
             subnet: subnet,
@@ -237,25 +238,25 @@ struct CreateCluster: AsyncParsableCommand {
         )
         try await registry.add(descriptor)
 
-        // 6. ディレクトリ作成 (stateDir, runDir, pkiDir, staticPodsDir, coreDNSConfigDir)
+        // 6. Create directories (stateDir, runDir, pkiDir, staticPodsDir, coreDNSConfigDir)
         let fm = FileManager.default
         for dir in [paths.stateDir, paths.runDir, paths.pkiDir, paths.staticPodsDir, paths.coreDNSConfigDir] {
             try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
         }
 
-        // 7. バイナリパス解決 + カーネル/成果物パス絶対化
-        // ADR-0022 (M23 Stage C): pod-host 統合により netd は廃止。
-        //   - 旧フロー: netd bootstrap → XPC で実 subnet 取得 → その subnet で PKI 生成。
-        //   - 新フロー: 割当 subnet (SubnetAllocator が返した descriptor.subnet) を直接 PKI に使う。
-        //     run-node が in-process で同じ subnet を hint に vmnet network を 1 つ所有し、
-        //     read-back 値が割当 subnet と一致することを run-node 側で検証する (silent 不整合を防ぐ)。
-        // argv[0] が実在しないパスに解決される場合があるため ExecutableResolver 経由で堅牢に解決する。
+        // 7. Resolve binary paths + convert kernel/artifact paths to absolute.
+        // ADR-0022 (M23 Stage C): pod-host integration removes netd.
+        //   - Old flow: netd bootstrap → fetch actual subnet via XPC → generate PKI with that subnet.
+        //   - New flow: use the assigned subnet (descriptor.subnet from SubnetAllocator) directly for PKI.
+        //     run-node owns exactly one vmnet network in-process using the same subnet as a hint,
+        //     and verifies on its side that the read-back value matches the assigned subnet (prevents silent mismatch).
+        // Use ExecutableResolver for robust resolution since argv[0] may not resolve to a real path.
         let kanataBinaryPath = try ExecutableResolver.resolveKanata(argv0: CommandLine.arguments[0])
 
-        // artifacts-dir は OCI キャッシュ/rootfs を書き出す書込可能ディレクトリ。
-        // brew インストールでは cwd に .artifacts が無く(read-only な brew prefix にも書けない)ため、
-        // デフォルト値かつ cwd に .artifacts が存在しない場合は per-cluster の書込可能ディレクトリへ退避する。
-        // dev(リポジトリ cwd に .artifacts が在る)は挙動不変。
+        // artifacts-dir is the writable directory for OCI cache and rootfs output.
+        // In a brew install, .artifacts does not exist in cwd (and the read-only brew prefix cannot be written to),
+        // so if the value is the default and .artifacts does not exist in cwd, redirect to the per-cluster writable directory.
+        // In dev (where .artifacts exists in the repo cwd), behavior is unchanged.
         var artifactsDirInput = artifactsDir
         if artifactsDir == ".artifacts" {
             let cwdArtifacts = "\(FileManager.default.currentDirectoryPath)/.artifacts"
@@ -265,11 +266,11 @@ struct CreateCluster: AsyncParsableCommand {
             }
         }
 
-        // kernel/nat-kernel/artifacts-dir のデフォルトが相対パスのため、
-        // kanata 起動時の cwd 基準で絶対化する(plist の WorkingDirectory はクラスタ状態ディレクトリなので
-        // そこ基準で解決すると存在しないパスになる)。kernel/nat-kernel は cwd で見つからなければ
-        // brew レイアウト(<binDir>/../share/kanata/...)へフォールバックする。
-        // 解決失敗時はここで throw され bootstrap に入らない。
+        // kernel/nat-kernel/artifacts-dir defaults are relative paths, so they are made absolute
+        // relative to the cwd at kanata startup (the plist's WorkingDirectory is the cluster state directory,
+        // so resolving from there would yield nonexistent paths). If kernel/nat-kernel are not found in cwd,
+        // they fall back to the brew layout (<binDir>/../share/kanata/...).
+        // If resolution fails, it throws here and bootstrap is never entered.
         let resolvedArtifacts = try ArtifactPaths.resolve(
             kernelPath: kernelPath,
             natKernelPath: natKernelPath,
@@ -278,22 +279,22 @@ struct CreateCluster: AsyncParsableCommand {
             kanataBinaryPath: kanataBinaryPath
         )
 
-        // probe バイナリディレクトリを解決する。probe が存在しない場合はここで fail-fast する。
+        // Resolve the probe binary directory. Fail fast here if the probe does not exist.
         let resolvedProbeDir = try ProbePathResolver.resolve(
             explicit: probeBinDir,
             kanataBinaryPath: kanataBinaryPath,
             baseDir: FileManager.default.currentDirectoryPath
         )
 
-        // gw-image OCI Layout を解決する。見つからなくても gateway はレジストリ pull に
-        // フォールバックできるため fail-fast せず空文字列を渡す(run-node 側で再解決される)。
+        // Resolve the gw-image OCI Layout. Even if not found, the gateway can fall back to registry pull,
+        // so do not fail fast; pass an empty string (re-resolved on the run-node side).
         let resolvedGwImageDir = (try? GwImagePathResolver.resolve(
             explicit: gwImageDir,
             kanataBinaryPath: kanataBinaryPath,
             baseDir: FileManager.default.currentDirectoryPath
         )) ?? ""
 
-        // 8. node plist 書き出し (ADR-0022: netd plist は廃止、node 1 ジョブのみ)
+        // 8. Write node plist (ADR-0022: netd plist removed; only a single node job)
         let nodePlist = LaunchdManager.nodePlistContent(
             paths: paths,
             descriptor: descriptor,
@@ -310,14 +311,14 @@ struct CreateCluster: AsyncParsableCommand {
         }
         fm.createFile(atPath: paths.nodePlistPath, contents: nodePlistData)
 
-        // 9-10. (ADR-0022 で削除) netd bootstrap + XPC subnet fetch は廃止。
-        // pod-host 統合により run-node が in-process で vmnet network を所有するため、
-        // ここで先に PKI/kubeconfig を生成 → run-node bootstrap → run-node が同じ subnet で
-        // network 作成 → 生成済み PKI で CP 起動、の順を保つ。
-        // PKI に使う subnet は割当値 (descriptor.subnet) を直接使う。
-        // run-node 起動後の read-back 検証で割当 subnet と実 subnet の一致を保証する (KanataCommand)。
+        // 9-10. (Removed in ADR-0022) netd bootstrap + XPC subnet fetch are eliminated.
+        // pod-host integration means run-node owns the vmnet network in-process, so the order is:
+        // generate PKI/kubeconfig here → bootstrap run-node → run-node creates the network with the same subnet
+        // → start CP with the already-generated PKI.
+        // The subnet used for PKI is the assigned value (descriptor.subnet) directly.
+        // After run-node starts, read-back verification ensures the assigned and actual subnets match (KanataCommand).
 
-        // 11. PKI 生成 — apiserverIP/etcdIP は割当サブネットの .2/.3
+        // 11. Generate PKI — apiserverIP/etcdIP are .2/.3 of the assigned subnet
         let assignedSubnetPrefix = descriptor.subnet.split(separator: ".").prefix(3).joined(separator: ".")
         let apiserverIP = "\(assignedSubnetPrefix).2"
         let etcdIP = "\(assignedSubnetPrefix).3"
@@ -328,7 +329,7 @@ struct CreateCluster: AsyncParsableCommand {
             logger: logger
         )
 
-        // 12. admin.kubeconfig 生成(server は 127.0.0.1:<per-cluster proxy port>)
+        // 12. Generate admin.kubeconfig (server is 127.0.0.1:<per-cluster proxy port>)
         try AdminKubeconfig.generate(
             pkiDir: paths.pkiDir,
             outPath: paths.adminKubeconfigPath,
@@ -339,8 +340,8 @@ struct CreateCluster: AsyncParsableCommand {
             logger: logger
         )
 
-        // 12b. controller-manager.conf / scheduler.conf 生成(server は apiserverIP 実 IP)
-        // cm/scheduler は VM 内で直接 apiserver に繋ぐため 127.0.0.1 ではなく実 IP を使う。
+        // 12b. Generate controller-manager.conf / scheduler.conf (server is the actual apiserverIP).
+        // cm/scheduler connect directly to apiserver inside the VM, so the real IP is used instead of 127.0.0.1.
         try AdminKubeconfig.generateComponentKubeconfig(
             pkiDir: paths.pkiDir,
             apiserverIP: apiserverIP,
@@ -362,7 +363,7 @@ struct CreateCluster: AsyncParsableCommand {
             logger: logger
         )
 
-        // 13. ~/.kube/config へ非破壊マージ
+        // 13. Non-destructive merge into ~/.kube/config
         let userKubeconfig = "\(NSHomeDirectory())/.kube/config"
         try KubeconfigMerger.mergeNonDestructive(
             adminKubeconfigPath: paths.adminKubeconfigPath,
@@ -370,14 +371,14 @@ struct CreateCluster: AsyncParsableCommand {
             logger: logger
         )
 
-        // 14. (ADR-0022 で削除) descriptor.subnet は割当値のまま。
-        // run-node の read-back 検証が実 subnet と割当 subnet の一致を保証するため、
-        // ここでの subnet 上書きは不要 (XPC fetch を廃止したことに伴う)。
+        // 14. (Removed in ADR-0022) descriptor.subnet stays as the assigned value.
+        // run-node's read-back verification guarantees that the actual and assigned subnets match,
+        // so overwriting subnet here is unnecessary (a consequence of removing XPC fetch).
 
-        // 15. node を bootstrap (in-process pod-host。netd ジョブは存在しない)
+        // 15. Bootstrap the node (in-process pod-host; no netd job exists)
         try LaunchdManager.bootstrapNode(paths: paths, userID: getuid())
 
-        // 16. コントロールプレーン待機 (--no-wait なら従来の fire-and-forget)
+        // 16. Wait for the control plane (legacy fire-and-forget if --no-wait)
         if wait {
             let exitCode = await waitForControlPlane(
                 adminKubeconfigPath: paths.adminKubeconfigPath,
@@ -390,45 +391,45 @@ struct CreateCluster: AsyncParsableCommand {
                 logger: logger
             )
             if exitCode != 0 {
-                // status は .creating のまま残す (registry.update は呼ばない)
+                // Leave status as .creating (do not call registry.update)
                 throw ExitCode(exitCode)
             }
         }
 
-        // 17. status: .running に更新
+        // 17. Update status to .running
         descriptor.status = .running
         try await registry.update(descriptor)
 
-        // 18. 成功メッセージ
+        // 18. Success message
         print("Cluster '\(name)' created. Try: kubectl --context kanata-\(name) get nodes")
     }
 }
 
-// MARK: - コントロールプレーン待機ヘルパー
+// MARK: - Control plane wait helper
 
-/// crash-loop 監視の結果を表す内部型。
+/// Internal type representing the result of crash-loop monitoring.
 private enum CrashLoopResult: Sendable {
-    /// 正常: crash-loop は検出されなかった(タイムアウトか Task キャンセルで終了)。
+    /// Normal: no crash-loop was detected (exited due to timeout or Task cancellation).
     case notDetected
-    /// crash-loop 検出。最後に観測した終了コードを保持する。
+    /// Crash-loop detected. Holds the last observed exit code.
     case detected(lastExitCode: Int)
 }
 
-/// admin.kubeconfig でクライアントを生成し ControlPlaneReadiness を実行する。
-/// 成功なら 0、タイムアウト/失敗なら 1 を返す。
+/// Builds a client from admin.kubeconfig and runs ControlPlaneReadiness.
+/// Returns 0 on success, 1 on timeout or failure.
 ///
-/// crash-loop 検出時は ControlPlaneReadiness の待機を早期キャンセルし、
-/// 明確なエラーメッセージを出力して 1 を返す。
+/// When a crash-loop is detected, cancels the ControlPlaneReadiness wait early,
+/// prints a clear error message, and returns 1.
 ///
 /// - Parameters:
-///   - adminKubeconfigPath: admin kubeconfig のパス。
-///   - nodeName: コントロールプレーン VM のノード名。
-///   - clusterName: クラスタ名(エラーメッセージ用)。
-///   - timeoutSeconds: 全体待機タイムアウト秒数。
-///   - nodeLabel: ノードの launchd ジョブラベル(例: `io.kanata.kanata.dev`)。
-///   - userID: 現在のユーザー UID。launchctl query に使用。
-///   - kubeletPort: 確定済み kubelet ポート(エラーメッセージ用)。
-///   - logger: ロガー。
+///   - adminKubeconfigPath: Path to the admin kubeconfig.
+///   - nodeName: Node name of the control-plane VM.
+///   - clusterName: Cluster name (used in error messages).
+///   - timeoutSeconds: Total wait timeout in seconds.
+///   - nodeLabel: launchd job label for the node (e.g. `io.kanata.kanata.dev`).
+///   - userID: Current user UID. Used for launchctl queries.
+///   - kubeletPort: Finalized kubelet port (used in error messages).
+///   - logger: Logger.
 private func waitForControlPlane(
     adminKubeconfigPath: String,
     nodeName: String,
@@ -439,8 +440,8 @@ private func waitForControlPlane(
     kubeletPort: Int,
     logger: Logger
 ) async -> Int32 {
-    // admin.kubeconfig から RawRestClient を構築する。
-    // SwiftkubeClient の KubeConfig ローダーで TLS/認証を解決する。
+    // Build a RawRestClient from admin.kubeconfig.
+    // TLS/authentication is resolved by SwiftkubeClient's KubeConfig loader.
     let rawClient: any RawRestClient
     do {
         let kubeConfig = try KubeConfig.from(url: URL(fileURLWithPath: adminKubeconfigPath))
@@ -453,7 +454,7 @@ private func waitForControlPlane(
             config: kubeClient.config,
             logger: Logger(label: "kanata.cp-wait")
         )
-        // kubeClient は shutdown 不要: KubernetesRawRestClient が独自の HTTPClient を持つ。
+        // kubeClient shutdown not needed: KubernetesRawRestClient owns its own HTTPClient.
         try? kubeClient.syncShutdown()
     } catch {
         logger.error("waitForControlPlane: failed to build client", metadata: ["error": .string("\(error)")])
@@ -470,19 +471,19 @@ private func waitForControlPlane(
 
     print("Waiting for control plane (timeout: \(timeoutSeconds)s)...")
 
-    // ControlPlaneReadiness.wait と crash-loop 監視を並走させる。
-    // ControlPlaneReadiness は Task.isCancelled を見るため、
-    // 監視タスクが crash-loop を検出したら Task をキャンセルして早期脱出できる。
+    // Run ControlPlaneReadiness.wait and crash-loop monitoring concurrently.
+    // ControlPlaneReadiness checks Task.isCancelled, so when the monitoring task
+    // detects a crash-loop, it can cancel the Task for early exit.
     let (result, crashLoopResult) = await withTaskGroup(
         of: (ReadinessResult?, CrashLoopResult?).self
     ) { group in
 
-        // タスク 1: ControlPlaneReadiness.wait
+        // Task 1: ControlPlaneReadiness.wait
         group.addTask {
             let r = await waiter.wait { progress in
                 switch progress {
                 case .apiserverWaiting(let attempt):
-                    // 5 回に 1 回だけ表示する(出力が多くなりすぎないよう)
+                    // Only print once every 5 attempts (to avoid excessive output)
                     if attempt == 1 || attempt % 5 == 0 {
                         print("  Waiting for apiserver... (attempt \(attempt))")
                     }
@@ -491,7 +492,7 @@ private func waitForControlPlane(
                 case .componentReady(let component):
                     print("  ✓ \(component)")
                 case .progress(let ready, let total):
-                    _ = (ready, total) // 現在は componentReady で個別表示しているため省略
+                    _ = (ready, total) // Currently omitted because componentReady handles individual display
                 case .serviceAccountWaiting(let attempt):
                     if attempt == 1 || attempt % 5 == 0 {
                         print("  Waiting for default ServiceAccount... (attempt \(attempt))")
@@ -503,16 +504,16 @@ private func waitForControlPlane(
             return (r, nil)
         }
 
-        // タスク 2: crash-loop 監視
-        // 連続して hasFailed を観測した回数が閾値に達したら crash-loop とみなす。
-        // 起動直後は pid がまだ立っていない/初回クラッシュまでのラグがあるため、
-        // 最低 3 秒の初期猶予を設けてからポーリングを開始する。
+        // Task 2: crash-loop monitoring.
+        // If consecutive hasFailed observations reach the threshold, it is deemed a crash-loop.
+        // Right after startup the pid may not exist yet / there is lag before the first crash,
+        // so polling begins after a minimum initial grace period of 3 seconds.
         group.addTask {
-            let crashLoopThreshold = 3       // 連続 hasFailed 回数でcrash-loop判定
-            let pollIntervalNs: UInt64 = 3_000_000_000  // 3 秒ごとに問い合わせ
-            let initialDelayNs: UInt64 = 3_000_000_000  // 起動直後の猶予 3 秒
+            let crashLoopThreshold = 3       // consecutive hasFailed count to declare a crash-loop
+            let pollIntervalNs: UInt64 = 3_000_000_000  // poll every 3 seconds
+            let initialDelayNs: UInt64 = 3_000_000_000  // 3-second initial grace period after startup
 
-            // 初期猶予: launchd が ジョブを立ち上げるのを待つ
+            // Initial grace period: wait for launchd to bring up the job
             try? await Task.sleep(nanoseconds: initialDelayNs)
 
             var consecutiveFailures = 0
@@ -531,45 +532,45 @@ private func waitForControlPlane(
                             ]
                         )
                         if consecutiveFailures >= crashLoopThreshold {
-                            // crash-loop 確定 → 対応する ReadinessResult が不要なので nil
+                            // crash-loop confirmed → no ReadinessResult needed, return nil
                             return (nil, .detected(lastExitCode: lastObservedExitCode))
                         }
                     } else {
-                        // 起動中 or 正常稼働 → カウンタリセット
+                        // Starting or running normally → reset counter
                         consecutiveFailures = 0
                     }
                 }
-                // ジョブが未登録(nil)の場合は「まだ登録中」として待機を継続する
+                // If the job is not yet registered (nil), treat it as "still registering" and continue waiting
 
                 try? await Task.sleep(nanoseconds: pollIntervalNs)
             }
             return (nil, .notDetected)
         }
 
-        // どちらかのタスクが先に結果を返したらもう一方をキャンセルして終了する。
+        // When either task returns a result first, cancel the other and exit.
         var readinessResult: ReadinessResult? = nil
         var crashResult: CrashLoopResult = .notDetected
 
-        // 最初に完了したタスクを受け取る
+        // Receive the first task to complete
         if let first = await group.next() {
             if let r = first.0 {
-                // ControlPlaneReadiness が先に完了 → 監視タスクをキャンセル
+                // ControlPlaneReadiness completed first → cancel the monitoring task
                 readinessResult = r
                 group.cancelAll()
             } else if let c = first.1 {
-                // 監視タスクが先に結果を返した
+                // Monitoring task returned a result first
                 crashResult = c
                 group.cancelAll()
-                // ControlPlaneReadiness タスクの後処理を待つ(リソース解放)
+                // Wait for ControlPlaneReadiness task cleanup (resource release)
                 _ = await group.next()
             }
         }
 
-        // crash-loop が検出された場合は ReadinessResult は nil のまま
+        // When a crash-loop is detected, ReadinessResult remains nil
         return (readinessResult, crashResult)
     }
 
-    // crash-loop 検出: 明確なエラーを表示して早期終了
+    // Crash-loop detected: print a clear error and exit early
     if case .detected(let exitCode) = crashLoopResult {
         print("Error: node process is crash-looping (last exit code = \(exitCode)) — control plane cannot start.")
         print("  This usually means the kubelet port :\(kubeletPort) is already in use (e.g. a legacy `io.kanata.kanata` singleton).")
@@ -580,7 +581,7 @@ private func waitForControlPlane(
     }
 
     guard let result else {
-        // ControlPlaneReadiness の結果が nil になることは通常ないが念のため
+        // Normally the ControlPlaneReadiness result should never be nil, but guard just in case
         print("Error: control plane wait was interrupted unexpectedly.")
         return 1
     }
@@ -589,7 +590,7 @@ private func waitForControlPlane(
         return 0
     }
 
-    // タイムアウト/失敗: 詳細を表示して非ゼロ終了
+    // Timeout/failure: print details and exit with a non-zero code
     let readyNames    = result.components.filter(\.isReady).map(\.component.rawValue)
     let notReadyNames = result.notReady.map(\.rawValue)
 

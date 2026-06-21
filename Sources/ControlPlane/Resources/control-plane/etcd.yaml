@@ -31,11 +31,11 @@ spec:
     - --peer-trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
     - --snapshot-count=10000
     - --trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
-    # pod-host 単一プロセス負荷による一過性 vmnet 遅延を吸収するため heartbeat/election を緩和
+    # Relax heartbeat/election timeouts to absorb transient vmnet delays under pod-host single-process load.
     - --heartbeat-interval=500  # default 100ms → 500ms
-    - --election-timeout=5000   # default 1000ms → 5000ms (heartbeat の 10倍を維持)
+    - --election-timeout=5000   # default 1000ms → 5000ms (maintains 10x heartbeat ratio)
     livenessProbe:
-      failureThreshold: 12  # 8 → 12: 負荷スパイク時の誤検知抑制(timeoutSeconds=15 はそのまま)
+      failureThreshold: 12  # 8 → 12: suppresses false positives during load spikes (timeoutSeconds=15 unchanged)
       httpGet:
         host: {{CP_ETCD_IP}}
         path: /health?exclude=NOSPACE&serializable=true

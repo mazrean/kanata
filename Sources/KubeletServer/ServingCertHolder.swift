@@ -4,14 +4,14 @@ import NIOSSL
 
 // MARK: - ServingCertHolder
 
-/// TLS serving cert/key のホルダー。
+/// Holder for TLS serving cert/key.
 ///
-/// `sslContextCallback` は `@Sendable` 同期クロージャ(await 不可)のため actor は使えない。
-/// `NIOLockedValueBox` でスレッドセーフな mutation を保証する。
+/// `sslContextCallback` is a `@Sendable` synchronous closure (no await), so an actor cannot be used.
+/// `NIOLockedValueBox` ensures thread-safe mutation.
 ///
-/// `update(cert:key:)` で新しい cert/key に差し替え、
-/// `sslContextCallback` が TLS handshake ごとに最新の値を NIO へ返す。
-/// KubeletServer の再起動なしに CSR ローテが可能。
+/// Call `update(cert:key:)` to swap in a new cert/key.
+/// `sslContextCallback` returns the latest value to NIO on each TLS handshake.
+/// Enables CSR rotation without restarting KubeletServer.
 public final class ServingCertHolder: Sendable {
 
     // MARK: - Internal State
@@ -31,17 +31,17 @@ public final class ServingCertHolder: Sendable {
 
     // MARK: - Public API
 
-    /// 現在保持している証明書と秘密鍵を返す。
+    /// Returns the currently held certificate and private key.
     ///
-    /// KubeletServer.start() で TLSConfiguration の初期値を構築するために使用する。
+    /// Used to build the initial TLSConfiguration value in KubeletServer.start().
     public func currentCertAndKey() -> (NIOSSLCertificate, NIOSSLPrivateKey) {
         box.withLockedValue { state in (state.cert, state.key) }
     }
 
-    /// 保持している証明書と秘密鍵を新しいものに差し替える。
+    /// Replaces the held certificate and private key with new ones.
     ///
-    /// 呼び出し後の TLS handshake から新しい cert が使われる。
-    /// CSRManager が renewal 成功時にのみ呼び出すこと(失敗時は旧 cert を維持)。
+    /// New TLS handshakes after this call will use the new cert.
+    /// Should only be called by CSRManager on successful renewal (retain the old cert on failure).
     public func update(cert: NIOSSLCertificate, key: NIOSSLPrivateKey) {
         box.withLockedValue { state in
             state.cert = cert
@@ -49,12 +49,12 @@ public final class ServingCertHolder: Sendable {
         }
     }
 
-    /// `TLSConfiguration.sslContextCallback` に設定するクロージャ。
+    /// Closure to set on `TLSConfiguration.sslContextCallback`.
     ///
-    /// TLS handshake ごとに呼ばれ、その時点で保持している cert/key を NIO へ供給する。
-    /// `@Sendable` 同期クロージャとして渡せる。
+    /// Called on each TLS handshake to supply the currently held cert/key to NIO.
+    /// Can be passed as a `@Sendable` synchronous closure.
     public var sslContextCallback: NIOSSLContextCallback {
-        // クロージャ内でキャプチャするのは box のみ(Sendable)。
+        // Only box is captured inside the closure (Sendable).
         let box = self.box
         return { _, promise in
             let (cert, key) = box.withLockedValue { state in

@@ -1,14 +1,14 @@
-/// Kubernetes の image 参照を containerization の ImageStore が受け入れる
-/// 完全修飾 OCI 参照(registry/name:tag)に正規化する。
+/// Normalizes a Kubernetes image reference to a fully-qualified OCI reference
+/// (registry/name:tag) accepted by the containerization ImageStore.
 ///
-/// ルール(OCI Distribution Spec に準拠):
+/// Rules (conforming to the OCI Distribution Spec):
 ///   "nginx:1.27-alpine"           → "docker.io/library/nginx:1.27-alpine"
 ///   "myuser/myapp:latest"         → "docker.io/myuser/myapp:latest"
-///   "ghcr.io/foo/bar:v1"          → そのまま(domain あり)
-///   "localhost:5000/foo:latest"   → そのまま
-///   "docker.io/nicolaka/netshoot:latest" → そのまま(完全修飾済み)
+///   "ghcr.io/foo/bar:v1"          → unchanged (already has a domain)
+///   "localhost:5000/foo:latest"   → unchanged
+///   "docker.io/nicolaka/netshoot:latest" → unchanged (already fully qualified)
 public func normalizeImageReference(_ ref: String) -> String {
-    // タグ/ダイジェスト部分を除いた名前部分を取得
+    // Separate the name part from the tag/digest.
     let nameAndTag: String
     let suffix: String
     let hasDigest: Bool
@@ -22,22 +22,22 @@ public func normalizeImageReference(_ ref: String) -> String {
         hasDigest = false
     }
 
-    // ":" より前の部分でドメインを判断
+    // Determine the domain from the part before ":".
     let namePart: String
     let tagPart: String
-    // ダイジェスト参照の場合はタグ不要
+    // No tag needed for digest references.
     if hasDigest {
         namePart = nameAndTag
         tagPart = ""
     } else if let colonIdx = nameAndTag.lastIndex(of: ":") {
-        // 最後の ":" の前にスラッシュがあれば、コロンはタグではなくポート番号かもしれないが
-        // 通常の OCI 参照では "name:tag" の形式を優先する。
+        // If there is a slash before the last ":", the colon might be a port number rather than a tag separator,
+        // but standard OCI references prefer the "name:tag" form.
         let beforeColon = String(nameAndTag[nameAndTag.startIndex..<colonIdx])
         let afterColon = String(nameAndTag[nameAndTag.index(after: colonIdx)...])
-        // afterColon がポート番号(数字のみ)かどうかを判断
-        // "localhost:5000/foo" の "5000" はポート番号なのでスキップ
+        // Determine whether afterColon is a port number (digits only).
+        // For example, "5000" in "localhost:5000/foo" is a port, so skip it as a tag.
         if afterColon.allSatisfy({ $0.isNumber }) && !beforeColon.contains("/") {
-            // "host:port" 形式(ドメイン+ポートでタグなし) → suffix 追加なし
+            // "host:port" form (domain + port, no tag) → do not append a suffix
             namePart = nameAndTag
             tagPart = ""
         } else {
@@ -49,20 +49,21 @@ public func normalizeImageReference(_ ref: String) -> String {
         tagPart = ":latest"
     }
 
-    // ドメインを含むか判断: 最初のコンポーネントに "." か ":" があるか、または "localhost"
+    // Determine whether the reference already includes a domain:
+    // the first component contains "." or ":", or equals "localhost".
     let firstComponent = namePart.split(separator: "/", maxSplits: 1).first.map(String.init) ?? namePart
     let hasDomain = firstComponent.contains(".") ||
                     firstComponent.contains(":") ||
                     firstComponent == "localhost"
 
     if hasDomain {
-        // すでに domain を含む → tagPart を付ける。
-        // namePart は既にタグを除去した名前部分なので常に tagPart を追加する。
+        // Already contains a domain → append tagPart.
+        // namePart already has the tag stripped, so always append tagPart.
         let base = namePart + tagPart
         return base + suffix
     }
 
-    // docker Hub の shorthand
+    // Docker Hub shorthand
     let slashCount = namePart.filter { $0 == "/" }.count
     if slashCount == 0 {
         // "nginx" → "docker.io/library/nginx"

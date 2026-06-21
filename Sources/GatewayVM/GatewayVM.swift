@@ -1,32 +1,33 @@
-// GatewayVM — ゲートウェイ VM の管理 actor
+// GatewayVM — actor managing the gateway VM
 //
-// 責務:
-//   - NAT カーネル (.artifacts/nat-kernel/vmlinux) でゲートウェイ擬似 Pod を起動する
-//   - 寿命管理は kanata-pod-shim に委譲する (D1=シム管理)。kanata kill -9 後も shim は生存し、
-//     kanata 再起動後は既存 shim に再接続する (PodRuntimeImpl.recoverPods 経由)。
-//   - nft ルールセット / DNS ゾーンを shim の Exec RPC 経由で gw コンテナに適用する。
+// Responsibilities:
+//   - Start the gateway pseudo-pod using the NAT kernel (.artifacts/nat-kernel/vmlinux).
+//   - Delegate lifetime management to kanata-pod-shim (D1 = shim management). The shim
+//     survives a kanata kill -9; after kanata restarts it reconnects to the existing shim
+//     via PodRuntimeImpl.recoverPods.
+//   - Apply nft rulesets and DNS zones to the gw container via the shim's Exec RPC.
 //
-// G1a 確定: LinuxContainer は network namespace を独立させない (LinuxContainer.swift:416
-//   の namespaces リストに .network がない)。各コンテナは VM のルート netns を共有する。
-//   → Exec RPC で実行した nft/sysctl は VM ルート netns に直接作用する。
+// G1a confirmed: LinuxContainer does not isolate the network namespace (the namespaces list
+//   in LinuxContainer.swift:416 does not include .network). All containers share the VM's
+//   root netns. → nft/sysctl commands run via Exec RPC act directly on the VM root netns.
 //
-// ゲートウェイ擬似 Pod の構成:
+// Gateway pseudo-pod configuration:
 //   uid: "kanata-gateway" (PodRuntimeImpl.gatewayUID)
-//   containers: ["gw"(kanata/gateway:latest)]
+//   containers: ["gw" (kanata/gateway:latest)]
 //   kernelPathOverride: natKernelPath (.artifacts/nat-kernel/vmlinux)
-//   podIP: podSubnet の .1 (固定)
-//   restartPolicy: .always (kanata kill -9 後の T4 生存性)
+//   podIP: podSubnet .1 (fixed)
+//   restartPolicy: .always (T4 survivability after kanata kill -9)
 //
-// CoreDNS は ADR-0016 により CP static pod (podSubnet.4) へ移設済み。
-//   applyDNSZone → <runDir>/coredns/cluster.hosts を Foundation でアトミック書き込み
-//   virtiofs により CoreDNS static pod VM 内 /etc/coredns に同期される
-//   CoreDNS hosts プラグインの reload 5s が mtime 変化を自動検知して反映。
+// CoreDNS has been moved to a CP static pod (podSubnet.4) per ADR-0016.
+//   applyDNSZone → atomically writes <runDir>/coredns/cluster.hosts via Foundation
+//   virtiofs propagates this to /etc/coredns inside the CoreDNS static pod VM
+//   CoreDNS hosts plugin reload (5s) auto-detects mtime changes and applies them.
 //
-// nft 駆動経路: GatewayVM →(Exec RPC)→ kanata-gateway shim → gw コンテナ → VM ルート netns
-//   gw コンテナは sh/nft 焼込みイメージなので exec 可能。
+// nft drive path: GatewayVM → (Exec RPC) → kanata-gateway shim → gw container → VM root netns
+//   The gw container image includes sh/nft, so exec is available.
 //
-// 参照: docs/adr/0005-gateway-vm-networking.md, docs/adr/0011-gateway-vm-netns-and-control-protocol.md
-//         docs/adr/0016-coredns-static-pod.md
+// See: docs/adr/0005-gateway-vm-networking.md, docs/adr/0011-gateway-vm-netns-and-control-protocol.md
+//      docs/adr/0016-coredns-static-pod.md
 
 import Containerization
 import Foundation
@@ -37,32 +38,32 @@ import Logging
 import NIOCore
 import PodRuntime
 
-// MARK: - GatewayControl プロトコル
+// MARK: - GatewayControl protocol
 
-/// GatewayVM が実装するコントロール面 API。
-/// G2 以降の ProxyReconciler / DNS コンポーネントが利用する。
+/// Control-plane API implemented by GatewayVM.
+/// Used by ProxyReconciler and DNS components (G2 and later).
 public protocol GatewayControl: Sendable {
-    /// ゲートウェイ VM が稼働していることを保証する。未起動なら起動し、起動済みなら何もしない。
-    /// kanata 再起動後の recover パスでも呼ぶ。
+    /// Ensures the gateway VM is running. Starts it if not already running; no-op if already up.
+    /// Also called on the recover path after a kanata restart.
     func ensureRunning() async throws
 
-    /// nft ルールセット全体を原子的に差し替える。
-    /// `ruleset` は `nft -f -` に渡せる形式の文字列 (ProxyReconciler が生成するアトミック自己完結形式)。
+    /// Atomically replaces the entire nft ruleset.
+    /// `ruleset` is a string in `nft -f -` format (the atomic, self-contained form produced by ProxyReconciler).
     func applyNftRuleset(_ ruleset: String) async throws
 
-    /// DNS ゾーン設定を CoreDNS hosts ファイルに適用する。
-    /// `zoneData` は hosts ファイル形式 (IP FQDN の行リスト)。
+    /// Applies DNS zone configuration to the CoreDNS hosts file.
+    /// `zoneData` is in hosts-file format (lines of "IP FQDN").
     func applyDNSZone(_ zoneData: String) async throws
 
-    /// LoadBalancer VIP を gateway VM の NIC に宣言的・冪等に付与する。
-    /// `vips` が現在付与済みセットと同一なら no-op に収束する。
-    /// 追加分は `ip addr add <VIP>/32 dev eth0`、削除分は `ip addr del <VIP>/32 dev eth0` で適用する。
+    /// Declaratively and idempotently assigns LoadBalancer VIPs to the gateway VM's NIC.
+    /// No-op if `vips` matches the currently assigned set.
+    /// Additions use `ip addr add <VIP>/32 dev eth0`; removals use `ip addr del <VIP>/32 dev eth0`.
     func applyVirtualIPs(_ vips: [String]) async throws
 }
 
 // MARK: - NoopGatewayControl
 
-/// GatewayControl の何もしない実装。gateway が0件のときのフォールバック用。
+/// No-op implementation of GatewayControl. Used as a fallback when there are zero gateways.
 public struct NoopGatewayControl: GatewayControl, Sendable {
     public init() {}
     public func ensureRunning() async throws {}
@@ -95,80 +96,79 @@ public enum GatewayVMError: Error, CustomStringConvertible {
 @available(macOS 26.0, *)
 public actor GatewayVM: GatewayControl {
 
-    // MARK: 設定
+    // MARK: Configuration
 
     private let natKernelPath: String
     private let podSubnet: String       // e.g. "192.168.210.0"
-    /// このノードの gateway VM UID。ADR-0023 D-5: "kanata-gateway-<nodeName>"。
-    /// シングルノード後方互換では PodRuntimeImpl.gatewayUID ("kanata-gateway") を渡す。
+    /// Gateway VM UID for this node. ADR-0023 D-5: "kanata-gateway-<nodeName>".
+    /// For single-node backward compatibility, pass PodRuntimeImpl.gatewayUID ("kanata-gateway").
     private let nodeUID: String
-    /// このノードの gateway VM IP (podSubnet の .5/.6/.7…)。
-    /// ADR-0023 D-3: nodeIndex=0→.5, 1→.6, 2→.7。呼び出し元が ClusterPaths.gatewayIP で算出して渡す。
+    /// Gateway VM IP for this node (podSubnet .5/.6/.7…).
+    /// ADR-0023 D-3: nodeIndex=0→.5, 1→.6, 2→.7. The caller computes this via ClusterPaths.gatewayIP.
     private let gatewayIP: String       // e.g. "192.168.210.5"
     private let podRuntime: PodRuntimeImpl
-    /// PodRuntimeImpl が shim メタを置くディレクトリ。
-    /// ensureRunning が recoverPods より先に呼ばれた場合でも
-    /// ファイルベースで shim 生存確認できるようにする。
+    /// Directory where PodRuntimeImpl stores shim metadata.
+    /// Allows file-based shim liveness checks even if ensureRunning is called before recoverPods.
     private let runDir: String
-    /// CoreDNS static pod 設定ディレクトリのホスト側パス。
-    /// applyDNSZone の cluster.hosts 書き込み先と CoreDNS Pod の virtiofs hostPath が一致する必要がある。
-    /// --cp-dns-config-dir で上書きされた場合は KanataCommand が非デフォルト値を注入する (ADR-0016)。
+    /// Host-side path to the CoreDNS static pod configuration directory.
+    /// Must match the virtiofs hostPath in the CoreDNS Pod so cluster.hosts writes are propagated.
+    /// When overridden with --cp-dns-config-dir, KanataCommand injects the non-default value (ADR-0016).
     private let coreDNSConfigDir: String
-    /// ImageStore のパス (.artifacts/images)。gw イメージの local import に使用。
+    /// ImageStore path (.artifacts/images). Used for local import of the gw image.
     private let imagesDir: String
-    /// gw-image OCI Layout ディレクトリ (read-only バンドル資産)。
-    /// 空の場合は後方互換で `<imagesDir>/../gw-image` を使う。
+    /// gw-image OCI Layout directory (read-only bundled asset).
+    /// When empty, falls back to `<imagesDir>/../gw-image` for backward compatibility.
     private let gwImageDir: String
     private let logger: Logger
 
-    // MARK: 実行時状態
+    // MARK: Runtime state
 
-    /// 現在 gateway VM の NIC に付与済みの VIP セット。
-    /// applyVirtualIPs が差分適用するために保持する。actor 内なので排他アクセスが保証される。
+    /// Set of VIPs currently assigned to the gateway VM's NIC.
+    /// Retained by applyVirtualIPs for diff-based application. Actor isolation guarantees exclusive access.
     private var appliedVIPs: Set<String> = []
 
-    // MARK: 定数
+    // MARK: Constants
 
     private static let gwContainerID = "gw"
 
-    /// setupGateway の send_redirects 無効化ループと同じ NIC 名 "eth0" を使用する。
-    /// gateway VM は vmnet に接続された単一 NIC で起動し、
-    /// sysctl の iface ループ (line 368) が "eth0" を明示しているためここも固定とする。
+    /// NIC name, matching the "eth0" used in the send_redirects disable loop in setupGateway.
+    /// The gateway VM starts with a single NIC connected to vmnet, and the sysctl iface loop
+    /// explicitly names "eth0", so this is also fixed here.
     private static let gwNICName = "eth0"
 
-    /// gw コンテナイメージ参照名 (G8: alpine ベースの nft 焼込みイメージ)。
-    /// Makefile の build-gw-image が .artifacts/gw-image/ に OCI Layout として export し、
-    /// ensureRunning が store.load() で ImageStore に import する。
-    /// 参照名は Dockerfile の --tag と一致させる。
+    /// gw container image reference (G8: alpine-based image with nft baked in).
+    /// Makefile target build-gw-image exports this as an OCI Layout to .artifacts/gw-image/.
+    /// ensureRunning imports it into ImageStore via store.load().
+    /// The reference name must match the --tag used in the Dockerfile.
     private static let gwImage = "docker.io/kanata/gateway:latest"
 
-    /// gw コンテナ起動コマンド。
-    /// nft/iproute2/netcat-openbsd はイメージに焼込み済みのため apk add 不要。
+    /// gw container startup command.
+    /// nft/iproute2/netcat-openbsd are baked into the image; no apk add needed.
     private static let gwCommand: [String] = ["sleep", "infinity"]
 
-    /// nft ツールが利用可能になるまで待つ最大試行回数 (2s×5 = 10s)。
-    /// イメージに焼込み済みなので短い safety マージンで十分。
+    /// Maximum retry count when waiting for nft to become available (2s × 5 = 10s).
+    /// Since nft is baked into the image, a short safety margin is sufficient.
     private static let nftReadyMaxRetries = 5
 
-    /// gw イメージの OCI Layout ディレクトリ名 (<artifactsDir>/<gwImageOCIDirName>)。
-    /// Makefile の build-gw-image ターゲットがここに出力する。
+    /// OCI Layout directory name for the gw image (<artifactsDir>/<gwImageOCIDirName>).
+    /// The Makefile build-gw-image target outputs to this directory.
     private static let gwImageOCIDirName = "gw-image"
 
     // MARK: - init
 
     /// - Parameters:
-    ///   - natKernelPath: NAT カーネルバイナリパス (.artifacts/nat-kernel/vmlinux)。
-    ///   - podSubnet: VM ネットワーク CIDR ベース (e.g. "192.168.210.0")。
-    ///   - nodeUID: このノードの gateway VM UID。ADR-0023 D-5: "kanata-gateway-<nodeName>"。
-    ///     省略時はシングルノード後方互換値 PodRuntimeImpl.gatewayUID ("kanata-gateway") を使う。
-    ///   - gatewayIP: このノードの gateway VM IP。ADR-0023 D-3 に従い ClusterPaths.gatewayIP
-    ///     で算出した値 (nodeIndex=0→.5, 1→.6, …) を渡す。省略時は podSubnet から .5 を導出する。
-    ///   - podRuntime: Pod 起動・shim 管理を担う PodRuntimeImpl インスタンス。
-    ///   - runDir: shim ソケット等の実行時ファイルを置くディレクトリ。
-    ///   - coreDNSConfigDir: CoreDNS hosts ファイルの書き込み先ディレクトリ。空の場合は runDir/coredns。
-    ///   - imagesDir: ImageStore ディレクトリ (.artifacts/images)。
-    ///   - gwImageDir: gw-image OCI Layout ディレクトリ。空の場合は <imagesDir>/../gw-image。
-    ///   - logger: ロガー。
+    ///   - natKernelPath: Path to the NAT kernel binary (.artifacts/nat-kernel/vmlinux).
+    ///   - podSubnet: VM network CIDR base (e.g. "192.168.210.0").
+    ///   - nodeUID: Gateway VM UID for this node. ADR-0023 D-5: "kanata-gateway-<nodeName>".
+    ///     When omitted, uses the single-node backward-compatible value PodRuntimeImpl.gatewayUID ("kanata-gateway").
+    ///   - gatewayIP: Gateway VM IP for this node. Pass the value computed by ClusterPaths.gatewayIP
+    ///     per ADR-0023 D-3 (nodeIndex=0→.5, 1→.6, …). When omitted, derives .5 from podSubnet.
+    ///   - podRuntime: PodRuntimeImpl instance responsible for Pod startup and shim management.
+    ///   - runDir: Directory for runtime files such as shim sockets.
+    ///   - coreDNSConfigDir: Directory for CoreDNS hosts file writes. Defaults to runDir/coredns when empty.
+    ///   - imagesDir: ImageStore directory (.artifacts/images).
+    ///   - gwImageDir: gw-image OCI Layout directory. Defaults to <imagesDir>/../gw-image when empty.
+    ///   - logger: Logger.
     public init(
         natKernelPath: String,
         podSubnet: String,
@@ -186,14 +186,14 @@ public actor GatewayVM: GatewayControl {
         self.nodeUID = nodeUID
         self.podRuntime = podRuntime
         self.runDir = runDir
-        // coreDNSConfigDir が空の場合は runDir 確定後に既定値 (<runDir>/coredns) を組み立てる。
-        // --cp-dns-config-dir で上書きされた場合はその値をそのまま使う。
+        // When coreDNSConfigDir is empty, build the default (<runDir>/coredns) after runDir is set.
+        // When overridden with --cp-dns-config-dir, use that value as-is.
         self.coreDNSConfigDir = coreDNSConfigDir.isEmpty ? "\(runDir)/coredns" : coreDNSConfigDir
         self.imagesDir = imagesDir
         self.gwImageDir = gwImageDir
 
-        // gatewayIP が明示されなかった場合は podSubnet から .5 を導出する(後方互換)。
-        // マルチノード利用時は ClusterPaths.gatewayIP で算出した値を明示的に渡すこと。
+        // When gatewayIP is not specified, derive .5 from podSubnet (backward compatibility).
+        // For multi-node use, always pass the value computed by ClusterPaths.gatewayIP explicitly.
         // .1=host bridge, .2=apiserver, .3=etcd, .4=coreDNS, .5=gateway VM (nodeIndex=0)
         if !gatewayIP.isEmpty {
             self.gatewayIP = gatewayIP
@@ -208,16 +208,16 @@ public actor GatewayVM: GatewayControl {
     // MARK: - GatewayControl
 
     public func ensureRunning() async throws {
-        // NAT カーネルが存在しない場合はゲートウェイを起動しない。
-        // ClusterIP / DNS は未対応になるが Pod 自体は動作し続ける。
+        // If the NAT kernel does not exist, skip gateway startup.
+        // ClusterIP and DNS will not be available, but Pods continue to run.
         guard FileManager.default.fileExists(atPath: natKernelPath) else {
             logger.warning("GatewayVM: NAT kernel not found, skipping gateway boot",
                            metadata: ["path": .string(natKernelPath)])
             return
         }
 
-        // 経路 1: recoverPods が先に完了した場合 — runningShims に entry が入っている
-        // registerGatewayUID は idempotent なので recover 前後どちらで呼んでも安全。
+        // Path 1: recoverPods completed first — an entry is already in runningShims.
+        // registerGatewayUID is idempotent, so calling it before or after recover is safe.
         await podRuntime.registerGatewayUID(nodeUID)
         if let socketPath = await podRuntime.gatewaySocketPath(uid: nodeUID) {
             logger.debug("GatewayVM: gateway shim already running (via recoverPods)",
@@ -228,10 +228,10 @@ public actor GatewayVM: GatewayControl {
         logger.info("GatewayVM: starting gateway shim-pod",
                     metadata: ["uid": .string(nodeUID), "ip": .string(gatewayIP), "kernel": .string(natKernelPath)])
 
-        // gw イメージを ImageStore に import する (ローカル OCI Layout から)。
-        // shim の CreatePod が store.get() でヒットするため network pull が不要になる。
-        // OCI Layout ディレクトリが存在しない場合は警告して続行 (shim が pull を試みる)。
-        // gwImageDir が解決済み(brew/dev)ならそれを使い、空なら後方互換で <imagesDir>/../gw-image を導出する。
+        // Import the gw image into ImageStore from the local OCI Layout.
+        // This ensures shim's CreatePod hits store.get() and does not need a network pull.
+        // If the OCI Layout directory is absent, log a warning and continue (the shim will attempt a pull).
+        // Use gwImageDir if resolved (brew/dev path), otherwise derive <imagesDir>/../gw-image for backward compatibility.
         let gwOCIDir = gwImageDir.isEmpty ? "\(imagesDir)/../\(Self.gwImageOCIDirName)" : gwImageDir
         let gwOCIURL = URL(fileURLWithPath: gwOCIDir).standardized
         if FileManager.default.fileExists(atPath: gwOCIURL.path) {
@@ -249,12 +249,12 @@ public actor GatewayVM: GatewayControl {
                            metadata: ["dir": .string(gwOCIURL.path)])
         }
 
-        // .1 IP を IP プールから除外してから startPod を呼ぶ
+        // Reserve the .1 IP from the pool before calling startPod.
         await podRuntime.reserveGatewayIP(gatewayIP)
 
-        // CoreDNS は ADR-0016 により CP static pod (podSubnet.4) へ移設済み。
-        // gw コンテナ (nft) のみを含むシンプルな Pod spec。
-        // uid/name は nodeUID (= "kanata-gateway-<nodeName>") を使い、N ノードで衝突しない。
+        // CoreDNS has been moved to a CP static pod (podSubnet.4) per ADR-0016.
+        // Simple Pod spec containing only the gw container (nft).
+        // uid/name use nodeUID (= "kanata-gateway-<nodeName>") to avoid collisions across N nodes.
         let pod = PodSpec(
             uid: nodeUID,
             namespace: "kube-system",
@@ -276,14 +276,14 @@ public actor GatewayVM: GatewayControl {
             kernelPathOverride: natKernelPath
         )
 
-        // N-4: NodeNetworkContext を渡す。gateway pod は bootInProcess で isGatewayPod=true になり
-        // actualGateway(.1) を使うため gatewayIP の値は routing に影響しない。
+        // N-4: Pass NodeNetworkContext. The gateway pod boots in-process with isGatewayPod=true and
+        // uses actualGateway (.1), so the gatewayIP value does not affect routing.
         let nodeContext = NodeNetworkContext(gatewayIP: gatewayIP, gatewayUID: nodeUID)
         _ = try await podRuntime.startPod(pod: pod, nodeContext: nodeContext)
         logger.info("GatewayVM: gateway shim-pod started")
 
-        // 初期セットアップ: ip_forward / send_redirects
-        // CoreDNS は virtiofs マウント済み Corefile で自律起動するため exec 不要
+        // Initial setup: ip_forward / send_redirects.
+        // CoreDNS starts autonomously from the virtiofs-mounted Corefile, so no exec is needed.
         try await setupGateway()
     }
 
@@ -292,7 +292,7 @@ public actor GatewayVM: GatewayControl {
             throw GatewayVMError.notRunning
         }
         logger.info("GatewayVM: applying nft ruleset")
-        // ProxyReconciler が生成するアトミック自己完結ルールセットをそのまま nft -f - に流す
+        // Pipe the atomic, self-contained ruleset generated by ProxyReconciler directly to nft -f -.
         let result = try await execInGW(
             socketPath: socketPath,
             args: ["sh", "-c", "printf '%s' \(shellQuote(ruleset)) | /usr/sbin/nft -f -"]
@@ -310,11 +310,11 @@ public actor GatewayVM: GatewayControl {
     }
 
     public func applyDNSZone(_ zoneData: String) async throws {
-        // CoreDNS は distroless のため exec 不可。ホスト側ファイルを Foundation でアトミック書き換え。
-        // virtiofs 経由で CoreDNS static pod VM 内 /etc/coredns/cluster.hosts に伝播し、
-        // CoreDNS hosts プラグインの reload 5s が mtime 変化を自動検知して反映する。
-        // 書き込み先は init 時に確定した coreDNSConfigDir (ADR-0016)。
-        // --cp-dns-config-dir で上書きされた場合も KanataCommand が注入した値を使うため一致が保証される。
+        // CoreDNS is distroless, so exec is not available. Atomically rewrite the host-side file via Foundation.
+        // virtiofs propagates it to /etc/coredns/cluster.hosts inside the CoreDNS static pod VM.
+        // The CoreDNS hosts plugin reload (5s) auto-detects the mtime change and applies the update.
+        // The write destination is coreDNSConfigDir, finalized at init time (ADR-0016).
+        // When overridden with --cp-dns-config-dir, KanataCommand injects the value, keeping both sides consistent.
         let hostsPath = "\(coreDNSConfigDir)/cluster.hosts"
 
         logger.info("GatewayVM: applying DNS zone (host-side write)", metadata: ["len": "\(zoneData.count)"])
@@ -323,11 +323,11 @@ public actor GatewayVM: GatewayControl {
             throw GatewayVMError.bootFailed("applyDNSZone: zoneData is not valid UTF-8")
         }
         do {
-            // Data.write(options:.atomic) は内部で tmp→rename するため既存ファイルを上書きできる。
-            // FileManager.moveItem は dest 存在時に throw するので使わない。
+            // Data.write(options:.atomic) internally performs tmp→rename, allowing overwrite of existing files.
+            // FileManager.moveItem throws when the destination exists, so it is not used.
             try data.write(to: URL(fileURLWithPath: hostsPath), options: .atomic)
         } catch {
-            // アトミック write が失敗した場合は直書き fallback しない(半端な状態を避ける)
+            // Do not fall back to a direct write when the atomic write fails (avoids a partial-write state).
             logger.warning("GatewayVM: failed to write CoreDNS hosts file",
                            metadata: ["error": .string(error.localizedDescription)])
             throw error
@@ -338,15 +338,15 @@ public actor GatewayVM: GatewayControl {
     }
 
     public func applyVirtualIPs(_ vips: [String]) async throws {
-        // nodeIndex=0 の gateway VM のみが VIP を集約して保持する (L2 ARP 競合回避)。
-        // nft DNAT による fan-out は別担当が全 gateway に設定する。
+        // Only the nodeIndex=0 gateway VM aggregates and holds VIPs (prevents L2 ARP conflicts).
+        // The nft DNAT fan-out is configured on all gateways by a separate component.
         guard let socketPath = await podRuntime.gatewaySocketPath(uid: nodeUID) else {
             throw GatewayVMError.notRunning
         }
 
         let desired = Set(vips)
 
-        // 同一セットなら何もしない — applyNftRuleset の冪等スキップと同じ思想。
+        // No-op when the set is unchanged — same idempotency-skip philosophy as applyNftRuleset.
         guard desired != appliedVIPs else {
             logger.debug("GatewayVM: VIPs unchanged, skipping apply", metadata: ["count": "\(desired.count)"])
             return
@@ -358,7 +358,7 @@ public actor GatewayVM: GatewayControl {
         logger.info("GatewayVM: applying VIP diff",
                     metadata: ["add": "\(toAdd.count)", "del": "\(toRemove.count)", "nic": .string(Self.gwNICName)])
 
-        // 削除を先に実行して IP の重複付与を避ける。
+        // Remove first to avoid assigning duplicate IPs.
         for vip in toRemove.sorted() {
             logger.debug("GatewayVM: removing VIP", metadata: ["vip": .string(vip)])
             let result = try await execInGW(
@@ -366,8 +366,8 @@ public actor GatewayVM: GatewayControl {
                 args: ["ip", "addr", "del", "\(vip)/32", "dev", Self.gwNICName]
             )
             if result.exitCode != 0 {
-                // EADDRNOTAVAIL (アドレス未存在) は実質 no-op なので警告どまり。
-                // 他エラーは throw して呼び出し元に伝える。
+                // EADDRNOTAVAIL (address not assigned) is effectively a no-op; log as warning only.
+                // Other errors are thrown to the caller.
                 logger.warning("GatewayVM: ip addr del failed",
                                metadata: ["vip": .string(vip), "exit": "\(result.exitCode)",
                                           "stderr": .string(result.stderr.prefix(200).description)])
@@ -379,7 +379,7 @@ public actor GatewayVM: GatewayControl {
             }
         }
 
-        // 追加。
+        // Add new VIPs.
         for vip in toAdd.sorted() {
             logger.debug("GatewayVM: adding VIP", metadata: ["vip": .string(vip)])
             let result = try await execInGW(
@@ -398,25 +398,25 @@ public actor GatewayVM: GatewayControl {
             }
         }
 
-        // 内部状態を更新して次回呼び出しの差分計算に使う。
+        // Update internal state for diff computation on the next call.
         appliedVIPs = desired
         logger.info("GatewayVM: VIPs applied",
                     metadata: ["active": "\(appliedVIPs.count)", "nic": .string(Self.gwNICName)])
     }
 
-    // MARK: - Private: 初期セットアップ
+    // MARK: - Private: initial setup
 
-    /// ゲートウェイ shim 起動直後に ip_forward / send_redirects を設定する。
+    /// Configures ip_forward and send_redirects immediately after the gateway shim starts.
     ///
-    /// gw コンテナ (nft 焼込みイメージ) は起動後すぐにツールが利用可能になるが、
-    /// 念のため "nft list ruleset" が成功するまで最大 10s (2s×5) リトライする。
-    /// CoreDNS は ADR-0016 により CP static pod へ移設済みのため、:53 待ちは不要。
+    /// The gw container (nft baked-in image) has tools available almost immediately after startup, but
+    /// as a precaution, retries until "nft list ruleset" succeeds for up to 10s (2s × 5).
+    /// CoreDNS was moved to a CP static pod per ADR-0016, so no :53 readiness wait is needed.
     private func setupGateway() async throws {
         guard let socketPath = await podRuntime.gatewaySocketPath(uid: nodeUID) else {
             throw GatewayVMError.notRunning
         }
 
-        // nft が利用可能になるまでリトライして tooling 準備完了を確認する。
+        // Retry until nft is available to confirm tooling is ready.
         logger.info("GatewayVM: waiting for gw container tools")
         var toolsReady = false
         for attempt in 0..<Self.nftReadyMaxRetries {
@@ -433,7 +433,7 @@ public actor GatewayVM: GatewayControl {
             throw GatewayVMError.bootFailed("gw container tools (nft) not ready after \(Self.nftReadyMaxRetries * 2)s")
         }
 
-        // ip_forward を有効化
+        // Enable ip_forward.
         logger.info("GatewayVM: enabling ip_forward")
         let ipfResult = try await execInGW(
             socketPath: socketPath,
@@ -448,7 +448,7 @@ public actor GatewayVM: GatewayControl {
         }
         logger.info("GatewayVM: ip_forward enabled")
 
-        // ICMP redirect を無効化
+        // Disable ICMP redirects.
         for iface in ["all", "default", "eth0"] {
             _ = try? await execInGW(
                 socketPath: socketPath,
@@ -457,7 +457,7 @@ public actor GatewayVM: GatewayControl {
         }
     }
 
-    // MARK: - Private: Exec RPC ヘルパ
+    // MARK: - Private: Exec RPC helpers
 
     struct ExecResult {
         let exitCode: Int32
@@ -465,15 +465,15 @@ public actor GatewayVM: GatewayControl {
         let stderr: String
     }
 
-    /// gw コンテナ (netshoot) に Exec RPC を送る。nft/sysctl/ip コマンド用。
+    /// Sends an Exec RPC to the gw container (netshoot). Used for nft/sysctl/ip commands.
     private func execInGW(socketPath: String, args: [String]) async throws -> ExecResult {
         try await execViaShim(socketPath: socketPath, containerID: Self.gwContainerID, args: args)
     }
 
-    /// shim の Exec RPC (bidi streaming) を呼び出してコマンドを実行し、終了コードと出力を返す。
+    /// Invokes the shim's Exec RPC (bidi streaming), runs the command, and returns the exit code and output.
     private func execViaShim(socketPath: String, containerID: String, args: [String]) async throws -> ExecResult {
-        // M23 CP 収束修正: loopback exec も singleton ELG を奪わないよう
-        // PodRuntime の loopback 専用 ELG に載せる (in-process のとき)。
+        // M23 CP convergence fix: route loopback exec onto PodRuntime's dedicated loopback ELG
+        // to avoid monopolizing the singleton ELG (when running in-process).
         let elg = await podRuntime.loopbackEventLoopGroup()
         return try await withGRPCClient(
             transport: .http2NIOPosix(
@@ -533,7 +533,7 @@ public actor GatewayVM: GatewayControl {
         }
     }
 
-    // MARK: - Private: ユーティリティ
+    // MARK: - Private: utilities
 
     private func shellQuote(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"

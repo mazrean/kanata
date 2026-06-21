@@ -4,20 +4,20 @@ import Logging
 import PodRuntime
 import SwiftkubeModel
 
-// MARK: - テスト用公開メソッド
+// MARK: - Test-only public methods
 
 extension PodController {
-    /// テスト用: 非対応フィールドのバリデーションを直接呼ぶ。
+    /// Test-only: directly invokes unsupported-field validation.
     public func validatePodSpecForTest(_ pod: core.v1.Pod) -> String? {
         validatePodSpec(pod)
     }
 
-    /// テスト用: emitEvent を直接呼んでイベントのメタデータを検証できるようにする。
+    /// Test-only: directly calls emitEvent to allow verification of event metadata.
     public func emitEventForTest(pod: core.v1.Pod, reason: String, message: String, eventType: String) async throws {
         try await emitEvent(pod: pod, reason: reason, message: message, eventType: eventType)
     }
 
-    /// テスト用: apiserverPodName を直接呼んで mirror 名解決ロジックを検証できるようにする。
+    /// Test-only: directly calls apiserverPodName to verify mirror name resolution logic.
     public func apiserverPodNameForTest(_ pod: core.v1.Pod) -> String? {
         apiserverPodName(for: pod)
     }
@@ -25,7 +25,7 @@ extension PodController {
 
 // MARK: - FakePodRuntime
 
-/// テスト用の PodRuntime 実装。
+/// Test implementation of PodRuntime.
 public final class FakePodRuntime: PodRuntime, @unchecked Sendable {
     public var startedPods: [String] = []
     public var stoppedPods: [String] = []
@@ -58,7 +58,7 @@ public final class FakePodRuntime: PodRuntime, @unchecked Sendable {
         return status
     }
 
-    /// stopPod が呼ばれたときの gracePeriod を uid でキーにして記録する。
+    /// Records the gracePeriod keyed by uid when stopPod is called.
     public var stoppedGracePeriods: [String: Duration] = [:]
 
     public func stopPod(uid: String, gracePeriod: Duration) async throws {

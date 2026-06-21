@@ -2,27 +2,27 @@ import Foundation
 
 // MARK: - CRI Log Format
 //
-// CRI ログ形式(containerd / cri-o 共通):
+// CRI log format (shared by containerd and cri-o):
 //   <RFC3339Nano> <stream> <flags> <body>\n
-//   例: 2026-06-13T03:51:03.123456789Z stdout F hello world\n
+//   example: 2026-06-13T03:51:03.123456789Z stdout F hello world\n
 //
-// フィールド:
-//   - RFC3339Nano: ナノ秒精度のタイムスタンプ(UTC "Z" 形式)
-//   - stream:      "stdout" または "stderr"
-//   - flags:       "F"(full: 単一行) または "P"(partial: 複数行に分割された行の先頭/中間)
-//   - body:        実際のログテキスト(末尾に \n を含まない)
+// Fields:
+//   - RFC3339Nano: nanosecond-precision timestamp (UTC "Z" format)
+//   - stream:      "stdout" or "stderr"
+//   - flags:       "F" (full: single line) or "P" (partial: start/middle of a split line)
+//   - body:        actual log text (does not include a trailing \n)
 
 // MARK: - CRILogEntry
 
-/// CRI ログファイルの 1 行を表す。
+/// Represents one line of a CRI log file.
 public struct CRILogEntry: Sendable {
-    /// ログのタイムスタンプ(UTC)
+    /// Log timestamp (UTC)
     public let timestamp: Date
-    /// ストリーム種別
+    /// Stream type
     public let stream: Stream
-    /// partial フラグ(true = 分割行)
+    /// Partial flag (true = split line)
     public let partial: Bool
-    /// ログ本文(タイムスタンプ/stream を除いた部分)
+    /// Log body (the part after the timestamp and stream)
     public let body: String
 
     public enum Stream: String, Sendable {
@@ -33,20 +33,20 @@ public struct CRILogEntry: Sendable {
 
 // MARK: - CRILogParser
 
-/// CRI 形式ログ行をパースするユーティリティ。
+/// Utility for parsing CRI format log lines.
 public enum CRILogParser {
 
-    /// タイムスタンプのパーサ。ISO8601DateFormatter は Sendable 非準拠だが一度設定後は読み取り専用。
+    /// Timestamp parser. ISO8601DateFormatter is not Sendable-conformant, but is read-only after initialization.
     nonisolated(unsafe) private static let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
     }()
 
-    /// 1 行をパースして `CRILogEntry` を返す。形式が合わなければ `nil`。
+    /// Parses a single line and returns a `CRILogEntry`. Returns `nil` if the format does not match.
     public static func parseLine(_ line: String) -> CRILogEntry? {
-        // 最低でも 4 フィールド(timestamp stream flags body)
-        // body にスペースが含まれるため split(separator:maxSplits:) で 3 分割
+        // At least 4 fields required: timestamp stream flags body
+        // body may contain spaces, so split with maxSplits: 3
         let parts = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: false)
         guard parts.count >= 3 else { return nil }
 
@@ -62,12 +62,12 @@ public enum CRILogParser {
         return CRILogEntry(timestamp: ts, stream: stream, partial: partial, body: body)
     }
 
-    /// CRI エントリを kubectl が期待する出力行に変換する。
+    /// Converts a CRI entry to an output line in the format expected by kubectl.
     ///
     /// - Parameters:
-    ///   - entry: パース済みの CRI エントリ
-    ///   - includeTimestamp: true なら行頭に RFC3339Nano タイムスタンプを付加
-    /// - Returns: 出力行(末尾 \n 付き)
+    ///   - entry: Parsed CRI entry
+    ///   - includeTimestamp: If true, prepends an RFC3339Nano timestamp to the line
+    /// - Returns: Output line (with trailing \n)
     public static func formatEntry(_ entry: CRILogEntry, includeTimestamp: Bool) -> String {
         let prefix = includeTimestamp
             ? "\(isoFormatter.string(from: entry.timestamp)) "
@@ -78,21 +78,21 @@ public enum CRILogParser {
 
 // MARK: - ContainerLogsQuery
 
-/// `/containerLogs` エンドポイントのクエリパラメータ。
+/// Query parameters for the `/containerLogs` endpoint.
 public struct ContainerLogsQuery: Sendable {
-    /// 末尾 N 行のみ返す(nil = 全行)
+    /// Return only the last N lines (nil = all lines)
     public let tailLines: Int?
-    /// 指定秒数以内のログのみ(nil = 制限なし)
+    /// Return only logs within the specified number of seconds (nil = no limit)
     public let sinceSeconds: Double?
-    /// 指定時刻以降のログのみ(nil = 制限なし)
+    /// Return only logs since the specified time (nil = no limit)
     public let sinceTime: Date?
-    /// true なら行頭にタイムスタンプを付加
+    /// If true, prepend a timestamp to each line
     public let timestamps: Bool
-    /// 前のコンテナ実行のログを返す(M4 では未実装: 空/404 を返す)
+    /// Return logs from the previous container run (not implemented in M4: returns empty/404)
     public let previous: Bool
-    /// 返すバイト数上限(nil = 制限なし)
+    /// Maximum number of bytes to return (nil = no limit)
     public let limitBytes: Int?
-    /// true ならストリーミング(ファイル末尾に新規行を追い続ける)
+    /// If true, stream new lines as they are appended to the file end
     public let follow: Bool
 
     public init(
@@ -113,8 +113,8 @@ public struct ContainerLogsQuery: Sendable {
         self.follow = follow
     }
 
-    /// クエリが適用する「最も古い許容タイムスタンプ」を計算する。
-    /// `sinceTime` と `sinceSeconds` の両方が指定された場合は新しい方を採用する。
+    /// Computes the "oldest allowed timestamp" that the query applies.
+    /// If both `sinceTime` and `sinceSeconds` are specified, the more recent one is used.
     public func effectiveSinceDate(relativeTo now: Date = Date()) -> Date? {
         var result: Date? = sinceTime
         if let ss = sinceSeconds {
@@ -131,34 +131,34 @@ public struct ContainerLogsQuery: Sendable {
 
 // MARK: - ContainerLogsFilter
 
-/// CRI エントリに対してクエリフィルタを適用するユーティリティ。
+/// Utility for applying query filters to CRI entries.
 public enum ContainerLogsFilter {
 
-    /// エントリが `query` の時間フィルタを通過するか判定する。
+    /// Determines whether an entry passes the time filter of `query`.
     ///
     /// - Parameters:
-    ///   - entry: CRI エントリ
-    ///   - sinceDate: 有効な最古タイムスタンプ(nil = 制限なし)
-    /// - Returns: true なら出力対象
+    ///   - entry: CRI entry
+    ///   - sinceDate: Effective oldest allowed timestamp (nil = no limit)
+    /// - Returns: true if the entry should be included in output
     public static func passesTimeFilter(_ entry: CRILogEntry, sinceDate: Date?) -> Bool {
         guard let since = sinceDate else { return true }
         return entry.timestamp >= since
     }
 
-    /// CRI エントリの配列に `tailLines` フィルタを適用して末尾 N 件を返す。
-    /// `tailLines` が nil の場合はそのまま返す。
+    /// Applies the `tailLines` filter to an array of CRI entries and returns the last N entries.
+    /// Returns the full array if `tailLines` is nil.
     public static func applyTailLines(_ entries: [CRILogEntry], tailLines: Int?) -> ArraySlice<CRILogEntry> {
         guard let n = tailLines else { return entries[entries.startIndex...] }
         let start = max(entries.startIndex, entries.endIndex - n)
         return entries[start...]
     }
 
-    /// 出力バイト数が `limitBytes` を超えたら打ち切るためのアキュムレータ。
+    /// Accumulator that truncates output once the byte count exceeds `limitBytes`.
     ///
     /// - Parameters:
-    ///   - lines: フォーマット済み出力行
-    ///   - limitBytes: 上限バイト数(nil = 制限なし)
-    /// - Returns: 上限内に収まる行の配列
+    ///   - lines: Formatted output lines
+    ///   - limitBytes: Maximum byte count (nil = no limit)
+    /// - Returns: Array of lines that fit within the limit
     public static func applyLimitBytes(_ lines: [String], limitBytes: Int?) -> [String] {
         guard let limit = limitBytes else { return lines }
         var accumulated = 0

@@ -1,9 +1,9 @@
 import Darwin
 import Foundation
 
-/// ホストの主要 IPv4 アドレスを取得する。
-/// en0 → en1 → その他の非ループバック NIC の順で最初に見つかった IPv4 アドレスを返す。
-/// 見つからない場合は `nil` を返す。
+/// Returns the primary IPv4 address of the host.
+/// Searches in the order en0 → en1 → other non-loopback NICs and returns the first match.
+/// Returns `nil` if no suitable address is found.
 public func primaryIPv4Address() -> String? {
     let preferredInterfaces = ["en0", "en1"]
     var ifaddr: UnsafeMutablePointer<ifaddrs>?

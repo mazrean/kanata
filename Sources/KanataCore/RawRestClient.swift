@@ -117,9 +117,9 @@ public final class KubernetesRawRestClient: RawRestClient {
             redirectConfiguration: config.redirectConfiguration,
             timeout: config.timeout
         )
-        // x509 クライアント証明書は Network.framework 非対応のため MultiThreadedEventLoopGroup
-        // (BSD sockets バックエンド) を強制する。certificateChain setter が Network.framework
-        // モードで fatal error になるため、常に MTELG を使う。
+        // x509 client certificates are not supported by Network.framework, so we force
+        // MultiThreadedEventLoopGroup (BSD sockets backend). The certificateChain setter causes
+        // a fatal error in Network.framework mode, so MTELG is always used.
         let elg = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         self.eventLoopGroup = elg
         self.httpClient = HTTPClient(eventLoopGroupProvider: .shared(elg), configuration: httpConfig)

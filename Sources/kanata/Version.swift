@@ -1,5 +1,5 @@
-// この定数は make generate-version によって上書きされる。
-// 素の swift build(generate-version 未実行)でも壊れないようデフォルト値を置く。
+// This constant is overwritten by `make generate-version`.
+// A default value is provided so that a plain `swift build` (without running generate-version) still compiles.
 enum KanataVersion {
     static let current = "v0.0.0-dev"
 }

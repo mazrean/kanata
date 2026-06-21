@@ -5,16 +5,16 @@ import Logging
 
 // MARK: - ResourceAttributesQuery
 
-/// SubjectAccessReview の resourceAttributes を表す値型。
-/// キャッシュキーとしても使用するため Hashable & Sendable。
+/// Value type representing the resourceAttributes of a SubjectAccessReview.
+/// Also used as a cache key, so it conforms to Hashable & Sendable.
 public struct ResourceAttributesQuery: Sendable, Hashable {
     public let verb: String
     public let resource: String
-    /// サブリソース("metrics", "log" 等)。空文字は省略扱い。
+    /// Subresource (e.g., "metrics", "log"). Empty string means omitted.
     public let subresource: String
-    /// 対象 namespace。クラスタスコープリソースは空文字。
+    /// Target namespace. Empty string for cluster-scoped resources.
     public let namespace: String
-    /// 対象リソース名。ワイルドカードは空文字。
+    /// Target resource name. Empty string for wildcard.
     public let name: String
 
     public init(
@@ -34,7 +34,7 @@ public struct ResourceAttributesQuery: Sendable, Hashable {
 
 // MARK: - AccessReviewer
 
-/// Kubernetes SubjectAccessReview API でリソース操作の認可を判定するプロトコル。
+/// Protocol for determining resource operation authorization via the Kubernetes SubjectAccessReview API.
 public protocol AccessReviewer: Sendable {
     func isAllowed(
         username: String,
@@ -45,12 +45,11 @@ public protocol AccessReviewer: Sendable {
 
 // MARK: - KubeSubjectAccessReviewer
 
-/// Kubernetes SubjectAccessReview API
-/// (POST /apis/authorization.k8s.io/v1/subjectaccessreviews)
-/// を呼び出す本番実装。
+/// Production implementation that calls the Kubernetes SubjectAccessReview API
+/// (POST /apis/authorization.k8s.io/v1/subjectaccessreviews).
 ///
-/// SHA256(user+groups+attrs) → Bool の短期キャッシュ(TTL 30s、TokenReview と別 actor)。
-/// metrics-server の高頻度スクレイプでも同一 SA はキャッシュヒットする。
+/// Short-lived cache of SHA256(user+groups+attrs) → Bool (TTL 30s, separate actor from TokenReview).
+/// The same SA hits the cache even during high-frequency scraping by metrics-server.
 public actor KubeSubjectAccessReviewer: AccessReviewer {
 
     // MARK: - Types
@@ -66,7 +65,7 @@ public actor KubeSubjectAccessReviewer: AccessReviewer {
     private let logger: Logger
     private let ttl: TimeInterval
 
-    /// SHA256(cacheKey) → CacheEntry
+    /// SHA256(cacheKey) → CacheEntry cache
     private var cache: [String: CacheEntry] = [:]
 
     // MARK: - Init
@@ -90,7 +89,7 @@ public actor KubeSubjectAccessReviewer: AccessReviewer {
     ) async -> Bool {
         let cacheKey = makeCacheKey(username: username, groups: groups, attributes: attributes)
 
-        // キャッシュヒット確認
+        // Check cache hit
         if let entry = cache[cacheKey], entry.expiresAt > Date() {
             logger.debug(
                 "SubjectAccessReviewer: cache hit",
@@ -99,20 +98,20 @@ public actor KubeSubjectAccessReviewer: AccessReviewer {
             return entry.allowed
         }
 
-        // キャッシュミス → SubjectAccessReview API 呼び出し
+        // Cache miss → call SubjectAccessReview API
         let allowed = await callSubjectAccessReview(
             username: username,
             groups: groups,
             attributes: attributes
         )
 
-        // キャッシュ更新
+        // Update cache
         cache[cacheKey] = CacheEntry(
             allowed: allowed,
             expiresAt: Date().addingTimeInterval(ttl)
         )
 
-        // 期限切れエントリを掃除(サイズ無制限防止)
+        // Evict expired entries (prevent unbounded growth)
         let now = Date()
         cache = cache.filter { $0.value.expiresAt > now }
 
@@ -121,7 +120,7 @@ public actor KubeSubjectAccessReviewer: AccessReviewer {
 
     // MARK: - Private
 
-    /// キャッシュキー: SHA256(username + ":" + sortedGroups.joined(",") + ":" + attrs直列化)
+    /// Cache key: SHA256(username + ":" + sortedGroups.joined(",") + ":" + serialized attrs)
     private func makeCacheKey(
         username: String,
         groups: [String],

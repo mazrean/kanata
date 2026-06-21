@@ -2,19 +2,19 @@ import Foundation
 
 // MARK: - RawEndpointSlice
 //
-// SwiftkubeModel の discovery.v1.EndpointSlice は list レスポンスのデコードに失敗するため、
-// ProxyReconciler が必要とする最小フィールドだけを持つ独自 struct を使う。
+// SwiftkubeModel's discovery.v1.EndpointSlice fails to decode list responses, so a custom
+// struct containing only the minimum fields required by ProxyReconciler is used instead.
 //
-// K8s は「要素がない配列」を null またはフィールド省略で返すことがある。
-// (例: endpoints=null, addresses=null)。
-// Swift の [T] は null を受け付けないため、すべての配列フィールドを
-// optional + decodeIfPresent で受け取り、nil なら空配列へ変換する。
+// K8s may return an empty array as null or by omitting the field entirely
+// (e.g. endpoints=null, addresses=null).
+// Since Swift's [T] does not accept null, all array fields are received as
+// optional + decodeIfPresent and converted from nil to an empty array.
 
-/// EndpointSlice の必要最小フィールド。JSON から直接デコードする。
+/// Minimum required fields for an EndpointSlice. Decoded directly from JSON.
 public struct RawEndpointSlice: Sendable, Codable, Equatable {
     public let metadata: RawEndpointSliceMeta
     public let addressType: String
-    /// K8s は空スライスの場合 null または省略で返すことがある。nil → 空配列として扱う。
+    /// K8s may return null or omit this field for an empty slice. nil is treated as an empty array.
     public let endpoints: [RawEndpoint]
     public let ports: [RawEndpointPort]?
 
@@ -40,7 +40,7 @@ public struct RawEndpointSlice: Sendable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         metadata    = try c.decode(RawEndpointSliceMeta.self, forKey: .metadata)
         addressType = try c.decode(String.self, forKey: .addressType)
-        // null または欠落 → 空配列
+        // null or absent → empty array
         endpoints   = try c.decodeIfPresent([RawEndpoint].self, forKey: .endpoints) ?? []
         ports       = try c.decodeIfPresent([RawEndpointPort].self, forKey: .ports)
     }
@@ -73,13 +73,13 @@ public struct RawEndpointSliceMeta: Sendable, Codable, Equatable {
         namespace       = try c.decodeIfPresent(String.self, forKey: .namespace)
         uid             = try c.decodeIfPresent(String.self, forKey: .uid)
         resourceVersion = try c.decodeIfPresent(String.self, forKey: .resourceVersion)
-        // null または欠落 → nil のまま (使う側で ?? [:])
+        // null or absent → remains nil (caller uses ?? [:])
         labels          = try c.decodeIfPresent([String: String].self, forKey: .labels)
     }
 }
 
 public struct RawEndpoint: Sendable, Codable, Equatable {
-    /// K8s は addresses=null を返すことがある。nil → 空配列として扱う。
+    /// K8s may return addresses=null. nil is treated as an empty array.
     public let addresses: [String]
     public let conditions: RawEndpointConditions?
 
@@ -94,7 +94,7 @@ public struct RawEndpoint: Sendable, Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        // null または欠落 → 空配列
+        // null or absent → empty array
         addresses  = try c.decodeIfPresent([String].self, forKey: .addresses) ?? []
         conditions = try c.decodeIfPresent(RawEndpointConditions.self, forKey: .conditions)
     }
@@ -120,7 +120,7 @@ public struct RawEndpointPort: Sendable, Codable, Equatable {
     }
 }
 
-// MARK: - RawEndpointSliceList (list レスポンス全体)
+// MARK: - RawEndpointSliceList (full list response)
 
 struct RawEndpointSliceList: Codable {
     let metadata: RawListMeta

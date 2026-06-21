@@ -6,8 +6,8 @@ import _CryptoExtras
 
 // MARK: - PKIBootstrapper
 
-/// cp-bootstrap.sh の PKI 生成 1〜14 と等価な Swift ネイティブ実装。
-/// openssl への shell out は行わない。
+/// Native Swift implementation equivalent to PKI generation steps 1–14 in cp-bootstrap.sh.
+/// Does not shell out to openssl.
 public enum PKIBootstrapper {
 
     // MARK: - Errors
@@ -18,10 +18,10 @@ public enum PKIBootstrapper {
 
     // MARK: - Public API
 
-    /// PKI 一式を pkiDir に冪等生成する。
-    /// 各証明書は .crt/.key の両方が既存ならスキップ（冪等）。
-    /// cp-bootstrap.sh の PKI 生成 1〜14 と完全等価:
-    ///   CN / O / SAN / extendedKeyUsage / basicConstraints / 有効期限。
+    /// Idempotently generates a full PKI suite into pkiDir.
+    /// Each certificate is skipped if both .crt and .key already exist (idempotent).
+    /// Fully equivalent to PKI generation steps 1–14 in cp-bootstrap.sh:
+    ///   CN / O / SAN / extendedKeyUsage / basicConstraints / validity period.
     public static func ensurePKI(
         pkiDir: String,
         apiserverIP: String,
@@ -30,11 +30,11 @@ public enum PKIBootstrapper {
     ) throws {
         let fm = FileManager.default
 
-        // pkiDir / pkiDir/etcd を mkpath
+        // Create pkiDir and pkiDir/etcd
         try fm.createDirectory(atPath: pkiDir, withIntermediateDirectories: true)
         try fm.createDirectory(atPath: pkiDir + "/etcd", withIntermediateDirectories: true)
 
-        logger.info("PKIBootstrapper: PKI 生成開始", metadata: ["pkiDir": "\(pkiDir)"])
+        logger.info("PKIBootstrapper: PKI generation started", metadata: ["pkiDir": "\(pkiDir)"])
 
         // 1. cluster CA (CN=kubernetes)
         let (clusterCAKey, clusterCACert) = try ensureCA(
@@ -57,10 +57,10 @@ public enum PKIBootstrapper {
             logger: logger
         )
 
-        // 4. SA 鍵ペア (RSA 2048): sa.key / sa.pub
+        // 4. SA key pair (RSA 2048): sa.key / sa.pub
         try ensureSAKeyPair(pkiDir: pkiDir, logger: logger)
 
-        // 5. apiserver (SAN: IP + DNS 群, EKU: serverAuth)
+        // 5. apiserver (SAN: IP + DNS names, EKU: serverAuth)
         let apiserverSAN: [GeneralName] = [
             .ipAddress(try ipOctetString(apiserverIP)),
             .ipAddress(try ipOctetString("127.0.0.1")),
@@ -102,7 +102,7 @@ public enum PKIBootstrapper {
             logger: logger
         )
 
-        // 8. etcd/server (SAN: IP + DNS, EKU: serverAuth + clientAuth)
+        // 8. etcd/server (SAN: IP + DNS names, EKU: serverAuth + clientAuth)
         let etcdSAN: [GeneralName] = [
             .ipAddress(try ipOctetString(etcdIP)),
             .ipAddress(try ipOctetString("127.0.0.1")),
@@ -184,13 +184,13 @@ public enum PKIBootstrapper {
             logger: logger
         )
 
-        logger.info("PKIBootstrapper: PKI 生成完了", metadata: ["pkiDir": "\(pkiDir)"])
+        logger.info("PKIBootstrapper: PKI generation complete", metadata: ["pkiDir": "\(pkiDir)"])
     }
 
     // MARK: - Internal helpers
 
-    /// CA 証明書を冪等生成する。既存なら読み込んで返す。
-    /// - Returns: (秘密鍵, CA 証明書)
+    /// Idempotently generates a CA certificate. Loads and returns existing files if already present.
+    /// - Returns: (private key, CA certificate)
     @discardableResult
     private static func ensureCA(
         prefix: String,
@@ -201,8 +201,8 @@ public enum PKIBootstrapper {
         let keyPath = prefix + ".key"
 
         if fileExists(crtPath) && fileExists(keyPath) {
-            logger.info("PKIBootstrapper: CA 既存スキップ", metadata: ["path": "\(crtPath)"])
-            // 既存ファイルを読み込んで返す
+            logger.info("PKIBootstrapper: CA already exists, skipping", metadata: ["path": "\(crtPath)"])
+            // Load existing files and return them.
             let keyPEM = try String(contentsOfFile: keyPath, encoding: .utf8)
             let crtPEM = try String(contentsOfFile: crtPath, encoding: .utf8)
             let key = try _RSA.Signing.PrivateKey(pemRepresentation: keyPEM)
@@ -243,33 +243,33 @@ public enum PKIBootstrapper {
         try writeKey(key.pemRepresentation, to: keyPath)
         try writeCert(cert, to: crtPath)
 
-        logger.info("PKIBootstrapper: CA 生成", metadata: ["path": "\(crtPath)"])
+        logger.info("PKIBootstrapper: CA generated", metadata: ["path": "\(crtPath)"])
         return (key, cert)
     }
 
-    /// SA 鍵ペアを冪等生成する（sa.key / sa.pub）。
-    /// sa.key が既存ならスキップ。
+    /// Idempotently generates the SA key pair (sa.key / sa.pub).
+    /// Skips if sa.key already exists.
     private static func ensureSAKeyPair(pkiDir: String, logger: Logger) throws {
         let keyPath = pkiDir + "/sa.key"
         let pubPath = pkiDir + "/sa.pub"
 
         if fileExists(keyPath) && fileExists(pubPath) {
-            logger.info("PKIBootstrapper: SA 鍵ペア既存スキップ")
+            logger.info("PKIBootstrapper: SA key pair already exists, skipping")
             return
         }
 
         let key = try _RSA.Signing.PrivateKey(keySize: .bits2048)
 
-        // 秘密鍵 PEM (PKCS#1/PKCS#8形式)
+        // Private key PEM (PKCS#1/PKCS#8 format)
         try writeKey(key.pemRepresentation, to: keyPath)
 
-        // 公開鍵 PEM
+        // Public key PEM
         try writeKey(key.publicKey.pemRepresentation, to: pubPath)
 
-        logger.info("PKIBootstrapper: SA 鍵ペア生成")
+        logger.info("PKIBootstrapper: SA key pair generated")
     }
 
-    /// leaf 証明書を冪等生成する。
+    /// Idempotently generates a leaf certificate.
     private static func ensureCert(
         caKey: _RSA.Signing.PrivateKey,
         caCert: Certificate,
@@ -284,7 +284,7 @@ public enum PKIBootstrapper {
         let keyPath = prefix + ".key"
 
         if fileExists(crtPath) && fileExists(keyPath) {
-            logger.info("PKIBootstrapper: 証明書既存スキップ", metadata: ["path": "\(crtPath)"])
+            logger.info("PKIBootstrapper: certificate already exists, skipping", metadata: ["path": "\(crtPath)"])
             return
         }
 
@@ -334,7 +334,7 @@ public enum PKIBootstrapper {
         try writeKey(key.pemRepresentation, to: keyPath)
         try writeCert(cert, to: crtPath)
 
-        logger.info("PKIBootstrapper: 証明書生成", metadata: ["path": "\(crtPath)"])
+        logger.info("PKIBootstrapper: certificate generated", metadata: ["path": "\(crtPath)"])
     }
 
     // MARK: - File I/O
@@ -343,35 +343,35 @@ public enum PKIBootstrapper {
         FileManager.default.fileExists(atPath: path)
     }
 
-    /// 鍵 PEM をパーミッション 0600 で書き出す。
+    /// Writes the key PEM to `path` with permission 0600.
     private static func writeKey(_ pem: String, to path: String) throws {
         guard let data = pem.data(using: .utf8) else {
-            throw PKIError(description: "PEM エンコード失敗: \(path)")
+            throw PKIError(description: "PEM encoding failed: \(path)")
         }
         FileManager.default.createFile(atPath: path, contents: data, attributes: [
             .posixPermissions: 0o600 as NSNumber,
         ])
-        // createFile は上書き対応しているが、念のため属性を再適用
+        // createFile handles overwrites, but re-apply attributes to be safe.
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o600 as NSNumber],
             ofItemAtPath: path
         )
     }
 
-    /// Certificate を PEM 形式で書き出す。
+    /// Serializes a Certificate to PEM format and writes it to `path`.
     private static func writeCert(_ cert: Certificate, to path: String) throws {
         let pem = try cert.serializeAsPEM()
         guard let data = pem.pemString.data(using: .utf8) else {
-            throw PKIError(description: "PEM エンコード失敗: \(path)")
+            throw PKIError(description: "PEM encoding failed: \(path)")
         }
         try data.write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 
-    /// IPv4 アドレス文字列を GeneralName.ipAddress 用の 4バイト OctetString に変換する。
+    /// Converts an IPv4 address string to a 4-byte OctetString for use in GeneralName.ipAddress.
     private static func ipOctetString(_ ip: String) throws -> ASN1OctetString {
         let parts = ip.split(separator: ".").compactMap { UInt8($0) }
         guard parts.count == 4 else {
-            throw PKIError(description: "不正な IPv4 アドレス: \(ip)")
+            throw PKIError(description: "invalid IPv4 address: \(ip)")
         }
         return ASN1OctetString(contentBytes: ArraySlice(parts))
     }

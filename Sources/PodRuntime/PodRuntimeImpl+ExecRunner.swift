@@ -1,7 +1,7 @@
-// PodRuntimeImpl+ExecRunner.swift — ExecRunner プロトコルの実装
+// PodRuntimeImpl+ExecRunner.swift — ExecRunner protocol implementation
 //
-// WebSocket ↔ shim Exec gRPC bidi ストリームのブリッジ。
-// KubeletServer が ExecRunner を呼び、このファイルが shim の Exec RPC を駆動する。
+// Bridge between the WebSocket and the shim Exec gRPC bidi stream.
+// KubeletServer calls ExecRunner; this file drives the shim's Exec RPC.
 
 import Foundation
 import GRPCCore
@@ -28,14 +28,14 @@ extension PodRuntimeImpl: ExecRunner {
         let socketPath = entry.socketPath
         let log = logger
 
-        // in-process では exec client も singleton ELG を奪わないよう loopback 専用 ELG に載せる。
+        // In in-process mode, run the exec client on the dedicated loopback ELG to avoid competing for the singleton ELG.
         let execELG: any EventLoopGroup = loopbackEventLoopGroup()
 
-        // 上り (KubeletServer→shim) を橋渡しする AsyncStream を作る。
-        // continuation は ShimExecSession が保持して send() で書き込む。
+        // AsyncStream that bridges the upstream (KubeletServer→shim) direction.
+        // The continuation is held by ShimExecSession and written to via send().
         let (clientStream, clientContinuation) = AsyncStream<ExecClientEvent>.makeStream()
 
-        // 下り (shim→KubeletServer) を流す AsyncStream。
+        // AsyncStream for the downstream (shim→KubeletServer) direction.
         let (serverStream, serverContinuation) = AsyncStream<ExecServerEvent>.makeStream()
 
         let session = ShimExecSession(
@@ -44,8 +44,8 @@ extension PodRuntimeImpl: ExecRunner {
             logger: log
         )
 
-        // gRPC bidi ストリームを別 Task で駆動する。
-        // Task が終了(exit code 受信 or キャンセル)したら serverContinuation を finish する。
+        // Drive the gRPC bidi stream in a separate Task.
+        // Finish serverContinuation when the Task completes (exit code received or cancelled).
         Task {
             defer { serverContinuation.finish() }
             do {
@@ -58,8 +58,8 @@ extension PodRuntimeImpl: ExecRunner {
                 ) { grpcClient in
                     let shimClient = PodShim.Client(wrapping: grpcClient)
 
-                    // setup メッセージを先頭に送り、続けて上りイベントを転送する。
-                    // ExecSetup に stdin/stdout/stderr フラグは存在しない(vm-track の ExecSetup 定義より)。
+                    // Send the setup message first, then relay upstream events.
+                    // ExecSetup has no stdin/stdout/stderr flags (per vm-track's ExecSetup definition).
                     let setup: ShimV1_ExecSetup = {
                         var s = ShimV1_ExecSetup()
                         s.containerID = params.containerName
@@ -71,12 +71,12 @@ extension PodRuntimeImpl: ExecRunner {
                     let grpcRequest = GRPCCore.StreamingClientRequest<ShimV1_ExecClientMessage>(
                         metadata: [:]
                     ) { writer in
-                        // 初回: setup
+                        // First message: setup
                         var setupMsg = ShimV1_ExecClientMessage()
                         setupMsg.setup = setup
                         try await writer.write(setupMsg)
 
-                        // 以降: clientStream から転送
+                        // Subsequent messages: relay from clientStream
                         for await event in clientStream {
                             var msg = ShimV1_ExecClientMessage()
                             switch event {
@@ -126,7 +126,7 @@ extension PodRuntimeImpl: ExecRunner {
 
 // MARK: - ShimExecSession
 
-/// `ExecSession` の実装。KubeletServer が保持して stdin/resize を shim に送る。
+/// `ExecSession` implementation. Held by KubeletServer to send stdin/resize events to the shim.
 final class ShimExecSession: ExecSession, @unchecked Sendable {
     let serverEvents: AsyncStream<ExecServerEvent>
     private let clientContinuation: AsyncStream<ExecClientEvent>.Continuation
@@ -147,8 +147,8 @@ final class ShimExecSession: ExecSession, @unchecked Sendable {
     }
 
     func cancel() async {
-        // clientContinuation を finish すると gRPC writer ループが終了し、
-        // shim 側でストリームが閉じられてプロセスが終了する。
+        // Finishing clientContinuation terminates the gRPC writer loop,
+        // which closes the stream on the shim side and exits the process.
         clientContinuation.finish()
     }
 }

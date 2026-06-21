@@ -1,9 +1,9 @@
 import KanataCore
 
-// MARK: - PodLogIndex 適合
+// MARK: - PodLogIndex conformance
 
-/// PodController は informer キャッシュを使って (namespace, name) → UID を解決する。
-/// KubeletServer の /containerLogs エンドポイントが Pod UID を取得するために使う。
+/// PodController uses the informer cache to resolve (namespace, name) → UID.
+/// Used by the KubeletServer /containerLogs endpoint to obtain the Pod UID.
 extension PodController: PodLogIndex {
     public func podUID(namespace: String, name: String) async -> String? {
         guard let informer else { return nil }

@@ -1,29 +1,29 @@
 // APIServerProxy — exec-based TCP tunnel for host → kube-apiserver
 //
-// 背景:
-//   vmnet SHARED モードでは host 側 vmenet0 インターフェースに IP が割り当てられず、
-//   host から VM サブネット宛ての POSIX TCP connect が EHOSTUNREACH になる。
-//   exec 経由で VM 内の kanata-probe portforward を起動することで、
-//   ホスト→VM の直接 IP 通信を回避してトンネルを確立する。
+// Background:
+//   In vmnet SHARED mode, no IP is assigned to the host-side vmenet0 interface,
+//   so a POSIX TCP connect from the host to the VM subnet results in EHOSTUNREACH.
+//   By launching `kanata-probe portforward` inside the VM via exec, we establish a
+//   tunnel without relying on direct IP connectivity from host to VM.
 //
-// 動作:
-//   127.0.0.1:6443 で listen し、接続ごとに kube-apiserver VM 内で
-//   `kanata-probe portforward --host 127.0.0.1 --port 6443` を exec して
-//   client TCP ↔ exec stdin/stdout の双方向中継を行う。
+// Operation:
+//   Listens on 127.0.0.1:6443. For each connection, execs
+//   `kanata-probe portforward --host 127.0.0.1 --port 6443` inside the kube-apiserver VM
+//   and bidirectionally relays client TCP ↔ exec stdin/stdout.
 //
-// リトライ:
-//   - apiserver pod が未起動の場合は pod UID 検索を繰り返す
-//   - portforward が exit 1 (ECONNREFUSED) の場合は再試行する
-//   - 成功判定: exec stdout に 1 バイト以上届いた = upstream に接続できた証拠
+// Retry:
+//   - If the apiserver pod is not yet running, the pod UID lookup is retried.
+//   - If portforward exits with code 1 (ECONNREFUSED), the attempt is retried.
+//   - Success criterion: at least 1 byte received on exec stdout = proof of upstream connection.
 
 import Darwin
 import Foundation
 import KanataCore
 import Logging
 
-/// host → apiserver の exec-based TCP proxy。
-/// `127.0.0.1:6443` で listen し、接続ごとに kube-apiserver VM 内の
-/// `kanata-probe portforward` を exec して双方向中継する。
+/// Exec-based TCP proxy for host → apiserver.
+/// Listens on `127.0.0.1:6443` and, for each connection, execs
+/// `kanata-probe portforward` inside the kube-apiserver VM and relays traffic bidirectionally.
 public final class APIServerProxy: Sendable {
     private let execRunner: any ExecRunner
     private let findApiserverPodUID: @Sendable () async -> String?
@@ -32,7 +32,7 @@ public final class APIServerProxy: Sendable {
     private let retryDelaySeconds: Double
     private let logger: Logger
 
-    /// 全 relay I/O を高 QoS の専用レーンで走らせるためのプロセス共有ターゲットキュー。
+    /// Process-shared target queue that runs all relay I/O on a dedicated high-QoS lane.
     private static let relayTargetQueue = DispatchQueue(
         label: "io.kanata.proxy.relay.pool",
         qos: .userInitiated,
@@ -55,8 +55,8 @@ public final class APIServerProxy: Sendable {
         self.logger = logger
     }
 
-    /// proxy ループを起動する。Task.isCancelled を定期確認し、キャンセルで終了する。
-    /// `6443` bind 失敗時は warning を出して即 return する(致命エラーにしない)。
+    /// Starts the proxy loop. Periodically checks Task.isCancelled and exits on cancellation.
+    /// If binding to `6443` fails, a warning is logged and the function returns immediately (non-fatal).
     public func run() async {
         guard let serverFD = makeListenSocket() else { return }
         defer { Darwin.close(serverFD) }
@@ -96,7 +96,7 @@ public final class APIServerProxy: Sendable {
 
     // MARK: - Private
 
-    /// `127.0.0.1:listenPort` で listen するソケットを作成する。
+    /// Creates a socket that listens on `127.0.0.1:listenPort`.
     private func makeListenSocket() -> Int32? {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -125,7 +125,7 @@ public final class APIServerProxy: Sendable {
         }
         if bindResult != 0 {
             logger.warning(
-                "APIServerProxy: bind 127.0.0.1:\(listenPort) failed — proxy 無しで継続",
+                "APIServerProxy: bind 127.0.0.1:\(listenPort) failed — continuing without proxy",
                 metadata: ["errno": .string("\(errno)")]
             )
             Darwin.close(fd)
@@ -144,8 +144,8 @@ public final class APIServerProxy: Sendable {
         return fd
     }
 
-    /// clientFD ↔ exec(kanata-probe portforward) の双方向中継を確立する。
-    /// portforward が即時 exit 1 (ECONNREFUSED) なら retryCount 回リトライする。
+    /// Establishes a bidirectional relay between clientFD and exec (kanata-probe portforward).
+    /// Retries up to retryCount times if portforward exits immediately with code 1 (ECONNREFUSED).
     private static func handleConnection(
         clientFD: Int32,
         execRunner: any ExecRunner,
@@ -209,7 +209,7 @@ public final class APIServerProxy: Sendable {
                 continue
             }
 
-            // relay: portforward が upstream に接続できた(stdout が届いた)なら true
+            // relay: returns true if portforward successfully connected to upstream (stdout received)
             let connected = await relayViaExec(clientFD: clientFD, session: session)
             if connected {
                 return
@@ -223,21 +223,21 @@ public final class APIServerProxy: Sendable {
         }
 
         logger.warning(
-            "APIServerProxy: upstream connect 失敗 — 接続を閉じます",
+            "APIServerProxy: upstream connection failed — closing connection",
             metadata: ["attempts": .string("\(retryCount)")]
         )
     }
 
-    /// clientFD ↔ exec session の双方向中継。
-    /// exec stdout に 1 バイト以上受信した (upstream に接続できた) 場合は true を返す。
-    /// 各タスクは Bool を返す: exec stdout タスクは received 結果、client stdin タスクは常に false。
+    /// Bidirectional relay between clientFD and an exec session.
+    /// Returns true if at least 1 byte was received on exec stdout (proving upstream connectivity).
+    /// Each task returns a Bool: the exec stdout task returns the received flag; the client stdin task always returns false.
     private static func relayViaExec(
         clientFD: Int32,
         session: any ExecSession
     ) async -> Bool {
         let (clientStream, cont) = AsyncStream<Data>.makeStream()
 
-        // clientFD → AsyncStream ブリッジ (DispatchSource ベース・ノンブロッキング)
+        // clientFD → AsyncStream bridge (DispatchSource-based, non-blocking)
         let src = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: relayTargetQueue)
         src.setEventHandler {
             var buf = [UInt8](repeating: 0, count: 65536)
@@ -250,10 +250,10 @@ public final class APIServerProxy: Sendable {
         }
         src.activate()
 
-        // withTaskGroup(of: Bool.self): exec stdout タスクが received を返す。
-        // 先に完了したタスクの結果を gotData に収め、他方をキャンセルして終了する。
+        // withTaskGroup(of: Bool.self): the exec stdout task returns `received`.
+        // Collect the result of whichever task finishes first, cancel the other, and exit.
         let gotData = await withTaskGroup(of: Bool.self) { group in
-            // client → exec stdin (データ受信の判定には無関係 → 常に false を返す)
+            // client → exec stdin (irrelevant to data-received detection → always returns false)
             group.addTask {
                 for await data in clientStream {
                     await session.send(.stdin(data))
@@ -262,7 +262,7 @@ public final class APIServerProxy: Sendable {
                 return false
             }
 
-            // exec stdout → client (upstream から 1 バイトでも届いたら true を返す)
+            // exec stdout → client (returns true if at least 1 byte is received from upstream)
             group.addTask {
                 var received = false
                 for await event in session.serverEvents {
@@ -296,7 +296,7 @@ public final class APIServerProxy: Sendable {
                 return received
             }
 
-            // どちらか一方が終了したら他方もキャンセルして中継を閉じる
+            // When either side finishes, cancel the other and close the relay
             let result = (await group.next()) ?? false
             await session.cancel()
             cont.finish()

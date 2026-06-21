@@ -1,15 +1,15 @@
-// PodHost — per-pod VM スーパバイザ核ライブラリ (M23 Stage A)
+// PodHost — core per-pod VM supervisor library (M23 Stage A)
 //
-// 由来: kanata-pod-shim/KanataPodShim.swift から PodShimService と補助型を抽出。
-// kanata-pod-shim 実行ファイルはこのライブラリを gRPC サーバーで包む薄い main に縮退する。
-// Stage B では PodRuntime がこのライブラリを直接 import し、shim spawn を置換する。
+// Origin: extracted PodShimService and supporting types from kanata-pod-shim/KanataPodShim.swift.
+// The kanata-pod-shim executable is reduced to a thin main that wraps this library in a gRPC server.
+// In Stage B, PodRuntime imports this library directly, replacing shim spawn.
 //
-// CreatePod のフロー:
-//   1. vmnet network の入手 (VmnetSource):
-//      - .injected(ref:subnet:gateway:): 呼び出し側所有の vmnet_network_ref を直接使う
-//        (ADR-0022: クラスタあたり予約 1。pod 個別では CFRelease しない)
-//   2. NATNetworkInterface(reference:) → LinuxPod ブート
-//   3. Status / StopPod / Statistics / Exec RPC を提供
+// CreatePod flow:
+//   1. Obtain the vmnet network (VmnetSource):
+//      - .injected(ref:subnet:gateway:): use the caller-owned vmnet_network_ref directly
+//        (ADR-0022: 1 reservation per cluster; do not CFRelease per-pod)
+//   2. NATNetworkInterface(reference:) → LinuxPod boot
+//   3. Serve Status / StopPod / Statistics / Exec RPCs
 
 import Containerization
 import ContainerizationExtras
@@ -27,18 +27,18 @@ import vmnet
 
 // MARK: - VmnetSource
 
-/// CreatePod 時に vmnet network をどう入手するかを表す注入式の分岐 (M23 Stage A)。
+/// Injection-style selector for how to obtain the vmnet network during CreatePod (M23 Stage A).
 ///
-/// - `.injected`: 呼び出し側 (run-node/PodRuntime) が所有する `vmnet_network_ref` を
-///   受け取り、その ref で直接 `NATNetworkInterface(reference:)` を作る。
-///   ref の所有は呼び出し側にあり、pod 個別では CFRelease しない。host が一括解放する。
+/// - `.injected`: receives the `vmnet_network_ref` owned by the caller (run-node/PodRuntime)
+///   and creates `NATNetworkInterface(reference:)` directly from that ref.
+///   Ownership of the ref stays with the caller; CFRelease is not called per-pod. The host releases it in bulk.
 @available(macOS 26.0, *)
 public enum VmnetSource: Sendable {
-    /// 呼び出し側所有の vmnet_network_ref と確定済み subnet/gateway を渡す。
-    /// subnet は "x.x.x.0" 形式。gateway は pod の NATNetworkInterface.ipv4Gateway に使われる:
-    ///   - 通常 pod: 自ノードの gateway VM IP (.5/.6/.7 等, ADR-0023 D-5)。
-    ///   - gateway VM 自身: host bridge IP (.1, ループ防止)。
-    ///   - 空文字: subnetBase.1 へのフォールバック (後方互換 / テスト)。
+    /// Passes the caller-owned vmnet_network_ref and a resolved subnet/gateway.
+    /// subnet is in "x.x.x.0" form. gateway is set as the pod's NATNetworkInterface.ipv4Gateway:
+    ///   - Regular pod: the node's gateway VM IP (.5/.6/.7 etc., ADR-0023 D-5).
+    ///   - Gateway VM itself: host bridge IP (.1, to avoid routing loops).
+    ///   - Empty string: falls back to subnetBase.1 (backward compatibility / tests).
     case injected(ref: VmnetRefBox, subnet: String, gateway: String)
 }
 
@@ -49,25 +49,25 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     private let podUID: String
     private let logger: Logger
     private let lock = NSLock()
-    /// シム終了直前にコンテナ代表 exit code を書き出すファイル。
-    /// シムプロセスの終了コードは常に 0 なので、PodRuntime がここを読んで
-    /// lastState.terminated.exitCode / restartPolicy 判定に使う。
+    /// File where the representative container exit code is written just before the shim exits.
+    /// The shim process always exits with code 0, so PodRuntime reads this file for
+    /// lastState.terminated.exitCode and restartPolicy evaluation.
     private let exitFilePath: String
-    /// in-process API から渡された vmnet ソース。CreatePod 時にこの ref で VM を起動する。
+    /// vmnet source passed from the in-process API. The VM is started from this ref during CreatePod.
     private let injectedVmnetSource: VmnetSource
 
-    /// in-process モード (M23 Stage B): PodRuntime がこのサービスをプロセス内で直接保持する。
-    /// true のとき requestStop は `exit(0)` を呼ばず、代わりに停止/終了を callback で通知する。
-    /// shim プロセス経路 (false) では従来どおり `exit(0)` でプロセスを終わらせる。
+    /// In-process mode (M23 Stage B): PodRuntime holds this service directly in the process.
+    /// When true, requestStop does not call `exit(0)`; instead it notifies stop/exit via callback.
+    /// In the shim process path (false), `exit(0)` is called as before.
     private let inProcess: Bool
 
-    /// in-process モードで「全 app コンテナが exit して VM が停止した」ときに呼ばれる。
-    /// PodRuntime はこれを受けて restartPolicy 判定 / restart / Succeeded・Failed 遷移を行う。
-    /// 代表 exit code を渡す。lock 外で呼ばれる。
+    /// Called in in-process mode when all app containers have exited and the VM has stopped.
+    /// PodRuntime uses this to evaluate restartPolicy, trigger restarts, and transition to Succeeded/Failed.
+    /// Passes the representative exit code. Called outside the lock.
     private let onPodExited: (@Sendable (Int32) -> Void)?
 
-    // virtiofs で全 Pod VM に注入する kanata-probe バイナリの VM 内絶対パス。
-    // ProbeRunner.kanataProbePath と一致させること。
+    // In-VM absolute path for the kanata-probe binary injected into all Pod VMs via virtiofs.
+    // Must match ProbeRunner.kanataProbePath.
     private static let kanataProbePath = "/run/kanata/bin/kanata-probe"
 
     // VM lifecycle state (protected by lock)
@@ -77,9 +77,9 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     private var assignedIP: String = ""
     // containerStatuses: id → (state, exitCode, reason)
     private var containerStatuses: [String: ContainerStatusEntry] = [:]
-    // vmnet_network_ref を生存させるための保持 (ref の所有は呼び出し側 host にある)
+    // Keep-alive reference for vmnet_network_ref (ownership remains with the calling host).
     private var vmnetRef: VmnetRefBox?
-    // createPod の完了を待つ continuation
+    // Continuation waiting for createPod to complete.
     private var createPodContinuation: CheckedContinuation<ShimV1_CreatePodResponse, Error>?
 
     private struct ContainerStatusEntry {
@@ -97,8 +97,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     }
 
     /// - Parameters:
-    ///   - injectedVmnetSource: 呼び出し側所有の vmnet ソース。CreatePod が netd 接続を一切せず
-    ///     その ref で VM を起動する (Stage B の in-process 経路)。
+    ///   - injectedVmnetSource: Caller-owned vmnet source. CreatePod starts the VM from this ref
+    ///     without making any netd connections (Stage B in-process path).
     public init(podUID: String, socketPath: String, logger: Logger,
                 injectedVmnetSource: VmnetSource,
                 inProcess: Bool = false,
@@ -111,7 +111,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         self.onPodExited = onPodExited
     }
 
-    /// 現在の vmState を返す (in-process 経路で PodRuntime が生死を判定するため)。
+    /// Returns the current vmState (used by PodRuntime on the in-process path to determine liveness).
     public var isStopped: Bool {
         lock.withLock { vmState == .stopped }
     }
@@ -125,7 +125,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         try await createPodCore(request: request)
     }
 
-    /// CreatePod の本体。in-process 経路 (PodRuntime 直呼び) と gRPC 経路で共有する。
+    /// Core implementation of CreatePod. Shared between the in-process path (direct call from PodRuntime) and the gRPC path.
     public func createPodCore(
         request: ShimV1_CreatePodRequest
     ) async throws -> ShimV1_CreatePodResponse {
@@ -175,7 +175,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         statusCore()
     }
 
-    /// Status の本体。in-process 経路と gRPC 経路で共有する。
+    /// Core implementation of Status. Shared between the in-process path and the gRPC path.
     public func statusCore() -> ShimV1_StatusResponse {
         let (state, bt, ip, statuses) = lock.withLock {
             (vmState.rawValue, bootTime, assignedIP, containerStatuses)
@@ -206,7 +206,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         try await statisticsCore()
     }
 
-    /// Statistics の本体。in-process 経路と gRPC 経路で共有する。
+    /// Core implementation of Statistics. Shared between the in-process path and the gRPC path.
     public func statisticsCore() async throws -> ShimV1_StatisticsResponse {
         let (pod, bt) = lock.withLock { (vmPod, bootTime) }
 
@@ -214,7 +214,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         resp.bootTime = bt
 
         guard let pod else {
-            // VM 停止後 — 空コンテナ配列で返す (metrics-server は欠損許容)
+            // After VM stop — return empty container array (metrics-server tolerates missing data).
             return resp
         }
 
@@ -228,7 +228,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             if let mem = containerStat.memory {
                 cs.memoryUsageBytes = mem.usageBytes
                 cs.memoryLimitBytes = mem.limitBytes
-                // working_set = usageBytes - inactiveFile (0 クランプ、cAdvisor 規約)
+                // working_set = usageBytes - inactiveFile (clamped to 0, per cAdvisor convention)
                 let workingSet = mem.usageBytes > mem.inactiveFile
                     ? mem.usageBytes - mem.inactiveFile
                     : 0
@@ -251,12 +251,12 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         return ShimV1_StopPodResponse()
     }
 
-    // Exec RPC: bidi streaming。最初のメッセージは必ず setup、以降は stdin_chunk/resize/stdin_close。
+    // Exec RPC: bidi streaming. The first message must be setup; subsequent messages are stdin_chunk/resize/stdin_close.
     public func exec(
         request: GRPCCore.StreamingServerRequest<ShimV1_ExecClientMessage>,
         context: GRPCCore.ServerContext
     ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_ExecServerMessage> {
-        // --- setup メッセージを先読み ---
+        // --- Pre-read the setup message ---
         var msgIter = request.messages.makeAsyncIterator()
         guard let firstMsg = try await msgIter.next(),
               case .setup(let setup) = firstMsg.payload
@@ -276,16 +276,16 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             "tty": "\(setup.tty)",
         ])
 
-        // --- stdout/stderr を gRPC stream に繋ぐブリッジ ---
-        // Containerization の Writer は同期、RPCWriter は async のため AsyncStream で仲介する。
+        // --- Bridge connecting stdout/stderr to the gRPC stream ---
+        // Containerization's Writer is synchronous while RPCWriter is async, so AsyncStream acts as an intermediary.
         let outputBridge = ExecOutputBridge()
 
-        // --- stdin ブリッジ: AsyncStream を ReaderStream adapter でラップ ---
+        // --- stdin bridge: wrap AsyncStream with a ReaderStream adapter ---
         let (stdinStream, stdinCont) = AsyncStream<Data>.makeStream()
         let stdinReader = GRPCStdinReader(stream: stdinStream)
 
-        // msgIter は non-Sendable だがここでは Task B のみがアクセスするため安全。
-        // nonisolated(unsafe) でラップして Sendable 境界チェックを回避する。
+        // msgIter is non-Sendable, but only Task B accesses it here, so this is safe.
+        // Wrapped with nonisolated(unsafe) to bypass the Sendable boundary check.
         nonisolated(unsafe) var unsafeIter = msgIter
 
         return GRPCCore.StreamingServerResponse(of: ShimV1_ExecServerMessage.self) { [weak self] writer in
@@ -293,7 +293,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 return [:]
             }
 
-            // --- CreateProcess: execInContainer で vminitd にプロセス仕様を送信 ---
+            // --- CreateProcess: send the process spec to vminitd via execInContainer ---
             let processID = setup.processID.isEmpty ? UUID().uuidString : setup.processID
             self.logger.debug("exec: creating process in vminitd", metadata: [
                 "container": .string(setup.containerID),
@@ -316,7 +316,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 if setup.tty {
                     config.terminal = true
                     config.stdout = outputBridge.makeWriter(isStdout: true)
-                    // TTY 時: stderr は stdout に統合されるため nil のまま
+                    // TTY: stderr is merged into stdout, so leave it nil.
                 } else {
                     config.terminal = false
                     config.stdout = outputBridge.makeWriter(isStdout: true)
@@ -336,7 +336,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "process_id": .string(processID),
             ])
 
-            // --- 初期リサイズ (TTY のみ) ---
+            // --- Initial resize (TTY only) ---
             if setup.tty && (setup.ttyRows > 0 || setup.ttyCols > 0) {
                 let cols = UInt16(clamping: setup.ttyCols)
                 let rows = UInt16(clamping: setup.ttyRows)
@@ -349,9 +349,9 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 try? await process.resize(to: Terminal.Size(width: cols, height: rows))
             }
 
-            // --- 並行処理 ---
+            // --- Concurrent tasks ---
             try await withThrowingTaskGroup(of: Void.self) { group in
-                // Task A: outputBridge の stream を消費して gRPC writer に書く
+                // Task A: consume the outputBridge stream and write to the gRPC writer
                 group.addTask {
                     for await chunk in outputBridge.stream {
                         var msg = ShimV1_ExecServerMessage()
@@ -363,8 +363,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     }
                 }
 
-                // Task B: クライアントからの stdin_chunk / resize / stdin_close を処理
-                // unsafeIter は nonisolated(unsafe) でラップ済み。この Task のみがアクセスする。
+                // Task B: process stdin_chunk / resize / stdin_close from the client
+                // unsafeIter is wrapped with nonisolated(unsafe); only this Task accesses it.
                 group.addTask {
                     defer { stdinCont.finish() }
                     while let msg = try await unsafeIter.next() {
@@ -397,10 +397,10 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     }
                 }
 
-                // Task C: プロセス終了待ち → bridge を閉じ → exit_code を送信 (WaitProcess)
+                // Task C: wait for process exit → close the bridge → send exit_code (WaitProcess)
                 group.addTask {
                     let status = try await process.wait()
-                    // wait() は waitIoComplete() も内部で呼ぶ。I/O 完了後に bridge を閉じる。
+                    // wait() also calls waitIoComplete() internally. Close the bridge after I/O completes.
                     outputBridge.finish()
                     self.logger.info("exec: process exited (vminitd WaitProcess OK)", metadata: [
                         "container": .string(setup.containerID),
@@ -412,8 +412,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     try await writer.write(msg)
                 }
 
-                // Task A (output drain) と Task C (process wait + exit_code) の両方が終わるのを待つ。
-                // Task B (stdin relay) は Task C キャンセルで止まる。
+                // Wait for both Task A (output drain) and Task C (process wait + exit_code) to finish.
+                // Task B (stdin relay) stops when Task C is cancelled.
                 try await group.waitForAll()
             }
 
@@ -435,23 +435,23 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             return (vmPod, ids)
         }
         guard let pod else {
-            // vmState が .stopping/.stopped/.idle のとき: VM は未起動または既に停止処理中。
-            // ここではコンテナ exit code だけ記録してから exit する。
+            // vmState is .stopping/.stopped/.idle: VM has not started or is already being stopped.
+            // Record the container exit code and exit.
             let repExitCode: Int32 = lock.withLock {
                 vmState = .stopped
                 return containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
             }
-            // 注入経路では ref の所有は host にあり、pod 個別では CFRelease しない。
+            // Injected path: ref ownership is with the host; do not CFRelease per-pod.
             writeExitFile(repExitCode, context: "early exit")
             if inProcess {
-                // in-process: プロセスを終わらせず PodRuntime に通知して return する。
+                // In-process: notify PodRuntime and return without terminating the process.
                 onPodExited?(repExitCode)
                 return
             }
             exit(0)
         }
 
-        // Step 1: 実行中のコンテナ PID1 に SIGTERM を送る (graceful shutdown 要求)
+        // Step 1: send SIGTERM to the PID1 of each running container (request graceful shutdown)
         if !runningIDs.isEmpty {
             logger.info("graceful stop: sending SIGTERM to containers",
                         metadata: ["grace": "\(gracePeriodSeconds)", "containers": "\(runningIDs)"])
@@ -465,7 +465,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             }
         }
 
-        // Step 2: gracePeriod 待機。全コンテナが先に terminated になれば早期終了。
+        // Step 2: wait for the grace period. Exit early if all containers terminate first.
         if gracePeriodSeconds > 0 {
             logger.info("graceful stop: waiting for grace period",
                         metadata: ["grace": "\(gracePeriodSeconds)"])
@@ -482,7 +482,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             }
         }
 
-        // Step 3: grace 期間超過後もまだ running なコンテナに SIGKILL を送る
+        // Step 3: send SIGKILL to containers still running after the grace period expires
         let remainingIDs = lock.withLock {
             containerStatuses.compactMap { id, entry in
                 entry.state == "running" ? id : nil
@@ -499,11 +499,11 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                                    metadata: ["container": .string(id), "error": "\(error)"])
                 }
             }
-            // SIGKILL の後少し待つ
+            // Wait briefly after SIGKILL.
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
 
-        // Step 4: VM を停止する
+        // Step 4: stop the VM
         logger.info("graceful stop: stopping VM")
         try? await pod.stop()
         let repExitCode: Int32 = lock.withLock {
@@ -513,14 +513,14 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     containerStatuses[key]?.state = "terminated"
                 }
             }
-            // 代表 exit code: 最初の非ゼロ。全て 0 なら 0。
-            // 単一コンテナ Pod ではそのコンテナの exit code そのもの。
-            // 注入経路では ref の所有は host にあり、pod 個別では CFRelease しない。
+            // Representative exit code: first non-zero value; 0 if all are zero.
+            // For single-container Pods, this is exactly that container's exit code.
+            // Injected path: ref ownership is with the host; do not CFRelease per-pod.
             return containerStatuses.values.first(where: { $0.exitCode != 0 })?.exitCode ?? 0
         }
-        // シム終了コードは常に 0 のため、コンテナ exit code をファイルに残して
-        // PodRuntime が lastState / restartPolicy 判定に使えるようにする。
-        // (in-process でも後方互換のためファイルは書く: readShimExitCode が読む経路を維持。)
+        // The shim process always exits with code 0, so write the container exit code to a file
+        // so PodRuntime can use it for lastState and restartPolicy evaluation.
+        // (The file is written even in in-process mode for backward compatibility: keeps the readShimExitCode path alive.)
         writeExitFile(repExitCode, context: "normal stop")
         logger.info("VM stopped", metadata: ["container_exit_code": "\(repExitCode)"])
         if inProcess {
@@ -530,7 +530,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         exit(0)
     }
 
-    /// コンテナ代表 exit code を exitFilePath に書き出す (best-effort)。
+    /// Writes the representative container exit code to exitFilePath (best-effort).
     private func writeExitFile(_ code: Int32, context: String) {
         do {
             try "\(code)\n".write(toFile: exitFilePath, atomically: true, encoding: .utf8)
@@ -544,15 +544,15 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         }
     }
 
-    // MARK: - argv 解決
+    // MARK: - argv resolution
 
-    /// k8s command/args と OCI image Entrypoint/Cmd をマージして実行 argv を返す純関数。
-    /// command は ENTRYPOINT の override、args は CMD の override (Docker/k8s セマンティクス)。
-    ///   - command 空 + args 空 → imageEntrypoint + imageCmd
-    ///   - command 空 + args 有 → imageEntrypoint + args (image Cmd は破棄)
-    ///   - command 有 + args 空 → command (image Cmd は破棄)
-    ///   - command 有 + args 有 → command + args
-    /// 全て空なら ["sh"] にフォールバックする。
+    /// Pure function that merges k8s command/args with the OCI image Entrypoint/Cmd to produce the execution argv.
+    /// command overrides ENTRYPOINT; args overrides CMD (Docker/k8s semantics).
+    ///   - command empty + args empty → imageEntrypoint + imageCmd
+    ///   - command empty + args set  → imageEntrypoint + args (image Cmd discarded)
+    ///   - command set  + args empty → command (image Cmd discarded)
+    ///   - command set  + args set   → command + args
+    /// Falls back to ["sh"] when everything is empty.
     static func resolveArgv(
         command: [String], args: [String],
         imageEntrypoint: [String], imageCmd: [String]
@@ -567,15 +567,15 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 
     @available(macOS 26.0, *)
     private func bootVM(request: ShimV1_CreatePodRequest) async throws -> ShimV1_CreatePodResponse {
-        // --- vmnet network の入手 (注入経路のみ: ADR-0022 / M23 Stage A) ---
-        // 呼び出し側 (run-node/PodRuntime) が所有する vmnet_network_ref を直接使う。
-        // netd 接続も deserialize も行わない。ref の解放は host 側が一括で行う。
+        // --- Obtain the vmnet network (injected path only: ADR-0022 / M23 Stage A) ---
+        // Use the vmnet_network_ref owned by the caller (run-node/PodRuntime) directly.
+        // No netd connection or deserialization is performed. The host releases the ref in bulk.
         let refBox: VmnetRefBox
-        // 実効 subnet (".0" 形式)。呼び出し側指定値。
+        // Effective subnet in ".0" form. Specified by the caller.
         let resolvedSubnet: String?
-        // N-10: 呼び出し側が注入した gateway IP。非空なら subnetBase.1 ハードコードを上書きする。
-        // PodRuntimeImpl が nodeContext.gatewayIP を渡すことで pod のデフォルトルートが
-        // 自ノードの gateway VM を向くようになる(ADR-0005 / ADR-0023 D-5)。
+        // N-10: Gateway IP injected by the caller. When non-empty, overrides the hardcoded subnetBase.1.
+        // PodRuntimeImpl passes nodeContext.gatewayIP so that the pod's default route
+        // points to the node's gateway VM (ADR-0005 / ADR-0023 D-5).
         let injectedGateway: String?
 
         let source: VmnetSource = injectedVmnetSource
@@ -590,7 +590,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             injectedGateway = gateway.isEmpty ? nil : gateway
         }
 
-        // --- アーティファクト準備 ---
+        // --- Prepare artifacts ---
         let artifacts = URL(fileURLWithPath: request.artifactsDir, isDirectory: true)
         let imagesDir = artifacts.appendingPathComponent("images", isDirectory: true)
         let rootfsDir = artifacts.appendingPathComponent("rootfs", isDirectory: true)
@@ -606,7 +606,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 
         let armPlatform = Platform(arch: "arm64", os: "linux")
 
-        // --- OCI イメージ pull ---
+        // --- Pull OCI images ---
         let store = try ImageStore(path: imagesDir)
         let vminitRef = "ghcr.io/apple/containerization/vminit:0.33.4"
         logger.info("pulling vminit...")
@@ -616,7 +616,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         try? FileManager.default.removeItem(at: initfsPath)
         let initfsMount = try await initImage.initBlock(at: initfsPath, for: .linuxArm)
 
-        // 全コンテナ (initContainers + containers) のイメージを pull して rootfs を展開
+        // Pull images and unpack rootfs for all containers (initContainers + containers).
         struct ContainerAsset {
             let spec: ShimV1_ContainerSpec
             let rootfsMount: Containerization.Mount
@@ -628,8 +628,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 let rawRef = spec.image.isEmpty ? "docker.io/library/alpine:3.21" : spec.image
                 let imageRef = normalizeImageReference(rawRef)
                 logger.info("resolving image", metadata: ["ref": .string(imageRef), "container": .string(spec.id)])
-                // ローカル ImageStore に既にあれば network pull をスキップする。
-                // store.load() でローカル import されたイメージ(例: gw コンテナ)はここでヒットする。
+                // Skip network pull if the image is already in the local ImageStore.
+                // Images locally imported via store.load() (e.g. the gw container) will hit here.
                 let image: Containerization.Image
                 if let cached = try? await store.get(reference: imageRef) {
                     logger.info("image found in local store", metadata: ["ref": .string(imageRef)])
@@ -643,19 +643,19 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 let rootfsMount = try await EXT4Unpacker(blockSizeInBytes: 512).unpack(
                     image, for: armPlatform, at: rootfsPath
                 )
-                // k8s command は image ENTRYPOINT の override、args は image CMD の override。
-                // command が空のときは image ENTRYPOINT を必ず前置し、args は image Cmd を置換する
-                // (Docker/k8s セマンティクス)。command 指定時は image config 不要。
+                // k8s command overrides the image ENTRYPOINT; args overrides image CMD.
+                // When command is empty, always prepend the image ENTRYPOINT; args replaces image Cmd
+                // (Docker/k8s semantics). When command is set, the image config is not needed.
                 let finalArgs: [String]
                 if !spec.command.isEmpty {
-                    // command 指定 → ENTRYPOINT を完全 override。args があれば後続に付与 (image Cmd は破棄)。
+                    // command is set → fully overrides ENTRYPOINT. args are appended if present (image Cmd discarded).
                     finalArgs = Self.resolveArgv(
                         command: spec.command, args: spec.args,
                         imageEntrypoint: [], imageCmd: []
                     )
                 } else {
-                    // command 未指定 → image ENTRYPOINT を前置。
-                    // args 指定なら image Cmd を args で置換、未指定なら image Cmd を使う。
+                    // command not set → prepend the image ENTRYPOINT.
+                    // If args are set, replace image Cmd with args; otherwise use image Cmd as-is.
                     let ociConfig = try await image.config(for: armPlatform)
                     finalArgs = Self.resolveArgv(
                         command: spec.command, args: spec.args,
@@ -663,11 +663,11 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                         imageCmd: ociConfig.config?.cmd ?? []
                     )
                 }
-                // env: K8s から渡された env があればそれを使い、PATH だけ保証する。
+                // env: use the env from K8s if provided; otherwise guarantee at least PATH.
                 let baseEnv = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
                 let cenv: [String] = spec.env.isEmpty ? baseEnv : spec.env
 
-                // スペックに finalArgs/env を書き込んだコピーを使う
+                // Use a copy of the spec with finalArgs/env written in.
                 var patchedSpec = spec
                 patchedSpec.command = finalArgs
                 patchedSpec.args = []
@@ -682,8 +682,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         }
 
         // --- NATNetworkInterface ---
-        // M14: subnet 自動整合 — gateway は netd が報告した実 subnet を優先して導出する。
-        // netd が subnet を返さない(旧 netd)場合のみ assignedIP からの導出にフォールバックする。
+        // M14: automatic subnet alignment — derive the gateway from the actual subnet reported by netd first.
+        // Fall back to deriving it from assignedIP only when netd does not return a subnet (legacy netd).
         let ipStr = request.assignedIP  // "192.168.x.y"
         let parts = ipStr.components(separatedBy: ".")
         let ipBase = parts.prefix(3).joined(separator: ".")
@@ -693,7 +693,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             let sp = netdSubnet.components(separatedBy: ".")
             subnetBase = sp.count == 4 ? sp.prefix(3).joined(separator: ".") : ipBase
             if subnetBase != ipBase {
-                logger.warning("assignedIP が netd subnet と不一致 — kanata 側の subnet 整合を確認せよ", metadata: [
+                logger.warning("assignedIP does not match netd subnet — verify subnet alignment on the kanata side", metadata: [
                     "assigned_ip": .string(ipStr),
                     "netd_subnet": .string(netdSubnet),
                 ])
@@ -701,9 +701,9 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         } else {
             subnetBase = ipBase
         }
-        // N-10: injectedGateway が非空なら注入値(per-node gateway VM IP: .5/.6/.7 等)を使う。
-        // 空の場合のみ subnetBase.1(host bridge)にフォールバックする(後方互換 / テスト)。
-        // ADR-0005 必須設計条件: "Pod VM のデフォルトルートを gateway に向けること"。
+        // N-10: use the injected value (per-node gateway VM IP: .5/.6/.7 etc.) when injectedGateway is non-empty.
+        // Fall back to subnetBase.1 (host bridge) only when it is empty (backward compatibility / tests).
+        // ADR-0005 mandatory design requirement: "point the Pod VM's default route to the gateway."
         let gatewayIP = injectedGateway ?? "\(subnetBase).1"
 
         let iface = NATNetworkInterface(
@@ -712,7 +712,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             reference: refBox.ref
         )
 
-        // --- LinuxPod ブート ---
+        // --- Boot LinuxPod ---
         let vmName = "kanata-\(safeUID)"
         let vmm = VZVirtualMachineManager(kernel: kernel, initialFilesystem: initfsMount)
         let pod = try LinuxPod(vmName, vmm: vmm, logger: logger) { config in
@@ -722,17 +722,17 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             config.interfaces = [iface]
         }
 
-        // 全コンテナを create() 前に登録する(LinuxPod 仕様: create() 前に全 addContainer が必要)
+        // Register all containers before create() (LinuxPod requirement: all addContainer calls must precede create()).
         //
-        // virtiofs デバイスは同一 hostPath に対して 1 つ作られ ro/rw が共有される。
-        // per-volume の実効 ro = 「そのボリュームを参照する全コンテナが ro のときだけ ro」
-        // (union-rw: 1 つでも rw があればデバイスは rw)。
-        // ここで全コンテナ横断の effectiveRO マップを事前計算してから addContainer に渡す。
+        // A single virtiofs device is created per unique hostPath, and its ro/rw setting is shared.
+        // Effective ro per volume = ro only when every container that references the volume mounts it ro
+        // (union-rw: if even one container mounts it rw, the device is rw).
+        // Pre-compute the cross-container effectiveRO map here before passing it to addContainer.
         let allSpecs = assets.map(\.spec)
         let effectiveRO = computeEffectiveRO(allSpecs: allSpecs, volumes: request.volumes)
 
-        // ログディレクトリのベースパス (<run-dir>/pods/<uid>/logs/)
-        // run_dir が空の場合はログキャプチャを無効にする(後方互換)
+        // Base path for the log directory (<run-dir>/pods/<uid>/logs/).
+        // Disable log capture when run_dir is empty (backward compatibility).
         let logBase: String? = request.runDir.isEmpty
             ? nil
             : "\(request.runDir)/pods/\(request.podUID)/logs"
@@ -741,8 +741,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             try FileManager.default.createDirectory(atPath: logBase, withIntermediateDirectories: true)
         }
 
-        // kanata-probe virtiofs share: host 側ディレクトリを全コンテナの /run/kanata/bin に ro mount。
-        // probeBinDir が空の場合は注入しない(後方互換/テスト用)。
+        // kanata-probe virtiofs share: mount the host-side directory at /run/kanata/bin in all containers as ro.
+        // Skip injection when probeBinDir is empty (backward compatibility / tests).
         let kanataProbeMounts: [Containerization.Mount] =
             request.probeBinDir.isEmpty ? [] : [
                 Mount.share(
@@ -759,13 +759,13 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 volumes: request.volumes,
                 effectiveRO: effectiveRO
             )
-            // stdout と stderr を同一 CRI ログファイルに多重化する
-            // logBase が nil(run_dir 未設定)のときはキャプチャ無効
+            // Multiplex stdout and stderr into the same CRI log file.
+            // Capture is disabled when logBase is nil (run_dir not set).
             let criLog: CRILogFile? = logBase.map {
                 CRILogFile(path: "\($0)/\(spec.id).log")
             }
-            // コンテナ起動時点で空ログファイルを作っておく(CRI 準拠)。
-            // これがないと無出力コンテナで kubectl logs が 404 になる。
+            // Create an empty log file at container startup (CRI compliance).
+            // Without this, kubectl logs returns 404 for containers that produce no output.
             criLog?.ensureCreated()
             try await pod.addContainer(spec.id, rootfs: asset.rootfsMount) { config in
                 config.process.arguments = spec.command
@@ -784,22 +784,22 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 
         try await pod.create()
 
-        // resolv.conf の内容を生成する
+        // Generate the resolv.conf content.
         let resolvConfContent = buildResolvConf(dns: request.dnsConfig, namespace: request.namespace)
         logger.info("resolv.conf generated",
                     metadata: ["policy": .string(request.dnsConfig.policy), "len": "\(resolvConfContent.count)"])
 
-        // initContainers を順序実行: 各 init が exit 0 で完了するまで次に進まない
+        // Run initContainers sequentially: do not proceed until each init exits with code 0.
         for asset in assets where asset.isInit {
             let cid = asset.spec.id
             lock.withLock { containerStatuses[cid]?.state = "running" }
             logger.info("starting initContainer", metadata: ["id": .string(cid)])
             try await pod.startContainer(cid)
 
-            // resolv.conf を注入 (best-effort: 失敗してもコンテナ起動は継続する)
+            // Inject resolv.conf (best-effort: container startup continues even on failure).
             await injectResolvConf(pod: pod, containerID: cid, content: resolvConfContent)
 
-            // waitContainer で PID 1 の終了を待つ
+            // Wait for PID 1 to exit via waitContainer.
             let status = try await pod.waitContainer(cid)
             lock.withLock {
                 containerStatuses[cid] = ContainerStatusEntry(
@@ -817,14 +817,14 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             }
         }
 
-        // 本体コンテナを全て起動
+        // Start all main containers.
         for asset in assets where !asset.isInit {
             let cid = asset.spec.id
             lock.withLock { containerStatuses[cid]?.state = "running" }
             logger.info("starting container", metadata: ["id": .string(cid)])
             try await pod.startContainer(cid)
 
-            // resolv.conf を注入 (best-effort)
+            // Inject resolv.conf (best-effort).
             await injectResolvConf(pod: pod, containerID: cid, content: resolvConfContent)
         }
 
@@ -842,9 +842,9 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             "boot_time": "\(now)",
         ])
 
-        // 本体コンテナの PID 1 終了を waitContainer で監視する。
-        // 全本体コンテナが terminated になったら VM を stop して vmState を stopped に遷移させる。
-        // これにより restartPolicy: Never の Pod が正常終了したときに phase が Succeeded になる。
+        // Monitor PID 1 exit for each main container via waitContainer.
+        // When all main containers are terminated, stop the VM and transition vmState to stopped.
+        // This ensures a Pod with restartPolicy: Never transitions to phase Succeeded on clean exit.
         let appContainerIDs = assets.filter { !$0.isInit }.map(\.spec.id)
         for asset in assets where !asset.isInit {
             let cid = asset.spec.id
@@ -876,7 +876,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                         "error": "\(error)",
                     ])
                 }
-                // 全本体コンテナが terminated になったか確認し、なっていれば VM を停止する
+                // Check whether all main containers are terminated; stop the VM if so.
                 let allDone = self.lock.withLock {
                     appContainerIDs.allSatisfy { id in
                         self.containerStatuses[id]?.state == "terminated"
@@ -898,22 +898,22 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 
     // MARK: - Volume helpers
 
-    // 全コンテナ横断で per-hostPath の実効 ro を計算する。
+    // Compute per-hostPath effective ro across all containers.
     //
-    // virtiofs デバイスは同一 hostPath に対して 1 つ作られ ro/rw が共有される。
-    // 実効 ro = 「そのボリュームを参照する全コンテナの全マウントが ro のときだけ ro」
-    // (union-rw: 1 つでも rw があればデバイスは rw)。
+    // A single virtiofs device is created per unique hostPath, and its ro/rw setting is shared.
+    // Effective ro = ro only when every mount of that volume across all containers is ro
+    // (union-rw: if even one mount is rw, the device is rw).
     //
-    // 既知制約: per-container ro 指定はゲスト内 bind mount レベルでは強制されない。
-    // 共有デバイスが rw な場合、ro 指定のコンテナも技術的には書き込める。
-    // ConfigMap/Secret のような単一消費者 volume(全コンテナが ro)は正しく ro になる。
-    // 詳細は docs/adr/0009-createpod-sync-model-and-phase-granularity.md を参照。
+    // Known limitation: per-container ro specifications are not enforced at the guest bind-mount level.
+    // When the shared device is rw, containers specified as ro can technically still write to it.
+    // Volumes with a single consumer where all containers mount ro (e.g. ConfigMap/Secret) will be correctly ro.
+    // See docs/adr/0009-createpod-sync-model-and-phase-granularity.md for details.
     private func computeEffectiveRO(
         allSpecs: [ShimV1_ContainerSpec],
         volumes: [ShimV1_VolumeSpec]
     ) -> [String: Bool] {
         let volumeMap = Dictionary(uniqueKeysWithValues: volumes.map { ($0.name, $0) })
-        // hostPath → allRO: そのパスを mount する全コンテナが ro か
+        // hostPath → allRO: whether all containers mounting this path do so as ro
         var allRO: [String: Bool] = [:]
         for spec in allSpecs {
             for vm in spec.volumeMounts {
@@ -921,7 +921,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 let hostPath = volSpec.hostPath
                 let thisRO = vm.readOnly || volSpec.readOnly
                 if let existing = allRO[hostPath] {
-                    // 1 つでも rw があれば false(rw wins)
+                    // If even one is rw, the result is false (rw wins).
                     allRO[hostPath] = existing && thisRO
                 } else {
                     allRO[hostPath] = thisRO
@@ -931,8 +931,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         return allRO
     }
 
-    // VolumeMount spec から Mount.share リストを生成する。
-    // effectiveRO: computeEffectiveRO の出力。hostPath → デバイスレベルの実効 ro。
+    // Generate a list of Mount.share entries from VolumeMount specs.
+    // effectiveRO: output of computeEffectiveRO. hostPath → effective ro at the device level.
     private func buildVolumeMounts(
         containerSpec: ShimV1_ContainerSpec,
         volumes: [ShimV1_VolumeSpec],
@@ -944,7 +944,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 logger.warning("volume not found or hostPath empty", metadata: ["volume": .string(vm.name)])
                 return nil
             }
-            // デバイスレベルの ro は全コンテナ横断の実効値を使う
+            // Use the cross-container effective value for device-level ro.
             let deviceRO = effectiveRO[volSpec.hostPath] ?? (vm.readOnly || volSpec.readOnly)
             return Mount.share(
                 source: volSpec.hostPath,
@@ -954,17 +954,17 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         }
     }
 
-    // MARK: - resolv.conf 注入
+    // MARK: - resolv.conf injection
 
-    /// コンテナ内の /etc/resolv.conf に resolv.conf の内容を書き込む。
-    /// kanata-probe writefile を execve 直叩きで起動し、内容を stdin で渡す。
-    /// sh/printf に依存しないため distroless/scratch イメージでも動作する。
-    /// 書き込みに失敗してもコンテナ起動は継続する (best-effort)。
+    /// Writes the resolv.conf content to /etc/resolv.conf inside the container.
+    /// Launches kanata-probe writefile directly via execve and passes the content on stdin.
+    /// Works with distroless/scratch images because it does not depend on sh/printf.
+    /// Container startup continues even if the write fails (best-effort).
     @available(macOS 26.0, *)
     private func injectResolvConf(pod: LinuxPod, containerID: String, content: String) async {
         guard !content.isEmpty else { return }
         do {
-            // stdin ブリッジ: resolv.conf の内容を Data として 1 チャンク流し込む
+            // stdin bridge: pipe the resolv.conf content as a single Data chunk
             let (stdinStream, stdinCont) = AsyncStream<Data>.makeStream()
             if let data = content.data(using: .utf8) {
                 stdinCont.yield(data)
@@ -978,7 +978,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 containerID,
                 processID: "resolv-conf-\(UUID().uuidString)"
             ) { config in
-                // kanata-probe writefile: stdin の内容を --path に書き込む
+                // kanata-probe writefile: write stdin content to --path
                 config.arguments = [Self.kanataProbePath, "writefile", "--path", "/etc/resolv.conf"]
                 config.stdin = stdinReader
                 config.stdout = ClosureWriter { data in stdoutAcc.append(data) }
@@ -1002,17 +1002,17 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         }
     }
 
-    /// DNS ポリシーと設定から resolv.conf の内容を生成する。
+    /// Generates resolv.conf content from the DNS policy and configuration.
     ///
     /// dnsPolicy:
-    ///   - ClusterFirst / ClusterFirstWithHostNet: clusterDNS (10.96.0.10) を nameserver に追加
-    ///   - Default: ホスト resolv.conf を使う (shim 側ではホスト resolv.conf が取得できないため空を返す)
-    ///   - None: dnsConfig のみ使用
+    ///   - ClusterFirst / ClusterFirstWithHostNet: add clusterDNS (10.96.0.10) as a nameserver
+    ///   - Default: use the host resolv.conf (returns empty because the shim cannot read the host resolv.conf)
+    ///   - None: use only dnsConfig
     ///
-    /// dnsConfig による上書き:
-    ///   - nameservers が非空なら ClusterFirst であっても追加 nameserver として末尾に追記
-    ///   - searches が非空なら生成した search ドメインを上書き
-    ///   - options が非空なら options 行に追記
+    /// dnsConfig overrides:
+    ///   - If nameservers is non-empty, append them as additional nameservers even with ClusterFirst
+    ///   - If searches is non-empty, replace the generated search domains
+    ///   - If options is non-empty, append to the options line
     private func buildResolvConf(dns: ShimV1_DNSConfig, namespace: String) -> String {
         let clusterDNS = dns.clusterDNS.isEmpty ? "10.96.0.10" : dns.clusterDNS
         let clusterDomain = dns.clusterDomain.isEmpty ? "cluster.local" : dns.clusterDomain
@@ -1027,8 +1027,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             searches = dns.searches
             options = dns.options
         case "Default":
-            // ホスト resolv.conf を使うべきだが shim 側では取得困難なため
-            // ClusterFirst と同様にクラスタ DNS を使う (best-effort)
+            // Should use the host resolv.conf, but it is not accessible from the shim side,
+            // so fall back to using the cluster DNS like ClusterFirst (best-effort).
             nameservers = [clusterDNS] + dns.nameservers
             if dns.searches.isEmpty {
                 searches = defaultSearchDomains(namespace: namespace, clusterDomain: clusterDomain)
@@ -1084,7 +1084,7 @@ struct ShimError: Error, CustomStringConvertible {
     init(_ desc: String) { self.description = desc }
 }
 
-// MARK: - DataAccumulator / ClosureWriter (exec 出力バッファ)
+// MARK: - DataAccumulator / ClosureWriter (exec output buffers)
 
 final class DataAccumulator: @unchecked Sendable {
     private let lock = NSLock()
@@ -1112,7 +1112,7 @@ final class ClosureWriter: Containerization.Writer, @unchecked Sendable {
     }
 }
 
-// VmnetRefBox は VmnetSupport module に移設済み (M23 Stage A)。
+// VmnetRefBox has been moved to the VmnetSupport module (M23 Stage A).
 
 func withTimeout<T: Sendable>(
     nanoseconds: UInt64,
@@ -1132,8 +1132,8 @@ func withTimeout<T: Sendable>(
 
 // MARK: - Concurrency helpers
 
-// non-Sendable な値を単一 Task から使うときに Sendable 境界を渡すためのラッパー。
-// 複数 Task から同時アクセスしないことを呼び出し側が保証すること。
+// Wrapper for passing a non-Sendable value across a Sendable boundary when used from a single Task.
+// The caller must guarantee that no concurrent access from multiple Tasks occurs.
 final class UncheckedSendableBox<T>: @unchecked Sendable {
     var value: T
     init(_ value: T) { self.value = value }
@@ -1141,8 +1141,8 @@ final class UncheckedSendableBox<T>: @unchecked Sendable {
 
 // MARK: - Exec I/O Adapters
 
-// stdout/stderr の Data を gRPC response stream に転送するブリッジ。
-// Containerization の Writer は同期呼び出しで、RPCWriter は async のため AsyncStream を介する。
+// Bridge for forwarding stdout/stderr Data to the gRPC response stream.
+// Containerization's Writer is called synchronously while RPCWriter is async, so AsyncStream acts as an intermediary.
 enum ExecOutputChunk: Sendable {
     case stdout(Data)
     case stderr(Data)
@@ -1169,7 +1169,7 @@ final class ExecOutputBridge: @unchecked Sendable {
     }
 }
 
-// Containerization.Writer を実装して ExecOutputBridge に書き込む。
+// Implements Containerization.Writer to write into ExecOutputBridge.
 final class ExecChunkWriter: Containerization.Writer, @unchecked Sendable {
     private let bridge: ExecOutputBridge
     private let isStdout: Bool
@@ -1184,11 +1184,11 @@ final class ExecChunkWriter: Containerization.Writer, @unchecked Sendable {
     }
 
     func close() throws {
-        // bridge.finish() は process.wait() 完了後に呼ぶ。ここでは何もしない。
+        // bridge.finish() is called after process.wait() completes. Nothing to do here.
     }
 }
 
-// gRPC クライアントからの stdin チャンクを Containerization の ReaderStream に変換する。
+// Converts stdin chunks from the gRPC client into a Containerization ReaderStream.
 final class GRPCStdinReader: Containerization.ReaderStream, @unchecked Sendable {
     private let underlying: AsyncStream<Data>
 

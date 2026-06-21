@@ -1,21 +1,21 @@
-// CRILogWriter — コンテナの stdout/stderr を CRI ログ形式でホストファイルに書き込む Writer 実装
+// CRILogWriter — Writer implementation that writes container stdout/stderr to a host file in CRI log format
 //
-// CRI ログ形式 (kubelet 流儀):
+// CRI log format (kubelet convention):
 //   <RFC3339Nano> <stream> <tag> <message>\n
-//   stream: "stdout" または "stderr"
-//   tag:    "P"(partial: 改行なしで続く) または "F"(full: 改行あり)
-//   message: 元の行内容(末尾改行なし)
+//   stream: "stdout" or "stderr"
+//   tag:    "P" (partial: continues without a newline) or "F" (full: followed by a newline)
+//   message: original line content without a trailing newline
 //
-// 例:
+// Example:
 //   2026-06-13T12:34:56.789012Z stdout F hello world
 //   2026-06-13T12:34:56.789012Z stdout P first part
 //   2026-06-13T12:34:56.789012Z stderr F error line
 //
-// ローテート:
-//   ファイルが maxBytes を超えたら .1 にリネームして新規作成する。
-//   世代数は 1 (current + previous)。
+// Rotation:
+//   When the file exceeds maxBytes, rename it to .1 and create a new one.
+//   Generations: 1 (current + previous).
 //
-// 使い方:
+// Usage:
 //   let log = CRILogFile(path: "…/container.log")
 //   config.process.stdout = log.stdoutWriter
 //   config.process.stderr = log.stderrWriter
@@ -32,11 +32,11 @@ final class CRILogFile: @unchecked Sendable {
     private var fileHandle: FileHandle?
     private var currentSize: Int = 0
 
-    // per-stream pending buffers (行境界を跨いだ chunk の残り)
+    // Per-stream pending buffers (remainder of a chunk that spans a line boundary).
     private var pendingOut = Data()
     private var pendingErr = Data()
 
-    // close 済みフラグ — close 後の write は無視
+    // Closed flags — writes after close are ignored.
     private var outClosed = false
     private var errClosed = false
 
@@ -45,16 +45,16 @@ final class CRILogFile: @unchecked Sendable {
         self.maxBytes = maxBytes
     }
 
-    // stdout / stderr それぞれの Writer を返す
+    // Returns a Writer for stdout and stderr respectively.
     var stdoutWriter: CRIStreamWriter { CRIStreamWriter(file: self, stream: "stdout") }
     var stderrWriter: CRIStreamWriter { CRIStreamWriter(file: self, stream: "stderr") }
 
-    /// コンテナ起動時にログファイルを eager に生成する。
-    /// 既定の書き込みは遅延生成(初回 write まで openOrCreate しない)だが、それだと
-    /// 出力ゼロのコンテナ(例: `sleep 3600`)では log ファイルが永遠に作られず、
-    /// kubelet の /containerLogs が fileExists で 404 を返してしまう。
-    /// CRI ランタイム同様に「コンテナ作成時点でログファイルが空で存在する」ことを
-    /// 保証し、`kubectl logs` が無出力コンテナに対して空 200 を返せるようにする。
+    /// Eagerly creates the log file at container startup.
+    /// Normally, file creation is lazy (openOrCreate is deferred until the first write),
+    /// but for containers that produce no output (e.g. `sleep 3600`) the log file
+    /// would never be created, causing kubelet's /containerLogs to return 404 on fileExists.
+    /// Guarantees that the log file exists (empty) at container creation time, just like a CRI runtime,
+    /// so that `kubectl logs` returns an empty 200 for containers with no output.
     func ensureCreated() {
         lock.withLock {
             if fileHandle == nil { openOrCreate() }
@@ -65,7 +65,7 @@ final class CRILogFile: @unchecked Sendable {
 
     func writeData(_ data: Data, stream: String) {
         lock.withLock {
-            // close 済みストリームへの write は無視
+            // Ignore writes to a closed stream.
             if stream == "stdout" && outClosed { return }
             if stream != "stdout" && errClosed { return }
             if fileHandle == nil { openOrCreate() }
@@ -79,7 +79,7 @@ final class CRILogFile: @unchecked Sendable {
 
     func closeStream(_ stream: String) {
         lock.withLock {
-            // 二重 close は無視
+            // Ignore double-close.
             if stream == "stdout" {
                 guard !outClosed else { return }
                 outClosed = true
@@ -100,7 +100,7 @@ final class CRILogFile: @unchecked Sendable {
                 default:       pendingErr.removeAll()
                 }
             }
-            // 両ストリームが close 済みになったらファイルハンドルを閉じる
+            // Close the file handle when both streams are closed.
             if outClosed && errClosed {
                 try? fileHandle?.close()
                 fileHandle = nil
@@ -141,7 +141,7 @@ final class CRILogFile: @unchecked Sendable {
             currentSize += bytes.count
             if currentSize >= maxBytes { rotate() }
         } catch {
-            // 書き込み失敗は silent — ログ喪失はあり得るが Pod 動作を止めない
+            // Write failures are silent — log loss is possible but Pod operation is not interrupted.
         }
     }
 
@@ -151,7 +151,7 @@ final class CRILogFile: @unchecked Sendable {
         try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
         if !fm.fileExists(atPath: path) { fm.createFile(atPath: path, contents: nil) }
         guard let fh = FileHandle(forWritingAtPath: path) else { return }
-        // 末尾に追記 (kanata 再起動をまたいで書き続ける)
+        // Seek to the end to append (continues writing across kanata restarts).
         try? fh.seekToEnd()
         currentSize = (try? fh.offset()).map(Int.init) ?? 0
         fileHandle = fh
@@ -191,7 +191,7 @@ final class CRIStreamWriter: Writer, @unchecked Sendable {
 
 // MARK: - RFC3339Nano formatter
 
-// ISO8601DateFormatter は Sendable 非準拠だが、一度設定した後は読み取り専用で使うため安全。
+// ISO8601DateFormatter does not conform to Sendable, but is safe here because it is read-only after initial setup.
 nonisolated(unsafe) private let _criDateFormatter: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -199,7 +199,7 @@ nonisolated(unsafe) private let _criDateFormatter: ISO8601DateFormatter = {
 }()
 
 private func rfc3339Nano(_ date: Date) -> String {
-    // ISO8601DateFormatter の fractionalSeconds は最大 6 桁(マイクロ秒)。
-    // CRI 仕様はナノ秒推奨だが kubelet 実装も 6〜9 桁が混在するため 6 桁で十分。
+    // ISO8601DateFormatter's fractionalSeconds precision is at most 6 digits (microseconds).
+    // The CRI spec recommends nanoseconds, but kubelet implementations mix 6–9 digits, so 6 digits is sufficient.
     _criDateFormatter.string(from: date)
 }

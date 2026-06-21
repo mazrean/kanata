@@ -4,7 +4,7 @@ import Yams
 
 // MARK: - AdminKubeconfig
 
-/// PKI ディレクトリの証明書から admin kubeconfig を生成する。
+/// Generates an admin kubeconfig from certificates in the PKI directory.
 public enum AdminKubeconfig {
 
     // MARK: - Errors
@@ -18,30 +18,30 @@ public enum AdminKubeconfig {
         var description: String {
             switch self {
             case .fileReadFailure(let path, let err):
-                return "AdminKubeconfig: \(path) の読み込みに失敗: \(err)"
+                return "AdminKubeconfig: failed to read \(path): \(err)"
             case .writeFailure(let path, let err):
-                return "AdminKubeconfig: \(path) への書き込みに失敗: \(err)"
+                return "AdminKubeconfig: failed to write to \(path): \(err)"
             case .mkdirFailure(let path, let err):
-                return "AdminKubeconfig: ディレクトリ \(path) の作成に失敗: \(err)"
+                return "AdminKubeconfig: failed to create directory \(path): \(err)"
             case .renameFailure(let src, let dst, let err):
-                return "AdminKubeconfig: \(src) → \(dst) のリネームに失敗: \(err)"
+                return "AdminKubeconfig: failed to rename \(src) to \(dst): \(err)"
             }
         }
     }
 
     // MARK: - Public API
 
-    /// PKI ディレクトリの ca.crt / admin.crt / admin.key を読み込み、
-    /// base64 埋め込み済みの kubeconfig を outPath にアトミックに書き出す。
+    /// Reads ca.crt / admin.crt / admin.key from the PKI directory and atomically writes
+    /// a kubeconfig with base64-embedded certificates to outPath.
     ///
     /// - Parameters:
-    ///   - pkiDir:       PKI ファイルが格納されているディレクトリパス。
-    ///   - outPath:      出力先 kubeconfig ファイルパス。親ディレクトリは自動生成。
-    ///   - clusterName:  clusters[].name（通常 "kanata"）。
-    ///   - contextName:  contexts[].name および current-context（通常 "kanata"）。
-    ///   - userName:     users[].name および contexts[].context.user（通常 "kanata-admin"）。
-    ///   - logger:       ロガー。
-    /// - Returns: outPath（ `@discardableResult`）。
+    ///   - pkiDir:       Path to the directory containing the PKI files.
+    ///   - outPath:      Destination kubeconfig file path. Parent directories are created automatically.
+    ///   - clusterName:  clusters[].name (typically "kanata").
+    ///   - contextName:  contexts[].name and current-context (typically "kanata").
+    ///   - userName:     users[].name and contexts[].context.user (typically "kanata-admin").
+    ///   - logger:       Logger.
+    /// - Returns: outPath (`@discardableResult`).
     @discardableResult
     public static func generate(
         pkiDir: String,
@@ -52,7 +52,7 @@ public enum AdminKubeconfig {
         serverPort: Int = 6443,
         logger: Logger
     ) throws -> String {
-        // 証明書ファイルを base64（改行なし）エンコード
+        // Base64-encode the certificate files (no line breaks)
         let caCrtPath      = (pkiDir as NSString).appendingPathComponent("ca.crt")
         let adminCrtPath   = (pkiDir as NSString).appendingPathComponent("admin.crt")
         let adminKeyPath   = (pkiDir as NSString).appendingPathComponent("admin.key")
@@ -61,12 +61,12 @@ public enum AdminKubeconfig {
         let adminCrtB64   = try base64Contents(of: adminCrtPath)
         let adminKeyB64   = try base64Contents(of: adminKeyPath)
 
-        // admin kubeconfig は常に host-side proxy 経由でアクセスする(方針 Z)。
-        // apiserver cert の SAN に 127.0.0.1 が既に含まれている(PKIBootstrapper.swift:66)。
-        // serverPort は per-cluster の APIServerProxy bind ポート(複数クラスタ共存のため)。
+        // The admin kubeconfig always connects through the host-side proxy (policy Z).
+        // 127.0.0.1 is already included in the apiserver cert's SAN (PKIBootstrapper.swift:66).
+        // serverPort is the per-cluster APIServerProxy bind port (for multi-cluster coexistence).
         let server = "https://127.0.0.1:\(serverPort)"
 
-        // cp-bootstrap.sh の gen_kubeconfig と同じ構造の YAML を構築
+        // Build a YAML structure matching gen_kubeconfig in cp-bootstrap.sh.
         let yaml = """
             apiVersion: v1
             kind: Config
@@ -88,7 +88,7 @@ public enum AdminKubeconfig {
                 client-key-data: \(adminKeyB64)
             """
 
-        // 出力先ディレクトリを作成
+        // Create the output directory
         let outDir = (outPath as NSString).deletingLastPathComponent
         if !outDir.isEmpty {
             do {
@@ -102,7 +102,7 @@ public enum AdminKubeconfig {
             }
         }
 
-        // アトミック書き込み: 一時ファイルに書いてリネーム
+        // Atomic write: write to a temp file, then rename
         let tmpPath = outPath + ".tmp.\(ProcessInfo.processInfo.processIdentifier)"
         guard let data = yaml.data(using: .utf8) else {
             throw Error.writeFailure(path: tmpPath, underlying: CocoaError(.fileWriteUnknown))
@@ -114,14 +114,14 @@ public enum AdminKubeconfig {
             throw Error.writeFailure(path: tmpPath, underlying: error)
         }
 
-        // パーミッション 0600 を設定
+        // Set permission 0600
         try setPermission(path: tmpPath, mode: 0o600)
 
-        // リネーム（アトミック置換）
+        // Rename (atomic replacement)
         do {
             try FileManager.default.moveItem(atPath: tmpPath, toPath: outPath)
         } catch {
-            // 既存ファイルがある場合は上書きリネーム
+            // If the destination already exists, overwrite it.
             do {
                 _ = try FileManager.default.replaceItemAt(
                     URL(fileURLWithPath: outPath),
@@ -134,25 +134,25 @@ public enum AdminKubeconfig {
             }
         }
 
-        logger.info("AdminKubeconfig: 生成完了", metadata: ["path": "\(outPath)"])
+        logger.info("AdminKubeconfig: generation complete", metadata: ["path": "\(outPath)"])
         return outPath
     }
 
-    /// PKI ディレクトリの証明書から control-plane コンポーネント用 kubeconfig を生成する。
+    /// Generates a kubeconfig for control-plane components from certificates in the PKI directory.
     ///
-    /// admin kubeconfig と異なり、`server` は `apiserverIP` の実 IP を使う。
-    /// cm/scheduler は各自の VM 内で動くため、host-side proxy を経由しない。
+    /// Unlike the admin kubeconfig, `server` uses the real IP of `apiserverIP`.
+    /// controller-manager/scheduler run inside their own VMs and do not go through the host-side proxy.
     ///
     /// - Parameters:
-    ///   - pkiDir:       PKI ファイルが格納されているディレクトリパス。
-    ///   - apiserverIP:  API サーバーの実 IP アドレス（`https://<apiserverIP>:6443` に展開）。
-    ///   - outPath:      出力先 kubeconfig ファイルパス（例: pkiDir/controller-manager.conf）。
-    ///   - clusterName:  clusters[].name。
-    ///   - contextName:  contexts[].name および current-context。
-    ///   - userName:     users[].name および contexts[].context.user。
-    ///   - certName:     クライアント証明書のベース名（例: "controller-manager"）。
-    ///   - logger:       ロガー。
-    /// - Returns: outPath（`@discardableResult`）。
+    ///   - pkiDir:       Path to the directory containing the PKI files.
+    ///   - apiserverIP:  Real IP address of the API server (expanded to `https://<apiserverIP>:6443`).
+    ///   - outPath:      Destination kubeconfig file path (e.g. pkiDir/controller-manager.conf).
+    ///   - clusterName:  clusters[].name.
+    ///   - contextName:  contexts[].name and current-context.
+    ///   - userName:     users[].name and contexts[].context.user.
+    ///   - certName:     Base name of the client certificate (e.g. "controller-manager").
+    ///   - logger:       Logger.
+    /// - Returns: outPath (`@discardableResult`).
     @discardableResult
     public static func generateComponentKubeconfig(
         pkiDir: String,
@@ -164,9 +164,9 @@ public enum AdminKubeconfig {
         certName: String,
         logger: Logger
     ) throws -> String {
-        // 既存の .conf はスキップ(冪等)
+        // Skip if the .conf already exists (idempotent)
         if FileManager.default.fileExists(atPath: outPath) {
-            logger.info("AdminKubeconfig: 既存ファイルをスキップ", metadata: ["path": "\(outPath)"])
+            logger.info("AdminKubeconfig: existing file found, skipping", metadata: ["path": "\(outPath)"])
             return outPath
         }
 
@@ -178,7 +178,7 @@ public enum AdminKubeconfig {
         let certB64   = try base64Contents(of: certPath)
         let keyB64    = try base64Contents(of: keyPath)
 
-        // cm/scheduler は VM 内で直接 apiserver に繋ぐため実 IP を使う
+        // controller-manager/scheduler connect directly to apiserver inside the VM, so use the real IP.
         let server = "https://\(apiserverIP):6443"
 
         let yaml = """
@@ -202,7 +202,7 @@ public enum AdminKubeconfig {
                 client-key-data: \(keyB64)
             """
 
-        // 出力先ディレクトリを作成
+        // Create the output directory
         let outDir = (outPath as NSString).deletingLastPathComponent
         if !outDir.isEmpty {
             do {
@@ -216,7 +216,7 @@ public enum AdminKubeconfig {
             }
         }
 
-        // アトミック書き込み: 一時ファイルに書いてリネーム
+        // Atomic write: write to a temp file, then rename
         let tmpPath = outPath + ".tmp.\(ProcessInfo.processInfo.processIdentifier)"
         guard let data = yaml.data(using: .utf8) else {
             throw Error.writeFailure(path: tmpPath, underlying: CocoaError(.fileWriteUnknown))
@@ -245,13 +245,13 @@ public enum AdminKubeconfig {
             }
         }
 
-        logger.info("AdminKubeconfig: コンポーネント kubeconfig 生成完了", metadata: ["path": "\(outPath)"])
+        logger.info("AdminKubeconfig: component kubeconfig generation complete", metadata: ["path": "\(outPath)"])
         return outPath
     }
 
     // MARK: - Private Helpers
 
-    /// ファイルを読み込み、base64 改行なし文字列として返す。
+    /// Reads the file at `path` and returns its contents as a base64-encoded string (no line breaks).
     private static func base64Contents(of path: String) throws -> String {
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: path))
@@ -261,7 +261,7 @@ public enum AdminKubeconfig {
         }
     }
 
-    /// ファイルのパーミッションを設定する。
+    /// Sets the POSIX permission bits on the file at `path`.
     private static func setPermission(path: String, mode: mode_t) throws {
         guard chmod(path, mode) == 0 else {
             let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)

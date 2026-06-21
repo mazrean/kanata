@@ -1,27 +1,27 @@
-// StaticPodSource — static pod manifest ディレクトリを監視し PodController に Pod イベントを供給する。
+// StaticPodSource — watches the static pod manifest directory and supplies Pod events to PodController.
 //
-// 責務:
-//   - manifest ディレクトリ (--static-pod-path) を DispatchSource + ポーリングで監視する
-//   - YAML / JSON ファイル (*.yaml, *.yml, *.json) を core.v1.Pod にパースする
-//   - manifest の変化 (追加/変更/削除) を StaticPodEvent として AsyncStream に流す
-//   - manifest コンテンツの SHA-256 から安定 UID を生成する
-//   - apiserver が利用可能になったら mirror pod を best-effort で POST する
+// Responsibilities:
+//   - Monitors the manifest directory (--static-pod-path) using DispatchSource + polling
+//   - Parses YAML / JSON files (*.yaml, *.yml, *.json) into core.v1.Pod
+//   - Streams manifest changes (add/modify/delete) as StaticPodEvents via AsyncStream
+//   - Generates a stable UID from the SHA-256 of the manifest content
+//   - Best-effort POSTs mirror pods to the apiserver once it becomes available
 //
-// 監視方式:
-//   kubelet と同様に 20s 間隔のポーリングを採用する。
-//   DispatchSource.makeFileSystemObjectSource でディレクトリ変更を即時検知し、
-//   変更があればすぐにスキャンを実行する。ポーリングは 20s でフォールバック。
+// Watch strategy:
+//   Adopts 20-second interval polling, same as kubelet.
+//   DispatchSource.makeFileSystemObjectSource detects directory changes immediately,
+//   triggering a scan right away. Polling at 20 s acts as a fallback.
 //
-// ネットワーク方式: ADR-0014 案 B(vmnet 固定 IP)
-//   - manifest の `kanata.io/static-pod-ip` アノテーションで固定 IP を指定する
-//   - PodController がそのアノテーションを読んで PodSpec.podIP に注入する
+// Network strategy: ADR-0014 option B (vmnet fixed IP)
+//   - Fixed IP is specified via the `kanata.io/static-pod-ip` annotation in the manifest.
+//   - PodController reads that annotation and injects it into PodSpec.podIP.
 //
-// mirror pod アノテーション規則:
+// Mirror pod annotation rules:
 //   kubernetes.io/config.mirror: <stable-uid>
 //   kubernetes.io/config.source: file
 //   kubernetes.io/config.hash:   <sha256-hex-of-manifest-bytes>
 //
-// 参照: docs/adr/0014-static-pods-and-self-hosted-control-plane.md
+// Reference: docs/adr/0014-static-pods-and-self-hosted-control-plane.md
 
 import CryptoKit
 import Foundation
@@ -30,29 +30,29 @@ import Logging
 import SwiftkubeModel
 import Yams
 
-// MARK: - StaticPodEventSource プロトコル
+// MARK: - StaticPodEventSource protocol
 
-/// static pod ソースが PodController に提供するイベントストリームの契約。
-/// apiserver 由来の PodWatchEvent と区別するために独立した型を定義する。
+/// Contract for the event stream that a static pod source provides to PodController.
+/// Defined as a separate type to distinguish it from apiserver-originated PodWatchEvents.
 public protocol StaticPodEventSource: Sendable {
-    /// static pod イベントのストリーム。タスクキャンセルで終了する。
+    /// Stream of static pod events. Terminates on task cancellation.
     var events: AsyncStream<StaticPodEvent> { get }
 }
 
 // MARK: - StaticPodEvent
 
-/// StaticPodSource が PodController へ送るイベント。
+/// Events sent from StaticPodSource to PodController.
 public enum StaticPodEvent: Sendable {
-    /// manifest が追加または変更された。
+    /// A manifest was added or modified.
     case upserted(core.v1.Pod)
-    /// manifest が削除された。uid のみ渡す(Pod オブジェクトは既に消えている場合がある)。
+    /// A manifest was deleted. Only the uid is passed (the Pod object may already be gone).
     case removed(uid: String)
 }
 
-// MARK: - MirrorPodClient プロトコル
+// MARK: - MirrorPodClient protocol
 
-/// StaticPodSource が mirror pod を POST/DELETE するための最小 API。
-/// RawRestClient を薄くラップして実装する。
+/// Minimal API used by StaticPodSource to POST/DELETE mirror pods.
+/// Implemented as a thin wrapper around RawRestClient.
 public protocol MirrorPodClient: Sendable {
     func createPod(namespace: String, _ pod: core.v1.Pod) async throws -> core.v1.Pod
     func deletePod(namespace: String, name: String) async throws
@@ -60,38 +60,38 @@ public protocol MirrorPodClient: Sendable {
 
 // MARK: - StaticPodSource
 
-/// manifest ディレクトリを監視して static pod イベントを生成する。
+/// Watches the manifest directory and generates static pod events.
 ///
-/// apiserver が利用可能な場合は mirror pod を best-effort で管理する。
-/// `run()` を呼ぶと監視が開始される。タスクキャンセルで停止する。
+/// When the apiserver is available, manages mirror pods on a best-effort basis.
+/// Calling `run()` starts the watch. Stops on task cancellation.
 public actor StaticPodSource: StaticPodEventSource {
 
-    // MARK: 設定
+    // MARK: Configuration
 
     private let manifestDir: String
     private let nodeName: String
-    /// mirror pod を登録する namespace。
+    /// Namespace in which mirror pods are registered.
     private let mirrorNamespace: String
     private let mirrorClient: (any MirrorPodClient)?
     private let logger: Logger
 
-    // MARK: 状態
+    // MARK: State
 
-    /// uid → (ファイルパス, ファイルの最終更新日時)
+    /// uid → (file path, file last-modification date)
     private var knownManifests: [String: (path: String, modDate: Date)] = [:]
-    /// uid → 現在の mirror pod name (POST 済みのみ non-nil)
+    /// uid → current mirror pod name (non-nil only after a successful POST)
     private var mirrorPodNames: [String: String] = [:]
 
-    // MARK: ポーリング間隔
+    // MARK: Polling interval
 
     private let pollInterval: Duration = .seconds(20)
 
-    // MARK: イベントストリーム
+    // MARK: Event stream
 
     private let _continuation: AsyncStream<StaticPodEvent>.Continuation
     public let events: AsyncStream<StaticPodEvent>
 
-    // MARK: - 初期化
+    // MARK: - Initialization
 
     public init(
         manifestDir: String,
@@ -113,19 +113,20 @@ public actor StaticPodSource: StaticPodEventSource {
 
     // MARK: - Public API
 
-    /// manifest ディレクトリの監視を開始する。タスクキャンセルで停止。
+    /// Starts watching the manifest directory. Stops on task cancellation.
     ///
-    /// 起動時に既存 manifest を全件スキャンし、その後 DispatchSource + ポーリングで差分を受け取る。
+    /// Performs a full scan of existing manifests at startup, then receives incremental
+    /// changes via DispatchSource + polling.
     public func run() async {
         logger.info("StaticPodSource: starting",
                     metadata: ["dir": .string(manifestDir)])
 
-        // manifest ディレクトリがなければ作成する
+        // Create the manifest directory if it does not exist.
         try? FileManager.default.createDirectory(
             atPath: manifestDir, withIntermediateDirectories: true)
 
-        // DispatchSource でディレクトリ変更を検知し、変更があればすぐにスキャンする。
-        // AsyncStream で DispatchSource の DispatchQueue → actor 側に通知を橋渡しする。
+        // Detect directory changes with DispatchSource and scan immediately on change.
+        // Bridge notifications from DispatchSource's DispatchQueue to the actor side via AsyncStream.
         let (triggerStream, triggerContinuation) = AsyncStream<Void>.makeStream()
 
         let fd = open(manifestDir, O_EVTONLY)
@@ -155,19 +156,19 @@ public actor StaticPodSource: StaticPodEventSource {
             _continuation.finish()
         }
 
-        // 初回フルスキャン
+        // Initial full scan
         await scan()
 
-        // DispatchSource トリガー監視 + ポーリング を並行実行
+        // Run DispatchSource trigger monitoring + polling concurrently.
         await withTaskGroup(of: Void.self) { group in
-            // DispatchSource からの即時トリガー
+            // Immediate trigger from DispatchSource
             group.addTask { [weak self] in
                 for await _ in triggerStream {
                     guard !Task.isCancelled else { break }
                     await self?.scan()
                 }
             }
-            // 20s 間隔のフォールバックポーリング
+            // Fallback polling at 20-second intervals
             group.addTask { [weak self] in
                 let interval: Duration = .seconds(20)
                 while !Task.isCancelled {
@@ -186,9 +187,9 @@ public actor StaticPodSource: StaticPodEventSource {
         logger.info("StaticPodSource: stopped")
     }
 
-    // MARK: - スキャン
+    // MARK: - Scanning
 
-    /// manifest ディレクトリを全件スキャンして差分イベントを発行する。
+    /// Scans the entire manifest directory and emits diff events.
     private func scan() async {
         let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(atPath: manifestDir) else {
@@ -203,11 +204,11 @@ public actor StaticPodSource: StaticPodEventSource {
             guard isSupportedExtension(filename) else { continue }
             let fullPath = (manifestDir as NSString).appendingPathComponent(filename)
 
-            // ファイルの更新日時を取得する
+            // Read the file's last-modification date.
             let attrs = try? fm.attributesOfItem(atPath: fullPath)
             let modDate = (attrs?[.modificationDate] as? Date) ?? Date.distantPast
 
-            // manifest を読んでパースする
+            // Read and parse the manifest.
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)) else {
                 logger.warning("StaticPodSource: cannot read manifest",
                                metadata: ["path": .string(fullPath)])
@@ -224,21 +225,21 @@ public actor StaticPodSource: StaticPodEventSource {
             let hash = Self.manifestHash(data)
             scannedUIDs.insert(uid)
 
-            // metadata に kanata static pod アノテーションを注入する
+            // Inject kanata static pod annotations into metadata.
             if pod.metadata == nil {
                 pod.metadata = meta.v1.ObjectMeta()
             }
             var annotations = pod.metadata?.annotations ?? [:]
             annotations[MirrorAnnotation.source] = "file"
             annotations[MirrorAnnotation.hash] = hash
-            // static pod であることを PodController に伝えるフラグ
+            // Flag to inform PodController that this is a static pod.
             annotations["kanata.io/static-pod"] = "true"
             pod.metadata?.uid = uid
             pod.metadata?.annotations = annotations
-            // nodeName を注入する(apiserver 経由ではないので自分自身のノードに固定)
+            // Inject nodeName (not via apiserver, so it is fixed to this node).
             pod.spec?.nodeName = nodeName
 
-            // 変化があればイベントを発行する
+            // Emit an event if there has been a change.
             let existing = knownManifests[uid]
             if existing == nil || existing?.modDate != modDate {
                 knownManifests[uid] = (path: fullPath, modDate: modDate)
@@ -248,24 +249,24 @@ public actor StaticPodSource: StaticPodEventSource {
                                        "path": .string(fullPath)])
                 _continuation.yield(.upserted(pod))
 
-                // mirror pod を best-effort で登録/更新する
+                // Register/update the mirror pod on a best-effort basis.
                 await upsertMirrorPod(pod: pod, uid: uid, hash: hash)
             }
         }
 
-        // 削除された manifest を検出する
+        // Detect deleted manifests.
         for (uid, entry) in knownManifests where !scannedUIDs.contains(uid) {
             knownManifests.removeValue(forKey: uid)
             logger.info("StaticPodSource: removed",
                         metadata: ["uid": .string(uid), "path": .string(entry.path)])
             _continuation.yield(.removed(uid: uid))
 
-            // mirror pod を best-effort で削除する
+            // Delete the mirror pod on a best-effort basis.
             await deleteMirrorPod(uid: uid)
         }
     }
 
-    // MARK: - mirror pod 管理
+    // MARK: - Mirror pod management
 
     private func upsertMirrorPod(pod: core.v1.Pod, uid: String, hash: String) async {
         guard let client = mirrorClient,
@@ -273,8 +274,8 @@ public actor StaticPodSource: StaticPodEventSource {
 
         let mirrorName = Self.mirrorPodName(staticPodName: name, nodeName: nodeName)
 
-        // 既存 mirror pod を削除してから再作成する
-        // (M13 では DELETE + POST の簡易実装。将来 PATCH に移行してよい)
+        // Delete the existing mirror pod before recreating it.
+        // (M13 uses a simple DELETE + POST. Can be migrated to PATCH in the future.)
         if let existingName = mirrorPodNames[uid] {
             do {
                 try await client.deletePod(namespace: mirrorNamespace, name: existingName)
@@ -285,14 +286,14 @@ public actor StaticPodSource: StaticPodEventSource {
             }
         }
 
-        // mirror pod を構築する
+        // Build the mirror pod.
         var mirrorPod = pod
         var annotations = mirrorPod.metadata?.annotations ?? [:]
         annotations[MirrorAnnotation.mirror] = uid
         mirrorPod.metadata?.annotations = annotations
         mirrorPod.metadata?.name = mirrorName
         mirrorPod.metadata?.namespace = mirrorNamespace
-        // mirror pod の UID / resourceVersion は apiserver が採番する
+        // UID / resourceVersion for the mirror pod are assigned by the apiserver.
         mirrorPod.metadata?.uid = nil
         mirrorPod.metadata?.resourceVersion = nil
 
@@ -324,27 +325,27 @@ public actor StaticPodSource: StaticPodEventSource {
         }
     }
 
-    // MARK: - ファイル拡張子フィルタ
+    // MARK: - File extension filter
 
     private func isSupportedExtension(_ filename: String) -> Bool {
         let ext = (filename as NSString).pathExtension.lowercased()
         return ext == "yaml" || ext == "yml" || ext == "json"
     }
 
-    // MARK: - Static UID / hash ユーティリティ
+    // MARK: - Stable UID / hash utilities
 
-    /// manifest バイト列から決定論的な UID(UUID 形式)を生成する。
+    /// Generates a deterministic UID (UUID format) from manifest bytes.
     ///
-    /// SHA-256(manifestBytes) の先頭 16 バイトを RFC 4122 UUID バイト列として解釈し
-    /// 文字列化する。manifest 内容が同じである限り同一 UID を返す。
+    /// Interprets the first 16 bytes of SHA-256(manifestBytes) as an RFC 4122 UUID byte sequence
+    /// and converts it to a string. Returns the same UID as long as the manifest content is identical.
     public static func stableUID(for manifestBytes: Data) -> String {
         let digest = SHA256.hash(data: manifestBytes)
         var bytes = Array(digest.prefix(16))
-        // RFC 4122 variant / version フィールドを設定する
+        // Set the RFC 4122 variant / version fields.
         bytes[6] = (bytes[6] & 0x0F) | 0x50  // version = 5 (name-based)
         bytes[8] = (bytes[8] & 0x3F) | 0x80  // variant = RFC 4122
         let hex = bytes.map { String(format: "%02x", $0) }.joined()
-        // 8-4-4-4-12 の UUID 形式に整形する
+        // Format as 8-4-4-4-12 UUID.
         let i8  = hex.index(hex.startIndex, offsetBy: 8)
         let i12 = hex.index(hex.startIndex, offsetBy: 12)
         let i16 = hex.index(hex.startIndex, offsetBy: 16)
@@ -352,53 +353,52 @@ public actor StaticPodSource: StaticPodEventSource {
         return "\(hex[hex.startIndex..<i8])-\(hex[i8..<i12])-\(hex[i12..<i16])-\(hex[i16..<i20])-\(hex[i20...])"
     }
 
-    /// manifest バイト列の SHA-256 hex 文字列。`kubernetes.io/config.hash` に使う。
+    /// SHA-256 hex string of the manifest bytes. Used for `kubernetes.io/config.hash`.
     public static func manifestHash(_ manifestBytes: Data) -> String {
         let digest = SHA256.hash(data: manifestBytes)
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    // MARK: - mirror pod 名採番規則
+    // MARK: - Mirror pod naming convention
 
-    /// mirror pod の metadata.name を返す。
+    /// Returns the metadata.name for a mirror pod.
     ///
-    /// kubelet 準拠: `<static-pod-name>-<nodeName>`
+    /// kubelet-compatible: `<static-pod-name>-<nodeName>`
     public static func mirrorPodName(staticPodName: String, nodeName: String) -> String {
         "\(staticPodName)-\(nodeName)"
     }
 
-    // MARK: - mirror pod アノテーション定数
+    // MARK: - Mirror pod annotation constants
 
     public enum MirrorAnnotation {
-        /// mirror pod であることを示す。値は stable UID。
+        /// Indicates that this is a mirror pod. Value is the stable UID.
         public static let mirror = "kubernetes.io/config.mirror"
-        /// マニフェストソースの種別。値は "file"。
+        /// Type of the manifest source. Value is "file".
         public static let source = "kubernetes.io/config.source"
-        /// マニフェストの SHA-256 ハッシュ。
+        /// SHA-256 hash of the manifest.
         public static let hash = "kubernetes.io/config.hash"
     }
 }
 
 // MARK: - StaticPodManifestParser
 
-/// YAML / JSON 形式の manifest を core.v1.Pod にパースするヘルパー。
+/// Helper that parses YAML / JSON manifests into core.v1.Pod.
 ///
-/// - `.yaml` / `.yml`: Yams の `YAMLDecoder` でデコードする
-/// - `.json`: Foundation の `JSONDecoder` でデコードする
-/// - どちらも試みて最初に成功したものを返す
+/// - `.yaml` / `.yml`: decoded with Yams's `YAMLDecoder`
+/// - `.json`: decoded with Foundation's `JSONDecoder`
+/// - Both are attempted and the first success is returned.
 public struct StaticPodManifestParser {
 
-    /// manifest バイト列を core.v1.Pod に変換する。
+    /// Converts manifest bytes to a core.v1.Pod.
     ///
-    /// パース失敗時は nil を返す。呼び出し元がロガーに警告を出すこと。
+    /// Returns nil on parse failure. The caller is responsible for emitting a warning via the logger.
     public static func parse(_ data: Data, logger: Logger) -> core.v1.Pod? {
-        // YAMLDecoder は Sendable ではないため static 変数に保持せず都度生成する。
-        // Yams は JSON も YAML のスーパーセットとして解釈できるため、
-        // YAML デコーダを先に試みれば JSON も正しく処理できる。
+        // YAMLDecoder is not Sendable, so create a new instance each time rather than storing it statically.
+        // Since Yams treats JSON as a superset of YAML, trying the YAML decoder first also handles JSON.
         if let pod = try? YAMLDecoder().decode(core.v1.Pod.self, from: data) {
             return pod
         }
-        // フォールバック: JSON デコーダ(Yams が失敗した場合のみ)
+        // Fallback: JSON decoder (only if Yams failed)
         let jsonDecoder = JSONDecoder()
         jsonDecoder.dateDecodingStrategy = .iso8601
         if let pod = try? jsonDecoder.decode(core.v1.Pod.self, from: data) {

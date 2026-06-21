@@ -10,7 +10,7 @@ import NIOFoundationCompat
 // When ExtendWebSocketsToKubelet=true, that connection is a WebSocket where
 // each binary message carries exactly one SPDY frame (raw bytes).
 //
-// portforward セッションごとに:
+// Per portforward session:
 //   client → server: SYN_STREAM (streamType=error, port=<N>)
 //                    SYN_STREAM (streamType=data,  port=<N>)
 //   server → client: SYN_REPLY  for each
@@ -43,7 +43,7 @@ private enum SPDYRstStatus: UInt32 {
 }
 
 // K8s portforward headers (from k8s.io/apimachinery/pkg/api/v1)
-// SPDY/3 ではヘッダ名は小文字仕様。parseHeaderBlock で lowercased() するのと合わせて小文字。
+// SPDY/3 specifies lowercase header names. These are lowercase to match the lowercased() call in parseHeaderBlock.
 let portforwardStreamTypeHeader = "streamtype"
 let portforwardPortHeader       = "port"
 let portforwardStreamTypeData   = "data"
@@ -66,8 +66,8 @@ enum SPDYFrame: Sendable {
 
 // MARK: - zlib inflate context (SPDY uses a persistent zlib stream)
 //
-// SPDY/3.1 ヘッダーブロックは単一の zlib ストリームで圧縮される。
-// つまり接続全体で1つのデコーダーを維持しなければならない。
+// SPDY/3.1 header blocks are compressed with a single zlib stream,
+// so a single decoder must be maintained for the entire connection.
 
 final class SPDYHeaderDecompressor: @unchecked Sendable {
     private var stream = cnioextras_z_stream()
@@ -93,7 +93,7 @@ final class SPDYHeaderDecompressor: @unchecked Sendable {
             initialized = true
         }
 
-        // 最大出力バッファ（ヘッダーは数 KB 程度）
+        // Maximum output buffer (headers are typically a few KB)
         let outputCapacity = 65536
         var output = Data(count: outputCapacity)
         var written = 0
@@ -108,7 +108,7 @@ final class SPDYHeaderDecompressor: @unchecked Sendable {
 
                 let rc = cnioextras_z_inflate(&stream, CNIOEXTRAS_Z_SYNC_FLUSH)
                 if rc == CNIOEXTRAS_Z_NEED_DICT {
-                    // SPDY 辞書を設定して再試行
+                    // Set SPDY dictionary and retry
                     let dict = spdyHeaderDictionary
                     let dictRc = dict.withUnsafeBytes { dictPtr in
                         cnioextras_z_inflateSetDictionary(
@@ -159,7 +159,7 @@ private func parseHeaderBlock(_ data: Data) throws -> [String: String] {
         let nameLen = Int(data[pos...].readBEUInt32())
         pos += 4
         guard pos + nameLen <= data.endIndex else { throw SPDYError.invalidHeaderBlock }
-        // SPDY/3 ではヘッダ名は小文字が仕様。lowercased() で正規化する。
+        // SPDY/3 specifies lowercase header names; normalize with lowercased().
         let name = (String(data: data[pos..<(pos + nameLen)], encoding: .utf8) ?? "").lowercased()
         pos += nameLen
 
@@ -170,7 +170,7 @@ private func parseHeaderBlock(_ data: Data) throws -> [String: String] {
         let value = String(data: data[pos..<(pos + valueLen)], encoding: .utf8) ?? ""
         pos += valueLen
 
-        // 複数値は \0 区切り。ここでは最初の値だけ使う
+        // Multiple values are \0-delimited; use only the first value here
         headers[name] = value.components(separatedBy: "\0").first ?? value
     }
     return headers
@@ -178,20 +178,20 @@ private func parseHeaderBlock(_ data: Data) throws -> [String: String] {
 
 // MARK: - SPDY frame parsing
 
-/// SPDYFrameParser は WebSocket バイナリストリームを SPDY フレームに変換する。
+/// SPDYFrameParser converts a WebSocket binary stream into SPDY frames.
 ///
-/// SPDY フレームは WebSocket メッセージ境界と一致しない場合がある:
-///   - 1 WS メッセージに複数フレームが含まれる
-///   - 1 フレームが複数の WS メッセージに分割される
+/// SPDY frames may not align with WebSocket message boundaries:
+///   - A single WS message may contain multiple frames
+///   - A single frame may be split across multiple WS messages
 ///
-/// `feedAndParse(_:)` で受信バイトを供給し、完成したフレームのリストを受け取る。
-/// 未完成フレームは内部バッファに保持され、次の `feedAndParse` 呼び出しで続きが処理される。
+/// Supply received bytes via `feedAndParse(_:)` and receive a list of completed frames.
+/// Incomplete frames are held in an internal buffer and processed on the next `feedAndParse` call.
 ///
-/// SPDY ヘッダー解凍には持続的な zlib ストリームを使うため、
-/// 接続ごとにインスタンスを 1 つ作成して使い回す。
+/// Because SPDY header decompression uses a persistent zlib stream,
+/// create one instance per connection and reuse it.
 final class SPDYFrameParser: @unchecked Sendable {
     private let decompressor = SPDYHeaderDecompressor()
-    /// 未完成フレームの蓄積バッファ
+    /// Accumulation buffer for incomplete frames
     private var buffer = Data()
     private let logger: Logger
 
@@ -199,39 +199,39 @@ final class SPDYFrameParser: @unchecked Sendable {
         self.logger = logger
     }
 
-    /// バイト列を供給し、完成した SPDY フレームのリストを返す。
-    /// パースエラーが起きたフレームはスキップする(エラーをスローしない)。
+    /// Supplies a byte sequence and returns a list of completed SPDY frames.
+    /// Frames that fail to parse are skipped (does not throw).
     func feedAndParse(_ incoming: Data) -> [SPDYFrame] {
         buffer.append(incoming)
         var results: [SPDYFrame] = []
 
         while !buffer.isEmpty {
-            // ヘッダー 8 バイト揃うまで待つ
+            // Wait until 8 header bytes are available
             guard buffer.count >= 8 else { break }
 
-            // フレーム長を計算する
+            // Calculate frame length
             let isControl = (buffer[buffer.startIndex] & 0x80) != 0
             let payloadLength: Int
 
             if isControl {
-                // コントロールフレーム: bytes[5..7] = 24-bit length
+                // Control frame: bytes[5..7] = 24-bit length
                 payloadLength = Int(buffer[buffer.startIndex...].readBEUInt24At(offset: 5))
             } else {
-                // データフレーム: bytes[5..7] = 24-bit length
+                // Data frame: bytes[5..7] = 24-bit length
                 payloadLength = Int(buffer[buffer.startIndex...].readBEUInt24At(offset: 5))
             }
 
             let totalLength = 8 + payloadLength
             guard buffer.count >= totalLength else {
-                // フレームがまだ揃っていない — 次回に持ち越す
+                // Frame not yet complete — carry over to next call
                 break
             }
 
-            // フレーム 1 つ分を取り出す
+            // Extract one complete frame
             let frameData = Data(buffer.prefix(totalLength))
             buffer.removeFirst(totalLength)
 
-            // パース
+            // Parse
             do {
                 results.append(try parseSingleFrame(frameData))
             } catch {
@@ -283,7 +283,7 @@ final class SPDYFrameParser: @unchecked Sendable {
         case .synReply:
             // SPDY/3.1 SYN_REPLY payload: [4 streamId] [compressed headers]
             // moby/spdystream readSynReplyFrame: reads StreamId(4) then h.length-4 bytes of headers
-            // "unused 4 bytes" は存在しない (SYN_STREAM と混同しないこと)
+            // There are no "unused 4 bytes" (do not confuse with SYN_STREAM)
             guard payload.count >= 4 else { throw SPDYError.invalidFrame }
             let streamID = payload[payload.startIndex...].readBEUInt32() & 0x7FFFFFFF
             let headersData = payload.dropFirst(4)
@@ -334,11 +334,11 @@ final class SPDYFrameParser: @unchecked Sendable {
 
 enum SPDYFrameSerializer {
 
-    // SYN_REPLY を送信する (headers はすでに圧縮済みのブロック)
+    // Sends a SYN_REPLY (headers is the already-compressed block)
     //
     // SPDY/3.1 SYN_REPLY payload: [4 streamId] [compressed headers]
     // moby/spdystream writeSynReplyFrame: StreamId(4) + headers, length = 4 + len(headers)
-    // SYN_STREAM の "assocStreamId+priority+slot" に相当する固定フィールドは SYN_REPLY に存在しない。
+    // SYN_REPLY does not have fixed fields equivalent to SYN_STREAM's "assocStreamId+priority+slot".
     static func synReply(streamID: UInt32, compressedHeaders: Data) -> Data {
         // payload: [4 streamId] [compressed headers]
         var payload = Data(count: 4 + compressedHeaders.count)
@@ -404,7 +404,7 @@ final class SPDYHeaderCompressor: @unchecked Sendable {
     func compress(_ headers: [String: String]) throws -> Data {
         if !initialized {
             stream.zalloc = nil
-            stream.zfree = nil
+            stream.zfree  = nil
             stream.opaque = nil
             let rc = CNIOExtrasZlib_deflateInit2(
                 &stream,
@@ -417,7 +417,7 @@ final class SPDYHeaderCompressor: @unchecked Sendable {
             guard rc == CNIOEXTRAS_Z_OK else {
                 throw SPDYError.zlibInitFailed(rc)
             }
-            // 辞書を設定
+            // Set dictionary
             let dict = spdyHeaderDictionary
             let dictRc = dict.withUnsafeBytes { ptr in
                 cnioextras_z_deflateSetDictionary(
@@ -533,8 +533,8 @@ private extension Data {
 
 // MARK: - SPDY header dictionary (from moby/spdystream / golang.org/x/net/spdy)
 //
-// 正本: https://github.com/moby/spdystream/blob/master/spdy/dictionary.go
-// バイト数: 1423 (転記誤りで 1488 になっていたものを修正)
+// Source: https://github.com/moby/spdystream/blob/master/spdy/dictionary.go
+// Byte count: 1423 (corrected from a transcription error that had it as 1488)
 
 let spdyHeaderDictionary = Data([
     // 1423 bytes — moby/spdystream spdy/dictionary.go (verbatim)

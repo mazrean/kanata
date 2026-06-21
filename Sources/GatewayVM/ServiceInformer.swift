@@ -13,14 +13,14 @@ enum ServiceWatchEvent: Sendable {
 
 // MARK: - K8sServiceClient
 
-/// SwiftkubeClient の Service 操作を抽象化するプロトコル。
-/// テスト用の FakeServiceClient と実 KubernetesClient の両方に適用。
+/// Protocol abstracting SwiftkubeClient Service operations.
+/// Applicable to both the test FakeServiceClient and the real KubernetesClient.
 public protocol K8sServiceClient: Sendable {
     func listServices() async throws -> (services: [core.v1.Service], resourceVersion: String)
     func watchServices(resourceVersion: String) async throws -> AsyncThrowingStream<ServiceClientWatchEvent, Error>
 }
 
-/// informer が watch ストリームから受け取るイベント。
+/// Events received by the informer from the watch stream.
 public enum ServiceClientWatchEvent: Sendable {
     case added(core.v1.Service)
     case modified(core.v1.Service)
@@ -73,12 +73,13 @@ extension KubernetesClient: K8sServiceClient {
 
 // MARK: - ServiceInformer
 
-/// クラスタ全体の Service を list+watch する informer。
+/// Informer that list+watches all cluster Services.
 ///
-/// - ローカルキャッシュ(UID → Service)と resourceVersion を管理する
-/// - watch が切れたら自動的に relist → watch を再開する
-/// - `ERROR` イベント(410 Gone を含む)は relist でリセットする
-/// - 5 分間隔の full resync でキャッシュと API サーバを突合し、差分イベントを生成する
+/// - Maintains a local cache (UID → Service) and resourceVersion.
+/// - Automatically relists and resumes watching when the watch connection drops.
+/// - Resets via relist on `ERROR` events (including 410 Gone).
+/// - Performs a full resync every 5 minutes, reconciling the cache against the API server
+///   and emitting diff events.
 actor ServiceInformer {
     private let serviceClient: any K8sServiceClient
     private let logger: Logger
@@ -108,7 +109,7 @@ actor ServiceInformer {
         while !Task.isCancelled {
             do {
                 try await runOnce()
-                // runOnce が正常終了したら連続失敗をリセット
+                // Reset consecutive failure count when runOnce exits normally.
                 failures = 0
             } catch {
                 if Task.isCancelled { break }

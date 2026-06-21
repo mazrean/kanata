@@ -4,21 +4,20 @@ import SwiftkubeModel
 
 // MARK: - ServiceProxyController
 
-/// Service + EndpointSlice の watch ループを起動し、変化のたびに
-/// ProxyReconciler(nft) と DnsZoneReconciler(CoreDNS hosts) を reconcile する
-/// オーケストレータ。
+/// Orchestrator that starts the Service + EndpointSlice watch loops and reconciles
+/// ProxyReconciler (nft) and DnsZoneReconciler (CoreDNS hosts) on every change.
 ///
-/// 起動フロー:
-///   1. ServiceInformer / EndpointSliceInformer を子タスクで run()
-///   2. 両 informer のイベントストリームを select して変化を検知
-///   3. 変化のたびに両スナップショットを取得して proxyReconciler / dnsZoneReconciler を呼ぶ
-///   4. 初回 relist 完了後に初期 reconcile を実行してルールを確立する
+/// Startup flow:
+///   1. Run ServiceInformer and EndpointSliceInformer as child tasks.
+///   2. Select across both informer event streams to detect changes.
+///   3. On each change, fetch both snapshots and call proxyReconciler / dnsZoneReconciler.
+///   4. Run an initial reconcile after the first relist completes to establish rules.
 ///
-/// マルチノード fan-out (ADR-0023 D-5):
-///   informer は1セット(クラスタ単位)。生成した nft ルールセットは N 個の gateway へ並行 apply。
-///   DNS zone は CoreDNS が1インスタンスのためクラスタ単位で1回だけ適用(先頭 gateway を使用)。
+/// Multi-node fan-out (ADR-0023 D-5):
+///   One set of informers per cluster. The generated nft ruleset is applied concurrently to N gateways.
+///   DNS zone is applied once per cluster (using the first gateway), since CoreDNS is a single instance.
 ///
-/// キャンセル: Task キャンセル伝播で子タスクが終了する。
+/// Cancellation: child tasks exit via Task cancellation propagation.
 public actor ServiceProxyController {
 
     // MARK: - Dependencies
@@ -29,7 +28,7 @@ public actor ServiceProxyController {
     private let dnsZoneReconciler: DnsZoneReconciler
     private let logger: Logger
 
-    // MARK: - AsyncStream handles (イベント通知用)
+    // MARK: - AsyncStream handles (for event notification)
 
     private let serviceStream: AsyncStream<ServiceWatchEvent>
     private let endpointSliceStream: AsyncStream<EndpointSliceWatchEvent>
@@ -37,15 +36,15 @@ public actor ServiceProxyController {
     // MARK: - init
 
     /// - Parameters:
-    ///   - serviceClient: K8s Service API クライアント
-    ///   - endpointSliceClient: K8s EndpointSlice API クライアント
-    ///   - gatewayControls: nft ルールセット適用先(各ノードの GatewayVM)。
-    ///     nft は全 gateway へ並行 fan-out する。DNS zone は先頭要素のみ(CoreDNS は1インスタンス)。
-    ///     後方互換のため単一 gateway を渡す便宜 init も提供する。
-    ///   - clusterDNS: クラスタ DNS の ClusterIP (デフォルト: `10.96.0.10`)
-    ///   - coreDNSIP: CoreDNS static pod の固定 IP (podSubnet の .4)
-    ///   - clusterDomain: DNS ドメイン (デフォルト: `cluster.local`)
-    ///   - logger: ロガー
+    ///   - serviceClient: K8s Service API client
+    ///   - endpointSliceClient: K8s EndpointSlice API client
+    ///   - gatewayControls: Targets for nft ruleset application (GatewayVM per node).
+    ///     nft is fan-out concurrently to all gateways. DNS zone goes to the first element only (CoreDNS is one instance).
+    ///     A convenience init accepting a single gateway is provided for backward compatibility.
+    ///   - clusterDNS: ClusterIP of the cluster DNS (default: `10.96.0.10`)
+    ///   - coreDNSIP: Fixed IP of the CoreDNS static pod (podSubnet .4)
+    ///   - clusterDomain: DNS domain (default: `cluster.local`)
+    ///   - logger: Logger
     public init(
         serviceClient: any K8sServiceClient,
         endpointSliceClient: any K8sEndpointSliceClient,
@@ -80,8 +79,8 @@ public actor ServiceProxyController {
             coreDNSIP: coreDNSIP,
             logger: logger
         )
-        // DNS zone は CoreDNS が1インスタンスのため先頭 gateway だけを使う。
-        // gateway が0件の場合は NoopGatewayControl を使う(後方互換)。
+        // DNS zone uses only the first gateway since CoreDNS is a single instance.
+        // If there are zero gateways, fall back to NoopGatewayControl (backward compatibility).
         self.dnsZoneReconciler = DnsZoneReconciler(
             gatewayControl: gatewayControls.first ?? NoopGatewayControl(),
             clusterDomain: clusterDomain,
@@ -90,7 +89,7 @@ public actor ServiceProxyController {
         self.logger = logger
     }
 
-    /// 後方互換: 単一 GatewayControl を受け取る便宜イニシャライザ。
+    /// Backward-compatible convenience initializer accepting a single GatewayControl.
     public init(
         serviceClient: any K8sServiceClient,
         endpointSliceClient: any K8sEndpointSliceClient,
@@ -113,23 +112,23 @@ public actor ServiceProxyController {
 
     // MARK: - run
 
-    /// 制御ループを起動する。Task がキャンセルされるまで実行し続ける。
+    /// Starts the control loop. Runs until the Task is cancelled.
     ///
-    /// - informer run ループを並行子タスクとして起動
-    /// - Service / EndpointSlice どちらかのイベントが来たら両スナップショットで reconcile
+    /// - Launches informer run loops as concurrent child tasks.
+    /// - Reconciles from both snapshots when either a Service or EndpointSlice event arrives.
     public func run() async {
         logger.info("ServiceProxyController: starting")
 
         await withTaskGroup(of: Void.self) { group in
-            // 子タスク 1: ServiceInformer
+            // Child task 1: ServiceInformer
             group.addTask { [self] in
                 await serviceInformer.run()
             }
-            // 子タスク 2: EndpointSliceInformer
+            // Child task 2: EndpointSliceInformer
             group.addTask { [self] in
                 await endpointSliceInformer.run()
             }
-            // 子タスク 3: イベント駆動 reconcile ループ
+            // Child task 3: event-driven reconcile loop
             group.addTask { [self] in
                 await reconcileLoop()
             }
@@ -140,30 +139,30 @@ public actor ServiceProxyController {
 
     // MARK: - Private
 
-    /// Service / EndpointSlice のどちらかが変化したら reconcile する。
-    /// AsyncStream を `merge` する代わりに、両ストリームを非同期タスクで購読して
-    /// 共有チャネルに通知する方式を使う。
+    /// Reconciles whenever either Services or EndpointSlices change.
+    /// Instead of merging AsyncStreams, subscribes to both streams via async tasks and
+    /// notifies a shared channel.
     ///
-    /// debounce/coalesce: トリガーを受けたら 500ms の drain 窓(sleep)を設け、
-    /// その間に来た追加トリガーをまとめて 1 回の reconcileOnce にまとめる。
+    /// debounce/coalesce: upon receiving a trigger, opens a 500ms drain window (sleep)
+    /// during which additional triggers are batched into a single reconcileOnce call.
     ///
-    /// 取りこぼし防止の仕組み:
-    ///   - triggerStream は AsyncStream のバッファ付きキューとして機能する。
-    ///   - sleep 中に yield されたトリガーはバッファに積まれる。
-    ///   - reconcileOnce 完了後、for await の次イテレーションが積まれたトリガーを
-    ///     順番に処理するため、最終状態への収束が保証される。
-    ///   - 連続する複数トリガーは sleep 窓でまとめて消費される(先頭のトリガーで
-    ///     sleep 開始、sleep 中のトリガーは for await の後続イテレーションに残る)。
-    ///     後続イテレーションも同様に sleep + reconcile するため重複 reconcile は
-    ///     発生するが、ProxyReconciler の冪等スキップで実際の gRPC exec は抑制される。
+    /// Drop-prevention mechanism:
+    ///   - triggerStream acts as a buffered queue (AsyncStream).
+    ///   - Triggers yielded during sleep are accumulated in the buffer.
+    ///   - After reconcileOnce completes, the next for-await iteration processes buffered triggers
+    ///     in order, guaranteeing convergence to the final state.
+    ///   - Multiple consecutive triggers are consumed together within the sleep window (the first
+    ///     trigger starts the sleep; further triggers during sleep remain for subsequent for-await
+    ///     iterations). Those iterations also sleep + reconcile, so duplicate reconciles may occur,
+    ///     but ProxyReconciler's idempotency skip suppresses actual gRPC execs.
     private func reconcileLoop() async {
-        // Service イベント / EndpointSlice イベントを統合するための trigger ストリーム。
-        // bufferingNewest(1): sleep 中に来た複数トリガーは最新 1 件に圧縮される。
-        // これにより sleep 窓で連続トリガーを 1 回の reconcile にまとめる効果が得られる。
+        // Trigger stream that unifies Service and EndpointSlice events.
+        // bufferingNewest(1): multiple triggers arriving during sleep are compressed to the latest one.
+        // This allows consecutive triggers within the sleep window to be handled in a single reconcile.
         var triggerContinuation: AsyncStream<Void>.Continuation!
         let triggerStream = AsyncStream<Void>(bufferingPolicy: .bufferingNewest(1)) { triggerContinuation = $0 }
 
-        // Service イベントを trigger に変換するサブタスク
+        // Sub-task: converts Service events into triggers.
         let svcTask = Task { [self] in
             for await _ in serviceStream {
                 triggerContinuation.yield(())
@@ -172,13 +171,13 @@ public actor ServiceProxyController {
             triggerContinuation.finish()
         }
 
-        // EndpointSlice イベントを trigger に変換するサブタスク
+        // Sub-task: converts EndpointSlice events into triggers.
         let epsTask = Task { [self] in
             for await _ in endpointSliceStream {
                 triggerContinuation.yield(())
                 if Task.isCancelled { break }
             }
-            // どちらかが finish しても trigger を閉じない(もう一方が続く)
+            // Don't close the trigger when one stream finishes; the other may still be running.
         }
 
         defer {
@@ -186,31 +185,31 @@ public actor ServiceProxyController {
             epsTask.cancel()
         }
 
-        // trigger が来たら 500ms 待ってその間の連続トリガーを drain する。
-        // その後 reconcileOnce を 1 回実行して最新スナップショットに収束させる。
-        // ProxyReconciler の冪等スキップにより、内容が変化していない場合は
-        // gRPC exec は走らないため、drain 後に残ったトリガーによる重複 reconcile は無害。
+        // On each trigger, wait 500ms to drain consecutive triggers, then run reconcileOnce once
+        // to converge to the latest snapshot.
+        // ProxyReconciler's idempotency skip means duplicate reconciles caused by drained triggers
+        // do not produce actual gRPC execs when nothing has changed.
         for await _ in triggerStream {
             if Task.isCancelled { break }
 
-            // drain 窓: 500ms 待つ間に来た追加トリガーはバッファに積まれ、
-            // このイテレーション内では消費されない。
-            // → sleep 後に reconcileOnce を 1 回だけ実行し最新状態に収束。
+            // Drain window: additional triggers arriving during the 500ms sleep are buffered
+            // and not consumed in this iteration.
+            // → Run reconcileOnce once after sleep to converge to the latest state.
             try? await Task.sleep(for: .milliseconds(500))
 
             if Task.isCancelled { break }
             await reconcileOnce()
 
-            // sleep 中に積まれた残りのトリガーは for await の後続イテレーションで処理される。
-            // 後続イテレーションも同様に sleep + reconcileOnce を行う。
-            // 冪等スキップが有効なため、変化のない reconcile は gRPC exec を発生させない。
+            // Remaining buffered triggers are processed by subsequent for-await iterations,
+            // each of which also performs sleep + reconcileOnce.
+            // With idempotency skip active, reconciles with no state change do not generate gRPC execs.
         }
     }
 
     private func reconcileOnce() async {
         let services = await serviceInformer.snapshot()
         let slices = await endpointSliceInformer.snapshot()
-        logger.debug("ServiceProxyController: reconcile 実行",
+        logger.debug("ServiceProxyController: running reconcile",
                      metadata: [
                          "services": .stringConvertible(services.count),
                          "slices": .stringConvertible(slices.count),
