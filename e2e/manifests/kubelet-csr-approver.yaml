@@ -1,28 +1,28 @@
 ---
-# kubelet-csr-approver v1.2.14 — M12 用マニフェスト
+# kubelet-csr-approver v1.2.14 — manifest for M12
 #
-# M12 で kanata が node identity 化(CN=system:node:<node>、O=system:nodes)を完了すると
-# serving CSR の requestor=system:node:<node> になり、この approver が自動承認する。
+# Once M12 completes kanata's node identity (CN=system:node:<node>, O=system:nodes),
+# the serving CSR requestor becomes system:node:<node> and this approver auto-approves it.
 #
-# M11 時点の状況:
-#   kanata が admin kubeconfig で CSR を出すため requestor=kubernetes-admin となり、
-#   approver の「system:node: で始まるべき」検証で Denied されていた。
-#   M11 では approve-csr.sh(手動ループ)で代替。
+# State at M11:
+#   kanata submits CSRs using the admin kubeconfig, so requestor=kubernetes-admin,
+#   which was rejected by the approver's "must start with system:node:" check.
+#   M11 used approve-csr.sh (manual loop) as a workaround.
 #
-# M12 の適用タイミング:
-#   auth-core(task #2)が node client cert bootstrap を実装した後、
-#   e2e-m12.sh の T0 フェーズで kubectl apply -f e2e/manifests/kubelet-csr-approver.yaml を実行。
-#   approve-csr.sh の手動ループは serving CSR については廃止。
-#   client CSR は kube-controller-manager の csrapprover が承認(bootstrap-token-rbac.yaml を参照)。
+# When to apply in M12:
+#   After auth-core (task #2) implements node client cert bootstrap,
+#   run kubectl apply -f e2e/manifests/kubelet-csr-approver.yaml in the T0 phase of e2e-m12.sh.
+#   The approve-csr.sh manual loop is retired for serving CSRs.
+#   Client CSRs are approved by kube-controller-manager's csrapprover (see bootstrap-token-rbac.yaml).
 #
-# 設計判断:
-# - leader-election を無効化(replicas:1、決定性重視)。leases/events RBAC は不要なため除去。
-# - -bypass-dns-resolution 必須: approver は既定で SAN DNS 名を解決し SAN IP と一致を要求する。
-#   kind 内から Mac hostname は解決不能なので、これを省くと kanata/control-plane CSR が拒否される。
-# - toleration で control-plane node に乗せる(kanata node は taint 付きなので自動回避)。
-# - PROVIDER_REGEX: 小文字英数字・ハイフン・ドットを許容。Mac hostname と kind control-plane 名を網羅。
-# - PROVIDER_IP_PREFIXES=0.0.0.0/0,::/0: Mac IP は DHCP 変動のため e2e では全許容。
-# - MAX_EXPIRATION_SEC=31622400: control-plane の長命 CSR も通す(366 days)。
+# Design decisions:
+# - leader-election disabled (replicas:1, determinism preferred). leases/events RBAC removed as unnecessary.
+# - -bypass-dns-resolution required: the approver by default resolves SAN DNS names and requires a match to SAN IPs.
+#   Mac hostnames are not resolvable from inside kind, so omitting this causes kanata/control-plane CSRs to be denied.
+# - toleration to schedule on control-plane node (kanata nodes are tainted and auto-avoided).
+# - PROVIDER_REGEX: allows lowercase alphanumeric, hyphens, and dots. Covers Mac hostnames and kind control-plane names.
+# - PROVIDER_IP_PREFIXES=0.0.0.0/0,::/0: Mac IP is assigned via DHCP and changes, so all IPs are allowed in e2e.
+# - MAX_EXPIRATION_SEC=31622400: allows long-lived control-plane CSRs to pass (366 days).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -34,7 +34,7 @@ kind: ClusterRole
 metadata:
   name: kubelet-csr-approver
 rules:
-  # CSR の読み取りと承認
+  # Read and approve CSRs
   - apiGroups:
       - certificates.k8s.io
     resources:
@@ -49,7 +49,7 @@ rules:
       - certificatesigningrequests/approval
     verbs:
       - update
-  # kubelet-serving signer への approve 権限
+  # approve permission for the kubelet-serving signer
   - apiGroups:
       - certificates.k8s.io
     resources:
@@ -96,18 +96,18 @@ spec:
             - :8080
             - -health-probe-bind-address
             - :8081
-            # leader-election を無効化(replicas:1、leases/events RBAC 不要)
-            # DNS 解決バイパス(kind 内から Mac hostname は解決不能)
+            # leader-election disabled (replicas:1, leases/events RBAC not needed)
+            # bypass DNS resolution (Mac hostname is not resolvable from inside kind)
             - -bypass-dns-resolution
           env:
             - name: PROVIDER_REGEX
-              # 小文字英数字・ハイフン・ドット。Mac hostname と kind control-plane 名を網羅。
+              # Lowercase alphanumeric, hyphens, and dots. Covers Mac hostnames and kind control-plane names.
               value: "^[a-z0-9.-]+$"
             - name: PROVIDER_IP_PREFIXES
-              # e2e では全許容(Mac IP は DHCP 変動、本番は LAN subnet に絞ること)
+              # Allow all in e2e (Mac IP changes via DHCP; restrict to LAN subnet in production)
               value: "0.0.0.0/0,::/0"
             - name: MAX_EXPIRATION_SEC
-              # 366 days — control-plane の長命 CSR も通す
+              # 366 days — allows long-lived control-plane CSRs to pass
               value: "31622400"
             - name: BYPASS_HOSTNAME_CHECK
               value: "true"
@@ -122,7 +122,7 @@ spec:
               path: /healthz
               port: 8081
       tolerations:
-        # kind control-plane node の taint に乗せるため必要
+        # required to schedule on the kind control-plane node taint
         - key: node-role.kubernetes.io/control-plane
           operator: Equal
           effect: NoSchedule

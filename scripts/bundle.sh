@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# scripts/bundle.sh — 決定的リリース tarball 組立スクリプト
+# scripts/bundle.sh — deterministic release tarball assembly script
 #
-# 使い方:
+# Usage:
 #   bash scripts/bundle.sh <version> <release-dir>
 #
-# 引数:
-#   $1  バージョン文字列 (例: v0.1.0)
-#   $2  release ビルドディレクトリ (例: .build/arm64-apple-macosx/release)
+# Arguments:
+#   $1  version string (e.g. v0.1.0)
+#   $2  release build directory (e.g. .build/arm64-apple-macosx/release)
 #
-# 前提 (呼び出し元が保証すること):
-#   - $2/kanata (署名済み)
+# Prerequisites (guaranteed by the caller):
+#   - $2/kanata (signed)
 #   - .artifacts/kernel/vmlinux
 #   - .artifacts/nat-kernel/vmlinux
-#   - .artifacts/gw-image/ (OCI layout ディレクトリ)
+#   - .artifacts/gw-image/ (OCI layout directory)
 #   - .build/kanata-probe/kanata-probe
 #   - signing/vm.entitlements
 #
-# 出力:
-#   kanata-<version>-arm64-macos.tar.gz (カレントディレクトリ)
+# Output:
+#   kanata-<version>-arm64-macos.tar.gz (in the current directory)
 #
-# ADR-0015 §Decision-1 のレイアウト:
+# Layout per ADR-0015 §Decision-1:
 #   kanata-<version>/
 #   ├── bin/
 #   │   └── kanata
@@ -37,28 +37,28 @@
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# 引数検証
+# Argument validation
 # ---------------------------------------------------------------------------
 if [ $# -ne 2 ]; then
-    echo "ERROR: 引数が不正です。" >&2
-    echo "使い方: $0 <version> <release-dir>" >&2
+    echo "ERROR: wrong number of arguments." >&2
+    echo "Usage: $0 <version> <release-dir>" >&2
     exit 1
 fi
 
 VERSION="$1"
 RELEASE_DIR="$2"
 
-# バージョン形式の簡易チェック (v で始まることを要求)
+# Basic version format check (must start with 'v')
 case "$VERSION" in
     v*) ;;
     *)
-        echo "ERROR: バージョンは 'v' で始まる必要があります (例: v0.1.0)。got: $VERSION" >&2
+        echo "ERROR: version must start with 'v' (e.g. v0.1.0). got: $VERSION" >&2
         exit 1
         ;;
 esac
 
 # ---------------------------------------------------------------------------
-# パス定義
+# Path definitions
 # ---------------------------------------------------------------------------
 ARTIFACTS_DIR=".artifacts"
 KERNEL_DEST="${ARTIFACTS_DIR}/kernel/vmlinux"
@@ -71,18 +71,18 @@ BUNDLE_NAME="kanata-${VERSION}-arm64-macos"
 TARBALL="${BUNDLE_NAME}.tar.gz"
 
 # ---------------------------------------------------------------------------
-# 前提ファイルの存在確認
+# Verify prerequisite files exist
 # ---------------------------------------------------------------------------
 check_file() {
     if [ ! -f "$1" ]; then
-        echo "ERROR: ファイルが見つかりません: $1" >&2
+        echo "ERROR: file not found: $1" >&2
         exit 1
     fi
 }
 
 check_dir() {
     if [ ! -d "$1" ]; then
-        echo "ERROR: ディレクトリが見つかりません: $1" >&2
+        echo "ERROR: directory not found: $1" >&2
         exit 1
     fi
 }
@@ -94,13 +94,13 @@ check_dir  "${GW_IMAGE_DIR}"
 check_file "${KANATA_PROBE_DEST}"
 check_file "${ENTITLEMENTS}"
 
-echo "==> bundle.sh: ${TARBALL} を組立中 (version=${VERSION})"
+echo "==> bundle.sh: assembling ${TARBALL} (version=${VERSION})"
 
 # ---------------------------------------------------------------------------
-# 作業ディレクトリ: mktemp で決定的な一時領域を確保
+# Working directory: reserve a deterministic temporary area with mktemp
 # ---------------------------------------------------------------------------
 WORK_DIR="$(mktemp -d)"
-# スクリプト終了時に必ず削除する
+# Always clean up on script exit
 cleanup() {
     rm -rf "${WORK_DIR}"
 }
@@ -109,7 +109,7 @@ trap cleanup EXIT
 STAGE="${WORK_DIR}/${BUNDLE_NAME}"
 
 # ---------------------------------------------------------------------------
-# ディレクトリ構造の作成
+# Create directory structure
 # ---------------------------------------------------------------------------
 mkdir -p \
     "${STAGE}/bin" \
@@ -120,41 +120,41 @@ mkdir -p \
     "${STAGE}/share/kanata"
 
 # ---------------------------------------------------------------------------
-# ファイルのコピー
+# Copy files
 # ---------------------------------------------------------------------------
 
-# バイナリ (署名済み)
+# Binary (pre-signed)
 cp "${RELEASE_DIR}/kanata" "${STAGE}/bin/kanata"
 
-# 実行ビットを保証
+# Ensure execute bit is set
 chmod 755 "${STAGE}/bin/kanata"
 
-# 標準 kernel
+# Standard kernel
 cp "${KERNEL_DEST}" "${STAGE}/kernel/vmlinux"
 
 # NAT kernel
 cp "${NAT_KERNEL_DEST}" "${STAGE}/nat-kernel/vmlinux"
 
-# gw OCI image (ディレクトリを再帰コピー)
+# Gateway OCI image (recursive directory copy)
 cp -R "${GW_IMAGE_DIR}/." "${STAGE}/gw-image/"
 
-# kanata-probe (静的 ARM64 Linux バイナリ)
+# kanata-probe (static ARM64 Linux binary)
 cp "${KANATA_PROBE_DEST}" "${STAGE}/probe/kanata-probe"
 chmod 755 "${STAGE}/probe/kanata-probe"
 
-# entitlements ファイル (formula の再署名ステップが参照する)
+# Entitlements file (referenced by the formula's re-signing step)
 cp "${ENTITLEMENTS}" "${STAGE}/share/kanata/vm.entitlements"
 
-# VERSION ファイル
+# VERSION file
 printf '%s\n' "${VERSION}" > "${STAGE}/VERSION"
 
 # ---------------------------------------------------------------------------
-# tarball 組立 (決定的: --no-mac-metadata / mtime 固定)
-# GNU tar と BSD tar でフラグが異なるため分岐する
+# Assemble tarball (deterministic: --no-mac-metadata / fixed mtime)
+# BSD tar and GNU tar use different flags, so we branch accordingly
 # ---------------------------------------------------------------------------
-echo "==> tarball 圧縮中..."
+echo "==> Compressing tarball..."
 
-# BSD tar (macOS 標準) は --mtime / COPYFILE_DISABLE が必要
+# BSD tar (macOS default) requires --mtime / COPYFILE_DISABLE
 if tar --version 2>&1 | grep -q "bsdtar"; then
     COPYFILE_DISABLE=1 tar \
         -czf "${TARBALL}" \
@@ -173,8 +173,8 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 完了報告
+# Done
 # ---------------------------------------------------------------------------
 TARBALL_SIZE="$(du -sh "${TARBALL}" | cut -f1)"
-echo "==> bundle.sh: 完了"
-echo "    出力: ${TARBALL} (${TARBALL_SIZE})"
+echo "==> bundle.sh: done"
+echo "    output: ${TARBALL} (${TARBALL_SIZE})"

@@ -1,8 +1,8 @@
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
-# ADR-0023 N-15: マルチノード e2e 検証用クラスタ設定。
-# control-plane 1 件 + worker 2 件の 3 ノード構成。
-# networking.* 等の未知フィールドは ClusterConfigParser が警告して無視する。
+# ADR-0023 N-15: cluster configuration for multi-node e2e verification.
+# 3-node setup: 1 control-plane + 2 workers.
+# Unknown fields such as networking.* are warned about and ignored by ClusterConfigParser.
 nodes:
   - role: control-plane
   - role: worker

@@ -15,9 +15,9 @@
 # ---------------------------------------------------------------------------
 # Toolchain
 # ---------------------------------------------------------------------------
-# 基準ツールチェーンは Xcode 26.5(Swift 6.3 + macOS 26 SDK + Testing.framework)。
-# CLT のみの環境で使う場合は DEVELOPER_DIR=/Library/Developer/CommandLineTools を
-# 環境変数で渡す(ただし swift test には Testing.framework の検索パス追加が必要)。
+# Baseline toolchain: Xcode 26.5 (Swift 6.3 + macOS 26 SDK + Testing.framework).
+# For CLT-only environments, pass DEVELOPER_DIR=/Library/Developer/CommandLineTools as an env var
+# (note: swift test also requires additional search paths for Testing.framework).
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -30,26 +30,26 @@ KERNEL_URL       := https://github.com/kata-containers/kata-containers/releases/
 KERNEL_SHA256    := 647c7612e6edf789d5e14698c48c99d8bac15ad139ffaa1c8bb7d229f748d181
 KERNEL_INNER     := ./opt/kata/share/kata-containers/vmlinux.container
 
-# NAT カーネル (linux-6.18.5, containerization 付属の config-arm64 + Dockerfile ベース)
-# build-nat-kernel は Docker が復旧してから実行する。fetch-nat-kernel-source は Docker 不要。
+# NAT kernel (linux-6.18.5, based on containerization's config-arm64 + Dockerfile)
+# build-nat-kernel requires Docker; fetch-nat-kernel-source does not.
 NAT_KERNEL_VERSION  := 6.18.5
 NAT_KERNEL_ARCHIVE  := $(ARTIFACTS_DIR)/linux-$(NAT_KERNEL_VERSION).tar.xz
 NAT_KERNEL_URL      := https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$(NAT_KERNEL_VERSION).tar.xz
 NAT_KERNEL_SHA256   := 189d1f409cef8d0d234210e04595172df392f8cb297e14b447ed95720e2fd940
 NAT_KERNEL_DIR      := $(ARTIFACTS_DIR)/nat-kernel
 NAT_KERNEL_DEST     := $(NAT_KERNEL_DIR)/vmlinux
-# containerization チェックアウト内の kernel ビルドリソース
+# Kernel build resources from the containerization checkout
 CTRZ_KERNEL_DIR     := .build/checkouts/containerization/kernel
-# Docker イメージ名 (build-nat-kernel が使用)
+# Docker image name (used by build-nat-kernel)
 NAT_BUILD_IMAGE     := kanata-kernel-build:$(NAT_KERNEL_VERSION)
 
-# gw コンテナイメージ (G8: alpine:3.21 + nftables/iproute2/netcat-openbsd 焼込み)
+# Gateway container image (G8: alpine:3.21 with nftables/iproute2/netcat-openbsd baked in)
 GW_IMAGE_DIR        := $(ARTIFACTS_DIR)/gw-image
 GW_DOCKERFILE       := images/gateway/Dockerfile
-# store.load() が期待する OCI Layout の tag annotation に合わせる
+# Match the OCI Layout tag annotation expected by store.load()
 GW_IMAGE_REF        := docker.io/kanata/gateway:latest
 
-# CLT(非 Xcode)での swift build は .build/arch-apple-macosx/{debug,release} に出力する
+# CLT (non-Xcode) swift build outputs to .build/arch-apple-macosx/{debug,release}
 BUILD_DIR        := .build/$(shell uname -m)-apple-macosx/debug
 RELEASE_DIR      := .build/$(shell uname -m)-apple-macosx/release
 
@@ -71,13 +71,13 @@ VM_BINARIES      := kanata spike-m23-vmnet-census
 KANATA_SERVICE   := io.kanata.kanata
 KANATA_PLIST     := $(HOME)/Library/LaunchAgents/$(KANATA_SERVICE).plist
 
-# 開発者向けバイナリインストール先 (PATH に含まれている必要がある)
+# Developer binary installation directory (must be in PATH)
 DEV_INSTALL_DIR  ?= /usr/local/bin
 
-# kanata-probe のインストール先 (brew レイアウトと同じ <kanataバイナリの親>/../share/kanata/probe)
+# kanata-probe installation directory (matches brew layout: <kanata-binary-parent>/../share/kanata/probe)
 DEV_PROBE_DIR    := $(DEV_INSTALL_DIR)/../share/kanata/probe
 
-# create-cluster / delete-cluster で使うクラスタ名デフォルト値
+# Default cluster name for create-cluster / delete-cluster
 CLUSTER          ?= dev
 
 KIND_CLUSTER     := kanata-dev
@@ -189,50 +189,50 @@ sign:
 	done
 
 # ---------------------------------------------------------------------------
-# spike-m23-census: M23 vmnet 予約モデルの実測 spike
+# spike-m23-census: M23 vmnet reservation model measurement spike
 #
-# 3 測定をサブコマンドで切替: cap / one-ref-many / serialization-cost
-# 別 scratch-path (/tmp/kanata-m23-build) でビルドして root 所有 .build 残骸を回避。
+# Switch between 3 measurements via subcommand: cap / one-ref-many / serialization-cost
+# Builds under a separate scratch-path (/tmp/kanata-m23-build) to avoid root-owned .build debris.
 #
-# 重要: one-ref-many / cap(大 max) は実機で VM・予約を消費する。枯渇/SIGKILL すると
-#       vmnet 予約がシステムに残留し reboot まで解放されない。値は小さく始めること。
+# IMPORTANT: one-ref-many / cap (with large max) consume real VMs and reservations.
+#            If exhausted or SIGKILL'd, vmnet reservations persist until reboot. Start with small values.
 # ---------------------------------------------------------------------------
 M23_SCRATCH      := /tmp/kanata-m23-build
 M23_RELEASE_DIR  := $(M23_SCRATCH)/$(shell uname -m)-apple-macosx/release
 M23_BIN          := $(M23_RELEASE_DIR)/spike-m23-vmnet-census
 
-# spike-m23-census-build: ビルド + 署名のみ (実機実行なし)
+# spike-m23-census-build: build + sign only (no hardware execution)
 spike-m23-census-build:
 	@echo "==> Building spike-m23-vmnet-census (release, scratch=$(M23_SCRATCH))"
 	swift build --scratch-path $(M23_SCRATCH) --product spike-m23-vmnet-census -c release
 	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(M23_BIN)
-	@echo "==> 署名済み: $(M23_BIN)"
+	@echo "==> Signed: $(M23_BIN)"
 	@echo ""
-	@echo "実行例 (cap は超軽量 dry / one-ref-many は VM を起こすので枯渇注意):"
+	@echo "Examples (cap is a lightweight dry-run; one-ref-many starts VMs -- watch for exhaustion):"
 	@echo "  $(M23_BIN) cap --max 3"
 	@echo "  $(M23_BIN) one-ref-many --vms 3 --artifacts-dir $(ARTIFACTS_DIR)"
-	@echo "  $(M23_BIN) serialization-cost --count 3 --probe-budget 40  # budget は vmnet 上限 32 超必須"
+	@echo "  $(M23_BIN) serialization-cost --count 3 --probe-budget 40  # budget must exceed vmnet limit of 32"
 
-# spike-m23-census-cap: 超軽量な cap census のみ (--max 小、VM 起動なし)
-# CAP_MAX を上書き可能 (デフォルト 3)。枯渇リスクが低い測定のみ実行する。
+# spike-m23-census-cap: lightweight cap census only (--max small, no VM startup)
+# Override CAP_MAX (default 3). Runs only the low-exhaustion-risk measurement.
 CAP_MAX ?= 3
 spike-m23-census-cap: spike-m23-census-build
-	@echo "==> Running cap census (--max $(CAP_MAX), VM 起動なし)"
+	@echo "==> Running cap census (--max $(CAP_MAX), no VM startup)"
 	$(M23_BIN) cap --max $(CAP_MAX)
 
 # ---------------------------------------------------------------------------
-# NAT カーネルビルド: linux-6.18.5 + containerization の config-arm64
+# NAT kernel build: linux-6.18.5 + containerization's config-arm64
 #
-# 手順:
-#   1. fetch-nat-kernel-source  — カーネルソース取得 (Docker 不要)
-#   2. build-nat-kernel         — Docker でビルドイメージを作成してカーネルをビルド
+# Steps:
+#   1. fetch-nat-kernel-source  — fetch kernel source (no Docker required)
+#   2. build-nat-kernel         — build the kernel using a Docker builder image
 #
-# containerization の Makefile は `container` CLI を使うが、ここでは docker に読み替える。
-# Dockerfile と build.sh / config-arm64 は containerization チェックアウトからそのまま使用。
-# 出力: $(NAT_KERNEL_DEST) = .artifacts/nat-kernel/vmlinux
+# The containerization Makefile uses the `container` CLI; here we substitute docker.
+# Dockerfile and build.sh / config-arm64 are used as-is from the containerization checkout.
+# Output: $(NAT_KERNEL_DEST) = .artifacts/nat-kernel/vmlinux
 # ---------------------------------------------------------------------------
 
-# Step 1: カーネルソースのダウンロード (Docker 不要、事前準備として実行可)
+# Step 1: Download kernel source (no Docker required; can be run as a pre-step)
 fetch-nat-kernel-source: $(NAT_KERNEL_ARCHIVE)
 
 $(NAT_KERNEL_ARCHIVE):
@@ -248,28 +248,28 @@ $(NAT_KERNEL_ARCHIVE):
 	@mv $(NAT_KERNEL_ARCHIVE).tmp $(NAT_KERNEL_ARCHIVE)
 	@echo "==> Source archive OK: $(NAT_KERNEL_ARCHIVE)"
 
-# Step 2: Docker でビルドイメージを作成してカーネルをビルド
-# 注意: Docker デーモンが起動していることが必要。
-#       containerization の Makefile は `container` CLI を使うが、ここでは docker に読み替えた:
+# Step 2: Build a Docker builder image and compile the kernel
+# Note: Docker daemon must be running.
+#       The containerization Makefile uses the `container` CLI; substituted here with docker:
 #         container build  → docker build
 #         container run    → docker run
-#         --cwd /kernel    → -w /kernel (docker run の作業ディレクトリ指定)
-#       その他の引数 (--cpus, --rm, --memory, -v, --env) はそのまま docker でも有効。
-#       build.sh と config-arm64 は containerization チェックアウトをそのまま参照する。
+#         --cwd /kernel    → -w /kernel (working directory for docker run)
+#       Other flags (--cpus, --rm, --memory, -v, --env) are compatible with docker as-is.
+#       build.sh and config-arm64 are referenced directly from the containerization checkout.
 build-nat-kernel: $(NAT_KERNEL_DEST)
 
 $(NAT_KERNEL_DEST): $(NAT_KERNEL_ARCHIVE)
 	@echo "==> Building NAT kernel (linux-$(NAT_KERNEL_VERSION))"
-	@echo "==> Docker 必須: デーモンが起動していることを確認してください"
-	@docker info >/dev/null 2>&1 || (echo "ERROR: Docker デーモンが起動していません"; exit 1)
+	@echo "==> Docker required: please ensure the daemon is running"
+	@docker info >/dev/null 2>&1 || (echo "ERROR: Docker daemon is not running"; exit 1)
 	@mkdir -p $(NAT_KERNEL_DIR)
-	@echo "==> Step 1: ビルドイメージ作成 ($(NAT_BUILD_IMAGE))"
+	@echo "==> Step 1: Building builder image ($(NAT_BUILD_IMAGE))"
 	docker build \
 		$(CTRZ_KERNEL_DIR)/image \
 		-f $(CTRZ_KERNEL_DIR)/image/Dockerfile \
 		-t $(NAT_BUILD_IMAGE)
-	@echo "==> Step 2: カーネルビルド (build.sh を Docker コンテナ内で実行)"
-	@# source.tar.xz をビルドコンテキストとして kernel/ ディレクトリにコピー
+	@echo "==> Step 2: Compiling kernel (running build.sh inside Docker container)"
+	@# Copy source.tar.xz into the kernel/ directory as the build context
 	@cp $(NAT_KERNEL_ARCHIVE) $(CTRZ_KERNEL_DIR)/source.tar.xz
 	docker run \
 		--cpus 8 \
@@ -286,22 +286,22 @@ $(NAT_KERNEL_DEST): $(NAT_KERNEL_ARCHIVE)
 	@echo "==> NAT kernel built: $(NAT_KERNEL_DEST)"
 
 # ---------------------------------------------------------------------------
-# build-gw-image: gw コンテナイメージをビルドして OCI Layout として .artifacts/gw-image/ に出力
+# build-gw-image: build the gateway container image and output it as an OCI Layout to .artifacts/gw-image/
 #
-# 要件: Docker デーモン起動済み。
-# 出力: $(GW_IMAGE_DIR)/ (OCI Layout — store.load(from:) が直接読み込める形式)
-# 参照イメージ名: docker.io/kanata/gateway:latest (GatewayVM.gwImage と一致)
+# Requirements: Docker daemon must be running.
+# Output: $(GW_IMAGE_DIR)/ (OCI Layout — readable directly by store.load(from:))
+# Image ref: docker.io/kanata/gateway:latest (matches GatewayVM.gwImage)
 #
-# docker buildx build --output type=oci は OCI Image Layout を直接ディレクトリに出力する。
-# AnnotationKeys.openContainersImageName が --tag の値で埋まるため store.load() で参照名が復元される。
+# docker buildx build --output type=oci writes an OCI Image Layout directly to the directory.
+# AnnotationKeys.openContainersImageName is populated from --tag, so store.load() can resolve the name.
 # ---------------------------------------------------------------------------
 build-gw-image:
 	@echo "==> Building gw container image ($(GW_IMAGE_REF))"
-	@docker info >/dev/null 2>&1 || (echo "ERROR: Docker デーモンが起動していません"; exit 1)
-	@# docker の標準 driver は OCI exporter 非対応のため docker-container ビルダーを使う
+	@docker info >/dev/null 2>&1 || (echo "ERROR: Docker daemon is not running"; exit 1)
+	@# The default docker driver does not support OCI export; use the docker-container builder
 	@docker buildx inspect oci-builder >/dev/null 2>&1 || \
 		docker buildx create --name oci-builder --driver docker-container
-	@# OCI Layout tar に出力してから展開する
+	@# Output to an OCI Layout tar, then extract
 	@rm -rf $(GW_IMAGE_DIR) $(GW_IMAGE_DIR).tar
 	@mkdir -p $(GW_IMAGE_DIR)
 	docker buildx build \
@@ -368,9 +368,9 @@ kind-down:
 # ---------------------------------------------------------------------------
 # test
 # ---------------------------------------------------------------------------
-# CLT のみの環境では Testing.framework が
-# /Library/Developer/CommandLineTools/Library/Developer/{Frameworks,usr/lib}
-# にあるため、DEVELOPER_DIR=CLT のときだけ検索パスと rpath を渡す。
+# In CLT-only environments, Testing.framework lives under
+# /Library/Developer/CommandLineTools/Library/Developer/{Frameworks,usr/lib},
+# so we pass the extra search paths and rpath only when DEVELOPER_DIR is set to CLT.
 ifeq ($(DEVELOPER_DIR),/Library/Developer/CommandLineTools)
 SWIFT_TESTING_FLAGS := \
   -Xswiftc -F/Library/Developer/CommandLineTools/Library/Developer/Frameworks \
@@ -385,12 +385,12 @@ test:
 	swift test $(SWIFT_TESTING_FLAGS)
 
 # ---------------------------------------------------------------------------
-# install-dev: ビルド成果物を開発用パスにインストールする
+# install-dev: install build artifacts to the development path
 #
-# launchd 登録は行わない。クラスタ起動には make create-cluster を使う。
+# Does not register with launchd. Use make create-cluster to start a cluster.
 #
-# 使い方:
-#   make install-dev                        # /usr/local/bin にインストール
+# Usage:
+#   make install-dev                        # install to /usr/local/bin
 #   make install-dev DEV_INSTALL_DIR=~/.local/bin
 # ---------------------------------------------------------------------------
 install-dev: build build-kanata-probe sign
@@ -412,26 +412,26 @@ install-dev: build build-kanata-probe sign
 	else \
 		echo "  skip kanata-probe (not found in $(KANATA_PROBE_DIR))"; \
 	fi
-	@echo "==> 完了 — 'kanata create cluster $(CLUSTER)' でクラスタを作成できます"
+	@echo "==> Done -- run 'kanata create cluster $(CLUSTER)' to create a cluster"
 
 # ---------------------------------------------------------------------------
-# create-cluster / delete-cluster: クラスタライフサイクル管理
+# create-cluster / delete-cluster: cluster lifecycle management
 #
-# kanata create cluster <name> が per-cluster plist 生成 + launchd bootstrap を行う
-# (ADR-0021 §C-2)。Makefile 側では plist を一切生成しない。
+# kanata create cluster <name> generates the per-cluster plist and bootstraps launchd
+# (ADR-0021 §C-2). The Makefile itself never generates any plist.
 #
-# 使い方:
-#   make create-cluster              # CLUSTER=dev でクラスタ作成
+# Usage:
+#   make create-cluster              # create cluster with CLUSTER=dev
 #   make create-cluster CLUSTER=staging
-#   make delete-cluster              # CLUSTER=dev を削除
+#   make delete-cluster              # delete CLUSTER=dev
 #   make delete-cluster CLUSTER=staging
 #
-# 前提: make install-dev 済みで 'kanata' が DEV_INSTALL_DIR 配下に存在すること。
+# Prerequisite: make install-dev must have run and 'kanata' must exist under DEV_INSTALL_DIR.
 # ---------------------------------------------------------------------------
 create-cluster: install-dev
 	@echo "==> Creating cluster: $(CLUSTER)"
 	@if [ "$$(id -u)" = "0" ] && [ -n "$$SUDO_USER" ]; then \
-		echo "  (dropping to $$SUDO_USER for cluster creation)"; \
+		echo "  (dropping privileges to $$SUDO_USER for cluster creation)"; \
 		sudo -u "$$SUDO_USER" -H "$(DEV_INSTALL_DIR)/kanata" create cluster "$(CLUSTER)"; \
 	else \
 		"$(DEV_INSTALL_DIR)/kanata" create cluster "$(CLUSTER)"; \
@@ -440,99 +440,99 @@ create-cluster: install-dev
 delete-cluster:
 	@echo "==> Deleting cluster: $(CLUSTER)"
 	@if [ "$$(id -u)" = "0" ] && [ -n "$$SUDO_USER" ]; then \
-		echo "  (dropping to $$SUDO_USER for cluster deletion)"; \
+		echo "  (dropping privileges to $$SUDO_USER for cluster deletion)"; \
 		sudo -u "$$SUDO_USER" -H "$(DEV_INSTALL_DIR)/kanata" delete cluster "$(CLUSTER)" --force; \
 	else \
 		"$(DEV_INSTALL_DIR)/kanata" delete cluster "$(CLUSTER)" --force; \
 	fi
 
 # ---------------------------------------------------------------------------
-# e2e-m23: M23 受け入れテスト (vmnet をクラスタ単位に集約 + 2 クラスタ同時稼働検証)
+# e2e-m23: M23 acceptance tests (vmnet aggregated per cluster + dual-cluster concurrency verification)
 #
-# 前提:
-#   - make build 済み (M23 案A: pod-host per-cluster 統合が実装・署名済み)
-#   - kanata が entitlement 署名済みで launchd gui/<uid> 下で sudo 不要であること (in-process pod-host)
-#   - vmnet 予約に余裕があること (枯渇 1001 を踏んでいると reboot が必要)
+# Prerequisites:
+#   - make build completed (M23 plan A: pod-host per-cluster integration implemented and signed)
+#   - kanata is entitlement-signed and runs under launchd gui/<uid> without sudo (in-process pod-host)
+#   - vmnet has sufficient reservation headroom (exhaustion error 1001 requires a reboot to clear)
 #
-# 検証シナリオ:
-#   T0: 前提確認 + 残骸クラスタ削除 + kubeconfig 退避
-#   T1: dev クラスタ create (CP ready まで BLOCK)
-#   T2: test クラスタ create (2 つ目作成後も dev が生きていること)
-#   T3: 2 クラスタ同時稼働の総合確認
-#   T4: vmnet 枯渇 (1001/VMNET_FAILURE) が無いこと
-#   T5: dev + test 両方で create→delete→create 回帰 (reboot 無し)
-#   T6: 明示削除 → context 消失確認
+# Test scenarios:
+#   T0: prerequisite check + leftover cluster cleanup + kubeconfig backup
+#   T1: create dev cluster (BLOCK until CP is ready)
+#   T2: create test cluster (verify dev is still alive after the second cluster is created)
+#   T3: comprehensive dual-cluster concurrency check
+#   T4: verify no vmnet exhaustion (1001/VMNET_FAILURE)
+#   T5: create→delete→create regression on both dev and test (no reboot)
+#   T6: explicit deletion → verify context is removed
 #
-# 環境変数:
-#   KANATA_E2E_HARDWARE=1   必須 (VM/launchd を要するため明示オプトイン)
-#   CENSUS_BIN              (任意) spike-m23-vmnet-census バイナリ。指定時のみ headroom 測定
-#   VMNET_HEADROOM_MIN      (任意) headroom アサート閾値 (デフォルト 20)
-#   CP_BOOT_TIMEOUT         (任意) create cluster の timeout 秒数 (デフォルト 300)
+# Environment variables:
+#   KANATA_E2E_HARDWARE=1   required (explicit opt-in because VMs and launchd are needed)
+#   CENSUS_BIN              (optional) spike-m23-vmnet-census binary; headroom measured only when set
+#   VMNET_HEADROOM_MIN      (optional) headroom assertion threshold (default 20)
+#   CP_BOOT_TIMEOUT         (optional) timeout in seconds for create cluster (default 300)
 #
-# 注意: SIGKILL 厳禁。vmnet 予約リーク防止のため kill -9 ではなく SIGTERM を使うこと。
+# WARNING: Never use SIGKILL. Use SIGTERM to prevent vmnet reservation leaks.
 # ---------------------------------------------------------------------------
 e2e-m23: build
-	@echo "==> e2e-m23: M23 multicluster-vmnet 受け入れテスト (実機必須)"
+	@echo "==> e2e-m23: M23 multicluster-vmnet acceptance tests (hardware required)"
 	KANATA_E2E_HARDWARE=1 bash e2e/e2e-m23-multicluster-vmnet.sh
 
-# e2e-m23-census: census バイナリをビルドした上で headroom 定量アサート込みで e2e-m23 を実行
-# CENSUS_BIN に spike-m23-vmnet-census を自動で渡す。
+# e2e-m23-census: build the census binary, then run e2e-m23 with quantitative headroom assertions
+# Automatically passes spike-m23-vmnet-census as CENSUS_BIN.
 e2e-m23-census: build spike-m23-census-build
-	@echo "==> e2e-m23-census: census 込みで M23 受け入れテスト実行"
+	@echo "==> e2e-m23-census: running M23 acceptance tests with census"
 	KANATA_E2E_HARDWARE=1 CENSUS_BIN=$(M23_BIN) bash e2e/e2e-m23-multicluster-vmnet.sh
 
 # ---------------------------------------------------------------------------
-# e2e-multinode — ADR-0023 N-15: マルチノード受け入れテスト
+# e2e-multinode — ADR-0023 N-15: multi-node acceptance tests
 #
-# 検証ゲート:
-#   T1: create cluster --config 3node.yaml → control-plane + worker×2 の 3 Node Ready
-#   T2: 各 worker に nodeSelector で pod をスケジュール → Running、logs/exec 通過
-#   T3: ノード跨ぎ pod-to-pod 通信 PASS
-#   T4: ClusterIP Service が各ノードの pod から解決・到達
-#   T5: --config 省略時 1 ノード後方互換 + 既存 CP Running
+# Verification gates:
+#   T1: create cluster --config 3node.yaml → 3 Nodes Ready (control-plane + 2 workers)
+#   T2: schedule pods to each worker via nodeSelector → Running, logs/exec pass
+#   T3: cross-node pod-to-pod communication PASS
+#   T4: ClusterIP Service resolvable and reachable from pods on each node
+#   T5: single-node backward compatibility (--config omitted) + existing CP Running
 #
-# 前提:
-#   - make build 済み + entitlement 署名済み kanata バイナリ
-#   - KANATA_E2E_HARDWARE=1 (VM + launchd 実機必須)
+# Prerequisites:
+#   - make build completed + entitlement-signed kanata binary
+#   - KANATA_E2E_HARDWARE=1 (hardware required: VMs + launchd)
 #
-# 環境変数:
-#   KANATA_E2E_HARDWARE=1   必須
-#   CP_BOOT_TIMEOUT         (任意) create cluster timeout 秒 (デフォルト 300)
-#   POD_READY_TIMEOUT       (任意) pod Running 待機 timeout 秒 (デフォルト 120)
-#   CLUSTER_NAME            (任意) テスト用クラスタ名 (デフォルト multinode-e2e)
-#   COMPAT_CLUSTER          (任意) 後方互換テスト用クラスタ名 (デフォルト compat-e2e)
+# Environment variables:
+#   KANATA_E2E_HARDWARE=1   required
+#   CP_BOOT_TIMEOUT         (optional) create cluster timeout in seconds (default 300)
+#   POD_READY_TIMEOUT       (optional) pod Running wait timeout in seconds (default 120)
+#   CLUSTER_NAME            (optional) test cluster name (default multinode-e2e)
+#   COMPAT_CLUSTER          (optional) backward-compat test cluster name (default compat-e2e)
 # ---------------------------------------------------------------------------
 e2e-multinode: build
-	@echo "==> e2e-multinode: ADR-0023 マルチノード受け入れテスト (実機必須)"
+	@echo "==> e2e-multinode: ADR-0023 multi-node acceptance tests (hardware required)"
 	KANATA_E2E_HARDWARE=1 bash e2e/e2e-multinode.sh
 
 # ---------------------------------------------------------------------------
-# gc-artifacts — オフライン rootfs .img 一掃 (clean/distclean の中間)
+# gc-artifacts — purge offline rootfs .img files (intermediate between clean and distclean)
 # ---------------------------------------------------------------------------
-# kanata が起動中の場合は安全のためスキップする。手動クリーンアップに使う。
+# Skipped for safety if kanata is running. Intended for manual cleanup.
 gc-artifacts:
-	@echo "==> gc-artifacts: .artifacts/rootfs/*.img を削除"
+	@echo "==> gc-artifacts: deleting .artifacts/rootfs/*.img"
 	@find $(ARTIFACTS_DIR)/rootfs -maxdepth 1 -name '*.img' -print -delete 2>/dev/null || true
-	@echo "==> gc-artifacts: 完了"
+	@echo "==> gc-artifacts: done"
 
 # ---------------------------------------------------------------------------
-# release: リリース tarball 組立 (ADR-0015)
+# release: assemble the release tarball (ADR-0015)
 #
-# 使い方:
+# Usage:
 #   make release KANATA_VERSION=v0.1.0
 #
-# CI からは KANATA_VERSION 環境変数で渡す。
-# 未指定時は git describe によるフォールバックで v0.0.0-dev を使う。
+# KANATA_VERSION is passed as an env var from CI.
+# When unset, falls back to git describe with a default of v0.0.0-dev.
 #
-# 依存:
+# Dependencies:
 #   build-kanata-probe  — .build/kanata-probe/kanata-probe
-#   build-nat-kernel    — .artifacts/nat-kernel/vmlinux (Docker 必須)
-#   build-gw-image      — .artifacts/gw-image/ (Docker 必須)
+#   build-nat-kernel    — .artifacts/nat-kernel/vmlinux (requires Docker)
+#   build-gw-image      — .artifacts/gw-image/ (requires Docker)
 #   fetch-kernel        — .artifacts/kernel/vmlinux
-#   sign-release        — RELEASE_DIR バイナリへの ad-hoc 署名
+#   sign-release        — ad-hoc signing of RELEASE_DIR binaries
 # ---------------------------------------------------------------------------
 
-# バージョン文字列: CI 環境変数 > git tag > フォールバック
+# Version string: CI env var > git tag > fallback
 KANATA_VERSION ?= $(shell git describe --tags --match 'v*' --abbrev=0 2>/dev/null || echo v0.0.0-dev)
 
 release: build-kanata-probe build-nat-kernel build-gw-image fetch-kernel
@@ -542,8 +542,8 @@ release: build-kanata-probe build-nat-kernel build-gw-image fetch-kernel
 	@echo "==> Running bundle.sh (version=$(KANATA_VERSION))"
 	@bash scripts/bundle.sh $(KANATA_VERSION) $(RELEASE_DIR)
 
-# sign-release: release ビルドの VM バイナリに ad-hoc 署名を付与する。
-# 既存の sign ターゲット(debug 対象)と独立させて release バイナリへの署名漏れを防ぐ。
+# sign-release: apply ad-hoc signatures to VM binaries in the release build.
+# Kept separate from the existing sign target (which targets debug) to prevent missing signatures in release.
 sign-release:
 	@echo "==> Signing release VM binaries"
 	@for bin in $(VM_BINARIES); do \
@@ -556,13 +556,12 @@ sign-release:
 		fi; \
 	done
 
-# generate-version: QA メンバー向け — Sources/kanata/Version.swift を生成する。
-# swift build より前に呼び出すこと。
-# 使い方: make generate-version KANATA_VERSION=v0.1.0
+# generate-version: generate Sources/kanata/Version.swift (called before swift build).
+# Usage: make generate-version KANATA_VERSION=v0.1.0
 generate-version:
 	@echo "==> Generating Sources/kanata/Version.swift (version=$(KANATA_VERSION))"
 	@printf 'enum KanataVersion {\n    static let current = "%s"\n}\n' "$(KANATA_VERSION)" > Sources/kanata/Version.swift
-	@echo "==> Version.swift 生成完了"
+	@echo "==> Version.swift generated"
 
 # ---------------------------------------------------------------------------
 # clean / distclean

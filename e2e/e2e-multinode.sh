@@ -1,44 +1,44 @@
 #!/usr/bin/env bash
-# e2e-multinode.sh — ADR-0023 N-15: マルチノード受け入れテスト
+# e2e-multinode.sh — ADR-0023 N-15: multi-node acceptance test
 #
-# 検証ゲート (ADR-0023 §Consequences):
-#   T0: 前提確認 + 残骸削除 + kubeconfig 退避
-#   T1: create cluster --config 3node.yaml → control-plane + worker×2 の 3 Node Ready
-#   T2: 各 worker に nodeSelector で pod をスケジュール → Running
-#         kubectl logs / exec がノード別ポートで通ること
-#   T3: ノード跨ぎ pod-to-pod 通信 PASS
-#   T4: ClusterIP Service が各ノードの pod から解決・到達
-#   T5: --config 省略時は 1 ノードで従来動作(後方互換)
-#         既存 M12〜M23 e2e 緑(後方互換 gate)
-#   T6: egress 回帰確認 — 単ノード/マルチノード両方で pod から internet egress が通ること
-#         (default route を gateway VM 経由にした ADR-0023 の変更で壊れていないことを確認)
-#   Tn: クリーンアップ (EXIT トラップ)
+# Test gates (ADR-0023 §Consequences):
+#   T0: Prerequisites check + stale cluster cleanup + kubeconfig backup
+#   T1: create cluster --config 3node.yaml → 3 Nodes Ready (control-plane + 2 workers)
+#   T2: Schedule a pod on each worker via nodeSelector → Running
+#         kubectl logs / exec must work through per-node ports
+#   T3: Cross-node pod-to-pod communication PASS
+#   T4: ClusterIP Service resolvable and reachable from pods on each node
+#   T5: Without --config, falls back to 1-node default (backward compatibility)
+#         Existing M12-M23 e2e green (backward compat gate)
+#   T6: Egress regression check — pod internet egress must work on both single-node and multi-node
+#         (verifies ADR-0023's change of default route to gateway VM IP has not broken egress)
+#   Tn: Cleanup (EXIT trap)
 #
-# 前提:
-#   - make build 済み (または KANATA_BIN でバイナリ指定)。
-#   - kanata バイナリは entitlement 署名済み: vm.entitlements
+# Prerequisites:
+#   - make build completed (or specify binary via KANATA_BIN).
+#   - kanata binary must be entitlement-signed: vm.entitlements
 #     codesign --force --sign - --entitlements signing/vm.entitlements \
 #         .build/<arch>-apple-macosx/debug/kanata
-#   - create cluster は root 不可・sudo 不要。本スクリプトも sudo 無しで実行。
-#   - vmnet 予約に余裕があること(上限 32。枯渇時は reboot が必要)。
+#   - create cluster must not be run as root; sudo is not required. This script also runs without sudo.
+#   - Sufficient vmnet reservation headroom (limit: 32; exhaustion requires a reboot).
 #
-# 環境変数:
-#   KANATA_BIN            kanata バイナリ (デフォルト: .build/<arch>/debug/kanata)
-#   CLUSTER_NAME          テスト用クラスタ名 (デフォルト: multinode-e2e)
-#   COMPAT_CLUSTER        後方互換テスト用クラスタ名 (デフォルト: compat-e2e)
-#   KUBE_CONFIG           マージ先 kubeconfig (デフォルト: ~/.kube/config)
-#   CP_BOOT_TIMEOUT       create cluster の --timeout 秒数 (デフォルト: 300)
-#   POD_READY_TIMEOUT     pod が Running になるまで待つ秒数 (デフォルト: 120)
-#   KANATA_E2E_HARDWARE   1 なら実行。未設定/0 ならスキップして exit 0
+# Environment variables:
+#   KANATA_BIN            kanata binary (default: .build/<arch>/debug/kanata)
+#   CLUSTER_NAME          test cluster name (default: multinode-e2e)
+#   COMPAT_CLUSTER        backward-compat test cluster name (default: compat-e2e)
+#   KUBE_CONFIG           kubeconfig merge target (default: ~/.kube/config)
+#   CP_BOOT_TIMEOUT       seconds for create cluster --timeout (default: 300)
+#   POD_READY_TIMEOUT     seconds to wait for pod Running (default: 120)
+#   KANATA_E2E_HARDWARE   set to 1 to run; unset/0 skips with exit 0
 #
-# 実行例:
+# Usage example:
 #   make build && \
 #   codesign --force --sign - --entitlements signing/vm.entitlements \
 #       .build/$(uname -m)-apple-macosx/debug/kanata && \
 #   KANATA_E2E_HARDWARE=1 bash e2e/e2e-multinode.sh
 #
-# Makefile ターゲット:
-#   make e2e-multinode   — build 前提 + KANATA_E2E_HARDWARE=1 で実行
+# Makefile target:
+#   make e2e-multinode   — requires build + runs with KANATA_E2E_HARDWARE=1
 
 set -euo pipefail
 
@@ -61,7 +61,7 @@ THREE_NODE_CONFIG="$MANIFESTS_DIR/3node-cluster.yaml"
 KUBE_CONFIG_BACKUP=""
 
 # ---------------------------------------------------------------------------
-# ユーティリティ
+# Utilities
 # ---------------------------------------------------------------------------
 log()  { echo "[$(date '+%H:%M:%S')] $*"; }
 pass() { echo "  PASS: $*"; }
@@ -82,15 +82,15 @@ cluster_logs() {
 
 dump_diagnostics() {
     echo ""
-    echo "=== 診断情報 ==="
+    echo "=== Diagnostics ==="
     for c in "$CLUSTER_NAME" "$COMPAT_CLUSTER"; do
         echo "--- get clusters ---"
         "$KANATA_BIN" get clusters 2>/dev/null || true
         echo "--- [$c] kubectl get nodes ---"
-        kubectl --context "kanata-$c" get nodes 2>/dev/null || echo "(到達不可)"
+        kubectl --context "kanata-$c" get nodes 2>/dev/null || echo "(unreachable)"
         echo "--- [$c] kubectl get pods -A ---"
-        kubectl --context "kanata-$c" get pods -A 2>/dev/null || echo "(到達不可)"
-        echo "--- [$c] ログ末尾 50 行 ---"
+        kubectl --context "kanata-$c" get pods -A 2>/dev/null || echo "(unreachable)"
+        echo "--- [$c] log (last 50 lines) ---"
         # shellcheck disable=SC2207
         local logs=($(cluster_logs "$c" | sort -u))
         for lf in ${logs[@]+"${logs[@]}"}; do
@@ -101,14 +101,14 @@ dump_diagnostics() {
     echo ""
 }
 
-# クラスタを作成し CP が Ready になるまで待つ。追加引数は kanata create cluster に渡す。
+# Create a cluster and wait for CP to become Ready. Extra args are passed to kanata create cluster.
 create_cluster() {
     local name="$1"; shift
     log "  create cluster $name (timeout=${CP_BOOT_TIMEOUT}s) $*"
     "$KANATA_BIN" create cluster "$name" --timeout "$CP_BOOT_TIMEOUT" "$@" \
-        || fail "create cluster $name がタイムアウトまたはエラー"
+        || fail "create cluster $name timed out or returned an error"
     [ -f "$CLUSTERS_ROOT/$name/cluster.json" ] \
-        || fail "create 後に cluster.json が無い: $CLUSTERS_ROOT/$name/cluster.json"
+        || fail "cluster.json not found after create: $CLUSTERS_ROOT/$name/cluster.json"
 }
 
 delete_cluster() {
@@ -120,8 +120,8 @@ delete_cluster() {
     fi
 }
 
-# 指定コンテキストで全 Node が Ready になるまで最大 $timeout 秒待つ。
-# count: 期待するノード数。
+# Wait up to $timeout seconds for all Nodes in the given context to become Ready.
+# count: expected number of nodes.
 wait_nodes_ready() {
     local ctx="$1"
     local count="$2"
@@ -140,10 +140,10 @@ wait_nodes_ready() {
         elapsed=$((elapsed + 5))
     done
     kubectl --context "$ctx" get nodes 2>/dev/null || true
-    fail "タイムアウト: $count node(s) が $timeout 秒以内に Ready にならない ($ctx)"
+    fail "timeout: $count node(s) did not become Ready within $timeout seconds ($ctx)"
 }
 
-# 指定の pod が Running になるまで待つ。
+# Wait until the specified pod is Running.
 wait_pod_running() {
     local ctx="$1"
     local ns="$2"
@@ -163,10 +163,10 @@ wait_pod_running() {
         elapsed=$((elapsed + 5))
     done
     kubectl --context "$ctx" get pod -n "$ns" "$pod_name" 2>/dev/null || true
-    fail "タイムアウト: pod $ns/$pod_name が $timeout 秒以内に Running にならない ($ctx)"
+    fail "timeout: pod $ns/$pod_name did not become Running within $timeout seconds ($ctx)"
 }
 
-# pod exec が通ることを確認する。
+# Verify that pod exec succeeds.
 assert_exec() {
     local ctx="$1"
     local ns="$2"
@@ -175,137 +175,137 @@ assert_exec() {
     local expected="$5"
     local out
     out="$(kubectl --context "$ctx" exec -n "$ns" "$pod_name" -- sh -c "$cmd" 2>&1)" \
-        || fail "exec 失敗: $pod_name — $cmd"
+        || fail "exec failed: $pod_name — $cmd"
     if ! echo "$out" | grep -q "$expected"; then
-        echo "  出力: $out"
-        fail "exec 結果が期待値と不一致: expected='$expected' pod=$pod_name cmd='$cmd'"
+        echo "  output: $out"
+        fail "exec output did not match expected: expected='$expected' pod=$pod_name cmd='$cmd'"
     fi
     pass "  exec OK: $pod_name '$cmd' → contains '$expected'"
 }
 
 # ---------------------------------------------------------------------------
-# HARDWARE ゲート
+# Hardware gate
 # ---------------------------------------------------------------------------
 if [ "$KANATA_E2E_HARDWARE" != "1" ]; then
-    echo "SKIP: e2e-multinode は実機 (vmnet + launchd) を要するテストです。"
-    echo "      KANATA_E2E_HARDWARE=1 を設定して実行してください。"
-    echo "      例: KANATA_E2E_HARDWARE=1 bash e2e/e2e-multinode.sh"
+    echo "SKIP: e2e-multinode requires real hardware (vmnet + launchd)."
+    echo "      Set KANATA_E2E_HARDWARE=1 to run."
+    echo "      Example: KANATA_E2E_HARDWARE=1 bash e2e/e2e-multinode.sh"
     exit 0
 fi
 
 # ---------------------------------------------------------------------------
-# クリーンアップ (EXIT トラップ)
+# Cleanup (EXIT trap)
 # ---------------------------------------------------------------------------
 cleanup() {
     if [ -n "${NO_CLEANUP:-}" ]; then
-        log "NO_CLEANUP=1: クラスタを残して終了(手動 probe 用)"
+        log "NO_CLEANUP=1: leaving cluster running for manual probing"
         return 0
     fi
-    log "クリーンアップ中..."
+    log "Cleaning up..."
     for c in "$CLUSTER_NAME" "$COMPAT_CLUSTER"; do
         delete_cluster "$c"
     done
-    # テスト中に作成した一時 manifest を削除
+    # Remove temporary manifests created during the test
     rm -f /tmp/kanata-e2e-pod-*.yaml 2>/dev/null || true
 
     if [ -n "$KUBE_CONFIG_BACKUP" ] && [ -f "$KUBE_CONFIG_BACKUP" ]; then
         if [ -s "$KUBE_CONFIG_BACKUP" ]; then
-            log "  ~/.kube/config を復元"
+            log "  restoring ~/.kube/config"
             cp "$KUBE_CONFIG_BACKUP" "$KUBE_CONFIG"
         else
             rm -f "$KUBE_CONFIG" 2>/dev/null || true
         fi
         rm -f "$KUBE_CONFIG_BACKUP"
     fi
-    log "クリーンアップ完了"
+    log "Cleanup complete"
 }
 trap cleanup EXIT INT TERM
 
 # ---------------------------------------------------------------------------
-# T0: 前提確認 + 残骸削除 + kubeconfig 退避
+# T0: Prerequisites check + stale cluster cleanup + kubeconfig backup
 # ---------------------------------------------------------------------------
-log "T0: 前提確認 + 冪等クリーンアップ"
+log "T0: prerequisites check + idempotent cleanup"
 
 [ -x "$KANATA_BIN" ] \
-    || fail "T0: kanata バイナリが見つからない: $KANATA_BIN (make build を実行)"
+    || fail "T0: kanata binary not found: $KANATA_BIN (run make build)"
 [ -f "$THREE_NODE_CONFIG" ] \
-    || fail "T0: 3 ノード設定ファイルが見つからない: $THREE_NODE_CONFIG"
+    || fail "T0: 3-node config file not found: $THREE_NODE_CONFIG"
 
 command -v kubectl >/dev/null 2>&1 \
-    || fail "T0: kubectl が見つからない"
+    || fail "T0: kubectl not found"
 
-# 残留クラスタを削除
+# Delete any stale clusters
 for c in "$CLUSTER_NAME" "$COMPAT_CLUSTER"; do
     delete_cluster "$c"
 done
 
-# kubeconfig 退避
+# Back up kubeconfig
 mkdir -p "$HOME/.kube"
 KUBE_CONFIG_BACKUP="/tmp/kube-config-multinode-backup-$$"
 if [ -f "$KUBE_CONFIG" ]; then
     cp "$KUBE_CONFIG" "$KUBE_CONFIG_BACKUP"
-    log "  既存 ~/.kube/config をバックアップ: $KUBE_CONFIG_BACKUP"
+    log "  backed up existing ~/.kube/config to: $KUBE_CONFIG_BACKUP"
 else
     touch "$KUBE_CONFIG_BACKUP"
-    log "  ~/.kube/config は存在しない (テスト後に削除)"
+    log "  ~/.kube/config does not exist (will be removed after test)"
 fi
 
-pass "T0: 前提確認完了"
+pass "T0: prerequisites check complete"
 
 # ---------------------------------------------------------------------------
-# T1: create cluster --config 3node.yaml → 3 Node Ready
+# T1: create cluster --config 3node.yaml → 3 Nodes Ready
 # ---------------------------------------------------------------------------
-log "T1: 3 ノードクラスタ作成 (--config $THREE_NODE_CONFIG)"
+log "T1: creating 3-node cluster (--config $THREE_NODE_CONFIG)"
 CTX="kanata-$CLUSTER_NAME"
 
 create_cluster "$CLUSTER_NAME" --config "$THREE_NODE_CONFIG"
 
-# 3 Node が全て Ready になるまで待つ (CP 起動後も worker の Join に時間がかかる)
+# Wait for all 3 Nodes to become Ready (workers take extra time to join after CP starts)
 wait_nodes_ready "$CTX" 3
 
-# ノード構成を確認
+# Verify node layout
 NODES_OUT="$(kubectl --context "$CTX" get nodes --no-headers 2>/dev/null)"
 log "  kubectl get nodes:"
 echo "$NODES_OUT" | sed 's/^/    /'
 
-# control-plane ラベルの有無確認
+# Verify a control-plane label is present
 if ! echo "$NODES_OUT" | grep -q 'control-plane'; then
-    fail "T1: control-plane ラベルを持つ Node が見つからない"
+    fail "T1: no Node with the control-plane label found"
 fi
-# worker Node が 2 件
+# Expect 2 worker Nodes
 WORKER_COUNT="$(echo "$NODES_OUT" | grep -v 'control-plane' | grep -c 'Ready' || true)"
 [ "$WORKER_COUNT" -ge 2 ] \
-    || fail "T1: worker Node が 2 件以上 Ready でない (worker Ready 数=$WORKER_COUNT)"
+    || fail "T1: fewer than 2 worker Nodes are Ready (worker Ready count=$WORKER_COUNT)"
 
-# get clusters にノード数 3 が表示されること
+# Verify get clusters shows node count 3
 GET_OUT="$("$KANATA_BIN" get clusters)"
 echo "$GET_OUT" | grep "$CLUSTER_NAME" | grep -q '3' \
-    || fail "T1: get clusters の NODES 列が '3' を含まない"
+    || fail "T1: NODES column in get clusters does not contain '3'"
 
-pass "T1: control-plane + worker×2 の 3 Node Ready + get clusters ノード数=3"
+pass "T1: 3 Nodes Ready (control-plane + 2 workers) + get clusters NODES=3"
 
 # ---------------------------------------------------------------------------
-# T2: 各 worker に nodeSelector で pod をスケジュール → Running
-#     kubectl logs / exec がノード別ポートで通ること
+# T2: Schedule a pod on each worker via nodeSelector → Running
+#     kubectl logs / exec must work through per-node ports
 # ---------------------------------------------------------------------------
-log "T2: 各 worker への pod スケジュール"
+log "T2: scheduling pods on each worker"
 
-# worker ノード名を取得
+# Retrieve worker node names
 WORKER_NAMES=()
 while IFS= read -r line; do
-    # control-plane を持たない Ready な行の第1フィールド
+    # First field of Ready rows that do not carry the control-plane label
     node_name="$(echo "$line" | awk '{print $1}')"
     WORKER_NAMES+=("$node_name")
 done < <(kubectl --context "$CTX" get nodes --no-headers 2>/dev/null \
     | grep -v 'control-plane' | grep ' Ready ')
 
 [ "${#WORKER_NAMES[@]}" -ge 2 ] \
-    || fail "T2: worker Node が 2 件取得できない (取得数=${#WORKER_NAMES[@]})"
+    || fail "T2: could not retrieve 2 worker Nodes (retrieved=${#WORKER_NAMES[@]})"
 
-log "  worker ノード: ${WORKER_NAMES[*]}"
+log "  worker nodes: ${WORKER_NAMES[*]}"
 
-# 各 worker に 1 pod ずつデプロイする
-# nodeSelector で特定ノードに固定。distroless を避け busybox を使う。
+# Deploy one pod per worker.
+# Use nodeName to pin to a specific node. Use busybox instead of distroless.
 for i in "${!WORKER_NAMES[@]}"; do
     WORKER="${WORKER_NAMES[$i]}"
     POD_NAME="worker-test-$((i+1))"
@@ -330,64 +330,64 @@ spec:
 PODEOF
 
     kubectl --context "$CTX" apply -f "$POD_MANIFEST"
-    log "  pod $POD_NAME を worker $WORKER に apply"
+    log "  applied pod $POD_NAME to worker $WORKER"
 done
 
-# 全 pod が Running になるまで待つ
+# Wait for all pods to be Running
 for i in "${!WORKER_NAMES[@]}"; do
     wait_pod_running "$CTX" "default" "worker-test-$((i+1))"
 done
 
-# kubectl logs が通ること (sleep コマンドが stdin を持たないため空でも ok)
+# kubectl logs must succeed (sleep has no stdin, so empty output is acceptable)
 for i in "${!WORKER_NAMES[@]}"; do
     POD_NAME="worker-test-$((i+1))"
     kubectl --context "$CTX" logs -n default "$POD_NAME" 2>/dev/null \
-        || fail "T2: kubectl logs 失敗: $POD_NAME"
+        || fail "T2: kubectl logs failed: $POD_NAME"
     pass "  kubectl logs OK: $POD_NAME"
 done
 
-# kubectl exec が通ること
+# kubectl exec must succeed
 for i in "${!WORKER_NAMES[@]}"; do
     POD_NAME="worker-test-$((i+1))"
     assert_exec "$CTX" "default" "$POD_NAME" "echo hello-from-$POD_NAME" "hello-from-$POD_NAME"
 done
 
-pass "T2: 各 worker へ pod スケジュール Running + logs/exec 通過"
+pass "T2: pods scheduled on each worker, Running, logs/exec passed"
 
 # ---------------------------------------------------------------------------
-# T3: ノード跨ぎ pod-to-pod 通信 PASS
-#     worker-test-1 (worker1) から worker-test-2 (worker2) の Pod IP に ping/curl
+# T3: Cross-node pod-to-pod communication PASS
+#     ping/curl from worker-test-1 (worker1) to the Pod IP of worker-test-2 (worker2)
 # ---------------------------------------------------------------------------
-log "T3: ノード跨ぎ pod-to-pod 通信"
+log "T3: cross-node pod-to-pod communication"
 
-# Pod IP を取得
+# Get Pod IPs
 POD1_IP="$(kubectl --context "$CTX" get pod -n default worker-test-1 \
     -o jsonpath='{.status.podIP}' 2>/dev/null)"
 POD2_IP="$(kubectl --context "$CTX" get pod -n default worker-test-2 \
     -o jsonpath='{.status.podIP}' 2>/dev/null)"
 
-[ -n "$POD1_IP" ] || fail "T3: worker-test-1 の Pod IP が取得できない"
-[ -n "$POD2_IP" ] || fail "T3: worker-test-2 の Pod IP が取得できない"
-[ "$POD1_IP" != "$POD2_IP" ] || fail "T3: 2 つの pod が同一 Pod IP を持っている (IP 重複)"
+[ -n "$POD1_IP" ] || fail "T3: could not get Pod IP for worker-test-1"
+[ -n "$POD2_IP" ] || fail "T3: could not get Pod IP for worker-test-2"
+[ "$POD1_IP" != "$POD2_IP" ] || fail "T3: both pods share the same Pod IP (IP duplication)"
 
 log "  pod1 IP=$POD1_IP  pod2 IP=$POD2_IP"
 
-# worker-test-1 から worker-test-2 の IP に ping (3 回)
+# ping from worker-test-1 to worker-test-2 IP (3 packets)
 assert_exec "$CTX" "default" "worker-test-1" \
     "ping -c 3 $POD2_IP" "3 packets transmitted"
 
-# 対称: worker-test-2 から worker-test-1 の IP に ping
+# Symmetric: ping from worker-test-2 to worker-test-1 IP
 assert_exec "$CTX" "default" "worker-test-2" \
     "ping -c 3 $POD1_IP" "3 packets transmitted"
 
-pass "T3: ノード跨ぎ pod-to-pod 通信 PASS (${POD1_IP} ↔ ${POD2_IP})"
+pass "T3: cross-node pod-to-pod communication PASS (${POD1_IP} ↔ ${POD2_IP})"
 
 # ---------------------------------------------------------------------------
-# T4: ClusterIP Service が各ノードの pod から解決・到達
+# T4: ClusterIP Service resolvable and reachable from pods on each node
 # ---------------------------------------------------------------------------
-log "T4: ClusterIP Service の解決・到達"
+log "T4: ClusterIP Service resolution and reachability"
 
-# ClusterIP Service + headless backend として worker-test-1 を expose
+# Expose worker-test-1 as a ClusterIP Service + headless backend
 SVC_MANIFEST="/tmp/kanata-e2e-pod-svc.yaml"
 cat > "$SVC_MANIFEST" <<SVCEOF
 apiVersion: v1
@@ -405,123 +405,124 @@ spec:
   type: ClusterIP
 SVCEOF
 
-# まず backend pod に nc でサーバを立てる
+# Start a simple nc server on port 8080 in each backend pod first
 for i in "${!WORKER_NAMES[@]}"; do
     POD_NAME="worker-test-$((i+1))"
-    # busybox の nc で 8080 ポートで "ok" を返す簡易サーバを起動 (バックグラウンド)
+    # Start a minimal HTTP server with busybox nc on port 8080 returning "ok" (background)
     kubectl --context "$CTX" exec -n default "$POD_NAME" -- \
         sh -c 'while true; do echo -e "HTTP/1.1 200 OK\r\n\r\nok" | nc -l -p 8080; done &' \
-        2>/dev/null || log "  WARN: nc バックグラウンド起動に失敗 (pod=$POD_NAME) — busybox nc 非対応かも"
+        2>/dev/null || log "  WARN: nc background start failed (pod=$POD_NAME) — busybox nc may not support this"
 done
 
 kubectl --context "$CTX" apply -f "$SVC_MANIFEST"
-log "  Service worker-svc を apply"
+log "  applied Service worker-svc"
 
-# ClusterIP を取得
+# Get ClusterIP
 sleep 3
 SVC_IP="$(kubectl --context "$CTX" get svc -n default worker-svc \
     -o jsonpath='{.spec.clusterIP}' 2>/dev/null)"
-[ -n "$SVC_IP" ] || fail "T4: Service の ClusterIP が取得できない"
+[ -n "$SVC_IP" ] || fail "T4: could not get Service ClusterIP"
 log "  ClusterIP=$SVC_IP"
 
-# DNS 解決: worker-test-1 から worker-svc を nslookup
+# DNS resolution: nslookup worker-svc from worker-test-1
 DNS_OK=false
 for i in "${!WORKER_NAMES[@]}"; do
     POD_NAME="worker-test-$((i+1))"
     if kubectl --context "$CTX" exec -n default "$POD_NAME" -- \
         sh -c "nslookup worker-svc.default.svc.cluster.local" 2>/dev/null \
         | grep -q "Address"; then
-        pass "  DNS 解決 OK: $POD_NAME → worker-svc.default.svc.cluster.local"
+        pass "  DNS resolution OK: $POD_NAME → worker-svc.default.svc.cluster.local"
         DNS_OK=true
         break
     fi
 done
 $DNS_OK || {
-    log "  WARN: DNS 解決テスト失敗 (CoreDNS 起動待ちの可能性) — ClusterIP の直接疎通を試みる"
+    log "  WARN: DNS resolution test failed (CoreDNS may still be starting) — attempting direct ClusterIP reachability"
 }
 
-# ClusterIP への直接到達(各ノードの pod から)
+# Direct reachability to ClusterIP from pods on each node
 REACH_OK=false
 for i in "${!WORKER_NAMES[@]}"; do
     POD_NAME="worker-test-$((i+1))"
     if kubectl --context "$CTX" exec -n default "$POD_NAME" -- \
         sh -c "nc -w 2 $SVC_IP 80 </dev/null" 2>/dev/null; then
-        pass "  ClusterIP 到達 OK: $POD_NAME → $SVC_IP:80"
+        pass "  ClusterIP reachable: $POD_NAME → $SVC_IP:80"
         REACH_OK=true
         break
     fi
 done
 if ! $REACH_OK; then
-    log "  WARN: ClusterIP 到達テスト失敗 — nc が利用不可またはサービスプロキシ未実装"
-    skip "T4: ClusterIP 到達は N-6 (ServiceProxyController fan-out) 実装待ち"
+    log "  WARN: ClusterIP reachability test failed — nc unavailable or service proxy not implemented"
+    skip "T4: ClusterIP reachability is pending N-6 (ServiceProxyController fan-out) implementation"
 else
-    pass "T4: ClusterIP Service 解決・到達 PASS"
+    pass "T4: ClusterIP Service resolution and reachability PASS"
 fi
 
 # ---------------------------------------------------------------------------
-# T5: --config 省略時 1 ノード後方互換
+# T5: Without --config, fall back to 1-node backward compatibility
 # ---------------------------------------------------------------------------
-log "T5: --config 省略時 1 ノード後方互換"
+log "T5: 1-node backward compatibility without --config"
 COMPAT_CTX="kanata-$COMPAT_CLUSTER"
 
 create_cluster "$COMPAT_CLUSTER"
-# 1 Node のみ Ready
+# Only 1 Node expected to be Ready
 wait_nodes_ready "$COMPAT_CTX" 1
 
 COMPAT_NODE_COUNT="$(kubectl --context "$COMPAT_CTX" get nodes --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 [ "$COMPAT_NODE_COUNT" -eq 1 ] \
-    || fail "T5: --config 省略時に 1 Node 以外が登録されている (count=$COMPAT_NODE_COUNT)"
+    || fail "T5: more than 1 Node registered without --config (count=$COMPAT_NODE_COUNT)"
 
-# get clusters の NODES 列が 1
+# Verify get clusters NODES column shows 1
 COMPAT_GET="$("$KANATA_BIN" get clusters)"
 echo "$COMPAT_GET" | grep "$COMPAT_CLUSTER" | grep -q ' 1 ' \
-    || fail "T5: get clusters の NODES 列が '1' を含まない ($COMPAT_CLUSTER)"
+    || fail "T5: NODES column in get clusters does not contain '1' ($COMPAT_CLUSTER)"
 
-# CP static pod が Running (既存 M23 後方互換 gate)
+# CP static pods must be Running (existing M23 backward compat gate)
 COMPAT_PODS="$(kubectl --context "$COMPAT_CTX" get pods -A --no-headers 2>/dev/null || true)"
 for comp in apiserver etcd controller-manager scheduler coredns; do
     echo "$COMPAT_PODS" | grep -qi "$comp" \
-        || fail "T5: 後方互換クラスタで CP コンポーネント '$comp' の pod が無い"
+        || fail "T5: CP component '$comp' pod not found in backward-compat cluster"
 done
 
-pass "T5: --config 省略時 1 ノード後方互換 PASS (既存 CP static pod 全 Running)"
+pass "T5: 1-node backward compatibility PASS (all CP static pods Running)"
 
 # ---------------------------------------------------------------------------
-# T6: egress 回帰確認 (ADR-0023 ゲート 6)
+# T6: Egress regression check (ADR-0023 gate 6)
 #
-# ADR-0023 では各ノードの pod の default route を当該ノードの gateway VM IP
-# (.5/.6/.7 ...) に変更する。この変更が internet egress を壊していないことを確認。
+# ADR-0023 changes the pod default route on each node to point to that node's
+# gateway VM IP (.5/.6/.7 ...). Verify that this change has not broken internet egress.
 #
-# 単ノード (compat-e2e) とマルチノード (multinode-e2e) 両方で検証し、
-# どちらかが失敗した場合でも全結果をレポートして fail する。
+# Validated on both single-node (compat-e2e) and multi-node (multinode-e2e).
+# If either fails, all results are reported before failing.
 #
-# Note: 実装 (N-4〜N-10) 完了後に実走可能。本スクリプト記述時点では
-#       実装未完のため "実装 landing 後に実走" フェーズで初めて緑化を確認する。
+# Note: Can be run end-to-end once implementation (N-4 through N-10) is complete.
+#       At the time this script was written, the implementation was incomplete;
+#       the first green run is expected in the "run after implementation landing" phase.
 # ---------------------------------------------------------------------------
-log "T6: egress 回帰確認 (ADR-0023 ゲート 6)"
+log "T6: egress regression check (ADR-0023 gate 6)"
 
-# egress テスト対象ホスト: 外部 DNS (1.1.1.1) への到達を ping で確認。
-# curl/wget が無い busybox でも動作する。
+# Egress target: confirm reachability to an external DNS host (1.1.1.1) via ping.
+# Works with busybox even without curl/wget.
 EGRESS_TARGET="${EGRESS_TARGET:-1.1.1.1}"
 EGRESS_OK=true
 
-# ---- マルチノード側 (worker-test-1, worker-test-2) ----
-log "  [マルチノード] $CTX 各 worker から $EGRESS_TARGET へ egress 確認"
+# ---- Multi-node side (worker-test-1, worker-test-2) ----
+log "  [multi-node] checking egress from each worker in $CTX → $EGRESS_TARGET"
 for i in "${!WORKER_NAMES[@]}"; do
     POD_NAME="worker-test-$((i+1))"
     WORKER="${WORKER_NAMES[$i]}"
     if kubectl --context "$CTX" exec -n default "$POD_NAME" -- \
         sh -c "ping -c 3 -W 5 $EGRESS_TARGET" 2>/dev/null \
         | grep -q '3 packets transmitted'; then
-        pass "  egress OK (マルチノード): $POD_NAME (worker=$WORKER) → $EGRESS_TARGET"
+        pass "  egress OK (multi-node): $POD_NAME (worker=$WORKER) → $EGRESS_TARGET"
     else
-        log "  FAIL: egress 失敗 (マルチノード): $POD_NAME (worker=$WORKER) → $EGRESS_TARGET"
+        log "  FAIL: egress failed (multi-node): $POD_NAME (worker=$WORKER) → $EGRESS_TARGET"
         EGRESS_OK=false
     fi
 done
 
-# ---- 単ノード側 (compat-e2e の pod を一時作成) ----
-log "  [単ノード] $COMPAT_CTX から $EGRESS_TARGET へ egress 確認"
+# ---- Single-node side (create a temporary pod in compat-e2e) ----
+log "  [single-node] checking egress from $COMPAT_CTX → $EGRESS_TARGET"
 EGRESS_POD_MANIFEST="/tmp/kanata-e2e-pod-egress.yaml"
 cat > "$EGRESS_POD_MANIFEST" <<EGRESSEOF
 apiVersion: v1
@@ -543,9 +544,9 @@ wait_pod_running "$COMPAT_CTX" "default" "egress-test" 60
 if kubectl --context "$COMPAT_CTX" exec -n default egress-test -- \
     sh -c "ping -c 3 -W 5 $EGRESS_TARGET" 2>/dev/null \
     | grep -q '3 packets transmitted'; then
-    pass "  egress OK (単ノード): egress-test → $EGRESS_TARGET"
+    pass "  egress OK (single-node): egress-test → $EGRESS_TARGET"
 else
-    log "  FAIL: egress 失敗 (単ノード): egress-test → $EGRESS_TARGET"
+    log "  FAIL: egress failed (single-node): egress-test → $EGRESS_TARGET"
     EGRESS_OK=false
 fi
 
@@ -553,14 +554,14 @@ kubectl --context "$COMPAT_CTX" delete pod egress-test --ignore-not-found 2>/dev
 rm -f "$EGRESS_POD_MANIFEST"
 
 if $EGRESS_OK; then
-    pass "T6: egress 回帰確認 PASS — 単ノード/マルチノード両方で internet egress 疎通"
+    pass "T6: egress regression check PASS — internet egress works on both single-node and multi-node"
 else
-    fail "T6: egress 回帰あり — default route (gateway VM 経由) が internet に到達しない"
+    fail "T6: egress regression detected — default route (via gateway VM) cannot reach the internet"
 fi
 
 # ---------------------------------------------------------------------------
-# 完了
+# Complete
 # ---------------------------------------------------------------------------
-log "全テスト完了"
+log "All tests complete"
 echo ""
 echo "=== RESULT: PASS ==="

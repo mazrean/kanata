@@ -103,7 +103,7 @@ let package = Package(
             path: "Sources/KanataCore"
         ),
 
-        // MARK: - VmnetSupport (M23 Stage A: vmnet network 所有ライブラリ)
+        // MARK: - VmnetSupport (M23 Stage A: vmnet network ownership library)
 
         .target(
             name: "VmnetSupport",
@@ -114,7 +114,7 @@ let package = Package(
             ]
         ),
 
-        // MARK: - PodHost (M23 Stage A: per-pod VM スーパバイザ核ライブラリ)
+        // MARK: - PodHost (M23 Stage A: per-pod VM supervisor core library)
 
         .target(
             name: "PodHost",
@@ -224,7 +224,7 @@ let package = Package(
             path: "Sources/KanataShimAPI"
         ),
 
-        // MARK: - ClusterManager (ADR-0021: F-0 — per-cluster パス・メタデータ)
+        // MARK: - ClusterManager (ADR-0021: F-0 — per-cluster paths and metadata)
 
         .target(
             name: "ClusterManager",

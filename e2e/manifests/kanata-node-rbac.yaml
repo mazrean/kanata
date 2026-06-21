@@ -1,19 +1,19 @@
 ---
-# kanata-node-rbac.yaml — kanata(system:nodes グループ)に必要な追加 RBAC
+# kanata-node-rbac.yaml — additional RBAC required by kanata (group: system:nodes)
 #
-# 2026-06-16 実機確認(kind-kanata-m10、authz=Node,RBAC、追加 RBAC 未適用):
-#   Node Authorizer がネイティブ付与するもの(明示付与は冗長だが defense-in-depth で残す):
+# Verified on hardware 2026-06-16 (kind-kanata-m10, authz=Node,RBAC, no extra RBAC applied):
+#   Natively granted by the Node Authorizer (explicit grants below are redundant but kept for defense-in-depth):
 #     - certificatesigningrequests(create/get): yes
 #     - tokenreviews(create):                  yes
 #     - subjectaccessreviews(create):           yes
-#     - services(list/watch):                   yes ← recon の「スコープ外」分析は誤り
-#   Node Authorizer が非対象(追加付与が厳密に必須):
+#     - services(list/watch):                   yes  <- the recon "out of scope" analysis was incorrect
+#   Not covered by the Node Authorizer (strictly required as an explicit grant):
 #     - endpointslices.discovery.k8s.io(list/watch): no
 #
-# subject は group=system:nodes。個々のノード(system:node:<node>)を列挙しない。
-# bootstrap 前は bootstrap token(system:bootstrappers)が CSR を出すため、
-# このバインディングは node client cert 取得後の通常フェーズ用。
-# bootstrap フェーズの RBAC は bootstrap-token-rbac.yaml を参照。
+# Subject is group=system:nodes. Individual nodes (system:node:<node>) are not enumerated.
+# Before bootstrap, the bootstrap token (system:bootstrappers) submits CSRs,
+# so this binding is for the normal phase after the node client cert is obtained.
+# See bootstrap-token-rbac.yaml for bootstrap-phase RBAC.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -21,8 +21,8 @@ metadata:
   labels:
     app.kubernetes.io/part-of: kanata
 rules:
-  # client CSR bootstrap + serving CSR 提出・状態確認
-  # Node Authorizer がネイティブ付与する(2026-06-16 実機確認)。明示性のため記載。
+  # client CSR bootstrap + serving CSR submission and status check
+  # Natively granted by the Node Authorizer (verified on hardware 2026-06-16). Listed here for explicitness.
   - apiGroups:
       - certificates.k8s.io
     resources:
@@ -30,24 +30,24 @@ rules:
     verbs:
       - create
       - get
-  # bearer token 検証(TokenReview — KubeletAuth)
-  # Node Authorizer がネイティブ付与する(2026-06-16 実機確認)。明示性のため記載。
+  # bearer token validation (TokenReview — KubeletAuth)
+  # Natively granted by the Node Authorizer (verified on hardware 2026-06-16). Listed here for explicitness.
   - apiGroups:
       - authentication.k8s.io
     resources:
       - tokenreviews
     verbs:
       - create
-  # WebSocket exec/attach/portforward 認可(SubjectAccessReview)
-  # Node Authorizer がネイティブ付与する(2026-06-16 実機確認)。明示性のため記載。
+  # WebSocket exec/attach/portforward authorization (SubjectAccessReview)
+  # Natively granted by the Node Authorizer (verified on hardware 2026-06-16). Listed here for explicitness.
   - apiGroups:
       - authorization.k8s.io
     resources:
       - subjectaccessreviews
     verbs:
       - create
-  # ServiceProxyController(M7): Node Authorizer がネイティブ付与する(2026-06-16 実機確認)。
-  # 明示性のため記載。
+  # ServiceProxyController (M7): natively granted by the Node Authorizer (verified on hardware 2026-06-16).
+  # Listed here for explicitness.
   - apiGroups:
       - ""
     resources:
@@ -55,8 +55,8 @@ rules:
     verbs:
       - list
       - watch
-  # ServiceProxyController(M7): Node Authorizer 非対象(2026-06-16 実機確認で no)。
-  # これが厳密に必須な唯一の追加付与。
+  # ServiceProxyController (M7): not covered by the Node Authorizer (verified no on hardware 2026-06-16).
+  # This is the only strictly required explicit grant.
   - apiGroups:
       - discovery.k8s.io
     resources:
@@ -76,7 +76,7 @@ roleRef:
   kind: ClusterRole
   name: system:kanata-node-extra
 subjects:
-  # node client cert を持つ全 kanata ノード(CN=system:node:<node>、O=system:nodes)
+  # all kanata nodes holding a node client cert (CN=system:node:<node>, O=system:nodes)
   - apiGroup: rbac.authorization.k8s.io
     kind: Group
     name: system:nodes

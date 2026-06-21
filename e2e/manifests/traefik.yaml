@@ -1,13 +1,13 @@
 ---
-# traefik.yaml — Traefik Ingress Controller 最小構成
+# traefik.yaml — Traefik Ingress Controller minimal configuration
 #
-# - namespace: kube-system (既存 CP コンポーネントと同居)
-# - Deployment + LoadBalancer Service (hostPort/hostNetwork は使わない)
+# - namespace: kube-system (co-located with existing CP components)
+# - Deployment + LoadBalancer Service (no hostPort/hostNetwork)
 # - IngressClass name: traefik
-# - image: traefik:v3.3.4 (linux/arm64 対応安定版、2026-06-21 確認)
+# - image: traefik:v3.3.4 (stable release with linux/arm64 support, verified 2026-06-21)
 #
-# 前提: kanata が LoadBalancer type Service に EXTERNAL-IP を付与する(B1 実装済み)こと。
-# B1 実装が未完の間は EXTERNAL-IP は <pending> のまま。
+# Prerequisite: kanata must assign EXTERNAL-IP to LoadBalancer type Services (B1 implemented).
+# Until B1 is complete, EXTERNAL-IP remains <pending>.
 
 # ---------------------------------------------------------------------------
 # ServiceAccount
@@ -22,7 +22,7 @@ metadata:
     app.kubernetes.io/part-of: kanata-ingress-e2e
 ---
 # ---------------------------------------------------------------------------
-# ClusterRole — Traefik が必要とする API アクセス
+# ClusterRole — API access required by Traefik
 # ---------------------------------------------------------------------------
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -32,28 +32,28 @@ metadata:
     app.kubernetes.io/name: traefik
     app.kubernetes.io/part-of: kanata-ingress-e2e
 rules:
-  # Service / Endpoints — バックエンド解決に必須
+  # Service / Endpoints — required for backend resolution
   - apiGroups: [""]
     resources:
       - services
       - endpoints
     verbs: [get, list, watch]
-  # Secret — TLS 証明書取得に必須
+  # Secret — required for TLS certificate retrieval
   - apiGroups: [""]
     resources:
       - secrets
     verbs: [get, list, watch]
-  # Pod — ヘルスチェック / ステータス取得
+  # Pod — health checks and status retrieval
   - apiGroups: [""]
     resources:
       - pods
     verbs: [get, list, watch]
-  # Node — Traefik v3 ingress provider の Node informer cache sync に必要
+  # Node — required for Traefik v3 ingress provider Node informer cache sync
   - apiGroups: [""]
     resources:
       - nodes
     verbs: [get, list, watch]
-  # Ingress リソース読み取り + status 書き戻し
+  # Ingress resource read + status write-back
   - apiGroups: ["networking.k8s.io"]
     resources:
       - ingresses
@@ -62,12 +62,12 @@ rules:
     resources:
       - ingresses/status
     verbs: [update]
-  # IngressClass 読み取り
+  # IngressClass read
   - apiGroups: ["networking.k8s.io"]
     resources:
       - ingressclasses
     verbs: [get, list, watch]
-  # EndpointSlices (K8s 1.21+ 推奨経路)
+  # EndpointSlices (recommended path for K8s 1.21+)
   - apiGroups: ["discovery.k8s.io"]
     resources:
       - endpointslices
@@ -103,7 +103,7 @@ metadata:
     app.kubernetes.io/name: traefik
     app.kubernetes.io/part-of: kanata-ingress-e2e
   annotations:
-    # デフォルト IngressClass として設定 (ingressClassName 省略時のフォールバック)
+    # Set as the default IngressClass (fallback when ingressClassName is omitted)
     ingressclass.kubernetes.io/is-default-class: "false"
 spec:
   controller: traefik.io/ingress-controller
@@ -131,7 +131,7 @@ spec:
         app.kubernetes.io/part-of: kanata-ingress-e2e
     spec:
       serviceAccountName: traefik
-      # kanata ノードは virtual-kubelet type。e2e-pod-pin.md 参照。
+      # kanata nodes are of type virtual-kubelet. See e2e-pod-pin.md.
       nodeSelector:
         type: virtual-kubelet
       tolerations:
@@ -140,21 +140,21 @@ spec:
           effect: NoSchedule
       containers:
         - name: traefik
-          # linux/arm64 マルチアーチ対応。arm64 manifest が含まれている安定版タグ。
+          # Multi-arch image with linux/arm64 manifest. Stable tag verified to include arm64.
           image: traefik:v3.3.4
           args:
-            # エントリポイント: web=80, websecure=443
+            # Entrypoints: web=80, websecure=443
             - "--entrypoints.web.address=:80"
             - "--entrypoints.websecure.address=:443"
-            # Kubernetes Ingress プロバイダを有効化
+            # Enable Kubernetes Ingress provider
             - "--providers.kubernetesingress=true"
-            # IngressClass traefik のみを監視
+            # Watch only IngressClass traefik
             - "--providers.kubernetesingress.ingressclass=traefik"
-            # API / ダッシュボード (診断用。本番では無効化推奨)
+            # API / dashboard (for diagnostics; disable in production)
             - "--api.insecure=true"
-            # /ping エンドポイントを有効化 (readinessProbe/livenessProbe で使用)
+            # Enable /ping endpoint (used by readinessProbe/livenessProbe)
             - "--ping=true"
-            # ログレベル (e2e デバッグ用)
+            # Log level (for e2e debugging)
             - "--log.level=INFO"
           ports:
             - name: web
@@ -188,7 +188,7 @@ spec:
 ---
 # ---------------------------------------------------------------------------
 # Service — LoadBalancer
-# B1 担当が LoadBalancer type に EXTERNAL-IP を付与する実装を行う前提。
+# Assumes the B1 implementation assigns EXTERNAL-IP to LoadBalancer type Services.
 # ---------------------------------------------------------------------------
 apiVersion: v1
 kind: Service
@@ -206,9 +206,9 @@ spec:
     - name: web
       port: 80
       targetPort: 80
-      # nodePort を固定: extraPortMappings.containerPort と一致させること。
-      # host port-forward (T5) は kanata が containerPort=30080 の Service を
-      # エンドポイント pod へ exec relay するため、この値が変わると cluster.yaml も更新要。
+      # Fixed nodePort: must match extraPortMappings.containerPort.
+      # For host port-forward (T5), kanata exec-relays the Service at containerPort=30080
+      # to the endpoint pod, so if this value changes, cluster.yaml must also be updated.
       nodePort: 30080
       protocol: TCP
     - name: websecure

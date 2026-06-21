@@ -1,27 +1,27 @@
 ---
-# bootstrap-token-rbac.yaml — kanata client CSR bootstrap の RBAC(経路 A: bootstrap token)
+# bootstrap-token-rbac.yaml — RBAC for kanata client CSR bootstrap (path A: bootstrap token)
 #
-# M12 で kanata が node identity を取得する流れ:
-#   1. kanata 起動時、bootstrap token(system:bootstrappers グループ)で apiserver に接続
-#   2. signerName=kubernetes.io/kube-apiserver-client-kubelet の CSR を提出
-#   3. kube-controller-manager の csrapprover が自動承認(system:bootstrappers 経由)
-#   4. node client cert を取得 → 以後は node identity で apiserver 接続
+# Flow for kanata to obtain node identity in M12:
+#   1. At startup, kanata connects to apiserver using a bootstrap token (group: system:bootstrappers)
+#   2. Submits a CSR with signerName=kubernetes.io/kube-apiserver-client-kubelet
+#   3. kube-controller-manager's csrapprover auto-approves it (via system:bootstrappers)
+#   4. Obtains the node client cert; subsequent connections to apiserver use node identity
 #
-# e2e での bootstrap token 発行手順(e2e-m12.sh T0 フェーズで実行):
+# How to issue a bootstrap token in e2e (run in the T0 phase of e2e-m12.sh):
 #   BOOTSTRAP_TOKEN=$(kubectl --context "$KUBE_CONTEXT" \
 #       exec kind-kanata-m10-control-plane -- kubeadm token create --ttl=0)
-#   # --bootstrap-token フラグ(または KANATA_BOOTSTRAP_TOKEN 環境変数)で kanata に渡す
+#   # pass to kanata via --bootstrap-token flag (or KANATA_BOOTSTRAP_TOKEN env var)
 #
-# 実機確認が必要な項目(W1/W2 — team-lead が検証フェーズで潰す):
-#   W1: csrapprover が client CSR を実際に自動承認するか
-#       → kubectl auth can-i create certificatesigningrequests \
+# Items requiring hardware verification (W1/W2 — to be resolved by team-lead in the verification phase):
+#   W1: whether csrapprover actually auto-approves client CSRs
+#       -> kubectl auth can-i create certificatesigningrequests \
 #            --as=system:bootstrap:<id> --as-group=system:bootstrappers
-#   W2: kubeadm token create が kind control-plane で使えるか
-#       → kubectl exec kind-kanata-m10-control-plane -- kubeadm token create --ttl=0
+#   W2: whether kubeadm token create works on the kind control-plane
+#       -> kubectl exec kind-kanata-m10-control-plane -- kubeadm token create --ttl=0
 
-# system:bootstrappers グループが client CSR を create できるようにする。
-# kubeadm ベースの kind クラスタには通常この ClusterRole が存在し、
-# ClusterRoleBinding も自動生成されるが、明示的に apply して存在を保証する(冪等)。
+# Allow the system:bootstrappers group to create client CSRs.
+# kubeadm-based kind clusters normally include this ClusterRole and its ClusterRoleBinding
+# auto-generated, but we apply it explicitly to guarantee its presence (idempotent).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:

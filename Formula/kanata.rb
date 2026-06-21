@@ -5,22 +5,22 @@ class Kanata < Formula
   version "0.1.0"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
-  # macOS 26 (Tahoe) 以降が必要
+  # Requires macOS 26 (Tahoe) or later
   depends_on macos: :tahoe
 
   def install
-    # Intel では動作しない
-    odie "kanata は Apple Silicon 専用です。Intel Mac では動作しません。" unless Hardware::CPU.arm?
+    # Does not run on Intel
+    odie "kanata requires Apple Silicon. It does not run on Intel Macs." unless Hardware::CPU.arm?
 
-    # バイナリを bin/ にインストール
+    # Install binary to bin/
     bin.install "bin/kanata"
 
-    # ランタイム依存物を share/kanata/ に配置
-    # tarball 内レイアウト(ADR §Decision-1): share/kanata/vm.entitlements として同梱済み
+    # Place runtime dependencies under share/kanata/
+    # Tarball layout (ADR §Decision-1): vm.entitlements is bundled as share/kanata/vm.entitlements
     (share/"kanata").mkpath
     (share/"kanata").install "share/kanata/vm.entitlements" => "vm.entitlements"
 
-    # kernel / nat-kernel / gw-image / probe をそのまま share/kanata/ 配下へ
+    # Copy kernel / nat-kernel / gw-image / probe directly under share/kanata/
     (share/"kanata/kernel").mkpath
     (share/"kanata/kernel").install "kernel/vmlinux"
 
@@ -33,7 +33,7 @@ class Kanata < Formula
     (share/"kanata/probe").mkpath
     (share/"kanata/probe").install "probe/kanata-probe"
 
-    # bin/kanata に ad-hoc 再署名(vm.entitlements 付き)
+    # Re-sign bin/kanata ad-hoc with vm.entitlements
     ["kanata"].each do |b|
       system "codesign", "--force", "--sign", "-",
              "--entitlements", (share/"kanata/vm.entitlements").to_s,
@@ -42,79 +42,79 @@ class Kanata < Formula
   end
 
   def post_install
-    # var/kanata/ 配下の作業ディレクトリを作成(既存は維持)
-    # plist の生成と launchd 登録は `kanata create cluster <name>` が行う(ADR-0021 §D-3)
+    # Create working directories under var/kanata/ (preserve any existing content)
+    # plist generation and launchd registration are handled by `kanata create cluster <name>` (ADR-0021 §D-3)
     (var/"kanata/artifacts").mkpath
     (var/"kanata/run").mkpath
   end
 
-  # `service do` ブロックは意図的に定義しない。
-  # 各クラスタの launchd plist は `kanata create cluster` 時に per-cluster パスへ生成される。
-  # `brew services` は採用しない(ADR-0021 §D-3)。
+  # The `service do` block is intentionally omitted.
+  # Each cluster's launchd plist is generated at its per-cluster path by `kanata create cluster`.
+  # `brew services` is not used (ADR-0021 §D-3).
 
   def caveats
     <<~EOS
-      kanata は macOS 26 (Tahoe) / Apple Silicon 専用です。他の環境では動作しません。
-      また、vmnet フレームワーク(仮想ネットワーク)を使用します。
+      kanata requires macOS 26 (Tahoe) and Apple Silicon. It does not run on other platforms.
+      It also uses the vmnet framework for virtual networking.
 
-      brew install はバイナリとランタイムリソースをインストールするのみです。
-      クラスタの作成・起動は `kanata create cluster` コマンドで明示的に行います。
+      brew install only installs the binary and runtime resources.
+      Clusters must be created and started explicitly with the `kanata create cluster` command.
 
-      --- クラスタの作成 ---
+      --- Creating a cluster ---
 
-      クラスタを作成するには以下を実行します:
+      To create a cluster, run:
 
         kanata create cluster <name>
 
-      例:
+      Examples:
         kanata create cluster dev
         kanata create cluster staging
 
-      クラスタ名は [a-z0-9-]、最大 63 文字、先頭・末尾はハイフン不可です。
+      Cluster names must match [a-z0-9-], be at most 63 characters, and must not start or end with a hyphen.
 
-      作成が完了すると launchd にプロセスが登録・起動され、
-      ~/.kube/config に context が非破壊追記されます(current-context は変更しません)。
+      Once created, the process is registered and started with launchd,
+      and the context is appended non-destructively to ~/.kube/config (current-context is not changed).
 
-      --- kubectl でクラスタを操作 ---
+      --- Managing clusters with kubectl ---
 
-      作成後は以下のコマンドでノード状態を確認できます:
+      After creation, check node status with:
 
         kubectl --context kanata-<name> get nodes
 
-      例:
+      Example:
         kubectl --context kanata-dev get nodes
 
-      context を既定にしたい場合:
+      To set a context as the default:
 
         kubectl config use-context kanata-<name>
 
-      注意: VM 起動とコントロールプレーンの初期化が完了するまで 1〜2 分かかります。
-      接続できない場合はしばらく待ってから再試行してください。
-      起動状況は /tmp/kanata-<name>.log で確認できます。
+      Note: VM startup and control plane initialization take 1-2 minutes.
+      If the connection fails, wait a moment and try again.
+      Check startup progress at /tmp/kanata-<name>.log.
 
-      --- クラスタの一覧・削除 ---
+      --- Listing and deleting clusters ---
 
-      クラスタの一覧を確認:
+      List clusters:
         kanata get clusters
 
-      クラスタを削除(launchd 登録解除 + 状態ディレクトリ削除):
+      Delete a cluster (unregisters from launchd and removes state directory):
         kanata delete cluster <name>
 
-      --- ログ・起動状態の確認 ---
+      --- Checking logs and status ---
 
-      ログの確認:
+      View logs:
         tail -f /tmp/kanata-<name>.log
 
-      起動状態の確認:
+      Check startup status:
         launchctl print gui/$(id -u)/io.kanata.kanata.<name>
 
-      --- アンインストール ---
+      --- Uninstalling ---
 
-      アンインストール前に全クラスタを削除してください:
+      Delete all clusters before uninstalling:
         kanata get clusters
-        kanata delete cluster <name>   # 各クラスタについて実行
+        kanata delete cluster <name>   # repeat for each cluster
 
-      その後:
+      Then:
         brew uninstall mazrean/tap/kanata
     EOS
   end

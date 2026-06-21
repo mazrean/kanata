@@ -1,17 +1,17 @@
-# kanata タグ駆動リリース workflow
+# kanata tag-driven release workflow
 #
-# 前提ランナー: self-hosted macOS 26 ARM64 + Docker Desktop
-#   GitHub-hosted ランナーには macOS 26 arm64 が提供されていないため self-hosted 必須。
-#   ランナーには以下が事前インストール済みであること:
+# Runner prerequisites: self-hosted macOS 26 ARM64 + Docker Desktop
+#   GitHub-hosted runners do not provide macOS 26 arm64, so a self-hosted runner is required.
+#   The runner must have the following pre-installed:
 #     - Xcode 26 (/Applications/Xcode26.app)
-#     - Docker Desktop (build-nat-kernel / build-gw-image が Docker に依存)
-#     - Swift 6.2+ (Xcode 26 付属)
-#     - GitHub CLI (gh) — release create に使用
+#     - Docker Desktop (build-nat-kernel / build-gw-image depend on Docker)
+#     - Swift 6.2+ (bundled with Xcode 26)
+#     - GitHub CLI (gh) — used for release create
 #
-# secrets 要件:
-#   - GITHUB_TOKEN: GitHub Release 作成・アセットアップロードに使用(自動提供)
-#   - vars.APP_ID / secrets.APP_PRIVATE_KEY: GitHub App token 取得に使用
-#       取得した token で kanata リリース作成・homebrew-tap への直 push を行う
+# Secrets requirements:
+#   - GITHUB_TOKEN: used for creating GitHub Releases and uploading assets (provided automatically)
+#   - vars.APP_ID / secrets.APP_PRIVATE_KEY: used to obtain a GitHub App token
+#       The token is used to create the kanata release and push directly to homebrew-tap
 
 name: Release
 
@@ -23,8 +23,8 @@ on:
 
 jobs:
   release:
-    # macOS 26 + Apple Silicon + Docker が必要なため self-hosted ランナーを使用する。
-    # GitHub-hosted の macos-15 相当は arm64 でも macOS 26 / Docker 未対応のため不可。
+    # macOS 26 + Apple Silicon + Docker are required, so a self-hosted runner is used.
+    # GitHub-hosted macos-15 equivalents do not support macOS 26 or Docker even on arm64.
     runs-on: [self-hosted, macOS, ARM64]
     environment: Release
 
@@ -35,10 +35,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # git describe に全履歴が必要
+          fetch-depth: 0 # full history required for git describe
 
       # -----------------------------------------------------------------------
-      # 2. バージョン取得
+      # 2. Resolve version
       # -----------------------------------------------------------------------
       - name: Resolve version
         id: version
@@ -49,7 +49,7 @@ jobs:
           echo "==> Release version: ${KANATA_VERSION}"
 
       # -----------------------------------------------------------------------
-      # 3. Xcode 26 を選択
+      # 3. Select Xcode 26
       # -----------------------------------------------------------------------
       - name: Select Xcode 26
         run: |
@@ -65,28 +65,27 @@ jobs:
           swift --version
 
       # -----------------------------------------------------------------------
-      # 4. バージョン埋め込みファイル生成(QA メンバーが generate-version ターゲットを用意)
+      # 4. Generate version file (generate-version target embeds the version)
       # -----------------------------------------------------------------------
       - name: Generate version file
         run: make generate-version KANATA_VERSION="${KANATA_VERSION}"
 
       # -----------------------------------------------------------------------
-      # 5. リリースビルド + 署名 + tarball 生成
-      #    - make release は以下を一括で実行する:
+      # 5. Release build + signing + tarball generation
+      #    - make release runs the following in one step:
       #        swift build -c release
-      #        make sign RELEASE=1  (RELEASE_DIR に対して codesign)
-      #        make build-nat-kernel  (Docker 必須)
-      #        make build-gw-image    (Docker 必須)
+      #        make sign RELEASE=1  (codesign against RELEASE_DIR)
+      #        make build-nat-kernel  (requires Docker)
+      #        make build-gw-image    (requires Docker)
       #        make build-kanata-probe
       #        make fetch-kernel
-      #        scripts/bundle.sh を内部で呼び出して tarball を生成
-      #    - Pkg メンバー(#3)が Makefile release ターゲットと scripts/bundle.sh を実装する。
+      #        scripts/bundle.sh is called internally to produce the tarball
       # -----------------------------------------------------------------------
       - name: Build and bundle (make release)
         run: make release KANATA_VERSION="${KANATA_VERSION}"
 
       # -----------------------------------------------------------------------
-      # 6. SHA-256 チェックサム生成
+      # 6. Generate SHA-256 checksum
       # -----------------------------------------------------------------------
       - name: Generate SHA-256 checksum
         run: |
@@ -106,8 +105,8 @@ jobs:
             homebrew-tap
 
       # -----------------------------------------------------------------------
-      # 7. GitHub Release 作成 + アセットアップロード
-      #    リポジトリ: mazrean/kanata
+      # 7. Create GitHub Release + upload assets
+      #    Repository: mazrean/kanata
       # -----------------------------------------------------------------------
       - name: Create GitHub Release
         env:
@@ -122,9 +121,9 @@ jobs:
             "${TARBALL}.sha256"
 
       # -----------------------------------------------------------------------
-      # 8. Homebrew tap 更新
-      #    mazrean/homebrew-tap の Formula/kanata.rb を新バージョンで main へ直 push する。
-      #    GitHub App token (vars.APP_ID / secrets.APP_PRIVATE_KEY) を使用。
+      # 8. Update Homebrew tap
+      #    Push the updated Formula/kanata.rb in mazrean/homebrew-tap directly to main.
+      #    Uses the GitHub App token (vars.APP_ID / secrets.APP_PRIVATE_KEY).
       # -----------------------------------------------------------------------
       - name: Update Homebrew tap formula
         env:
@@ -133,15 +132,15 @@ jobs:
           TARBALL="kanata-${KANATA_VERSION}-arm64-macos.tar.gz"
           SHA256=$(awk '{print $1}' "${TARBALL}.sha256")
 
-          # mazrean/homebrew-tap をクローン
+          # Clone mazrean/homebrew-tap
           gh repo clone mazrean/homebrew-tap /tmp/homebrew-tap -- --depth=1
 
           cd /tmp/homebrew-tap
 
-          # App token で push できるよう remote URL を書き換える
+          # Rewrite remote URL to allow pushing with the App token
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/mazrean/homebrew-tap.git"
 
-          # Formula/kanata.rb 内の url / sha256 / version を置換
+          # Replace url / sha256 / version in Formula/kanata.rb
           RELEASE_URL="https://github.com/mazrean/kanata/releases/download/${KANATA_VERSION}/${TARBALL}"
           sed -i '' \
             -e "s|url \".*\"|url \"${RELEASE_URL}\"|" \
@@ -153,7 +152,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Formula/kanata.rb
 
-          # 差分がある場合のみ commit & push(変更なし時の空コミット失敗を回避)
+          # Only commit & push if there are changes (avoids empty-commit failure when nothing changed)
           if ! git diff --quiet || ! git diff --staged --quiet; then
             git commit -m "Update kanata formula to ${KANATA_VERSION}"
             git push origin HEAD:main

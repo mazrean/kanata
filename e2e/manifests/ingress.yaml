@@ -1,14 +1,14 @@
 ---
-# ingress.yaml — Traefik Ingress e2e 検証ルール
+# ingress.yaml — Traefik Ingress e2e routing rules
 #
-# ingressClassName: traefik を指定して traefik.yaml の IngressClass を使用。
-# 2 種類のルーティングを 1 リソースに集約:
-#   1. host ベース  : whoami.test → whoami-foo (/ にフォールバック)
-#   2. path ベース  : routing.test/foo → whoami-foo
-#                     routing.test/bar → whoami-bar
+# Uses the IngressClass from traefik.yaml via ingressClassName: traefik.
+# Two routing types are combined in one resource:
+#   1. Host-based  : whoami.test -> whoami-foo (fallback to /)
+#   2. Path-based  : routing.test/foo -> whoami-foo
+#                    routing.test/bar -> whoami-bar
 #
-# 名前解決は実装しない。curl -H "Host: whoami.test" <EXTERNAL-IP> で検証する。
-# (e2e-ingress.sh T4 参照)
+# DNS resolution is not implemented. Verify with: curl -H "Host: whoami.test" <EXTERNAL-IP>
+# (see e2e-ingress.sh T4)
 
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -19,13 +19,13 @@ metadata:
     app.kubernetes.io/name: whoami-ingress
     app.kubernetes.io/part-of: kanata-ingress-e2e
   annotations:
-    # Traefik v3 では prefix strip が必要な場合に使用。
-    # /foo, /bar をそのままバックエンドに渡す (strip なし) 設定はデフォルト。
-    # StripPrefix が必要な場合は traefik.ingress.kubernetes.io/router.middlewares を追加。
+    # Used in Traefik v3 when prefix stripping is needed.
+    # By default, /foo and /bar are forwarded to the backend as-is (no stripping).
+    # Add traefik.ingress.kubernetes.io/router.middlewares if StripPrefix is required.
 spec:
   ingressClassName: traefik
   rules:
-    # ---- host ベースルーティング ----
+    # ---- host-based routing ----
     # curl -H "Host: whoami.test" http://<EXTERNAL-IP>/
     - host: whoami.test
       http:
@@ -37,9 +37,9 @@ spec:
                 name: whoami-foo
                 port:
                   number: 80
-    # ---- path ベースルーティング ----
-    # curl -H "Host: routing.test" http://<EXTERNAL-IP>/foo  → whoami-foo
-    # curl -H "Host: routing.test" http://<EXTERNAL-IP>/bar  → whoami-bar
+    # ---- path-based routing ----
+    # curl -H "Host: routing.test" http://<EXTERNAL-IP>/foo  -> whoami-foo
+    # curl -H "Host: routing.test" http://<EXTERNAL-IP>/bar  -> whoami-bar
     - host: routing.test
       http:
         paths:

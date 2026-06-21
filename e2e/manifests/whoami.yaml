@@ -1,14 +1,14 @@
 ---
-# whoami.yaml — Ingress e2e 検証バックエンド
+# whoami.yaml — backend for Ingress e2e verification
 #
-# whoami (traefik/whoami) はリクエストのヘッダ・パス・ホスト名をレスポンスに返すため
-# ルーティング先の判別が容易。2 サービス (whoami-foo / whoami-bar) を用意し
-# /foo → whoami-foo、/bar → whoami-bar のパスルーティングを検証する。
+# whoami (traefik/whoami) echoes request headers, path, and hostname in the response,
+# making it easy to identify routing targets. Two services (whoami-foo / whoami-bar) are
+# provided to verify path routing: /foo -> whoami-foo, /bar -> whoami-bar.
 #
-# image: traefik/whoami:v1.10.3 (linux/arm64 対応、2026-06-21 確認)
+# image: traefik/whoami:v1.10.3 (linux/arm64 support, verified 2026-06-21)
 
 # ---------------------------------------------------------------------------
-# whoami-foo Deployment + Service (/foo path 用)
+# whoami-foo Deployment + Service (for the /foo path)
 # ---------------------------------------------------------------------------
 apiVersion: apps/v1
 kind: Deployment
@@ -29,7 +29,7 @@ spec:
         app.kubernetes.io/name: whoami-foo
         app.kubernetes.io/part-of: kanata-ingress-e2e
     spec:
-      # kanata ノードは virtual-kubelet type。e2e-pod-pin.md 参照。
+      # kanata nodes are of type virtual-kubelet. See e2e-pod-pin.md.
       nodeSelector:
         type: virtual-kubelet
       tolerations:
@@ -38,13 +38,13 @@ spec:
           effect: NoSchedule
       containers:
         - name: whoami
-          # linux/arm64 マルチアーチ対応安定版タグ
+          # Multi-arch stable tag with linux/arm64 manifest
           image: traefik/whoami:v1.10.3
           ports:
             - containerPort: 80
               protocol: TCP
-          # /foo path に来たことを示すため環境変数でラベルを付与
-          # whoami はデフォルトで Hostname/IP/Request ヘッダをレスポンスに含む
+          # Label the instance via env var to identify it as the /foo path target.
+          # whoami includes Hostname/IP/request headers in its response by default.
           env:
             - name: WHOAMI_NAME
               value: "whoami-foo"
@@ -80,7 +80,7 @@ spec:
       protocol: TCP
 ---
 # ---------------------------------------------------------------------------
-# whoami-bar Deployment + Service (/bar path 用)
+# whoami-bar Deployment + Service (for the /bar path)
 # ---------------------------------------------------------------------------
 apiVersion: apps/v1
 kind: Deployment
@@ -101,7 +101,7 @@ spec:
         app.kubernetes.io/name: whoami-bar
         app.kubernetes.io/part-of: kanata-ingress-e2e
     spec:
-      # kanata ノードは virtual-kubelet type。e2e-pod-pin.md 参照。
+      # kanata nodes are of type virtual-kubelet. See e2e-pod-pin.md.
       nodeSelector:
         type: virtual-kubelet
       tolerations:
@@ -110,7 +110,7 @@ spec:
           effect: NoSchedule
       containers:
         - name: whoami
-          # linux/arm64 マルチアーチ対応安定版タグ
+          # Multi-arch stable tag with linux/arm64 manifest
           image: traefik/whoami:v1.10.3
           ports:
             - containerPort: 80
