@@ -1,28 +1,33 @@
 # Architecture Overview
 
 kanata is a Swift agent that joins a macOS (Apple Silicon) host as a Kubernetes worker node.
-Its defining characteristic is a 1-to-1 mapping: 1 Kubernetes Pod = 1 lightweight Linux VM (Apple Containerization framework).
+Its defining characteristic: **1 Kubernetes Pod = 1 lightweight Linux VM** (Apple Containerization framework).
+
+A single `kanata` binary hosts all components — node controllers, pod VMs, gateway VMs, and the
+Kubernetes control plane — with no separate helper daemons.
 
 ---
 
 ## Component Diagram
 
-### Single-node configuration (default when `--config` is omitted; backward-compatible)
+### Single-node configuration (default when `--config` is omitted)
 
 ```
   +---------------------------------------------------------------------+
   |  macOS host                                                         |
   |                                                                     |
   |  +--------------------------------------------------------------+   |
-  |  |  kanata (single shipped binary)                              |   |
+  |  |  kanata (single binary)                                      |   |
   |  |                                                              |   |
   |  |  KubeletServer  ---- 10250/HTTPS <-- apiserver              |   |
   |  |  NodeController -------------------> apiserver              |   |
   |  |  PodController  -------------------> apiserver              |   |
-  |  |  GatewayVM      --------------- GatewayVM PodShim           |   |
+  |  |  GatewayVM      --------------- GatewayVM PodShimService    |   |
   |  |  ControlPlane   -- manifest materialize                     |   |
   |  |  StaticPodSource-- fs watch                                 |   |
   |  |  VmnetSupport   -- VmnetNetwork ownership (in-process)      |   |
+  |  |  APIServerProxy -- 127.0.0.1:6443 exec tunnel               |   |
+  |  |  HostPortProxy  -- host port → NodePort exec relay          |   |
   |  |                                                              |   |
   |  |  +----------------------------------------------------------+   |
   |  |  |  PodHost (in-process)                                    |   |
@@ -35,9 +40,8 @@ Its defining characteristic is a 1-to-1 mapping: 1 Kubernetes Pod = 1 lightweigh
   |  |  |  |  Linux VM       |  |  Linux VM       |               |   |
   |  |  |  |  (Pod A)        |  |  (Pod B)        |               |   |
   |  |  |  +-----------------+  +-----------------+               |   |
-  |  |  +----------------------------------------------------------+   |
-  |  +--------------------------------------------------------------+   |
-  |                                                                     |
+  |  +----------------------------------------------------------+   |   |
+  +--------------------------------------------------------------+   |   |
   +---------------------------------------------------------------------+
 
   +---------------------------+
@@ -50,61 +54,69 @@ Its defining characteristic is a 1-to-1 mapping: 1 Kubernetes Pod = 1 lightweigh
   +---------------------------+
 ```
 
-### Multi-node configuration (ADR-0023 / `kanata create cluster <name> --config cluster.yaml`)
+### Multi-node configuration (`kanata create cluster <name> --config cluster.yaml`)
 
-Multiple logical nodes are hosted within the same cluster using a single process and a single vmnet network.
+Multiple logical nodes can be hosted inside a single cluster process using one vmnet network.
 
 ```
-  run-node process (1 cluster)
+  kanata process (1 cluster)
   |
   +- [shared] VmnetNetworkOwner ------- 1 vmnet network (1 reservation)
-  +- [shared] PodRuntimeImpl ---------- holds all node pod/gateway VMs in a shared IP pool
+  +- [shared] PodRuntimeImpl ---------- all node pod/gateway VMs in a shared IP pool
   +- [shared] APIServerProxy ---------- 127.0.0.1:6443 --> apiserver
   +- [shared] ControlPlaneStaticPods + StaticPodSource -- CP manifests (host node only)
   +- [shared] PKI / CSR / kubeconfig
   |
   +- [node: <host> (control-plane)]
   |     NodeController + PodController + KubeletServer(:base) + GatewayVM(.5)
+  |     ServiceStatusReconciler (LoadBalancer VIPs consolidated here)
   +- [node: <cluster>-worker (worker)]
   |     NodeController + PodController + KubeletServer(:base+1) + GatewayVM(.6)
   +- [node: <cluster>-worker2 (worker)]
         NodeController + PodController + KubeletServer(:base+2) + GatewayVM(.7)
 ```
 
-- A single process with a single vmnet reservation still shows multiple nodes in `kubectl get nodes`.
+- A single process with one vmnet reservation presents as multiple nodes in `kubectl get nodes`.
 - Nodes are distinguished by `daemonEndpoints.kubeletEndpoint.Port` (per-node port, same host IP).
-- Each node has its own independent `GatewayVM` (UID=`kanata-gateway-<node>`).
-- `ServiceProxyController` watches Service/EndpointSlice with a single informer and fans out nft rulesets to N GatewayVMs.
-- When `--config` is omitted, single-node mode is used (backward-compatible).
+- Each node has its own `GatewayVM` (UID: `kanata-gateway-<nodeName>`).
+- `ServiceProxyController` uses a single informer set and fans nft rulesets out to N GatewayVMs.
 
-Details: [../adr/0023-virtual-multi-node.md](../adr/0023-virtual-multi-node.md)
+See: [../adr/0023-virtual-multi-node.md](../adr/0023-virtual-multi-node.md)
 
 ---
 
-### IP Plan (within the vmnet subnet)
+## IP Plan (within the vmnet /24 subnet per cluster)
 
-Assignment rules common to both single-node and multi-node:
+Each cluster is assigned a `/24` from `192.168.100.0`–`192.168.199.0` by `SubnetAllocator`.
+Within that subnet, addresses are assigned as follows:
 
 | Address | Purpose |
 |---|---|
 | `podSubnet.1` | vmnet host bridge |
-| `podSubnet.2` | kube-apiserver (static pod fixed IP) |
-| `podSubnet.3` | etcd (static pod fixed IP) |
-| `podSubnet.4` | CoreDNS (static pod fixed IP) |
-| `podSubnet.5` | Host node GatewayVM |
+| `podSubnet.2` | kube-apiserver static pod (fixed) |
+| `podSubnet.3` | etcd static pod (fixed) |
+| `podSubnet.4` | CoreDNS static pod (fixed) |
+| `podSubnet.5` | Host node (control-plane) GatewayVM |
 | `podSubnet.6` | worker1 GatewayVM (multi-node only) |
 | `podSubnet.7` | worker2 GatewayVM (multi-node only) |
-| `podSubnet.(5+N)–.254` | Dynamic IP pool for regular pods |
+| `podSubnet.(5+N)`–`.199` | Dynamic pod IP pool (N = number of nodes) |
+| `podSubnet.200`–`.250` | LoadBalancer VIP pool (51 addresses, default) |
+| controller-manager / scheduler | Dynamic IPs from the pod pool |
 
-Each pod's default route points to its node's GatewayVM IP. The GatewayVM handles ip_forward + masquerade, forwarding traffic via `podSubnet.1` (vmnet host bridge) → macOS vmnet NAT → internet.
+Each pod's default route points to its node's GatewayVM IP. The GatewayVM performs
+`ip_forward` + masquerade, forwarding traffic via `podSubnet.1` (vmnet host bridge) →
+macOS vmnet NAT → internet.
+
+LoadBalancer VIP pool boundaries are configurable per cluster via
+`ClusterDescriptor.loadBalancerVIPStart/End`. The default range (`.200`–`.250`) is backward-compatible.
 
 ---
 
 ## Pod Hosting: in-process PodHost
 
-Pod VM lifecycle management is handled in-process by `PodShimService` in the `PodHost` module.
-No separate process is spawned. `VZVirtualMachine`, `VmnetNetwork`, and `LinuxPod` are all
-owned within the `kanata` process.
+Pod VM lifecycle management is handled entirely in-process by `PodShimService` in the `PodHost` module.
+No separate process is spawned. `VZVirtualMachine`, `VmnetNetwork`, and `LinuxPod` are all owned
+within the `kanata` process.
 
 ```
 kanata process
@@ -117,24 +129,27 @@ kanata process
 PodRuntime <-- loopback UDS gRPC (KanataShimAPI / shim.proto) --> PodShimService
 ```
 
-IPC is gRPC over a Unix Domain Socket (`PodShim` service: `shim.proto`). Loopback only.
+IPC between `PodRuntime` and each `PodShimService` is gRPC over a Unix Domain Socket
+(`KanataShimAPI` service, defined in `shim.proto`). The socket is loopback-only.
 Socket path: `/tmp/kanata-shim-<pod-uid>.sock`.
 
-vmnet network ownership is held directly by the `VmnetSupport` module within the `kanata` process.
-No external daemons or XPC are used (M23 Stage A).
+`VmnetSupport` holds vmnet network ownership directly within the `kanata` process.
+No external daemons or XPC are involved. One vmnet reservation covers all pods and gateway VMs
+in the entire cluster process.
 
-Details: [../adr/0004-shim-process-per-pod.md](../adr/0004-shim-process-per-pod.md)
+See: [../adr/0004-shim-process-per-pod.md](../adr/0004-shim-process-per-pod.md),
+[../adr/0022-vmnet-pod-host-consolidation.md](../adr/0022-vmnet-pod-host-consolidation.md)
 
 ---
 
-## kubelet API Data Flow
+## kubelet API Data Flows
 
 ### Node Registration / Lease
 
 ```
 kanata startup
   |
-  +- bootstrap mode on --> ClientCSRBootstrapper
+  +- bootstrap mode --> ClientCSRBootstrapper
   |     connects to apiserver with bootstrap token
   |     --> submits client CSR (CN=system:node:<name>, O=system:nodes)
   |     --> obtains node client cert
@@ -148,14 +163,14 @@ kanata startup
         (default 10s interval)
 ```
 
-Node Status updates (CPU / memory allocatable, Ready condition) are performed via `RawRestClient` as raw JSON PUT
-because SwiftkubeModel does not have the `declaredFeatures` field.
+Node status updates (CPU/memory allocatable, Ready condition) are sent via `RawRestClient`
+as raw JSON PUT because `SwiftkubeModel` lacks the `declaredFeatures` field.
 
-Details: [../adr/0013-node-identity-kubelet-bootstrap.md](../adr/0013-node-identity-kubelet-bootstrap.md)
+See: [../adr/0013-node-identity-kubelet-bootstrap.md](../adr/0013-node-identity-kubelet-bootstrap.md)
 
 ---
 
-### Pod reconcile
+### Pod Reconcile
 
 ```
 apiserver
@@ -171,22 +186,31 @@ PodController.workQueue
   +- supported Pod --> PodRuntime
         |
         +- ADDED: startPod()
-        |     IP assignment --> shim spawn --> CreatePod RPC --> VM boot
+        |     IP assignment --> CreatePod RPC --> VM boot
         |     --> Pod status: Running
         |
         +- DELETED: stopPod()
-              StopPod RPC --> shim stops the VM
+              StopPod RPC --> VM stopped
 ```
 
-Events from `StaticPodSource` (static Pods) also flow into the same `PodController` work queue.
-Static Pods are identified by the `kanata.io/static-pod: "true"` annotation
-and receive a fixed IP via the `kanata.io/static-pod-ip` annotation.
+Events from `StaticPodSource` (static Pods) flow into the same `PodController` work queue.
+Static Pods are identified by the `kanata.io/static-pod: "true"` annotation and receive a
+fixed IP via the `kanata.io/static-pod-ip` annotation.
 
-Details: [../adr/0014-static-pods-and-self-hosted-control-plane.md](../adr/0014-static-pods-and-self-hosted-control-plane.md)
+See: [../adr/0014-static-pods-and-self-hosted-control-plane.md](../adr/0014-static-pods-and-self-hosted-control-plane.md)
 
 ---
 
-### logs
+### Logs
+
+Container stdout and stderr are written to a CRI log file on the host at startup time by
+`CRILogFile` (`Sources/PodHost/CRILogWriter.swift`). The Apple Containerization
+`LinuxContainer` process configuration accepts `Writer` objects for stdout and stderr;
+`CRIStreamWriter` adapters are set there. Each write call formats an entry in the standard
+CRI log line format (`<RFC3339Nano> <stream> <tag> <message>`) and appends it to the file.
+Log files are rotated when they exceed 10 MB (keeping one previous generation).
+
+`kubectl logs` hits the kubelet endpoint, and `LogReader` serves the file content:
 
 ```
 kubectl logs <pod>
@@ -195,8 +219,9 @@ kubectl logs <pod>
 KubeletServer (Hummingbird HTTPS)
   |
   +- LogReader
-        shim socket --> Statistics / log retrieval from PodRuntime
-        (CRI log format: <run-dir>/pods/<uid>/logs/<container>.log)
+        reads CRI log file: <run-dir>/pods/<uid>/logs/<container>.log
+        (written by CRILogWriter at container startup; file is pre-created even for
+         containers that produce no output, so kubectl logs returns an empty 200)
 ```
 
 ---
@@ -205,7 +230,7 @@ KubeletServer (Hummingbird HTTPS)
 
 ```
 kubectl exec -it <pod> -- <cmd>
-  | GET /exec/{ns}/{pod}/{container} (WebSocket v5.channel.k8s.io)
+  | GET /exec/{ns}/{pod}/{container}  (WebSocket v5.channel.k8s.io)
   v
 KubeletServer
   | WebSocket upgrade (HummingbirdWebSocket)
@@ -214,110 +239,220 @@ KubeletServer
   +- PeerCertCaptureTLSChannel / PeerCertCaptureHandler --> mTLS peer cert capture
   |
   +- ExecRunner
-        kanata --> PodRuntime --> shim Exec RPC (streaming bidi gRPC)
+        PodRuntime --> shim Exec RPC (streaming bidi gRPC)
         --> vminitd CreateProcess in VM --> pty / pipes
 ```
 
-kanata implements only WebSocket `v5.channel.k8s.io` and does not implement SPDY.
-Requires K8s 1.36+ (KEP-4006 Phase 2). Details: [../adr/0003-k8s-1.36-websocket-exec-only.md](../adr/0003-k8s-1.36-websocket-exec-only.md)
+kanata implements only WebSocket `v5.channel.k8s.io`. SPDY is not supported.
+Requires Kubernetes 1.36+ (KEP-4006 Phase 2).
+
+See: [../adr/0003-k8s-1.36-websocket-exec-only.md](../adr/0003-k8s-1.36-websocket-exec-only.md)
 
 ---
 
-## Gateway VM and Service / DNS
+## Gateway VM and Networking
 
-GatewayVM handles DNAT for ClusterIP Services and cluster DNS for Pods.
-In a multi-node configuration, one GatewayVM instance exists per node,
-and `ServiceProxyController` fans out nft rulesets from a single informer to N GatewayVMs.
+Each GatewayVM is a lightweight Linux VM that owns its node's network plane: pod-to-internet
+traffic, cluster DNS, and Service DNAT rules. In multi-node configurations, one GatewayVM
+exists per node; `ServiceProxyController` fans rulesets from a single informer to all of them.
 
 ```
-ServiceProxyController (shared informer)
+ServiceProxyController (single informer set per cluster)
   |
-  +- ServiceInformer / EndpointSliceInformer --> apiserver watch (1 set per cluster)
+  +- ServiceInformer / EndpointSliceInformer --> apiserver watch
   |
   +- fan-out to N GatewayVMs
         +- GatewayVM[host]    (UID=kanata-gateway-<host>,    IP=podSubnet.5)
-        +- GatewayVM[worker]  (UID=kanata-gateway-<worker>,  IP=podSubnet.6)  <- multi-node only
-        +- GatewayVM[worker2] (UID=kanata-gateway-<worker2>, IP=podSubnet.7)  <- multi-node only
+        +- GatewayVM[worker]  (UID=kanata-gateway-<worker>,  IP=podSubnet.6)  [multi-node]
+        +- GatewayVM[worker2] (UID=kanata-gateway-<worker2>, IP=podSubnet.7)  [multi-node]
 
 Each GatewayVM:
   +- ProxyReconciler
-  |     generates nft ruleset --> applyNftRuleset()
+  |     builds nft ruleset --> applyNftRuleset()
   |     --> shim Exec RPC --> gw container --> nft -f - --> VM root netns
   |
-  +- DnsZoneReconciler  (handled by the host node GatewayVM only)
+  +- DnsZoneReconciler  (host-node GatewayVM only)
         generates hosts file --> applyDNSZone()
         --> atomic write to <runDir>/coredns/cluster.hosts
         --> synced to CoreDNS static pod VM via virtiofs --> hosts plugin auto-reload
 ```
 
-The gateway VM container (`gw`) shares the VM root netns because `LinuxContainer` does not isolate the network namespace.
-`execInContainer` can apply nft rules directly to the VM root netns.
+The gateway VM container (`gw`) shares the VM root network namespace (Apple Containerization
+`LinuxContainer` does not isolate the network namespace), so `execInContainer` can apply nft
+rules directly.
 
-GatewayVM UID is `"kanata-gateway"` in single-node mode and `"kanata-gateway-<nodeName>"` in multi-node mode.
-The gateway VM's own default route points to `podSubnet.1` (vmnet host bridge).
-Regular pods' default routes point to their node's GatewayVM IP; the GatewayVM handles masquerade to the internet.
-If a GatewayVM stops, pod networking on that node ceases to function (an accepted trade-off for development use).
+GatewayVM UID is `"kanata-gateway"` in single-node mode and `"kanata-gateway-<nodeName>"` in
+multi-node mode. If a GatewayVM stops, pod networking on that node ceases to function (an
+accepted trade-off for a development tool).
 
-CoreDNS has been relocated from inside the GatewayVM to a CP static pod (`podSubnet.4`) since M18.
-Details: [../adr/0011-gateway-vm-netns-and-control-protocol.md](../adr/0011-gateway-vm-netns-and-control-protocol.md)
+CoreDNS runs as a control-plane static pod at `podSubnet.4`, not inside the GatewayVM.
+
+See: [../adr/0011-gateway-vm-netns-and-control-protocol.md](../adr/0011-gateway-vm-netns-and-control-protocol.md),
+[../adr/0016-coredns-static-pod.md](../adr/0016-coredns-static-pod.md)
 
 ---
 
-## Static Pods and Self-Hosted Control Plane (ADR-0014)
+## Service Exposure and Ingress
 
-kanata starts CP static pod manifests from a Resource Bundle by default.
+kanata supports all four Kubernetes Service types plus Ingress. Components are split across
+the GatewayVM and the host-side proxy layer.
+
+### ClusterIP and NodePort
+
+`ServiceProxyController` and `ProxyReconciler` manage nft DNAT rules inside each GatewayVM.
+
+```
+Service / EndpointSlice watch
+  |
+  v
+ProxyReconciler (per GatewayVM)
+  |
+  +- ClusterIP: ip daddr <clusterIP> dport <port> ct state new dnat to <endpoint>:<targetPort>
+  +- NodePort:  fib daddr type local tcp dport <nodePort> ct state new dnat to <endpoint>:<targetPort>
+  |             (fib daddr type local limits matching to the node's own addresses,
+  |              preventing the rule from hijacking traffic on other nodes)
+  +- LoadBalancer: same as NodePort + VIP DNAT (see below)
+```
+
+### LoadBalancer
+
+`ServiceStatusReconciler` (`Sources/GatewayVM/ServiceStatusReconciler.swift`) acts as the
+cloud controller equivalent:
+
+1. Watches Service events via `ServiceInformer`.
+2. When a `type=LoadBalancer` Service appears without `status.loadBalancer.ingress`, allocates
+   an unused VIP from `VIPAllocator` (pool: `podSubnet.200`–`podSubnet.250` by default).
+3. Writes the VIP back via `PATCH /api/v1/namespaces/<ns>/services/<name>/status`
+   (`application/strategic-merge-patch+json`). Retries on 409 Conflict up to 5 times.
+4. On Service deletion, releases the VIP back to the pool.
+5. Notifies the control-plane GatewayVM via `onVIPsChanged` → `applyVirtualIPs`, which runs
+   `ip addr add/del <VIP>/32 dev eth0` on the control-plane gateway (`.5`) only. Consolidating
+   VIPs on one gateway avoids L2 ARP conflicts.
+
+`ProxyReconciler` then generates DNAT rules for the VIP addresses alongside ClusterIP/NodePort rules.
+
+### Ingress
+
+Ingress resources are served by **Traefik**, deployed as a standard in-cluster Deployment with
+a `type=LoadBalancer` Service. The LoadBalancer VIP mechanism above gives Traefik its external IP.
+Traefik was chosen because it requires no `ValidatingWebhookConfiguration` (ingress-nginx was ruled
+out for that reason).
+
+DNS resolution for Ingress FQDNs is out of scope. Users can reach Ingress via:
+
+| Method | Example |
+|---|---|
+| Direct Host header | `curl -H 'Host: example.com' http://<EXTERNAL-IP>/` |
+| Manual `/etc/hosts` entry | `192.168.210.200 example.com` |
+| `extraPortMappings` + localhost | `http://127.0.0.1:8080/` |
+
+### Host Port-Forward (extraPortMappings)
+
+`HostPortProxy` (`Sources/kanata/Proxy/HostPortProxy.swift`) provides a reliable path from the
+macOS host to a NodePort when direct host → VM IP reachability cannot be guaranteed. It is
+equivalent to kind's `extraPortMappings`.
+
+```
+macOS host client
+  |
+  TCP connect to listenAddress:hostPort
+  v
+HostPortProxy (listen socket on macOS host)
+  |
+  +- resolve Service by matching nodePort == containerPort
+  +- resolve Ready EndpointSlice → pod IP → pod UID + container name
+  +- exec kanata-probe portforward --host 127.0.0.1 --port <targetPort>
+     inside the pod VM (no direct IP reachability needed)
+  +- bidirectional relay: host client <-> exec stdin/stdout
+```
+
+`containerPort` in `extraPortMappings` is the Service's `nodePort` number, not a container port.
+Only TCP is supported; UDP/SCTP entries are skipped.
+
+```yaml
+# cluster.yaml extraPortMappings example
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080   # nodePort number
+        hostPort: 8080         # port on macOS host
+        protocol: TCP
+        listenAddress: 127.0.0.1
+```
+
+### APIServerProxy
+
+`APIServerProxy` (`Sources/kanata/Proxy/APIServerProxy.swift`) listens on `127.0.0.1:6443` and
+tunnels kubectl traffic to kube-apiserver using the same exec-based relay pattern. Because vmnet
+SHARED mode does not assign an IP to `vmenet0` on the macOS host, a direct TCP connect to
+the apiserver VM IP fails with `EHOSTUNREACH`; the exec tunnel bypasses that.
+
+See: [../adr/0024-ingress.md](../adr/0024-ingress.md)
+
+---
+
+## Static Pods and Self-Hosted Control Plane
+
+kanata starts the Kubernetes control plane as static pods materialized from a Resource Bundle
+embedded in the binary.
 
 ```
 kanata startup
   |
   +- ControlPlaneStaticPods.materialize()
   |     loads control-plane/*.yaml from Bundle.module
-  |     substitutes tokens such as {{CP_APISERVER_IP}}
+  |     substitutes tokens (e.g. {{CP_APISERVER_IP}})
   |     --> writes to --cp-manifest-dir (default: ~/.kanata/static-pods)
   |
   +- StaticPodSource
         watches manifest directory --> supplies Pod events to PodController
-        --> etcd / kube-apiserver / kube-controller-manager / kube-scheduler start as VMs
+        --> etcd / kube-apiserver / kube-controller-manager / kube-scheduler
+            and CoreDNS start as VMs
 ```
 
-IP assignments for CP components:
+Components and their IP assignments:
 
-| Component | Fixed IP |
+| Component | IP |
 |---|---|
-| vmnet host bridge | `podSubnet.1` |
-| kube-apiserver | `podSubnet.2` |
-| etcd | `podSubnet.3` |
-| CoreDNS | `podSubnet.4` |
-| Host node GatewayVM | `podSubnet.5` |
-| controller-manager / scheduler | Dynamic (`.8`–`.254`; shifted back by the number of worker GatewayVMs in multi-node mode) |
+| kube-apiserver | `podSubnet.2` (fixed) |
+| etcd | `podSubnet.3` (fixed) |
+| CoreDNS | `podSubnet.4` (fixed) |
+| kube-controller-manager | Dynamic (pod pool) |
+| kube-scheduler | Dynamic (pod pool) |
 
-PKI/kubeconfig generation is handled by `e2e/cp-bootstrap.sh` (openssl dependency). Manifest generation is embedded in the binary.
+PKI and kubeconfig generation is handled at cluster creation time. Manifests are embedded in
+the binary and written to disk at startup.
 
----
-
-## Pod Substrate: LinuxPod (ADR-0006)
-
-Each Pod runs on top of Apple Containerization's `LinuxPod`.
-Because `LinuxPod` has no per-container restart API, the entire VM is restarted when a container dies
-(Alternative A). This matches Kubernetes semantics of "rootfs reset on restart."
-
-Details: [../adr/0006-linuxpod-as-pod-substrate.md](../adr/0006-linuxpod-as-pod-substrate.md)
+See: [../adr/0014-static-pods-and-self-hosted-control-plane.md](../adr/0014-static-pods-and-self-hosted-control-plane.md),
+[../adr/0016-coredns-static-pod.md](../adr/0016-coredns-static-pod.md)
 
 ---
 
-## vmnet and Network Ownership (ADR-0008 / M23)
+## Pod Substrate: LinuxPod
 
-vmnet's `VmnetNetwork` cannot be shared across processes.
-Since M23 Stage A, the `VmnetSupport` module holds ownership directly within the `kanata` process.
-No external daemons or XPC are needed.
+Each Pod runs on top of Apple Containerization's `LinuxPod`. Because `LinuxPod` has no
+per-container restart API, kanata restarts the entire VM when a container exits. This matches
+the Kubernetes "rootfs reset on restart" semantic.
+
+See: [../adr/0006-linuxpod-as-pod-substrate.md](../adr/0006-linuxpod-as-pod-substrate.md)
+
+---
+
+## vmnet and Network Ownership
+
+`vmnet`'s `VmnetNetwork` cannot be shared across OS processes. `VmnetSupport` holds ownership
+directly within the `kanata` process, so the entire cluster — all pod VMs and gateway VMs —
+shares one vmnet reservation. No external daemons or XPC services are needed.
 
 ```
 kanata process
   VmnetSupport (VmnetNetworkOwner)
-    VmnetNetwork ownership (vmnet framework in-process link)
+    VmnetNetwork (in-process vmnet framework link)
       |
-      +- Each PodShimService in PodHost references VmnetNetwork and passes it to the VM
+      +- GatewayVM PodShimService
+      +- Each PodShimService in PodHost
+           (VmnetNetwork reference passed to each VM at creation)
 ```
 
-Per cluster, vmnet reservation is just one (for the single kanata process).
-Details: [../adr/0022-vmnet-ownership-in-process.md](../adr/0022-vmnet-ownership-in-process.md) (ADR-0022)
+See: [../adr/0008-network-ownership.md](../adr/0008-network-ownership.md),
+[../adr/0022-vmnet-pod-host-consolidation.md](../adr/0022-vmnet-pod-host-consolidation.md)

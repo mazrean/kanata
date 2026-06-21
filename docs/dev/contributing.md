@@ -1,8 +1,106 @@
 # Contribution Guide
 
+## Everyday PR Workflow
+
+### 1. Branch
+
+Branch from `main`. The observed naming patterns in the repo are:
+
+- `m<N>-<kebab-case-description>` — the historical convention (e.g., `m18-coredns-staticpod`)
+- `feat/<kebab-case-description>` — for self-contained feature work (e.g., `feat/overlay-ecmp`)
+- `fix/<kebab-case-description>` — for bug fixes (e.g., `fix/bootout-output-suppress`)
+- `cleanup/<kebab-case-description>` — for housekeeping / dead-code removal
+
+Use whichever pattern fits. The milestone-prefix style is still common in this repo but is not required.
+
+### 2. Build and Test
+
+See [Build and Test](./build-and-test.md) and [Getting Started](./getting-started.md) for the full build setup. The short version:
+
+```bash
+make build    # builds and signs all binaries
+make test     # runs unit + integration tests
+```
+
+Run `make test` rather than `swift test` directly — the Makefile handles the `DEVELOPER_DIR` and `Testing.framework` path automatically.
+
+### 3. Commit Messages
+
+Recent commits in this repo follow [Conventional Commits](https://www.conventionalcommits.org/) style. Verified from `git log`:
+
+```
+docs(user): rewrite README and user guide as user-facing docs
+i18n(test): translate test comments and display names to English
+i18n(src): translate source comments and string literals to English
+fix(launchd): suppress launchctl bootout output on cluster create
+cleanup: remove legacy shim/netd paths and dead code
+```
+
+Format: `<type>(<scope>): <short description>`
+
+- **type** — `feat`, `fix`, `docs`, `test`, `build`, `cleanup`, `refactor`, `i18n`, `chore`, etc.
+- **scope** — optional; name the subsystem (e.g., `launchd`, `user`, `src`)
+- **description** — imperative, lowercase, no trailing period
+- Append `(ADR-XXXX)` in the body or subject when the commit implements or references a specific ADR
+
+Older commits used `M<N>: <description>` (milestone-prefix style). Either form is understood by the team, but new commits should prefer the Conventional Commits style.
+
+### 4. Pull Request
+
+Open a PR against `main`. In the description:
+
+- Summarise what changed and why
+- Reference any related ADR (e.g., `Implements ADR-0024`)
+- Reference any spike report that informed the change (e.g., `See docs/spikes/`)
+- List manual verification steps if the change touches networking, VM lifecycle, or control-plane startup
+
+---
+
+## Toolchain Notes
+
+Full setup instructions are in [Build and Test](./build-and-test.md). The quick facts:
+
+### Xcode / CLT
+
+- **Reference toolchain:** Xcode 26 with Swift 6.2+
+  - The Makefile enforces Swift 6.2+ (`check-toolchain` target will error if the requirement is not met)
+  - The comment at the top of `Makefile` reads "Xcode 26.5 (Swift 6.3 + macOS 26 SDK)" but the enforced floor is 6.2
+- **CLT-only alternative:** CLT 26.5 works; pass `DEVELOPER_DIR=/Library/Developer/CommandLineTools` as an environment variable. `make test` handles the `Testing.framework` search path automatically when `DEVELOPER_DIR` is set.
+- In environments with multiple Xcode installs, select explicitly:
+
+  ```bash
+  sudo xcode-select -s /Applications/Xcode26.app
+  ```
+
+### mise
+
+Tool versions are pinned in `.mise.toml`. `make bootstrap` runs `mise install` automatically.
+
+| Tool    | Version |
+|---------|---------|
+| kind    | 0.32.0  |
+| kubectl | 1.36.1  |
+| protoc  | 31.0    |
+| go      | 1.26.4  |
+
+### Code Signing
+
+Only two binaries require VM entitlements (`signing/vm.entitlements`):
+
+- `kanata`
+- `spike-m23-vmnet-census`
+
+These are listed in the `VM_BINARIES` variable in `Makefile`. `make build` calls `make sign` automatically, so you do not need to invoke signing manually.
+
+### Release CI
+
+The tag-driven release workflow (`.github/workflows/release.yml`) requires a **self-hosted macOS 26 ARM64 + Docker Desktop** runner. GitHub-hosted runners do not support macOS 26 or Docker and cannot run this workflow.
+
+---
+
 ## ADR Process
 
-Significant architectural decisions are recorded as ADRs (Architecture Decision Records) in `docs/adr/`.
+Significant architectural decisions are recorded as Architecture Decision Records (ADRs) in `docs/adr/`.
 
 ### Writing an ADR
 
@@ -13,7 +111,7 @@ Template: `docs/adr/template.md`
 
 - Status: Draft / Accepted / Deprecated / Superseded by ADR-XXXX
 - Date: YYYY-MM-DD
-- Deciders: (assignees / approvers)
+- Deciders: (owner / approver)
 
 ## Context
 
@@ -21,112 +119,54 @@ Background, constraints, and problem statement for the decision.
 
 ## Decision
 
-The chosen option and its rationale.
+The chosen approach and its rationale.
 
 ## Consequences
 
-Effects, trade-offs, and future constraints introduced by the decision.
+Effects, trade-offs, and future constraints introduced by this decision.
 ```
 
-### Numbering and Acceptance Flow
+### Numbering
 
-1. Number sequentially after the highest existing ADR (e.g., if the current maximum is `0016`, the next is `0017`)
-2. New ADRs start with Status `Draft`
-3. Update to `Accepted` after implementation, spike verification, and review
-4. When overriding an existing decision, update the old ADR to `Superseded by ADR-XXXX` and create a new one
-5. File name: `NNNN-<kebab-case-title>.md`
+Number sequentially after the highest existing ADR. **Note:** ADR numbers 0018, 0019, and 0020 were never assigned — the sequence jumps directly from 0017 to 0021. This is intentional; do not create files for 0018–0020.
+
+File name format: `NNNN-<kebab-case-title>.md`
+
+### Acceptance Flow
+
+1. New ADRs start with `Status: Draft`
+2. Update to `Accepted` after implementation, spike verification (if applicable), and review
+3. When a decision is reversed or replaced, update the old ADR to `Superseded by ADR-XXXX` and create a new ADR
+4. Deprecated decisions (abandoned without replacement) use `Status: Deprecated`
 
 ---
 
 ## Spike / Experimental Code Conventions
 
-Based on ADR-0007.
+Spikes are short-lived experiments that inform an ADR decision. This process is governed by ADR-0007 and is relatively rare.
 
 ### Code Placement
 
-- Spike executable targets go under `Sources/spikes/<name>/`
-- Utilities shared across spikes go in `Sources/spikes/SpikeSupport/`; each target depends on it
+- Spike executable targets live under `Sources/spikes/<name>/`
+- Utilities shared across spikes go in `Sources/spikes/SpikeSupport/`; each spike target may depend on it
 - `Package.swift` target names follow the format `spike-s<N>-<slug>` (e.g., `spike-s3-exec-server`)
-- Spike code is deleted after its corresponding ADR is Accepted; the deletion PR must reference the ADR number
-- `SpikeSupport` must not depend on production code (reverse dependency from production code to spikes is prohibited)
+- `SpikeSupport` must not depend on production code (no reverse dependency from production targets into spikes)
+- Spike code is deleted after its governing ADR is Accepted; the deletion PR must reference the ADR number
 
-### Spike Report Format
+### Spike Report
 
-Record spike results in `docs/spikes/NN-<name>.md`. Required sections:
+Record results in `docs/spikes/NN-<name>.md`. Required sections:
 
 1. **GO / NO-GO verdict** — whether the success condition was met and why
-2. **Measurements** — quantitative data such as boot time, RTT, and memory footprint
+2. **Measurements** — quantitative data (boot time, RTT, memory, etc.)
 3. **Reproduction steps** — command sequence from `make spike-sN` to result verification
-4. **Open questions** — newly identified unknowns and references to the next spike number or milestone
+4. **Open questions** — newly identified unknowns and pointers to the next step
 
-Only record facts that were actually executed. Do not mark unexecuted items as PASS. Label estimates, logical reasoning, or "probably works" conclusions as "unverified."
+Only record what was actually executed. Label unexecuted items, estimates, or "probably works" conclusions as "unverified."
 
-### Makefile Targets
+### Makefile Target
 
-Each spike has a target runnable via `make spike-s<N>`. Use exit code to signal GO (0) / NO-GO (non-zero).
-
----
-
-## Branch and Commit Conventions
-
-### Branch Naming
-
-Looking at the git log, branches are cut per milestone:
-
-```
-m18-coredns-staticpod
-```
-
-Format: `m<N>-<kebab-case-description>`
-
-### Commit Messages
-
-Conventions observed in the actual git log:
-
-```
-M18: Relocate CoreDNS from GatewayVM container to static pod (ADR-0016)
-M17: Embed CP static pod manifests in Resource Bundle — default materialize at startup
-M16: Homebrew distribution (ADR-0015) — tap formula + release CI + versioning
-M15: Strip in-container tool dependencies (sh/curl/nc/printf) — inject kanata-probe static binary
-```
-
-- Prefix with `M<N>:` for the milestone number
-- Concisely describe what was done
-- Append `(ADR-XXXX)` when a related ADR exists
-- Use `—` to add supplementary notes
-- Bug fixes may also use the `fix(<scope>):` format
-
----
-
-## Toolchain Notes
-
-### Xcode / CLT
-
-The reference is Xcode 26 (Swift 6.3). CLT 26.5 also works, but requires the Testing.framework path to be specified explicitly when running `swift test`. The Makefile `test` target handles `DEVELOPER_DIR` automatically, so `make test` is more reliable than running `swift test` directly.
-
-In environments with multiple Xcode versions, select explicitly with `xcode-select`:
-
-```bash
-sudo xcode-select -s /Applications/Xcode26.app
-```
-
-### mise
-
-Versions of `kind`, `kubectl`, and `protoc` are pinned in `.mise.toml`. Running `make bootstrap` (which internally runs `mise install`) automatically installs the versions listed in `.mise.toml`.
-
-| Tool | Version |
-|---|---|
-| kind | 0.32.0 |
-| kubectl | 1.36.1 |
-| protoc | 31.0 |
-
-### Code Signing
-
-Only `kanata` and `spike-m23-vmnet-census` require VM entitlements (managed via the `VM_BINARIES` variable in `Makefile`). `make build` automatically calls `make sign`, so you normally do not need to think about this. Signing configuration: `signing/vm.entitlements`
-
-### Release CI
-
-The tag-driven release workflow (`.github/workflows/release.yml`) requires a **self-hosted macOS 26 ARM64 + Docker Desktop** runner. GitHub-hosted runners do not support macOS 26 or Docker, so they cannot run this workflow.
+Each spike exposes a `make spike-s<N>` target. Exit code 0 signals GO; non-zero signals NO-GO.
 
 ---
 
@@ -135,4 +175,5 @@ The tag-driven release workflow (`.github/workflows/release.yml`) requires a **s
 - [Build and Test](./build-and-test.md)
 - [Architecture](./architecture.md)
 - [Module Map](./modules.md)
+- [Glossary](./glossary.md)
 - ADR list: `docs/adr/`
