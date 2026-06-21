@@ -132,7 +132,7 @@ Remove or replace the unsupported field and redeploy.
 
 **Note on NetworkPolicy**: NetworkPolicy objects can be created but are **silently ignored** — they have no effect. Network traffic is not filtered between Pods.
 
-**Note on CSI / PersistentVolumeClaims**: No CSI driver is included. PVC-backed volumes will fail to mount. Use `emptyDir` or `configMap`/`secret` volumes instead.
+**Note on PersistentVolumeClaims**: kanata includes a built-in `standard` StorageClass (provisioner `kanata.io/host-path`). PVCs that reference the `standard` StorageClass (or use no StorageClass, since `standard` is the annotated default) are provisioned automatically. No CSI driver installation is needed. If a PVC stays `Pending`, check that its `storageClassName` is either `standard` or empty, and that the provisioner is running on the control-plane node. Note: `volumes[].hostPath` in a user Pod spec is still unsupported — use a PVC instead.
 
 ---
 
@@ -201,7 +201,9 @@ Outbound TCP connections from Pods go through a NAT gateway and can reach the in
 
 ### Is etcd data persisted across restarts?
 
-No. etcd runs on an in-memory volume. All Kubernetes objects (Deployments, Services, ConfigMaps, etc.) are lost whenever the kanata service stops — whether due to a `launchctl bootout`, a host reboot, or a crash. Plan accordingly: treat the cluster as ephemeral and reapply workloads after any restart.
+Yes. etcd's data directory is backed by a host-path volume at `~/.kanata/clusters/<name>/storage/etcd-data/`. When the kanata service restarts — whether after a host reboot (launchd starts it automatically via `RunAtLoad`) or a manual `launchctl bootstrap` — etcd reads from that directory and restores previous state. Kubernetes objects such as Deployments, Services, and ConfigMaps are recovered automatically.
+
+Note: **deleting a cluster** with `kanata delete cluster` removes the state directory and all data permanently. There is no built-in backup mechanism.
 
 ### How is kanata different from kind?
 
@@ -211,7 +213,7 @@ No. etcd runs on an in-memory volume. All Kubernetes objects (Deployments, Servi
 | Isolation | VM-level per Pod | process-level (container) |
 | Docker Desktop needed | No | Yes |
 | macOS version | macOS 26 (Tahoe) + Apple Silicon only | any OS / any arch |
-| Persistent etcd | No | No (by default) |
+| Persistent etcd | Yes (host-path) | No (by default) |
 | Multinode | Yes (same host) | Yes (same host) |
 
 The main reason to choose kanata: you want real microVM isolation per Pod without installing Docker Desktop, on an Apple Silicon Mac.

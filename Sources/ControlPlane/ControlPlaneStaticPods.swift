@@ -11,6 +11,9 @@ public struct ControlPlaneStaticPods {
         public var pkiDir: String
         public var k8sVersion: String
         public var etcdVersion: String
+        /// Absolute host path for the etcd data directory. Must persist across reboots.
+        /// Wired to <stateDir>/storage/etcd-data by the caller (KanataCommand).
+        public var etcdDataDir: String
         public var coreDNSIP: String
         public var coreDNSConfigDir: String
         public var coreDNSVersion: String
@@ -21,6 +24,7 @@ public struct ControlPlaneStaticPods {
             pkiDir: String,
             k8sVersion: String,
             etcdVersion: String,
+            etcdDataDir: String,
             coreDNSIP: String,
             coreDNSConfigDir: String,
             coreDNSVersion: String
@@ -30,6 +34,7 @@ public struct ControlPlaneStaticPods {
             self.pkiDir = pkiDir
             self.k8sVersion = k8sVersion
             self.etcdVersion = etcdVersion
+            self.etcdDataDir = etcdDataDir
             self.coreDNSIP = coreDNSIP
             self.coreDNSConfigDir = coreDNSConfigDir
             self.coreDNSVersion = coreDNSVersion
@@ -52,6 +57,7 @@ public struct ControlPlaneStaticPods {
             .replacingOccurrences(of: "{{PKI_DIR}}", with: parameters.pkiDir)
             .replacingOccurrences(of: "{{K8S_VERSION}}", with: parameters.k8sVersion)
             .replacingOccurrences(of: "{{ETCD_VERSION}}", with: parameters.etcdVersion)
+            .replacingOccurrences(of: "{{ETCD_DATA_DIR}}", with: parameters.etcdDataDir)
             .replacingOccurrences(of: "{{CP_DNS_IP}}", with: parameters.coreDNSIP)
             .replacingOccurrences(of: "{{COREDNS_CONFIG_DIR}}", with: parameters.coreDNSConfigDir)
             .replacingOccurrences(of: "{{COREDNS_VERSION}}", with: parameters.coreDNSVersion)

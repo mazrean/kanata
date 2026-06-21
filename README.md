@@ -13,7 +13,7 @@ Real Kubernetes on macOS Apple Silicon — no Docker Desktop required. Each Pod 
 | Real control plane | Yes (self-hosted) | Yes | Yes | Yes |
 | Multi-node (kind-compatible config) | Yes | Yes | Yes (k3d) | No |
 | macOS native virtualisation | Yes (Apple Containerization) | No | No | Partial |
-| Persistence across restart | No | No | Yes | Yes |
+| Persistence across restart | Yes (etcd + PVC) | No | Yes | Yes |
 | External DNS from Pods | No | Yes | Yes | Yes |
 | Pod IP reachable off-host | No | No | No | No |
 
@@ -26,7 +26,7 @@ Real Kubernetes on macOS Apple Silicon — no Docker Desktop required. Each Pod 
 
 **Honest current limitations:**
 - macOS 26 (Tahoe) + Apple Silicon only. No Intel support.
-- No persistence: etcd is ephemeral. Cluster state is lost on restart.
+- Storage is host-path only: PVs are backed by directories on the macOS host, with no capacity enforcement. Deleting a cluster removes all PV data permanently.
 - External DNS from Pods is not available (no external forwarder in CoreDNS).
 - Egress from Pods to the internet works for IP destinations, but external hostname resolution does not.
 - Pod IPs are local to the host and are not reachable from other machines.
@@ -82,6 +82,7 @@ For a full walkthrough — including multi-node clusters, NodePort access, and m
 
 - **Single-node and multi-node clusters** — create with a kind-compatible YAML (`--config cluster.yaml`).
 - **Pod execution** — multi-container, initContainers, env, ConfigMap, Secret, emptyDir, downwardAPI, projected volumes.
+- **Persistent storage (PVC)** — a default `standard` StorageClass is provided out of the box. StatefulSets and workloads with `volumeClaimTemplates` work without any extra configuration. Backing directories live under `~/.kanata/clusters/<name>/storage/pv/` on the macOS host.
 - **logs / exec / attach / port-forward** — all work via `kubectl`. `kubectl port-forward` is the easiest way to reach a Pod or Service from your Mac without any extra cluster config.
 - **ClusterIP Services** — transparent Pod-to-Pod and Pod-to-Service routing within the cluster.
 - **NodePort Services** — for browser-friendly host ports, declare `extraPortMappings` in your cluster config at create time and reach them via `localhost:<hostPort>`. See the [Networking guide](./docs/user/networking.md).
@@ -90,13 +91,37 @@ For a full walkthrough — including multi-node clusters, NodePort access, and m
 - **Cluster DNS** — `<svc>.<ns>.svc.cluster.local` and short forms resolve via CoreDNS.
 - **Automatic kubeconfig merge** — `~/.kube/config` is updated on `create cluster`; your current context is not changed.
 
+---
+
+## Storage / PVC
+
+kanata includes a built-in `standard` StorageClass (provisioner: `kanata.io/host-path`). PVCs are provisioned automatically — no additional installation required.
+
+```yaml
+# Example: claim 1 Gi of persistent storage
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: my-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  # storageClassName can be omitted; "standard" is the default
+```
+
+Each PV is backed by a directory under `~/.kanata/clusters/<name>/storage/pv/<pv-name>/` on the macOS host. Deleting the PVC removes the backing directory and all its contents.
+
+etcd's data directory is also backed by a host-path volume (`~/.kanata/clusters/<name>/storage/etcd-data/`), so cluster state (Deployments, Services, etc.) survives a host reboot.
+
 ## Current limitations
 
-- **No persistence** — cluster state (including workloads) is lost when the cluster is stopped or the host restarts.
 - **External DNS not available** from Pods (no upstream forwarder).
 - **NetworkPolicy is silently ignored** — objects can be created but have no effect.
-- **No CSI / PVC** — persistent volume drivers are not available; volume mounts will fail.
-- **`hostPath` volumes are not supported** (outside of static pods) — Pods using them are set to `Failed`.
+- **PVC storage is host-path only** — the built-in `standard` StorageClass backs PVs with directories on the macOS host. There is no capacity enforcement and no multi-host or network-attached storage. Deleting a PVC with the default `Delete` reclaim policy permanently removes its data.
+- **`hostPath` volumes in user Pod specs are not supported** — Pods that declare `volumes[].hostPath` directly are set to `Failed`. Use a PVC with the `standard` StorageClass instead.
 - **Headless Services are not supported** — ClusterIP Services and DNS resolution work, but headless (`clusterIP: None`) is not implemented.
 - **Pod IP not reachable off-host** — use Service (NodePort / LoadBalancer) for host access.
 - **Unsupported Pod features** cause the Pod to enter `Failed` with a Warning Event: `hostNetwork`, `hostPID`, `hostIPC`, `privileged`, `capabilities.add`, `seccompProfile`, `seLinuxOptions`.

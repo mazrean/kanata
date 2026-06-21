@@ -107,9 +107,13 @@ rm -rf ~/.kanata/clusters/dev/artifacts/images/<image-to-remove>
 
 Pod VMs share the lifetime of the kanata process. When the kanata service stops — whether via `launchctl bootout`, a host reboot, or a crash — all Pod VMs stop with it, including the control-plane VMs (apiserver, etcd, scheduler, controller-manager, CoreDNS).
 
-Because etcd runs on an in-memory volume, **all Kubernetes objects are lost** when the process exits. There is no recovery of previous state: when the service restarts, it starts the cluster fresh from an empty etcd, and you will need to reapply your workloads.
+**etcd data is persisted across restarts.** etcd's data directory is backed by a host-path volume at `~/.kanata/clusters/<name>/storage/etcd-data/`. When launchd restarts the kanata service (automatically on reboot via `RunAtLoad: true`, or manually via `launchctl bootstrap`), etcd reads from the same directory and restores its previous state. Kubernetes objects that existed before the restart — Deployments, Services, ConfigMaps, Secrets, and so on — are recovered automatically.
 
-In short: treat the cluster as ephemeral. If the service is restarted for any reason, plan to recreate your Pods, Deployments, Services, and other objects.
+PVC-backed volumes are also persistent. The data directories under `~/.kanata/clusters/<name>/storage/pv/` are not removed on service restart; Pods that mount PVCs will find their data intact after the cluster comes back up.
+
+**What is lost on restart**: the running Pod VMs themselves are stopped and must be recreated by the respective controllers. Once the cluster is back up, Deployments and StatefulSets reschedule their Pods automatically. Pods that were created directly (`kubectl run`, bare Pod objects) must be recreated manually.
+
+**On hard resets**: if you delete and recreate the cluster with `kanata delete cluster` followed by `kanata create cluster`, the state directory (including `storage/`) is removed and all data is lost permanently.
 
 ---
 

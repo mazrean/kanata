@@ -224,6 +224,19 @@ let package = Package(
             path: "Sources/KanataShimAPI"
         ),
 
+        // MARK: - StorageController (M26: default StorageClass + host-path dynamic provisioner)
+
+        .target(
+            name: "StorageController",
+            dependencies: [
+                "KanataCore",
+                .product(name: "SwiftkubeClient", package: "client"),
+                .product(name: "SwiftkubeModel", package: "model"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Sources/StorageController"
+        ),
+
         // MARK: - ClusterManager (ADR-0021: F-0 — per-cluster paths and metadata)
 
         .target(
@@ -309,6 +322,17 @@ let package = Package(
 
         // MARK: - Tests
 
+        .testTarget(
+            name: "StorageControllerTests",
+            dependencies: [
+                "KanataCore",
+                "StorageController",
+                .product(name: "SwiftkubeClient", package: "client"),
+                .product(name: "SwiftkubeModel", package: "model"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
+            path: "Tests/StorageControllerTests"
+        ),
         .testTarget(
             name: "ClusterManagerTests",
             dependencies: [

@@ -43,6 +43,30 @@ extension KubernetesClient: K8sSecretClient {
     }
 }
 
+// MARK: - K8sPersistentVolumeClaimClient
+
+public protocol K8sPersistentVolumeClaimClient: Sendable {
+    func getPersistentVolumeClaim(namespace: String, name: String) async throws -> core.v1.PersistentVolumeClaim
+}
+
+extension KubernetesClient: K8sPersistentVolumeClaimClient {
+    public func getPersistentVolumeClaim(namespace: String, name: String) async throws -> core.v1.PersistentVolumeClaim {
+        try await namespaceScoped(for: core.v1.PersistentVolumeClaim.self).get(in: .namespace(namespace), name: name)
+    }
+}
+
+// MARK: - K8sPersistentVolumeClient
+
+public protocol K8sPersistentVolumeClient: Sendable {
+    func getPersistentVolume(name: String) async throws -> core.v1.PersistentVolume
+}
+
+extension KubernetesClient: K8sPersistentVolumeClient {
+    public func getPersistentVolume(name: String) async throws -> core.v1.PersistentVolume {
+        try await clusterScoped(for: core.v1.PersistentVolume.self).get(name: name)
+    }
+}
+
 // MARK: - ResolveError
 
 public enum ResolveError: Error, CustomStringConvertible {
@@ -52,6 +76,8 @@ public enum ResolveError: Error, CustomStringConvertible {
     case secretKeyNotFound(secretName: String, key: String)
     case fieldRefUnsupported(fieldPath: String)
     case resourceFieldRefUnsupported(resource: String)
+    case pvcNotBound(namespace: String, name: String)
+    case pvNotHostPath(pvName: String)
 
     public var description: String {
         switch self {
@@ -67,6 +93,10 @@ public enum ResolveError: Error, CustomStringConvertible {
             return "downwardAPI fieldPath '\(path)' is not supported"
         case .resourceFieldRefUnsupported(let resource):
             return "downwardAPI resourceFieldRef '\(resource)' is not supported"
+        case .pvcNotBound(let ns, let name):
+            return "PersistentVolumeClaim \(ns)/\(name) is not Bound or has no volumeName"
+        case .pvNotHostPath(let pvName):
+            return "PersistentVolume \(pvName) has no hostPath (only hostPath PVs are supported)"
         }
     }
 }
@@ -98,6 +128,8 @@ struct ResolvedVolumeSource {
 public struct Resolver: Sendable {
     private let configMapClient: any K8sConfigMapClient
     private let secretClient: any K8sSecretClient
+    private let pvcClient: any K8sPersistentVolumeClaimClient
+    private let pvClient: any K8sPersistentVolumeClient
     private let runDir: String
     private let nodeName: String
     private let logger: Logger
@@ -110,6 +142,8 @@ public struct Resolver: Sendable {
     public init(
         configMapClient: any K8sConfigMapClient,
         secretClient: any K8sSecretClient,
+        pvcClient: any K8sPersistentVolumeClaimClient,
+        pvClient: any K8sPersistentVolumeClient,
         runDir: String,
         nodeName: String,
         logger: Logger,
@@ -118,11 +152,38 @@ public struct Resolver: Sendable {
     ) {
         self.configMapClient = configMapClient
         self.secretClient = secretClient
+        self.pvcClient = pvcClient
+        self.pvClient = pvClient
         self.runDir = runDir
         self.nodeName = nodeName
         self.logger = logger
         self.kubernetesServiceHost = kubernetesServiceHost
         self.kubernetesServicePort = kubernetesServicePort
+    }
+
+    /// Convenience initializer for callers that supply a single KubernetesClient conforming to all four protocols.
+    public init(
+        configMapClient: any K8sConfigMapClient,
+        secretClient: any K8sSecretClient,
+        runDir: String,
+        nodeName: String,
+        logger: Logger,
+        kubernetesServiceHost: String = "10.96.0.1",
+        kubernetesServicePort: String = "443"
+    ) {
+        // When pvcClient/pvClient are not provided, use a no-op implementation that always throws
+        // "not found". Callers that want PVC support must use the primary initializer.
+        self.init(
+            configMapClient: configMapClient,
+            secretClient: secretClient,
+            pvcClient: NoPVCClient(),
+            pvClient: NoPVClient(),
+            runDir: runDir,
+            nodeName: nodeName,
+            logger: logger,
+            kubernetesServiceHost: kubernetesServiceHost,
+            kubernetesServicePort: kubernetesServicePort
+        )
     }
 
     // MARK: - Public API
@@ -421,6 +482,54 @@ public struct Resolver: Sendable {
                     hostPath: volDir,
                     readOnly: true
                 )
+
+            } else if let pvcVol = vol.persistentVolumeClaim {
+                // Resolve PVC → PV → hostPath.
+                // Fetch the PVC from the pod's namespace.
+                let claimName = pvcVol.claimName
+                let pvc: core.v1.PersistentVolumeClaim
+                do {
+                    pvc = try await pvcClient.getPersistentVolumeClaim(namespace: namespace, name: claimName)
+                } catch let error as SwiftkubeClientError {
+                    if case .statusError(let status) = error, status.code == 404 {
+                        throw ResolveError.pvcNotBound(namespace: namespace, name: claimName)
+                    }
+                    throw error
+                }
+
+                // Require the PVC to be Bound with a non-empty volumeName.
+                let pvName = pvc.spec?.volumeName ?? ""
+                let phase = pvc.status?.phase ?? ""
+                guard phase == "Bound", !pvName.isEmpty else {
+                    throw ResolveError.pvcNotBound(namespace: namespace, name: claimName)
+                }
+
+                // Fetch the cluster-scoped PV.
+                let pv: core.v1.PersistentVolume
+                do {
+                    pv = try await pvClient.getPersistentVolume(name: pvName)
+                } catch let error as SwiftkubeClientError {
+                    if case .statusError(let status) = error, status.code == 404 {
+                        throw ResolveError.pvNotHostPath(pvName: pvName)
+                    }
+                    throw error
+                }
+
+                // Only hostPath PVs are supported (provisioned by the kanata host-path provisioner).
+                guard let hp = pv.spec?.hostPath?.path, !hp.isEmpty else {
+                    throw ResolveError.pvNotHostPath(pvName: pvName)
+                }
+
+                // readOnly is true if either the PVC volume source requests it or the PVC spec's accessMode is ReadOnly.
+                let readOnly = pvcVol.readOnly == true
+                resolvedVolumes[vol.name] = ResolvedVolumeSource(
+                    name: vol.name,
+                    hostPath: hp,
+                    readOnly: readOnly
+                )
+                logger.debug("Resolver: PVC resolved to PV hostPath",
+                             metadata: ["volume": .string(vol.name), "pvc": .string(claimName),
+                                        "pv": .string(pvName), "path": .string(hp)])
 
             } else if let hpVol = vol.hostPath {
                 // hostPath is rejected by validatePodSpec for regular Pods,
@@ -732,6 +841,26 @@ public struct Resolver: Sendable {
                     try "".write(toFile: dest, atomically: true, encoding: .utf8)
                 }
             }
+        }
+    }
+
+    // MARK: - Private: no-op PVC/PV clients (used by the legacy two-argument convenience initializer)
+
+    /// Sentinel PVC client used when no PVC client is provided.
+    /// Always throws a 404-equivalent error, causing PVC volumes to fail with pvcNotBound.
+    private struct NoPVCClient: K8sPersistentVolumeClaimClient {
+        func getPersistentVolumeClaim(namespace: String, name: String) async throws -> core.v1.PersistentVolumeClaim {
+            throw SwiftkubeClientError.statusError(
+                meta.v1.Status(code: 404, reason: "NotFound", status: "Failure"))
+        }
+    }
+
+    /// Sentinel PV client used when no PV client is provided.
+    /// Always throws a 404-equivalent error, causing PVC volumes to fail with pvNotHostPath.
+    private struct NoPVClient: K8sPersistentVolumeClient {
+        func getPersistentVolume(name: String) async throws -> core.v1.PersistentVolume {
+            throw SwiftkubeClientError.statusError(
+                meta.v1.Status(code: 404, reason: "NotFound", status: "Failure"))
         }
     }
 

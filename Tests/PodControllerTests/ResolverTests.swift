@@ -11,18 +11,50 @@ import Testing
 
 private func makeLogger() -> Logger { Logger(label: "test.resolver") }
 
+// MARK: - FakePVCClient / FakePVClient
+
+final class FakePVCClient: K8sPersistentVolumeClaimClient, @unchecked Sendable {
+    var store: [String: core.v1.PersistentVolumeClaim] = [:]
+    func getPersistentVolumeClaim(namespace: String, name: String) async throws -> core.v1.PersistentVolumeClaim {
+        guard let pvc = store[name] else {
+            throw SwiftkubeClientError.statusError(
+                meta.v1.Status(code: 404, reason: "NotFound", status: "Failure"))
+        }
+        return pvc
+    }
+}
+
+final class FakePVClient: K8sPersistentVolumeClient, @unchecked Sendable {
+    var store: [String: core.v1.PersistentVolume] = [:]
+    func getPersistentVolume(name: String) async throws -> core.v1.PersistentVolume {
+        guard let pv = store[name] else {
+            throw SwiftkubeClientError.statusError(
+                meta.v1.Status(code: 404, reason: "NotFound", status: "Failure"))
+        }
+        return pv
+    }
+}
+
 private func makeResolver(
     configMaps: [String: core.v1.ConfigMap] = [:],
     secrets: [String: core.v1.Secret] = [:],
+    pvcs: [String: core.v1.PersistentVolumeClaim] = [:],
+    pvs: [String: core.v1.PersistentVolume] = [:],
     tmpDir: String
 ) -> Resolver {
     let cmClient = FakeConfigMapClient()
     cmClient.store = configMaps
     let secClient = FakeSecretClient()
     secClient.store = secrets
+    let pvcClient = FakePVCClient()
+    pvcClient.store = pvcs
+    let pvClient = FakePVClient()
+    pvClient.store = pvs
     return Resolver(
         configMapClient: cmClient,
         secretClient: secClient,
+        pvcClient: pvcClient,
+        pvClient: pvClient,
         runDir: tmpDir,
         nodeName: "test-node",
         logger: makeLogger()
@@ -574,5 +606,186 @@ struct ResolverTests {
         #expect(spec.containers[0].env["KUBERNETES_SERVICE_HOST"] == "1.2.3.4")
         // Other variables remain as injected
         #expect(spec.containers[0].env["KUBERNETES_SERVICE_PORT"] == "443")
+    }
+
+    // MARK: PVC volume — bound PVC → PV hostPath
+
+    @Test("bound PVC backed by a hostPath PV resolves to the PV hostPath")
+    func testPVCVolumeResolvesToPVHostPath() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let pvc = core.v1.PersistentVolumeClaim(
+            metadata: meta.v1.ObjectMeta(name: "my-pvc", namespace: "default"),
+            spec: core.v1.PersistentVolumeClaimSpec(volumeName: "my-pv"),
+            status: core.v1.PersistentVolumeClaimStatus(phase: "Bound")
+        )
+        let pv = core.v1.PersistentVolume(
+            metadata: meta.v1.ObjectMeta(name: "my-pv"),
+            spec: core.v1.PersistentVolumeSpec(
+                hostPath: core.v1.HostPathVolumeSource(path: "/data/kanata/my-pv")
+            )
+        )
+
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [core.v1.VolumeMount(mountPath: "/data", name: "storage")]
+        )
+        let pod = makePod(
+            containers: [container],
+            volumes: [core.v1.Volume(
+                name: "storage",
+                persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "my-pvc")
+            )]
+        )
+        let resolver = makeResolver(pvcs: ["my-pvc": pvc], pvs: ["my-pv": pv], tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        let vol = spec.volumes.first(where: { $0.name == "storage" })
+        #expect(vol != nil)
+        // hostPath should be the PV's hostPath, not a pod-local volume dir
+        #expect(vol?.hostPath == "/data/kanata/my-pv")
+        #expect(vol?.readOnly == false)
+
+        let mount = spec.containers[0].volumeMounts.first(where: { $0.volumeName == "storage" })
+        #expect(mount?.mountPath == "/data")
+    }
+
+    // MARK: PVC volume — readOnly flag is passed through
+
+    @Test("PVC volume with readOnly: true propagates readOnly to ResolvedVolumeSource")
+    func testPVCVolumeReadOnly() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let pvc = core.v1.PersistentVolumeClaim(
+            metadata: meta.v1.ObjectMeta(name: "my-pvc", namespace: "default"),
+            spec: core.v1.PersistentVolumeClaimSpec(volumeName: "my-pv"),
+            status: core.v1.PersistentVolumeClaimStatus(phase: "Bound")
+        )
+        let pv = core.v1.PersistentVolume(
+            metadata: meta.v1.ObjectMeta(name: "my-pv"),
+            spec: core.v1.PersistentVolumeSpec(
+                hostPath: core.v1.HostPathVolumeSource(path: "/data/kanata/my-pv")
+            )
+        )
+
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [core.v1.VolumeMount(mountPath: "/data", name: "storage")]
+        )
+        let pod = makePod(
+            containers: [container],
+            volumes: [core.v1.Volume(
+                name: "storage",
+                persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(
+                    claimName: "my-pvc", readOnly: true)
+            )]
+        )
+        let resolver = makeResolver(pvcs: ["my-pvc": pvc], pvs: ["my-pv": pv], tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        let vol = spec.volumes.first(where: { $0.name == "storage" })
+        #expect(vol?.readOnly == true)
+    }
+
+    // MARK: PVC volume — unbound PVC → error
+
+    @Test("unbound PVC throws ResolveError.pvcNotBound")
+    func testUnboundPVCThrows() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let pvc = core.v1.PersistentVolumeClaim(
+            metadata: meta.v1.ObjectMeta(name: "pending-pvc", namespace: "default"),
+            spec: core.v1.PersistentVolumeClaimSpec(volumeName: ""),
+            status: core.v1.PersistentVolumeClaimStatus(phase: "Pending")
+        )
+
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [core.v1.VolumeMount(mountPath: "/data", name: "storage")]
+        )
+        let pod = makePod(
+            containers: [container],
+            volumes: [core.v1.Volume(
+                name: "storage",
+                persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "pending-pvc")
+            )]
+        )
+        let resolver = makeResolver(pvcs: ["pending-pvc": pvc], tmpDir: tmpDir)
+
+        await #expect(throws: ResolveError.self) {
+            _ = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+        }
+    }
+
+    // MARK: PVC volume — missing PVC → error
+
+    @Test("missing PVC throws ResolveError.pvcNotBound")
+    func testMissingPVCThrows() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [core.v1.VolumeMount(mountPath: "/data", name: "storage")]
+        )
+        let pod = makePod(
+            containers: [container],
+            volumes: [core.v1.Volume(
+                name: "storage",
+                persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "nonexistent-pvc")
+            )]
+        )
+        // pvcs is empty — PVC not found
+        let resolver = makeResolver(tmpDir: tmpDir)
+
+        await #expect(throws: ResolveError.self) {
+            _ = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+        }
+    }
+
+    // MARK: PVC volume — PV without hostPath → error
+
+    @Test("PV without hostPath throws ResolveError.pvNotHostPath")
+    func testPVWithoutHostPathThrows() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let pvc = core.v1.PersistentVolumeClaim(
+            metadata: meta.v1.ObjectMeta(name: "my-pvc", namespace: "default"),
+            spec: core.v1.PersistentVolumeClaimSpec(volumeName: "nfs-pv"),
+            status: core.v1.PersistentVolumeClaimStatus(phase: "Bound")
+        )
+        // PV backed by NFS, no hostPath
+        let pv = core.v1.PersistentVolume(
+            metadata: meta.v1.ObjectMeta(name: "nfs-pv"),
+            spec: core.v1.PersistentVolumeSpec(
+                nfs: core.v1.NFSVolumeSource(path: "/exports/data", server: "nfs.example.com")
+            )
+        )
+
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [core.v1.VolumeMount(mountPath: "/data", name: "storage")]
+        )
+        let pod = makePod(
+            containers: [container],
+            volumes: [core.v1.Volume(
+                name: "storage",
+                persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "my-pvc")
+            )]
+        )
+        let resolver = makeResolver(pvcs: ["my-pvc": pvc], pvs: ["nfs-pv": pv], tmpDir: tmpDir)
+
+        await #expect(throws: ResolveError.self) {
+            _ = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+        }
     }
 }

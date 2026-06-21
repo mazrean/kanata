@@ -155,4 +155,30 @@ struct ClusterPathsTests {
         let paths = try ClusterPaths(name: "dev", home: "/home/user")
         #expect(paths.kubeUserName == "kanata-dev-admin")
     }
+
+    // MARK: - Storage paths
+
+    @Test("storageDir is stateDir/storage")
+    func storageDir() throws {
+        let paths = try ClusterPaths(name: "dev", home: "/home/user")
+        #expect(paths.storageDir == "/home/user/.kanata/clusters/dev/storage")
+    }
+
+    @Test("etcdDataDir is storageDir/etcd-data")
+    func etcdDataDir() throws {
+        let paths = try ClusterPaths(name: "dev", home: "/home/user")
+        #expect(paths.etcdDataDir == "/home/user/.kanata/clusters/dev/storage/etcd-data")
+    }
+
+    @Test("dynamicPVDir returns storageDir/pv/<pvName>")
+    func dynamicPVDir() throws {
+        let paths = try ClusterPaths(name: "dev", home: "/home/user")
+        #expect(paths.dynamicPVDir(pvName: "pvc-abc123") == "/home/user/.kanata/clusters/dev/storage/pv/pvc-abc123")
+    }
+
+    @Test("dynamicPVDir with multi-cluster name produces correct path")
+    func dynamicPVDirMultiCluster() throws {
+        let paths = try ClusterPaths(name: "staging", home: "/home/user")
+        #expect(paths.dynamicPVDir(pvName: "pvc-xyz789") == "/home/user/.kanata/clusters/staging/storage/pv/pvc-xyz789")
+    }
 }

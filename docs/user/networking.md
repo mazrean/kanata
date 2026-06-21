@@ -276,7 +276,7 @@ workload depends on resolving external domain names at runtime, plan accordingly
 | Pod IP reachability | Pod IPs are local to the Mac. They are **not** reachable from other physical hosts. Use a Service to expose Pods externally. |
 | External egress | Pods can reach the internet via NAT, but external DNS resolution is unavailable (see above). External connectivity is limited and not guaranteed. |
 | NetworkPolicy | NetworkPolicy objects can be created but are **not enforced**. All traffic is allowed regardless of policy rules. |
-| Persistence | etcd state is ephemeral. Restarting kanata wipes all cluster objects. Use external storage or re-apply manifests after restart. |
+| Persistence | etcd state survives service restarts (backed by host-path). PVC-backed volumes are also persistent across restarts. Deleting the cluster removes all data permanently. |
 | headless Service | Not supported. |
 | ExternalName Service | Not supported. |
 | sessionAffinity | Not supported. |

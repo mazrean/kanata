@@ -56,7 +56,9 @@ spec:
       readOnly: true
   volumes:
   - name: etcd-data
-    emptyDir: {}
+    hostPath:
+      path: {{ETCD_DATA_DIR}}
+      type: DirectoryOrCreate
   - name: etcd-certs
     hostPath:
       path: {{PKI_DIR}}/etcd

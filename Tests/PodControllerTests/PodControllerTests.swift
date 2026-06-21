@@ -282,6 +282,53 @@ struct PodControllerTests {
         #expect(reason == nil)
     }
 
+    @Test("Pod with persistentVolumeClaim volume → validation passes")
+    func testPersistentVolumeClaimAccepted() async throws {
+        let pvcSource = core.v1.PersistentVolumeClaimVolumeSource(claimName: "my-pvc")
+        let volume = core.v1.Volume(
+            name: "data",
+            persistentVolumeClaim: pvcSource
+        )
+        let pod = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(name: "pvc-pod", namespace: "default", uid: "uid-pvc"),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(
+                    image: "nginx:alpine",
+                    name: "nginx",
+                    volumeMounts: [core.v1.VolumeMount(mountPath: "/data", name: "data")]
+                )],
+                volumes: [volume]
+            )
+        )
+        let controller = makeController(podClient: FakePodClient(), eventClient: FakeEventClient())
+        let reason = await controller.validatePodSpecForTest(pod)
+        #expect(reason == nil, "persistentVolumeClaim volumes must be accepted for regular pods")
+    }
+
+    @Test("hostPath volume on non-static Pod → validation fails (regression)")
+    func testHostPathRejectedForRegularPod() async throws {
+        let hostPathSource = core.v1.HostPathVolumeSource(path: "/etc/host-secret")
+        let volume = core.v1.Volume(
+            name: "host-vol",
+            hostPath: hostPathSource
+        )
+        let pod = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(name: "hp-pod", namespace: "default", uid: "uid-hp"),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(
+                    image: "nginx:alpine",
+                    name: "nginx",
+                    volumeMounts: [core.v1.VolumeMount(mountPath: "/host", name: "host-vol")]
+                )],
+                volumes: [volume]
+            )
+        )
+        let controller = makeController(podClient: FakePodClient(), eventClient: FakeEventClient())
+        let reason = await controller.validatePodSpecForTest(pod)
+        #expect(reason != nil, "hostPath volumes must be rejected for regular pods")
+        #expect(reason?.contains("hostPath") == true)
+    }
+
     // MARK: PodRuntime driven
 
     @Test("added event → PodRuntime.startPod is called")

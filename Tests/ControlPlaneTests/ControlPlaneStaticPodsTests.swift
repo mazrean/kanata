@@ -25,12 +25,13 @@ struct RenderTests {
         pkiDir: "/etc/kubernetes/pki",
         k8sVersion: "v1.36.0",
         etcdVersion: "3.5.16-0",
+        etcdDataDir: "/var/lib/kanata/storage/etcd-data",
         coreDNSIP: "10.0.0.4",
         coreDNSConfigDir: "/tmp/coredns",
         coreDNSVersion: "1.12.1"
     )
 
-    @Test("All 8 tokens are replaced and \"{{\" does not remain in the output")
+    @Test("All 9 tokens are replaced and \"{{\" does not remain in the output")
     func allTokensReplaced() {
         let template = """
         apiserver: {{CP_APISERVER_IP}}
@@ -38,6 +39,7 @@ struct RenderTests {
         pki: {{PKI_DIR}}
         k8s: {{K8S_VERSION}}
         etcd-ver: {{ETCD_VERSION}}
+        etcd-data: {{ETCD_DATA_DIR}}
         dns-ip: {{CP_DNS_IP}}
         dns-dir: {{COREDNS_CONFIG_DIR}}
         dns-ver: {{COREDNS_VERSION}}
@@ -49,9 +51,19 @@ struct RenderTests {
         #expect(result.contains("/etc/kubernetes/pki"), "PKI_DIR was not substituted")
         #expect(result.contains("v1.36.0"), "K8S_VERSION was not substituted")
         #expect(result.contains("3.5.16-0"), "ETCD_VERSION was not substituted")
+        #expect(result.contains("/var/lib/kanata/storage/etcd-data"), "ETCD_DATA_DIR was not substituted")
         #expect(result.contains("10.0.0.4"), "CP_DNS_IP was not substituted")
         #expect(result.contains("/tmp/coredns"), "COREDNS_CONFIG_DIR was not substituted")
         #expect(result.contains("1.12.1"), "COREDNS_VERSION was not substituted")
+    }
+
+    @Test("{{ETCD_DATA_DIR}} is replaced with etcdDataDir")
+    func etcdDataDirToken() {
+        let result = ControlPlaneStaticPods.render(
+            template: "path={{ETCD_DATA_DIR}}",
+            parameters: params
+        )
+        #expect(result == "path=/var/lib/kanata/storage/etcd-data")
     }
 
     @Test("{{CP_APISERVER_IP}} is replaced with apiserverIP")
@@ -133,6 +145,7 @@ struct MaterializeTests {
         pkiDir: "/var/lib/kanata/pki",
         k8sVersion: "v1.36.0",
         etcdVersion: "3.5.16-0",
+        etcdDataDir: "/var/lib/kanata/storage/etcd-data",
         coreDNSIP: "192.168.200.4",
         coreDNSConfigDir: "/tmp/test-coredns",
         coreDNSVersion: "1.12.1"
@@ -193,6 +206,26 @@ struct MaterializeTests {
         let content = try String(contentsOfFile: etcdPath, encoding: .utf8)
         #expect(content.contains("192.168.200.3"), "etcd.yaml does not contain etcdIP")
         #expect(!content.contains("{{"), "etcd.yaml still contains unsubstituted tokens")
+    }
+
+    @Test("etcd.yaml uses hostPath with etcdDataDir and does not contain emptyDir for etcd-data")
+    func etcdDataDirPresent() throws {
+        let dir = try makeTmpDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        _ = try ControlPlaneStaticPods.materialize(into: dir, parameters: params, logger: logger)
+
+        let etcdPath = (dir as NSString).appendingPathComponent("etcd.yaml")
+        let content = try String(contentsOfFile: etcdPath, encoding: .utf8)
+        #expect(
+            content.contains("/var/lib/kanata/storage/etcd-data"),
+            "etcd.yaml does not contain the substituted etcdDataDir path"
+        )
+        #expect(
+            !content.contains("emptyDir"),
+            "etcd.yaml still contains emptyDir — etcd-data volume was not converted to hostPath"
+        )
+        #expect(!content.contains("{{ETCD_DATA_DIR}}"), "{{ETCD_DATA_DIR}} was not fully substituted in etcd.yaml")
     }
 
     @Test("Generated files contain the given pkiDir")
@@ -294,6 +327,7 @@ struct ManifestValidityTests {
         pkiDir: "/etc/kubernetes/pki",
         k8sVersion: "v1.36.0",
         etcdVersion: "3.5.16-0",
+        etcdDataDir: "/var/lib/kanata/storage/etcd-data",
         coreDNSIP: "192.168.200.4",
         coreDNSConfigDir: "/tmp/validity-coredns",
         coreDNSVersion: "1.12.1"

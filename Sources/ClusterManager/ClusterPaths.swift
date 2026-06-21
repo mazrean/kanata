@@ -43,6 +43,18 @@ public struct ClusterPaths: Sendable {
     /// Static pod manifest directory (= "~/.kanata/clusters/<name>/static-pods")
     public var staticPodsDir: String    { "\(stateDir)/static-pods" }
 
+    /// Storage root directory for persistent volumes and etcd data (= "~/.kanata/clusters/<name>/storage")
+    public var storageDir: String       { "\(stateDir)/storage" }
+
+    /// etcd data directory mounted as a hostPath volume (= "~/.kanata/clusters/<name>/storage/etcd-data")
+    public var etcdDataDir: String      { "\(storageDir)/etcd-data" }
+
+    /// Returns the backing host directory for a dynamically provisioned PersistentVolume.
+    ///
+    /// - Parameter pvName: The PersistentVolume name assigned by the provisioner.
+    /// - Returns: Absolute path string "~/.kanata/clusters/<name>/storage/pv/<pvName>".
+    public func dynamicPVDir(pvName: String) -> String { "\(storageDir)/pv/\(pvName)" }
+
     /// CoreDNS config directory (= "~/.kanata/clusters/<name>/run/coredns")
     public var coreDNSConfigDir: String { "\(runDir)/coredns" }
 
