@@ -1,101 +1,119 @@
 # kanata Operations Guide
 
-Operational procedures for running kanata continuously on macOS. Covers daily operations, log inspection, and basic incident response after installation.
+Day-to-day operational procedures: viewing logs, controlling the background service, and managing the image cache.
 
 ---
 
-## launchd daemon configuration
+## Viewing logs
 
-One launchd service runs per cluster.
-
-| Service name | plist file | Binary | Role |
-|---|---|---|---|
-| `io.kanata.kanata.<name>` | `~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist` | `kanata` | vmnet network management, Pod VM startup, and the kubelet agent itself |
-
-Running `kanata create cluster <name>` auto-generates the plist, registers it with launchd, and starts it. Manual `launchctl bootstrap` is not needed.
-
-If you need to re-register manually (e.g., only the plist remains and you want to restart):
+Each cluster writes its own log file.
 
 ```bash
-launchctl bootstrap gui/$(id -u) \
-  ~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist
+# tail in real time (cluster named dev)
+tail -f /tmp/kanata-dev.log
+```
+
+| File | Content |
+|---|---|
+| `/tmp/kanata-<name>.log` | kanata log for cluster `<name>` |
+
+The log level is fixed at `debug`. All kanata output goes to this file.
+
+---
+
+## Managing the background service
+
+kanata runs each cluster as a macOS background service managed by launchd. `kanata create cluster` registers and starts the service automatically — you do not need to run `launchctl bootstrap` yourself after creating a cluster. The commands below let you stop, start, or re-register the service manually. There are no `kanata start` / `kanata stop` subcommands; `launchctl` is the supported way to control a running cluster.
+
+The launchd service identifier is `io.kanata.kanata.<name>`, and the plist lives at:
+
+```
+~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist
 ```
 
 ### Stop
 
 ```bash
 launchctl bootout gui/$(id -u) \
-  ~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist
+  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
+```
+
+### Start (re-register after a manual bootout)
+
+Manual `bootstrap` is only needed if you have stopped the service with `bootout` and want to start it again without deleting and recreating the cluster.
+
+```bash
+launchctl bootstrap gui/$(id -u) \
+  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
 ```
 
 ### Restart
 
 ```bash
 launchctl bootout gui/$(id -u) \
-  ~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist
+  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
 launchctl bootstrap gui/$(id -u) \
-  ~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist
+  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
 ```
 
 ---
 
-## Viewing logs
-
-Log files are separate per cluster.
-
-| File | Content |
-|---|---|
-| `/tmp/kanata-<name>.log` | kanata log for cluster `<name>` |
+## Checking service status
 
 ```bash
-# tail in real time (for a cluster named dev)
-tail -f /tmp/kanata-dev.log
+launchctl print gui/$(id -u)/io.kanata.kanata.dev
 ```
 
-The log level is currently fixed to `debug`. kanata writes debug logs to stdout (the log file).
+Look at the `state` field. `running` means the process is alive. A non-zero `last exit code` indicates a crash — check the log.
 
 ---
 
-## kanata responsibilities
+## Image cache
 
-| Responsibility | Owner |
-|---|---|
-| vmnet network creation and ownership | kanata (in-process) |
-| Network connectivity to Pod VMs | kanata (in-process) |
-| Pod IP allocation | kanata |
-| GatewayVM startup, NAT, and ClusterIP proxy | kanata |
-| CoreDNS static pod management | kanata |
-| Node registration / Lease renewal | kanata |
-| Pod lifecycle management | kanata |
+The OCI image cache is stored under the cluster's artifacts directory:
 
-All features, including vmnet network management, run within the `kanata` single binary.
+```
+~/.kanata/clusters/<name>/artifacts/
+  images/       # OCI image layers and rootfs snapshots
+  kernel/       # Linux kernel used by Pod VMs
+  nat-kernel/   # kernel used by gateway VMs
+```
+
+To confirm the exact path for a running cluster, inspect the generated plist:
+
+```bash
+grep artifacts-dir ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
+```
+
+The value after `--artifacts-dir` is the path used by the running service.
+
+There is **no automatic image garbage collection**. To free disk space, stop the cluster first, then remove unused entries under `artifacts/images/` manually.
+
+```bash
+# stop the cluster before touching the cache
+launchctl bootout gui/$(id -u) \
+  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
+
+# inspect cache size
+du -sh ~/.kanata/clusters/dev/artifacts/images/
+
+# remove specific image directories as needed
+rm -rf ~/.kanata/clusters/dev/artifacts/images/<image-to-remove>
+```
 
 ---
 
-## Image GC
+## Pod state after a service restart
 
-The OCI image cache is stored under `--artifacts-dir` (default: `.artifacts`).
+Pod VMs share the lifetime of the kanata process. When the kanata service stops — whether via `launchctl bootout`, a host reboot, or a crash — all Pod VMs stop with it, including the control-plane VMs (apiserver, etcd, scheduler, controller-manager, CoreDNS).
 
-```
-<artifacts-dir>/
-  images/       # OCI image cache and rootfs images
-  kernel/       # Linux kernel for Pod VMs
-  nat-kernel/   # NAT kernel for GatewayVM
-```
+Because etcd runs on an in-memory volume, **all Kubernetes objects are lost** when the process exits. There is no recovery of previous state: when the service restarts, it starts the cluster fresh from an empty etcd, and you will need to reapply your workloads.
 
-No automatic GC is available at this time (M8 not implemented). To manually remove unused images, operate on files under `<artifacts-dir>/images/`. Do this only while kanata is stopped.
-
----
-
-## Pod state recovery after daemon restart
-
-After kanata restarts, the state of existing running Pods is automatically restored. `PodRuntime` retrieves the VM state of running Pods on startup and continues managing them.
-
-Note that when kanata restarts, the vmnet network is temporarily interrupted, so existing Pod VM network connectivity is temporarily lost until the restart completes.
+In short: treat the cluster as ephemeral. If the service is restarted for any reason, plan to recreate your Pods, Deployments, Services, and other objects.
 
 ---
 
 ## Related documents
 
-- [Configuration Reference](configuration.md) — complete list of CLI flags
+- [Configuration Reference](configuration.md) — CLI flags and cluster configuration
 - [Troubleshooting](troubleshooting.md) — common failures and FAQ

@@ -1,196 +1,113 @@
 # kanata
 
-A Swift-based node agent that joins a macOS (Apple Silicon) host to a Kubernetes cluster as a worker node.
+Real Kubernetes on macOS Apple Silicon — no Docker Desktop required. Each Pod runs as a native lightweight Linux microVM via the Apple Containerization framework. The control plane (apiserver, etcd, scheduler, controller-manager, CoreDNS) runs self-hosted inside microVMs. `kubectl` works out of the box.
 
-- 1 Pod = 1 lightweight Linux VM (Apple Containerization framework)
-- kubelet-compatible API (Node registration / Lease / Pod execution / logs / exec / stats) implemented from scratch in Swift
-- Service (ClusterIP) / cluster DNS provided via kube-proxy + CoreDNS running inside a gateway VM
+---
 
-## Installation (Homebrew)
+## Why kanata?
 
-kanata can be installed via Homebrew on macOS 26 / Apple Silicon.
+| | kanata | kind | minikube / k3d | colima / OrbStack |
+|---|---|---|---|---|
+| Docker Desktop required | No | Yes | Yes | No |
+| Pod isolation | VM per Pod | container | container | container |
+| Real control plane | Yes (self-hosted) | Yes | Yes | Yes |
+| Multi-node (kind-compatible config) | Yes | Yes | Yes (k3d) | No |
+| macOS native virtualisation | Yes (Apple Containerization) | No | No | Partial |
+| Persistence across restart | No | No | Yes | Yes |
+| External DNS from Pods | No | Yes | Yes | Yes |
+| Pod IP reachable off-host | No | No | No | No |
 
-**Prerequisites**
+**Strengths:**
+- No Docker daemon or Docker Desktop — uses Apple's native virtualisation directly.
+- Every Pod gets its own Linux VM: true VM-level isolation, not just a container namespace.
+- Control plane is real (not mocked) and fully self-hosted.
+- Multi-node clusters with a kind-compatible YAML config.
+- `kubectl` context is wired up automatically on `create cluster`.
 
-| Item | Requirement |
-|---|---|
-| OS | macOS 26 (Tahoe) or later |
-| Architecture | Apple Silicon (arm64) required. Intel Macs are not supported |
-
-```bash
-# add the tap and install
-brew tap mazrean/tap
-brew install mazrean/tap/kanata
-```
-
-After `brew install` completes, kanata does not auto-start anything. Create a cluster explicitly with `kanata create cluster <name>`.
-
-> On first launch, macOS may prompt for system permissions (the vmnet framework). Grant permission under System Settings -> Privacy & Security.
-
-**Create a cluster**
-
-```bash
-kanata create cluster dev
-```
-
-An independent launchd service (`io.kanata.kanata.<name>`) is registered and started for each cluster name.
-
-**View logs**
-
-```bash
-tail -f /tmp/kanata-<name>.log   # specify the cluster name (e.g., /tmp/kanata-dev.log)
-```
-
-**Check startup state**
-
-```bash
-launchctl print gui/$(id -u)/io.kanata.kanata.<name>
-```
-
-**Uninstall**
-
-Delete all clusters before running `brew uninstall`.
-
-```bash
-kanata delete cluster dev
-brew uninstall mazrean/tap/kanata
-```
+**Honest current limitations:**
+- macOS 26 (Tahoe) + Apple Silicon only. No Intel support.
+- No persistence: etcd is ephemeral. Cluster state is lost on restart.
+- External DNS from Pods is not available (no external forwarder in CoreDNS).
+- Egress from Pods to the internet works for IP destinations, but external hostname resolution does not.
+- Pod IPs are local to the host and are not reachable from other machines.
+- This is new software — expect rough edges.
 
 ---
 
 ## Requirements
 
-| Item | Requirement |
-|---|---|
-| OS | macOS 26 or later (Apple Silicon) |
-| Xcode | Xcode 26 or later (Swift 6.2 or later), or **CLT 26.5** as an alternative (`export DEVELOPER_DIR=/Library/Developer/CommandLineTools`) |
-| Kubernetes | **1.36 or later** (see below) |
-| Other tools | mise (manages kind 0.32.0 / kubectl 1.36.1 / protoc 31), Docker (for kind clusters) |
+| Item | Requirement | Reason |
+|---|---|---|
+| OS | macOS 26 (Tahoe) or later | Apple Containerization framework requires macOS 26+ |
+| Architecture | Apple Silicon (arm64) | Apple Containerization is arm64-only |
+| Kubernetes | 1.36 or later | kanata's kubelet implementation uses WebSocket only (`v5.channel.k8s.io`); K8s 1.36 enabled this path by default for exec/attach/logs |
 
-### Why Kubernetes 1.36+ is required
+---
 
-kanata's kubelet implementation only provides the `v5.channel.k8s.io` WebSocket codec and does not implement SPDY/3.1. The apiservers of K8s 1.35 and earlier use SPDY for backend connections on exec/attach, making them incompatible with kanata.
-
-In K8s 1.36, KEP-4006 Phase 2 (`ExtendWebSocketsToKubelet`) became Beta and enabled by default, allowing the apiserver to use WebSocket pass-through when the kubelet declares `"ExtendWebSocketsToKubelet"` in `Node.status.declaredFeatures`. kanata depends on this feature (validated in spike S3).
-
-## CP (control plane) embedded startup
-
-By default, kanata starts CP static pods from embedded resources.
-Use `--control-plane off` to disable this.
+## Install
 
 ```bash
-# Default behavior: generate manifests from the embedded template and start CP
-kanata --kubeconfig ~/.kanata/m13-cp.kubeconfig
-
-# Disable CP and only connect to an external cluster
-kanata --control-plane off --kubeconfig /path/to/kubeconfig
-
-# Change the PKI directory or IPs
-kanata \
-  --cp-pki-dir     ~/.kanata/pki \
-  --cp-manifest-dir ~/.kanata/static-pods \
-  --cp-apiserver-ip 192.168.200.2 \
-  --cp-etcd-ip     192.168.200.3 \
-  --cp-k8s-version  v1.36.0 \
-  --cp-etcd-version 3.5.16-0
+brew tap mazrean/tap
+brew install mazrean/tap/kanata
 ```
 
-PKI/kubeconfig must be generated in advance with `e2e/cp-bootstrap.sh` (requires openssl).
-`cp-bootstrap.sh` generates only the PKI and kubeconfig; manifest generation is handled automatically by kanata at startup.
+> On first use, macOS may prompt for system permissions (the vmnet framework). Grant access under **System Settings → Privacy & Security**.
 
-When `--static-pod-path` is specified explicitly, the embedded manifests are not used and the manifests in the specified directory are used as-is.
+---
 
-## Out of scope
-
-The following features are outside the scope of kanata. If specified, the Pod is set to `Failed` and an Event is recorded:
-
-- NetworkPolicy
-- CSI volumes / device plugins
-- hostNetwork / hostPID / hostIPC
-- Privileged containers / capabilities / seccomp / SELinux (Pod Failed + Event if specified)
-- hostPath (considered for the future via an allowlist approach only)
-- Direct Pod IP access from other nodes (Pod IPs exist within the Mac-local vmnet subnet)
-- SPDY / connections to K8s 1.35 or earlier clusters
-
-ConfigMap / Secret / emptyDir / downwardAPI / projected volumes are supported as of M3.
-
-## Milestones
-
-| M | Content | Acceptance criteria |
-|---|------|--------------|
-| M0 | Spikes S1-S4 | Results and decisions recorded in docs/spikes/ |
-| M1 | Node registration + Lease | `kubectl get nodes` shows Ready; NotReady transition when kanata stops |
-| M2 | Single-container Pod execution | Pod with toleration is Running; Pod IP shown in `kubectl get pod -o wide` |
-| M3 | Full Pod features | multi-container / initContainers / env / ConfigMap / Secret / emptyDir / downwardAPI |
-| M4 | logs | `kubectl logs -f` |
-| M5 | exec / attach / portforward | Interactive shell via `kubectl exec -it` |
-| M6 | restartPolicy / probes / graceful termination | CrashLoop reproduced, readiness reflected, SIGTERM grace period |
-| M7 | Gateway VM | `<svc>.<ns>` resolution and ClusterIP communication from Pods. NodePort reachable from host |
-| M8 | Production quality | kubectl top (/metrics/resource), image GC, Pod state recovery after daemon restart |
-
-## Repository structure
-
-```
-.
-+-- Sources/
-|   +-- kanata/           # main daemon
-|   +-- KanataCore/       # shared library
-|   +-- KanataShimAPI/    # shim.proto + generated code
-|   +-- NodeController/   # Node registration / Lease
-|   +-- PodController/    # Pod watch + reconciler
-|   +-- PodRuntime/       # VM lifecycle
-|   +-- KubeletServer/    # kubelet HTTP/WebSocket server
-|   +-- GatewayVM/        # gateway VM management
-|   +-- spikes/           # M0 spikes (deleted after ADR adoption)
-+-- Tests/
-+-- docs/
-|   +-- adr/              # architecture decision records
-|   +-- spikes/           # spike result reports
-+-- e2e/kind/             # kind cluster definitions
-+-- signing/              # code signing entitlements
-+-- images/gateway/       # gateway VM container image
-+-- .artifacts/
-|   +-- kernel/           # kata prebuilt kernel (downloaded with make fetch-kernel)
-|   +-- nat-kernel/       # NAT kernel for gateway VM (built with make build-nat-kernel)
-+-- Package.swift
-+-- Makefile
-+-- .mise.toml
-```
-
-## Development setup
+## Quickstart
 
 ```bash
-# toolchain: when using CLT 26.5
-export DEVELOPER_DIR=/Library/Developer/CommandLineTools
+# Create a cluster named "dev"
+kanata create cluster dev
 
-# install mise tools + download kata kernel
-make bootstrap
+# Verify the node is Ready (uses the auto-generated context)
+kubectl --context kanata-dev get nodes
 
-# build the NAT kernel for gateway VM (requires Docker, first time only)
-make fetch-nat-kernel-source
-make build-nat-kernel
+# Run a sample Pod
+kubectl --context kanata-dev run hello \
+  --image=ghcr.io/nicholasgasior/hello-golang:latest \
+  --restart=Never
 
-# build + code sign
-make build
-
-# unit tests
-make test
-
-# start kind cluster (required before running S3/S4 spikes)
-make kind-up
+# Wait for it to be Running, then check logs
+kubectl --context kanata-dev wait pod/hello --for=condition=Ready --timeout=60s
+kubectl --context kanata-dev logs hello
 ```
 
-### About the gateway VM kernel
+For a full walkthrough — including multi-node clusters, NodePort access, and more — see the [Getting Started guide](./docs/user/getting-started.md).
 
-The kata prebuilt kernel has `CONFIG_NF_NAT` disabled, so DNAT/masquerade
-does not work in the gateway VM. `make build-nat-kernel` builds linux-6.18.5
-using the `containerization` upstream `kernel/config-arm64`
-(with NAT modules enabled). (Requires Docker, takes approximately 10 minutes.)
-Output: `.artifacts/nat-kernel/vmlinux`. Details: `docs/adr/0005-gateway-vm-networking.md`
+---
+
+## What works today
+
+- **Single-node and multi-node clusters** — create with a kind-compatible YAML (`--config cluster.yaml`).
+- **Pod execution** — multi-container, initContainers, env, ConfigMap, Secret, emptyDir, downwardAPI, projected volumes.
+- **logs / exec / attach / port-forward** — all work via `kubectl`. `kubectl port-forward` is the easiest way to reach a Pod or Service from your Mac without any extra cluster config.
+- **ClusterIP Services** — transparent Pod-to-Pod and Pod-to-Service routing within the cluster.
+- **NodePort Services** — for browser-friendly host ports, declare `extraPortMappings` in your cluster config at create time and reach them via `localhost:<hostPort>`. See the [Networking guide](./docs/user/networking.md).
+- **LoadBalancer Services** — a VIP is automatically assigned (`status.loadBalancer.ingress[].ip`); host access via `extraPortMappings`.
+- **Ingress** — kanata does not bundle an Ingress controller, but standard controllers (e.g. Traefik) deploy and work. See the [Networking guide](./docs/user/networking.md).
+- **Cluster DNS** — `<svc>.<ns>.svc.cluster.local` and short forms resolve via CoreDNS.
+- **Automatic kubeconfig merge** — `~/.kube/config` is updated on `create cluster`; your current context is not changed.
+
+## Current limitations
+
+- **No persistence** — cluster state (including workloads) is lost when the cluster is stopped or the host restarts.
+- **External DNS not available** from Pods (no upstream forwarder).
+- **NetworkPolicy is silently ignored** — objects can be created but have no effect.
+- **No CSI / PVC** — persistent volume drivers are not available; volume mounts will fail.
+- **`hostPath` volumes are not supported** (outside of static pods) — Pods using them are set to `Failed`.
+- **Headless Services are not supported** — ClusterIP Services and DNS resolution work, but headless (`clusterIP: None`) is not implemented.
+- **Pod IP not reachable off-host** — use Service (NodePort / LoadBalancer) for host access.
+- **Unsupported Pod features** cause the Pod to enter `Failed` with a Warning Event: `hostNetwork`, `hostPID`, `hostIPC`, `privileged`, `capabilities.add`, `seccompProfile`, `seLinuxOptions`.
+- **Single control plane** — HA control plane is not supported.
+- **All nodes on one host** — multi-node does not simulate physical failure domains.
+
+---
 
 ## Documentation
 
 | Guide | Content |
 |---|---|
-| [User Guide](./docs/user/README.md) | Installation, configuration, operations, networking, and troubleshooting |
-| [Developer Guide](./docs/dev/README.md) | Architecture, build, testing, and contributing |
+| [User Guide](./docs/user/README.md) | Installation, configuration, networking, operations, troubleshooting |
+| [Developer Guide](./docs/dev/README.md) | Architecture, build setup, testing, contributing |

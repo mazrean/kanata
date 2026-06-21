@@ -1,192 +1,225 @@
 # kanata Troubleshooting
 
-Common failure patterns and how to address them.
+Common failure patterns, how to address them, and frequently asked questions.
 
 ---
 
-## kanata does not start
+## Cluster won't start / service exits immediately
 
-### kanata exits immediately
+**Symptom**: The kanata service exits immediately after `kanata create cluster`, or stops shortly after starting.
 
-**Symptom**: The daemon crashes immediately after `launchctl bootstrap`. The log shows `KubernetesClient init failed`.
-
-**Cause and remedy**:
-
-1. The kubeconfig does not exist or the specified path is wrong.
-   ```bash
-   ls ~/.kube/config
-   # check whether the file exists
-   ```
-   Specify the path explicitly with the `--kubeconfig` flag.
-
-2. When `--bootstrap-mode on` is set, `--bootstrap-token` is not specified.
-   The log shows `bootstrap-mode=on requires --bootstrap-token`. Generate a bootstrap token and pass it.
-
-### vmnet network creation fails
-
-The kanata log shows vmnet-related errors.
-
-- Check whether kanata is registered with launchd. Use `launchctl print gui/$(id -u)/io.kanata.kanata.<name>` to check the status.
-- vmnet operations require the `com.apple.security.virtualization` entitlement. `sudo` is not needed. kanata runs as a gui-domain user agent.
-- If a macOS system permission prompt appeared on the first launch, grant permission under System Settings -> Privacy & Security.
-
----
-
-## Node does not become Ready
-
-### Node stays `NotReady` in `kubectl get nodes`
-
-1. Check the kanata log.
-   ```bash
-   tail -f /tmp/kanata-<name>.log   # specify the cluster name (e.g., /tmp/kanata-dev.log)
-   ```
-
-2. Check whether the apiserver URL in kubeconfig is reachable.
-   ```bash
-   curl -k https://<apiserver-ip>:<port>/healthz
-   ```
-
-3. When `--control-plane on` (default) is set, check whether it is waiting for the CP static pods to start.
-   It can take a few minutes for all four VMs (kube-apiserver / etcd / kube-controller-manager / kube-scheduler) to start. If the log shows `CP embedded manifests materialized`, deployment has completed.
-
-4. Check whether the PKI directory is ready.
-   ```bash
-   ls ~/.kanata/pki/
-   # check whether ca.crt, apiserver.crt, etc. exist
-   ```
-   If there is no PKI, run `e2e/cp-bootstrap.sh` to generate it.
-
-### Node becomes `Unknown`
-
-The kanata daemon has stopped updating the Lease (the process has crashed). Check for errors with `tail -f /tmp/kanata-<name>.log`.
-
----
-
-## Pod does not start / becomes Failed
-
-### When out-of-scope features are specified
-
-The following features cause Pods to become `Failed` and an Event to be recorded (a kanata design limitation):
-
-- `hostNetwork: true`
-- `hostPID: true` / `hostIPC: true`
-- `privileged: true`
-- `capabilities` / `seccomp` / `SELinux` settings
-- `hostPath` volumes
-- NetworkPolicy
-- CSI volumes / device plugins
+**What to check first**:
 
 ```bash
-# check events to identify the out-of-scope feature
-kubectl describe pod <pod-name>
-kubectl get events --field-selector involvedObject.name=<pod-name>
+tail -50 /tmp/kanata-dev.log
 ```
 
-### GatewayVM fails to start and ClusterIP is unavailable
+**Common causes**:
 
-If the log shows `gateway VM boot failed — ClusterIP routing unavailable`, the NAT kernel image is missing or corrupted.
+- **vmnet permission not granted**: On first launch macOS may show a permission prompt for network access. If you dismissed it, open System Settings → Privacy & Security and grant the permission to kanata. No `sudo` is required — kanata runs as a user-domain launchd agent.
+- **Port conflict**: Another process is using the kubelet port. Check the log for `bind: address already in use`. Use `--kubelet-port` on `kanata create cluster` to pick a different port, or stop the conflicting process.
+
+After granting the vmnet permission, restart the service:
 
 ```bash
-ls .artifacts/nat-kernel/vmlinux
-# check whether the file exists
-
-# if not, rebuild it
-make build-nat-kernel
-```
-
-### DNS does not resolve
-
-If `<svc>.<ns>` name resolution fails from within a Pod VM:
-
-1. Check whether the CoreDNS static pod is running.
-   ```bash
-   kubectl get pod -A | grep coredns
-   ```
-
-2. Check whether the CoreDNS configuration directory exists.
-   ```bash
-   ls ~/.kanata/run/coredns/
-   # check whether Corefile and cluster.hosts exist
-   ```
-
-3. CoreDNS is temporarily unavailable during the startup sequence (it starts after kube-apiserver / etcd). Pods normally recover automatically via timeout/retry.
-
-4. CoreDNS only handles cluster-internal domains (external name resolution is not supported). The `Corefile` intentionally does not include `forward` (ADR-0011). curl to external URLs requires a separate workaround.
-
----
-
-## Common pitfalls in e2e and development environments
-
-### Double-start via launchd
-
-**Symptom**: An error occurs on `launchctl bootstrap`, or kanata is running as 2 processes.
-
-**Cause**: `bootstrap` was run again on an already-bootstrapped plist.
-
-**Remedy**:
-```bash
-# first run bootout to deregister, then re-register (for a cluster named dev)
 launchctl bootout gui/$(id -u) \
   ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
 launchctl bootstrap gui/$(id -u) \
   ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
 ```
 
-### Conflict between kindnet and kanata nodes
+---
 
-**Symptom**: Docker Desktop crashes, or the kind cluster's network breaks.
+## Node stays NotReady or Unknown
 
-**Cause**: The `kindnet` CNI of the kind cluster interferes with the vmnet subnet of the kanata node.
+### Node stays `NotReady`
 
-**Remedy**: It is recommended to run e2e tests involving kanata nodes on a separate host rather than Docker Desktop. Use node selectors on kind cluster nodes or similar mechanisms to prevent kindnet from affecting kanata nodes. See ADR-0005 for details.
+The control plane VMs (kube-apiserver, etcd, kube-controller-manager, kube-scheduler) take **1–2 minutes** to start after the service launches. This is normal. Wait and then recheck:
 
-### kind kubelet picks up the Pod in e2e (false PASS)
-
-**Symptom**: `kubectl get pods` shows the Pod as Running, but it is not actually running on kanata.
-
-**Cause**: The Pod does not have `nodeSelector: type: virtual-kubelet` or a toleration for the kanata node, so the kind kubelet is scheduling the Pod.
-
-**Remedy**: Always add the following to e2e test Pods.
-
-```yaml
-spec:
-  nodeSelector:
-    type: virtual-kubelet
-  tolerations:
-    - key: virtual-kubelet.io/provider
-      operator: Exists
-      effect: NoSchedule
+```bash
+kubectl --context kanata-dev get nodes
 ```
 
-### Conflict between `--static-pod-path` and `--control-plane on`
+If the node is still `NotReady` after a few minutes:
 
-When `--static-pod-path` is explicitly specified, the embedded CP manifest deployment is skipped even when `--control-plane on` (the default) is set. `--static-pod-path` takes the highest priority. Verify that this is the intended behavior.
+1. Check the log for errors:
+   ```bash
+   tail -f /tmp/kanata-dev.log
+   ```
+
+2. Verify the apiserver is reachable — the response should be `ok`:
+   ```bash
+   curl -sk $(kubectl --context kanata-dev config view --minify \
+     -o jsonpath='{.clusters[0].cluster.server}')/healthz
+   ```
+   An `ok` response confirms the apiserver is up and accepting requests. Any other output or a connection error means the control plane has not started yet.
+
+3. Check whether CoreDNS and the other control plane pods are running:
+   ```bash
+   kubectl --context kanata-dev get pods -A
+   ```
+
+If the PKI or kubeconfig appears corrupted or missing, the simplest fix is to delete and recreate the cluster. `kanata create cluster` generates all certificates and kubeconfig automatically — there is no manual PKI step.
+
+```bash
+kanata delete cluster dev
+kanata create cluster dev
+```
+
+### Node becomes `Unknown`
+
+The kanata process stopped updating the node Lease. Check for a crash:
+
+```bash
+tail -f /tmp/kanata-dev.log
+launchctl print gui/$(id -u)/io.kanata.kanata.dev
+```
+
+Restart the service if the process has exited:
+
+```bash
+launchctl bootout gui/$(id -u) \
+  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
+launchctl bootstrap gui/$(id -u) \
+  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
+```
+
+---
+
+## Pod stuck in Pending
+
+**Symptom**: A Pod stays in `Pending` and never transitions to `Running`.
+
+**What to check**:
+
+```bash
+kubectl --context kanata-dev describe pod <pod-name>
+```
+
+**Common causes**:
+
+- **Unsupported fields**: If the Pod spec uses a field that kanata does not support (see "Out-of-scope features" below), it will enter `Failed`, not `Pending`. But if the scheduler cannot place the Pod at all, it stays `Pending`. Check Events in the `describe` output.
+- **No matching node**: If you used `nodeSelector` or taints/tolerations that do not match any node, the Pod will remain unscheduled. kanata nodes do not carry special taints — standard Pods should schedule without extra tolerations.
+- **Image pull taking a long time**: The first pull of a large image can take a while. Check the log for pull progress:
+  ```bash
+  tail -f /tmp/kanata-dev.log
+  ```
+
+---
+
+## Pod stuck or becomes Failed
+
+### Out-of-scope features cause Pod to fail
+
+The following fields are not supported. Specifying them causes the Pod to enter `Failed` state and records a Warning Event:
+
+- `hostNetwork: true`
+- `hostPID: true` / `hostIPC: true`
+- `privileged: true`
+- `capabilities.add`
+- `seccompProfile`
+- `seLinuxOptions`
+- `hostPath` volumes (outside of static pods)
+
+To find out which field is causing the failure:
+
+```bash
+kubectl --context kanata-dev describe pod <pod-name>
+kubectl --context kanata-dev get events --field-selector involvedObject.name=<pod-name>
+```
+
+Remove or replace the unsupported field and redeploy.
+
+**Note on NetworkPolicy**: NetworkPolicy objects can be created but are **silently ignored** — they have no effect. Network traffic is not filtered between Pods.
+
+**Note on CSI / PersistentVolumeClaims**: No CSI driver is included. PVC-backed volumes will fail to mount. Use `emptyDir` or `configMap`/`secret` volumes instead.
+
+---
+
+## Can't reach a Service from the host
+
+Pod IPs are only reachable within the cluster's virtual network. To reach a workload from your Mac:
+
+- Use a `NodePort` or `LoadBalancer` Service, and map the port to your host using `extraPortMappings` in the cluster config. Port mappings must be declared per node in the `nodes[]` list:
+
+  ```yaml
+  # cluster.yaml
+  kind: Cluster
+  apiVersion: kind.x-k8s.io/v1alpha4
+  nodes:
+    - role: control-plane
+      extraPortMappings:
+        - containerPort: 30080   # NodePort value
+          hostPort: 8080         # port on your Mac
+  ```
+
+  Then access the service at `localhost:8080`.
+
+- `LoadBalancer` Services receive a VIP automatically, but that VIP is only reachable within the cluster. From the host, still use `extraPortMappings`.
+
+See [Networking](networking.md) for a full explanation of how to reach services from the host.
+
+---
+
+## DNS not resolving
+
+### In-cluster names
+
+`<service>.<namespace>.svc.cluster.local` (and short forms like `<service>` within the same namespace) should resolve from inside Pods. If they do not:
+
+1. Check whether CoreDNS is running:
+   ```bash
+   kubectl --context kanata-dev get pods -A | grep coredns
+   ```
+
+2. CoreDNS starts after the apiserver and etcd. During the first 1–2 minutes after cluster creation it may be temporarily unavailable. Pods normally recover via retry.
+
+3. If CoreDNS is in an error state, check its logs:
+   ```bash
+   kubectl --context kanata-dev logs -n kube-system <coredns-pod-name>
+   ```
+
+### External names not available
+
+External domain names (e.g. `google.com`) **never resolve from within Pods**. CoreDNS is intentionally configured without an external forwarder. There is no in-cluster workaround. As a practical alternative, Pods can still reach external hosts by IP address directly — use IP literals in your workload config, or resolve names on the host and pass them in as environment variables or ConfigMaps.
 
 ---
 
 ## Frequently asked questions
 
-### Can kanata run on an Intel Mac?
+### Does kanata run on Intel Macs?
 
 No. Apple Silicon (arm64) is required. Intel Macs are not supported.
 
-### Can kanata connect to a Kubernetes cluster older than 1.35?
+### Why does kanata require Kubernetes 1.36 or later?
 
-No. kanata's kubelet implementation only provides the WebSocket (`v5.channel.k8s.io`) codec and does not implement SPDY/3.1. K8s 1.36+ is required.
+kanata's kubelet implementation uses the WebSocket protocol (`v5.channel.k8s.io`) for exec, attach, and log streaming. It does not implement the older SPDY/3.1 protocol. Kubernetes 1.36 is the first version where the apiserver uses WebSocket by default for these operations, which is why 1.36+ is required.
 
 ### Can Pods connect to the external internet?
 
-Not at this time (M8 egress issue / ADR-0011). The `forward` directive is also omitted from CoreDNS, so external name resolution is unavailable.
+Outbound TCP connections from Pods go through a NAT gateway and can reach the internet by IP address. However, **external DNS resolution is not available** — CoreDNS does not forward queries for names outside the cluster. Workloads that need to connect to external services by hostname will not be able to resolve those names from within the cluster.
 
-### Is etcd data persisted?
+### Is etcd data persisted across restarts?
 
-Not currently. Data is lost when kanata restarts (or when the etcd static pod restarts). This is planned for a future milestone.
+No. etcd runs on an in-memory volume. All Kubernetes objects (Deployments, Services, ConfigMaps, etc.) are lost whenever the kanata service stops — whether due to a `launchctl bootout`, a host reboot, or a crash. Plan accordingly: treat the cluster as ephemeral and reapply workloads after any restart.
+
+### How is kanata different from kind?
+
+| | kanata | kind |
+|---|---|---|
+| Container runtime | Apple Containerization microVMs (no Docker) | Docker containers |
+| Isolation | VM-level per Pod | process-level (container) |
+| Docker Desktop needed | No | Yes |
+| macOS version | macOS 26 (Tahoe) + Apple Silicon only | any OS / any arch |
+| Persistent etcd | No | No (by default) |
+| Multinode | Yes (same host) | Yes (same host) |
+
+The main reason to choose kanata: you want real microVM isolation per Pod without installing Docker Desktop, on an Apple Silicon Mac.
 
 ---
 
 ## Related documents
 
-- [Configuration Reference](configuration.md) — complete list of CLI flags
-- [Operations Guide](operations.md) — launchd operations, logs, daemon restart
-- [ADR-0016 CoreDNS static pod migration](../adr/0016-coredns-static-pod.md)
-- [ADR-0014 static pod mechanism and self-hosted CP](../adr/0014-static-pods-and-self-hosted-control-plane.md)
+- [Operations Guide](operations.md) — launchd control, logs, image cache
+- [Networking](networking.md) — Services, LoadBalancer, extraPortMappings, DNS
+- [Configuration Reference](configuration.md) — CLI flags and cluster config YAML

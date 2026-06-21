@@ -1,250 +1,146 @@
 # kanata Configuration Reference
 
-This document covers all CLI flags for kanata.
-Flag names, default values, and descriptions are taken directly from the source code (`Sources/kanata/KanataCommand.swift`).
+Most users need no configuration at all. `kanata create cluster dev` works with zero flags — subnet, ports, PKI, kubeconfig, and the control plane are all set up automatically.
+
+This page documents what you can tune when the defaults do not fit.
 
 ---
 
-## Switching Operating Modes
+## `create cluster` flags
 
-kanata has two operating modes. The mode is determined by the combination of `--control-plane` and `--kubeconfig`.
+```bash
+kanata create cluster <name> [flags]
+```
 
-### self-host mode (default)
+### Commonly used flags
 
-When `--control-plane on` (default) and `--kubeconfig` is not specified.
+| Flag | Default | Description |
+|---|---|---|
+| `--config <yaml>` | _(none)_ | Path to a kind-compatible cluster config file. Use this to create a multi-node cluster or to declare host port mappings. Omit for a single-node cluster with no port mappings. |
+| `--pod-subnet <cidr>` | auto-allocated | Pod network subnet, e.g. `192.168.105.0`. kanata picks a free `/24` from `192.168.100.0`–`192.168.199.0` automatically. Only set this if you need a specific subnet. |
+| `--kubelet-port <port>` | auto-allocated | kubelet HTTPS port. kanata picks a free port automatically. Only set this if you need a fixed port. |
+| `--node-name <name>` | hostname | Node name to register for the control-plane node. Defaults to the machine hostname. |
+| `--wait` / `--no-wait` | `--wait` | Wait for the cluster to be Ready before returning. Use `--no-wait` to return immediately after launchd registration. |
+| `--timeout <seconds>` | `300` | Maximum seconds to wait when `--wait` is active. |
 
-On startup, kanata automatically generates the PKI and kubeconfig, then launches the control plane (kube-apiserver / etcd / CoreDNS) on its own VM.
+### Paths resolved from the Homebrew install
 
-| Item | Path / Value |
+The flags below exist but point to files installed by Homebrew. You do not need to set them under normal circumstances.
+
+| Flag | What it points to |
 |---|---|
-| PKI directory | `~/.kanata/pki/` |
-| admin kubeconfig | `~/.kanata/admin.kubeconfig` |
-| kubeconfig for user's kubectl | `~/.kube/config` (context `kanata` appended non-destructively) |
-| cluster name | `kanata` |
-| context name | `kanata` |
-| user name | `kanata-admin` |
-| apiserver URL | `https://192.168.210.2:6443` (when pod-subnet is `192.168.210.0`) |
+| `--kernel-path` | Linux kernel image for Pod microVMs |
+| `--nat-kernel-path` | Kernel image for the gateway VM |
+| `--artifacts-dir` | OCI image cache and rootfs directory |
+| `--probe-bin-dir` | Health-probe helper binary |
+| `--gw-image-dir` | Gateway VM root image |
 
-Connection commands:
-
-```bash
-kubectl --context kanata get nodes
-# or switch context first
-kubectl config use-context kanata
-kubectl get nodes
-```
-
-Generation is idempotent. Restarting kanata preserves existing content in `~/.kanata/pki` and `~/.kube/config`.
-The `current-context` in `~/.kube/config` is not changed.
-
-### External cluster join mode
-
-When `--kubeconfig <path>` is explicitly specified, or when `--control-plane off` is set.
-
-Joins an existing cluster as a worker node. No automatic PKI or kubeconfig generation is performed.
-
-```bash
-# Join an existing cluster (same behavior as M1 through M19)
-kanata \
-  --control-plane off \
-  --kubeconfig /path/to/kubeconfig
-```
+Only set these if you are testing a custom kernel build or pointing at an alternate artifact directory.
 
 ---
 
-## kanata
+## Multi-node clusters
 
-### Basic flags
+Multi-node support is fully implemented. Cross-node Pod-to-Pod traffic, ClusterIP, DNS, and egress all work out of the box.
 
-| Flag | Default | Description |
-|---|---|---|
-| `--kernel-path` | `.artifacts/kernel/vmlinux` | Path to the Linux kernel image used for Pod VMs |
-| `--node-name` | `$(hostname)` | Node name to register with the cluster. Defaults to the hostname if omitted |
-| `--kubeconfig` | `~/.kube/config` | Path to the kubeconfig file. If unset (default) and `--control-plane on`, treated as self-host mode: kanata auto-generates `~/.kanata/admin.kubeconfig` on startup and uses it as the connection target (determined by the `KanataCommand.defaultKubeconfigPath` constant) |
-| `--kubelet-port` | `10250` | kubelet HTTPS port number |
-| `--kube-context` | `""` (current context) | Kubernetes context name to use. Defaults to `current-context` if empty |
-| `--artifacts-dir` | `.artifacts` | Directory for OCI image cache and rootfs images |
-| `--run-dir` | `~/.kanata/run` | Runtime directory (PID files, etc.) |
-| `--pod-subnet` | `192.168.200.0` | vmnet subnet base address for Pod IP allocation (e.g., `192.168.200.0`) |
-| `--nat-kernel-path` | `.artifacts/nat-kernel/vmlinux` | Path to the NAT kernel image for the gateway VM |
-
-### Authentication / authorization flags
-
-| Flag | Default | Description |
-|---|---|---|
-| `--auth-mode` | `none` | Authentication mode. `none`: all endpoints unauthenticated, `enforce`: validates Bearer token via the TokenReview API, `rbac`: TokenReview + SubjectAccessReview, also returns 403 |
-
-### CSR / bootstrap flags
-
-| Flag | Default | Description |
-|---|---|---|
-| `--csr-mode` | `off` | How to obtain the kubelet serving certificate. `off`: self-signed certificate, `on`: obtain a CA-signed certificate via the Kubernetes kubelet-serving CSR |
-| `--bootstrap-mode` | `off` | Node identity bootstrap method. `off`: use admin kubeconfig, `on`: submit a client CSR with a bootstrap token to obtain a node client cert |
-| `--bootstrap-token` | `""` | Bootstrap token (required when `--bootstrap-mode on`). Generated with `kubeadm token create --ttl=0`, in `<id>.<secret>` format |
-
-### Static pod flags
-
-| Flag | Default | Description |
-|---|---|---|
-| `--static-pod-path` | `""` (disabled) | Directory to watch for static pod manifests. Disables the static pod feature if not specified. If specified, skips embedded manifest deployment regardless of the `--control-plane` setting |
-
-### Control plane (CP) flags
-
-Settings for the feature that deploys embedded CP static pod manifests at startup.
-
-| Flag | Default | Description |
-|---|---|---|
-| `--control-plane` | `on` | Deploy embedded CP manifests. `on`: deploy the embedded template to `--cp-manifest-dir` and start, `off`: skip embedded deployment |
-| `--cp-manifest-dir` | `~/.kanata/static-pods` | Directory where embedded CP manifests are deployed (used only when `--control-plane on`) |
-| `--cp-pki-dir` | `~/.kanata/pki` | PKI directory (certificates and kubeconfig) referenced by CP components |
-| `--cp-apiserver-ip` | `""` (derived as `.2` of podSubnet) | Fixed IP for the kube-apiserver Pod. When omitted, derived by appending `.2` to the first three octets of `podSubnet` (e.g., `192.168.200.2`) |
-| `--cp-etcd-ip` | `""` (derived as `.3` of podSubnet) | Fixed IP for the etcd Pod. When omitted, derived by appending `.3` to `podSubnet` (e.g., `192.168.200.3`) |
-| `--cp-k8s-version` | `v1.36.0` | Image version tag for kube-apiserver / kube-controller-manager / kube-scheduler |
-| `--cp-etcd-version` | `3.5.16-0` | Image version tag for etcd |
-
-### CoreDNS flags
-
-| Flag | Default | Description |
-|---|---|---|
-| `--cp-dns-ip` | `""` (derived as `.4` of podSubnet) | Fixed IP for the CoreDNS Pod. When omitted, derived by appending `.4` to `podSubnet` (e.g., `192.168.200.4`) |
-| `--cp-dns-config-dir` | `""` (uses `<runDir>/coredns`) | Host-side directory containing CoreDNS configuration files (`Corefile`, `cluster.hosts`) |
-| `--cp-coredns-version` | `1.12.1` | Image version tag for CoreDNS |
-
----
-
-## Configuration Examples
-
-### self-host mode (default)
-
-The configuration auto-started by launchd via `kanata create cluster dev`. No additional arguments are required.
+Pass `--config` with a kind-compatible YAML file to declare multiple nodes:
 
 ```bash
-# Equivalent to the default launchd plist startup (no args = self-host mode)
-kanata \
-  --kernel-path $(brew --prefix)/share/kanata/kernel/vmlinux \
-  --nat-kernel-path $(brew --prefix)/share/kanata/nat-kernel/vmlinux \
-  --pod-subnet 192.168.210.0
+kanata create cluster dev --config cluster.yaml
 ```
 
-### Connect to an external cluster only (CP disabled)
+### cluster.yaml format
+
+`extraPortMappings` is **per-node**: it lives under each `nodes[]` entry, not at the top level.
+Both `containerPort` and `hostPort` are required in each mapping; an entry missing either field is skipped.
+
+```yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080   # must equal the Service's nodePort
+        hostPort: 8080         # the port on your Mac; listenAddress defaults to 127.0.0.1
+  - role: worker
+  - role: worker
+```
+
+Accepted fields:
+
+| Field | Values |
+|---|---|
+| `kind` | `Cluster` |
+| `apiVersion` | `kind.x-k8s.io/v1alpha4` |
+| `nodes[].role` | `control-plane` or `worker` |
+| `nodes[].extraPortMappings[].containerPort` | NodePort value inside the cluster to expose (required) |
+| `nodes[].extraPortMappings[].hostPort` | Port on the Mac host (required) |
+| `nodes[].extraPortMappings[].protocol` | `TCP` or `UDP` |
+
+Unknown fields (for example `nodes[].labels`, `networking.*`, or any other kind-specific keys) are logged as warnings and ignored. This means you can paste an existing kind config directly and it will work.
+
+### Node naming
+
+| Node | Registered name |
+|---|---|
+| control-plane | `--node-name` flag (defaults to hostname) |
+| 1st worker | `<cluster>-worker` |
+| 2nd worker | `<cluster>-worker2` |
+| Nth worker | `<cluster>-workerN` |
+
+After creation you can confirm all nodes are Ready:
 
 ```bash
-kanata \
-  --control-plane off \
-  --kubeconfig /path/to/kubeconfig
+kubectl --context kanata-dev get nodes
+# NAME             STATUS   ROLES           AGE
+# my-mac           Ready    control-plane   2m
+# dev-worker       Ready    <none>          2m
+# dev-worker2      Ready    <none>          2m
 ```
 
-### Start CP with custom PKI and IPs
+### Host access via extraPortMappings
 
-```bash
-kanata \
-  --cp-pki-dir     ~/.kanata/pki \
-  --cp-manifest-dir ~/.kanata/static-pods \
-  --cp-apiserver-ip 192.168.200.2 \
-  --cp-etcd-ip     192.168.200.3 \
-  --cp-k8s-version  v1.36.0 \
-  --cp-etcd-version 3.5.16-0
-```
+`extraPortMappings` is read **only at `kanata create cluster` time**. To add or change a mapping on
+an existing cluster you must delete and recreate it.
 
-### Production-equivalent configuration with node identity + kubelet-serving CSR
-
-```bash
-kanata \
-  --auth-mode rbac \
-  --csr-mode on \
-  --bootstrap-mode on \
-  --bootstrap-token <id>.<secret>
-```
-
----
-
----
-
-## Multi-node configuration (ADR-0023)
-
-Passing `--config <yaml>` to `kanata create cluster` lets you declare multiple virtual nodes within a single cluster.
-Uses a kind-compatible YAML format. By design, N logical nodes are accommodated within a single process and a single vmnet reservation.
-
-> **Note**: Multi-node features (per-node GatewayVM, cross-node communication, ClusterIP/egress) are still being implemented.
-> At this time, the only finalized and implemented parts are `--config`-based ClusterDescriptor persistence and node naming conventions.
-> Real-world validation of ClusterIP, DNS resolution, and pod egress will be done after N-17 integration is complete.
-
-### Cluster configuration file (kind-compatible)
+Because a Service's NodePort is normally auto-assigned, **pin a static `nodePort`** in the Service
+spec so you know it in advance — then set `containerPort` in the cluster config to that same value:
 
 ```yaml
 # cluster.yaml
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
-  - role: control-plane   # implicit host CP (optional)
-  - role: worker
-  - role: worker
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080   # must equal the Service's nodePort
+        hostPort: 8080         # the port on your Mac
 ```
 
-Accepted fields (v1):
+Then `localhost:8080` on your Mac forwards to NodePort `30080` in the cluster.
 
-| Field | Description |
-|---|---|
-| `kind` | Only `Cluster` is accepted |
-| `apiVersion` | `kind.x-k8s.io/v1alpha4` (loosely accepted) |
-| `nodes[].role` | `control-plane` or `worker` |
+For ad-hoc access on a running cluster without any `extraPortMappings`, use `kubectl port-forward` instead —
+see the [Networking guide](networking.md#reaching-services-from-your-mac) for the full host-access workflow.
 
-Unknown fields (`nodes[].labels`, `networking.*`, etc.) are warned about and ignored.
-This is intended to allow passing a kind configuration file as-is.
+### Honest limitations
 
-### Creating a cluster
-
-```bash
-kanata create cluster dev --config cluster.yaml
-
-# Expected output once fully implemented
-kubectl --context kanata-dev get nodes
-# NAME            STATUS   ROLES           AGE
-# <host>          Ready    control-plane   1m
-# dev-worker      Ready    <none>          1m
-# dev-worker2     Ready    <none>          1m
-
-# What you can verify right now: node count shown in get clusters
-kanata get clusters
-# NAME   NODES   ...
-# dev    3       ...
-```
-
-### Node naming conventions
-
-| Node | Name |
-|---|---|
-| control-plane | `--node-name` flag (default: hostname) |
-| 1st worker | `<cluster>-worker` |
-| 2nd worker and beyond | `<cluster>-worker2`, `<cluster>-worker3`, ... |
-
-### Port / IP assignment (design values)
-
-| Resource | Assignment |
-|---|---|
-| kubelet port (control-plane) | base port assigned by `KubeletPortAllocator` |
-| kubelet port (worker i) | base + i |
-| GatewayVM IP (control-plane) | `podSubnet.5` |
-| GatewayVM IP (worker i) | `podSubnet.(5+i)` |
-
-### Backward compatibility
-
-When `--config` is omitted, kanata starts with a single node (host CP only), as before.
-The existing `kanata create cluster <name>` command can be used without argument changes.
-
-### Limitations
-
-- All virtual nodes run on the same physical host and host IP (physical node failure isolation is not reproduced).
-- GatewayVMs (microVMs) increase proportionally with the number of nodes, so memory consumption increases accordingly.
-- At most one `role: control-plane` node is supported (HA CP is planned for the future).
-- If a GatewayVM stops, pod networking for that node becomes unavailable (an accepted trade-off for development use).
-
-Details: [../adr/0023-virtual-multi-node.md](../adr/0023-virtual-multi-node.md)
+- All nodes run on the same physical Mac. Physical failure isolation is not reproduced.
+- Each additional node adds a microVM, so memory consumption grows with node count.
+- Only a single control-plane node is supported. High-availability control plane is not available.
 
 ---
 
-## Related Documents
+## Advanced (rarely needed)
 
-- [Operations Guide](operations.md) — launchd operations, logs, daemon restart
+kanata manages authentication, certificate signing, bootstrapping, and control-plane version selection automatically. The underlying mechanisms (auth modes, CSR handling, bootstrap tokens, component version pins) are intentionally not exposed as `create cluster` flags — the defaults work for local development without tuning.
+
+If you are building on top of kanata or working on the kanata codebase itself, the developer guide covers these internals in detail.
+
+---
+
+## Related documents
+
+- [Getting Started](getting-started.md) — first cluster in five minutes
+- [Networking](networking.md) — ClusterIP, NodePort, LoadBalancer, DNS, and host-access workflow
+- [Operations Guide](operations.md) — logs, launchd start/stop/restart
 - [Troubleshooting](troubleshooting.md) — common failures and FAQ
-- [Getting Started](getting-started.md) — installation and quick start
