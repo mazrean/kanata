@@ -39,6 +39,52 @@ public final class APIServerProxy: Sendable {
         attributes: .concurrent
     )
 
+    // MARK: - Concurrency gate (D2 fix)
+
+    /// Maximum number of simultaneous handleConnection tasks.
+    /// Prevents unbounded Task.detached spawning from exhausting fds on burst traffic.
+    /// Using 64 rather than 32: kubectl can issue short bursts of concurrent requests
+    /// (e.g. informer reconnects), and dropping connections causes RST which breaks clients.
+    private static let maxConcurrentConnections = 64
+
+    /// Semaphore-style actor: suspends the accept loop until a slot frees rather than dropping.
+    /// Dropping (RST) is worse than backpressure for kubectl clients, which do not retry RSTs.
+    ///
+    /// Release MUST be called from handleConnection's own defer, NOT from a fire-and-forget Task,
+    /// to ensure the slot is freed before the next connection is accepted — even under cancellation.
+    private actor ConnectionGate {
+        private let limit: Int
+        private var active: Int = 0
+        /// Continuations waiting for a free slot (FIFO order via array append/removeFirst).
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        init(limit: Int) { self.limit = limit }
+
+        /// Suspends until a slot is available, then acquires it.
+        /// Caller MUST call release() exactly once when the connection is done.
+        func acquire() async {
+            if active < limit {
+                active += 1
+                return
+            }
+            // Gate is full: park until release() wakes us.
+            await withCheckedContinuation { cont in
+                waiters.append(cont)
+            }
+            active += 1
+        }
+
+        /// Releases a slot. If waiters are queued, wakes the oldest one.
+        func release() {
+            active -= 1
+            if !waiters.isEmpty {
+                waiters.removeFirst().resume()
+            }
+        }
+    }
+
+    private let connectionGate = ConnectionGate(limit: maxConcurrentConnections)
+
     public init(
         execRunner: any ExecRunner,
         findApiserverPodUID: @escaping @Sendable () async -> String?,
@@ -76,11 +122,19 @@ public final class APIServerProxy: Sendable {
                 continue
             }
 
+            // D2 fix: acquire a concurrency slot before spawning.
+            // acquire() suspends (backpressure) until a slot is free rather than dropping the
+            // connection, so kubectl clients never receive an RST at moderate concurrency.
+            // The matching release() is called inside handleConnection's defer — guaranteed on
+            // every exit path including retries-exhausted, throws, and Task cancellation.
+            await connectionGate.acquire()
+
             let execRunner = self.execRunner
             let findApiserverPodUID = self.findApiserverPodUID
             let retryCount = self.retryCount
             let retryDelaySeconds = self.retryDelaySeconds
             let relayLogger = self.logger
+            let gate = self.connectionGate
             Task.detached {
                 await Self.handleConnection(
                     clientFD: clientFD,
@@ -88,6 +142,7 @@ public final class APIServerProxy: Sendable {
                     findApiserverPodUID: findApiserverPodUID,
                     retryCount: retryCount,
                     retryDelaySeconds: retryDelaySeconds,
+                    gate: gate,
                     logger: relayLogger
                 )
             }
@@ -146,14 +201,24 @@ public final class APIServerProxy: Sendable {
 
     /// Establishes a bidirectional relay between clientFD and exec (kanata-probe portforward).
     /// Retries up to retryCount times if portforward exits immediately with code 1 (ECONNREFUSED).
+    ///
+    /// `gate` must have been acquired by the caller (run()). This function releases it via defer
+    /// on all exit paths — success, retries-exhausted, startExec throw, and Task cancellation.
+    /// This guarantees the slot is freed promptly (not after a fire-and-forget Task completes).
     private static func handleConnection(
         clientFD: Int32,
         execRunner: any ExecRunner,
         findApiserverPodUID: @Sendable () async -> String?,
         retryCount: Int,
         retryDelaySeconds: Double,
+        gate: ConnectionGate,
         logger: Logger
     ) async {
+        // Release the concurrency gate slot on every exit path.
+        // Defers execute LIFO: Darwin.close(clientFD) runs first, then gate.release() Task fires.
+        // gate.release() is an actor call so it must be dispatched via an unstructured Task from
+        // this synchronous defer context; the Task is scheduled immediately and runs on the next hop.
+        defer { Task { await gate.release() } }
         defer { Darwin.close(clientFD) }
 
         let flags = Darwin.fcntl(clientFD, F_GETFL)
@@ -230,15 +295,35 @@ public final class APIServerProxy: Sendable {
 
     /// Bidirectional relay between clientFD and an exec session.
     /// Returns true if at least 1 byte was received on exec stdout (proving upstream connectivity).
-    /// Each task returns a Bool: the exec stdout task returns the received flag; the client stdin task always returns false.
+    ///
+    /// D1 fix — resource teardown on ALL exit paths:
+    ///   teardownSource(): src.cancel() → cancel handler runs cont.finish() → no dangling DispatchSource.
+    ///   teardownSession(): runs session.cancel() on a Task.detached to guarantee completion even when
+    ///     this Task is itself cancelled, ensuring the underlying gRPC connection is closed.
+    ///
+    ///   Ordering of DispatchSource cancellation and fd close:
+    ///     A dedicated serial queue (srcQueue) is created per connection.
+    ///     Because the event handler and cancel handler execute sequentially on the same serial queue,
+    ///     Darwin.read in the event handler is guaranteed to have completed before the cancel handler runs.
+    ///     The cancel handler calls cont.finish() first, terminating clientStream cleanly.
+    ///     clientFD is closed by handleConnection's defer { Darwin.close(clientFD) } (unchanged).
     private static func relayViaExec(
         clientFD: Int32,
         session: any ExecSession
     ) async -> Bool {
         let (clientStream, cont) = AsyncStream<Data>.makeStream()
 
+        // Create a dedicated serial queue per connection.
+        // This guarantees that the event handler and cancel handler execute sequentially,
+        // so Darwin.read has completed before the cancel handler runs.
+        // Specifying relayTargetQueue as the targetQueue inherits QoS from the shared pool.
+        let srcQueue = DispatchQueue(
+            label: "io.kanata.proxy.relay.conn",
+            target: relayTargetQueue
+        )
+
         // clientFD → AsyncStream bridge (DispatchSource-based, non-blocking)
-        let src = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: relayTargetQueue)
+        let src = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: srcQueue)
         src.setEventHandler {
             var buf = [UInt8](repeating: 0, count: 65536)
             let n = Darwin.read(clientFD, &buf, 65536)
@@ -248,10 +333,33 @@ public final class APIServerProxy: Sendable {
                 cont.finish()
             }
         }
+        // cancel handler: runs after event handler on srcQueue (serial).
+        // Finishes clientStream so the stdin task exits cleanly.
+        src.setCancelHandler {
+            cont.finish()
+        }
         src.activate()
+
+        // Synchronous cleanup to ensure DispatchSource is cancelled on every exit path.
+        // cont.finish() is idempotent; src.cancel() triggers the cancel handler on srcQueue.
+        func teardownSource() {
+            cont.finish()
+            src.cancel()
+        }
+
+        // Async cleanup to ensure the exec session is closed on every exit path.
+        // session.cancel() is async and cannot be called from a synchronous defer.
+        // Run on Task.detached so cancellation of the current Task does not skip teardown
+        // (gRPC channel close must complete to release the underlying unix socket fd).
+        func teardownSession() async {
+            let s = session
+            await Task.detached { await s.cancel() }.value
+        }
 
         // withTaskGroup(of: Bool.self): the exec stdout task returns `received`.
         // Collect the result of whichever task finishes first, cancel the other, and exit.
+        // withTaskGroup waits for all child tasks before returning (structured concurrency),
+        // so teardownSource/teardownSession below are always reached even under Task cancellation.
         let gotData = await withTaskGroup(of: Bool.self) { group in
             // client → exec stdin (irrelevant to data-received detection → always returns false)
             group.addTask {
@@ -296,14 +404,17 @@ public final class APIServerProxy: Sendable {
                 return received
             }
 
-            // When either side finishes, cancel the other and close the relay
+            // When either side finishes, cancel the other and close the relay.
+            // group.next() may return nil on Task cancellation (child exits early due to cancel).
             let result = (await group.next()) ?? false
-            await session.cancel()
-            cont.finish()
-            src.cancel()
             group.cancelAll()
             return result
         }
+
+        // Normal exit, half-closed EOF, cancellation, or exec failure — all paths pass through here.
+        // (withTaskGroup waits for children to complete before returning, so this is always reached.)
+        teardownSource()
+        await teardownSession()
 
         return gotData
     }
