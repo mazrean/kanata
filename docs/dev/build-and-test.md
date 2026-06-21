@@ -1,95 +1,95 @@
-# ビルドとテスト
+# Build and Test
 
-## 前提ツールチェーン
+## Prerequisites
 
-| 項目 | 要件 |
+| Item | Requirement |
 |---|---|
-| OS | macOS 26 (Tahoe) 以上、Apple Silicon (arm64) 必須 |
-| Xcode | Xcode 26 以上 (Swift 6.3 + macOS 26 SDK + Testing.framework) |
-| CLT 代替 | CLT 26.5 (`export DEVELOPER_DIR=/Library/Developer/CommandLineTools`) |
-| mise | kind 0.32.0 / kubectl 1.36.1 / protoc 31 を管理 |
-| Docker | kind クラスタ用。NAT カーネルビルドにも必要 |
+| OS | macOS 26 (Tahoe) or later; Apple Silicon (arm64) required |
+| Xcode | Xcode 26 or later (Swift 6.3 + macOS 26 SDK + Testing.framework) |
+| CLT alternative | CLT 26.5 (`export DEVELOPER_DIR=/Library/Developer/CommandLineTools`) |
+| mise | Manages kind 0.32.0 / kubectl 1.36.1 / protoc 31 |
+| Docker | Required for kind clusters and NAT kernel builds |
 
-### Xcode と CLT のどちらを使うか
+### Xcode vs CLT
 
-基準ツールチェーンは Xcode 26。CLT のみの環境でも `DEVELOPER_DIR` を指定すれば動くが、`swift test` に Testing.framework の検索パス追加が必要になる。Makefile の `test` ターゲットはこれを自動的に処理する。
+The reference toolchain is Xcode 26. CLT-only environments also work when `DEVELOPER_DIR` is set, but `swift test` requires an additional Testing.framework search path. The Makefile `test` target handles this automatically.
 
 ```bash
-# CLT 26.5 を使う場合(Xcode 未インストール環境向け)
+# Using CLT 26.5 (for environments without Xcode)
 export DEVELOPER_DIR=/Library/Developer/CommandLineTools
 ```
 
-### ツールチェーン確認
+### Verify toolchain
 
 ```bash
 make check-toolchain
 ```
 
-arm64 / macOS 26 以上 / Swift 6.2 以上 / mise の 4 点を確認する。
+Checks four conditions: arm64, macOS 26 or later, Swift 6.2 or later, and mise.
 
 ---
 
-## セットアップ手順
+## Setup
 
-### 1. bootstrap
+### 1. Bootstrap
 
-mise ツールのインストールと kata prebuilt カーネルのダウンロードを一括で行う。
+Installs mise tools and downloads the kata prebuilt kernel in one step.
 
 ```bash
 make bootstrap
 ```
 
-内部で `mise install` と `fetch-kernel` を実行する。kata カーネルのアーカイブ (~170 MB) をダウンロードし sha256 を検証してから `.artifacts/kernel/vmlinux` に配置する。
+Internally runs `mise install` and `fetch-kernel`. Downloads the kata kernel archive (~170 MB), verifies its sha256, and places it at `.artifacts/kernel/vmlinux`.
 
-### 2. NAT カーネルのビルド(初回のみ、Docker 必要)
+### 2. Build the NAT kernel (first time only; requires Docker)
 
-kata prebuilt カーネルは `CONFIG_NF_NAT` が無効のため、ゲートウェイ VM での DNAT/masquerade が動作しない。NAT 対応カーネル(linux-6.18.5)を別途ビルドする必要がある。
+The kata prebuilt kernel has `CONFIG_NF_NAT` disabled, so DNAT/masquerade in the gateway VM does not work. A separate NAT-enabled kernel (linux-6.18.5) must be built.
 
 ```bash
-# ステップ1: ソースアーカイブのダウンロード(Docker 不要、約 150 MB)
+# Step 1: Download the source archive (no Docker needed, ~150 MB)
 make fetch-nat-kernel-source
 
-# ステップ2: Docker でビルド(初回は ~10 分)
+# Step 2: Build with Docker (first run ~10 minutes)
 make build-nat-kernel
 ```
 
-成果物: `.artifacts/nat-kernel/vmlinux`
+Output: `.artifacts/nat-kernel/vmlinux`
 
-Docker デーモンが起動していない場合はエラーになる。`fetch-nat-kernel-source` だけは Docker 不要なので、先にソースを取得しておくことができる。詳細は `docs/adr/0005-gateway-vm-networking.md` を参照。
+If the Docker daemon is not running, this fails. `fetch-nat-kernel-source` alone does not need Docker, so the source can be fetched in advance. See `docs/adr/0005-gateway-vm-networking.md` for details.
 
-### 3. ゲートウェイ VM コンテナイメージのビルド(初回のみ、Docker 必要)
+### 3. Build the gateway VM container image (first time only; requires Docker)
 
-M7 以降(ゲートウェイ VM / Service / CoreDNS)を使う場合は gw イメージも必要。
+Required if using M7 or later (gateway VM / Service / CoreDNS).
 
 ```bash
 make build-gw-image
 ```
 
-成果物: `.artifacts/gw-image/`(OCI Layout 形式)
+Output: `.artifacts/gw-image/` (OCI Layout format)
 
-### 4. kanata-probe のビルド(初回のみ)
+### 4. Build kanata-probe (first time only)
 
-M15 以降のプローブ機能を使う場合に必要。VM 内へ virtiofs 経由で注入される静的 ARM64 バイナリ。
+Required for the probe feature introduced in M15 and later. A static ARM64 binary injected into the VM via virtiofs.
 
 ```bash
 make build-kanata-probe
 ```
 
-成果物: `.build/kanata-probe/kanata-probe`
+Output: `.build/kanata-probe/kanata-probe`
 
 ---
 
-## ビルド
+## Build
 
 ```bash
 make build
 ```
 
-`swift build` でデバッグビルドを行い、続けて VM 系バイナリへのコード署名を実行する。コード署名は Apple Virtualization フレームワークへのアクセスに必要な entitlements を付与する。
+Performs a debug build with `swift build`, then code-signs the VM-related binaries. Code signing grants the entitlements needed to access the Apple Virtualization framework.
 
-ビルド成果物は `.build/<arch>-apple-macosx/debug/` 以下に出力される。
+Build output is placed under `.build/<arch>-apple-macosx/debug/`.
 
-コード署名だけを単独で行う場合:
+To code-sign only:
 
 ```bash
 make sign
@@ -97,113 +97,113 @@ make sign
 
 ---
 
-## ユニットテスト
+## Unit Tests
 
 ```bash
 make test
 ```
 
-`swift test` でテストを実行する。CLT 環境では `DEVELOPER_DIR` を設定した状態で実行すること(Makefile が Testing.framework の検索パスを自動補完する)。
+Runs tests with `swift test`. In CLT environments, ensure `DEVELOPER_DIR` is set (the Makefile auto-completes the Testing.framework search path).
 
 ---
 
-## kind クラスタ
+## kind Cluster
 
-e2e テスト実行前に kind クラスタを起動する。
+Start a kind cluster before running e2e tests.
 
 ```bash
-# 標準クラスタ(M1〜M9 e2e)
+# Standard cluster (M1–M9 e2e)
 make kind-up
 
-# 削除
+# Teardown
 make kind-down
 ```
 
-M10 以降(CSR TLS / node identity)のテストは専用クラスタを使う:
+Tests from M10 onwards (CSR TLS / node identity) use a dedicated cluster:
 
 ```bash
-# M10 専用クラスタ(kubelet-certificate-authority 有効)
+# M10-specific cluster (kubelet-certificate-authority enabled)
 make kind-up-m10
 
-# 削除
+# Teardown
 make kind-down-m10
 ```
 
-クラスタコンテキスト名: `kind-kanata-dev` (標準) / `kind-kanata-m10` (M10 系)
+Cluster context names: `kind-kanata-dev` (standard) / `kind-kanata-m10` (M10 series)
 
 ---
 
-## e2e テスト
+## e2e Tests
 
-### 概要
+### Overview
 
-`e2e/` ディレクトリには各マイルストーン対応の受け入れテストスクリプトが含まれる。
+The `e2e/` directory contains acceptance test scripts for each milestone.
 
-| スクリプト | 対象 | 必要なクラスタ |
+| Script | Scope | Required cluster |
 |---|---|---|
-| `e2e-m1.sh` | Node Ready/NotReady 遷移 | kind-kanata-dev |
-| `e2e-m2.sh` | 単一コンテナ Pod 実行 + IP | kind-kanata-dev |
-| `e2e-m3.sh` | init/マルチコンテナ/env/Volume/SA | kind-kanata-dev |
+| `e2e-m1.sh` | Node Ready/NotReady transition | kind-kanata-dev |
+| `e2e-m2.sh` | Single-container Pod run + IP | kind-kanata-dev |
+| `e2e-m3.sh` | init / multi-container / env / Volume / SA | kind-kanata-dev |
 | `e2e-m4.sh` | kubectl logs | kind-kanata-dev |
 | `e2e-m5.sh` | kubectl exec / exec -it | kind-kanata-dev |
 | `e2e-m6.sh` | CrashLoop / probes / graceful | kind-kanata-dev |
 | `e2e-m7.sh` | ClusterIP / CoreDNS / GatewayVM | kind-kanata-dev |
 | `e2e-m8.sh` | image/rootfs GC + /metrics/resource | kind-kanata-dev |
-| `e2e-m9.sh` | launchd 常駐化 + token 認可 | kind-kanata-dev |
+| `e2e-m9.sh` | launchd persistent service + token auth | kind-kanata-dev |
 | `e2e-m10.sh` | CSR TLS + SubjectAccessReview | kind-kanata-m10 |
-| `e2e-m11.sh` | kubelet-csr-approver 自動承認 | kind-kanata-m10 |
-| `e2e-m12.sh` | node identity 化 (bootstrap CSR) | kind-kanata-m10 |
-| `e2e-m13.sh` | static pod + 自前コントロールプレーン | kind-kanata-m10 |
-| `e2e-m15.sh` | distroless probe + resolv.conf 注入 | kind-kanata-m10 |
-| `e2e-m18.sh` | CoreDNS static pod 移設 + DNS 解決 | kind-kanata-m10 |
-| `e2e-regression-m12.sh` | M1〜M11 全 e2e 回帰 (node identity 構成) | kind-kanata-m10 |
+| `e2e-m11.sh` | kubelet-csr-approver auto-approval | kind-kanata-m10 |
+| `e2e-m12.sh` | node identity (bootstrap CSR) | kind-kanata-m10 |
+| `e2e-m13.sh` | static pod + self-hosted control plane | kind-kanata-m10 |
+| `e2e-m15.sh` | distroless probe + resolv.conf injection | kind-kanata-m10 |
+| `e2e-m18.sh` | CoreDNS static pod relocation + DNS resolution | kind-kanata-m10 |
+| `e2e-regression-m12.sh` | Full M1–M11 e2e regression (node identity configuration) | kind-kanata-m10 |
 
-補助スクリプト:
+Helper scripts:
 
-- `cp-bootstrap.sh` — PKI / kubeconfig 生成(M13 以降の CP 系 e2e で使用)
-- `approve-csr.sh` — CSR 手動承認ループ(M10 で使用。M11 以降は kubelet-csr-approver が自動承認)
+- `cp-bootstrap.sh` — PKI / kubeconfig generation (used by CP-related e2e from M13 onwards)
+- `approve-csr.sh` — Manual CSR approval loop (used in M10; M11 onwards uses kubelet-csr-approver for automatic approval)
 
-### 実行方法
+### How to Run
 
-各 e2e は `make` ターゲット経由で実行するのが推奨。前提チェックを Makefile が担う。
+Running e2e tests via `make` targets is recommended; the Makefile handles prerequisite checks.
 
 ```bash
-# 例: M1 e2e
+# Example: M1 e2e
 make kind-up
 make build
 make e2e-m1
 
-# 例: M7 e2e(NAT カーネル + GW イメージが必要)
+# Example: M7 e2e (requires NAT kernel + GW image)
 make kind-up
 make build
-make build-nat-kernel   # Docker 必要
-make build-gw-image     # Docker 必要
+make build-nat-kernel   # requires Docker
+make build-gw-image     # requires Docker
 make e2e-m7
 
-# 例: M12 e2e(CSR 対応クラスタが必要)
+# Example: M12 e2e (requires CSR-capable cluster)
 make kind-up-m10
 make build
 make build-nat-kernel
 make e2e-m12
 ```
 
-M10〜M18 は `kind-kanata-m10` クラスタ(kubelet-certificate-authority 有効)を使用する。
+M10–M18 use the `kind-kanata-m10` cluster (kubelet-certificate-authority enabled).
 
-### M15 の追加前提
+### M15 Additional Prerequisites
 
 ```bash
-make build-kanata-probe          # kanata-probe 静的バイナリ
-make build-probe-test-image      # distroless + static echo-server OCI イメージ
+make build-kanata-probe          # kanata-probe static binary
+make build-probe-test-image      # distroless + static echo-server OCI image
 make e2e-m15
 ```
 
-### e2e は実機必須
+### e2e requires real hardware
 
-**e2e テストはすべて macOS 26 / Apple Silicon の実機でのみ動作する。** CI は現在 self-hosted ランナーを前提としており、GitHub-hosted runner では実行できない。kind クラスタ上で kanata Pod に `nodeSelector: type: virtual-kubelet` と適切な toleration を付与しないと、kind の kubelet が Pod を拾って偽 PASS になるため注意。
+**All e2e tests run only on real macOS 26 / Apple Silicon hardware.** CI currently assumes a self-hosted runner; GitHub-hosted runners are not supported. Note that kanata Pods on a kind cluster must have `nodeSelector: type: virtual-kubelet` and appropriate tolerations — without them, the kind kubelet picks up the Pod and produces a false PASS.
 
-### 回帰テスト
+### Regression Tests
 
-node identity 構成(M12 以降)で M1〜M11 全 e2e をまとめて流す:
+Run all M1–M11 e2e tests together in node identity configuration (M12 onwards):
 
 ```bash
 make kind-up-m10
@@ -212,21 +212,21 @@ make build-nat-kernel
 make build-gw-image
 make e2e-regression-m12
 
-# 特定マイルストーンのみ
+# Specific milestones only
 make e2e-regression-m12 REGRESSION_TARGETS="m5 m9 m10 m11"
 ```
 
 ---
 
-## クリーンアップ
+## Cleanup
 
 ```bash
-# Swift ビルドキャッシュのみ
+# Swift build cache only
 make clean
 
-# ビルドキャッシュ + .artifacts/ 以下すべて
+# Build cache + everything under .artifacts/
 make distclean
 
-# 生存 shim がいない場合に rootfs .img だけを削除
+# Delete only rootfs .img files where no live shim exists
 make gc-artifacts
 ```

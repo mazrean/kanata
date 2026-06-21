@@ -1,106 +1,106 @@
-# M15: コンテナイメージ内ツール依存の剥離 (kanata-probe)
+# M15: Removing Container Image Tool Dependencies (kanata-probe)
 
-## ゴール
+## Goal
 
-probe (httpGet/tcpSocket) と resolv.conf 注入が、コンテナイメージに
-`sh` / `curl` / `wget` / `nc` / `printf` がバンドルされている前提になっている。
-distroless / scratch ベースのイメージでは probe が偽陰性・resolv.conf 注入が無音失敗する。
+The probe (httpGet/tcpSocket) and resolv.conf injection currently assume that
+`sh` / `curl` / `wget` / `nc` / `printf` are bundled in the container image.
+On distroless / scratch-based images, probes silently return false negatives and resolv.conf injection fails silently.
 
-**これらコンテナイメージ内ツールへの依存を完全に剥がす。**
+**Remove all dependencies on tools inside container images entirely.**
 
-## アーキ制約 (調査済み・前提)
+## Architecture Constraints (Investigated — Assumed Fixed)
 
-- shim は **macOS host プロセス**。`pod.execInContainer` は host shim → gRPC(UDS)
-  → vsock → VM 内 vminitd → コンテナ netns 内で execve、という経路。
-- host から podIP への直結は **ADR-0005 の非対称ルーティングで不可** → host ネイティブ probe 不可。
-- vminitd は Apple 公開 OCI イメージ (`vminit:0.33.4`) で **改変不可**。
-- よって「Pod netns 内で TCP を張る」手段は `execInContainer` のみ。
-- Pod 内コンテナは VM root netns を共有 (pause コンテナは無い)。
-- virtiofs 共有 (`Mount.share`) で hostPath を VM にマウントする機構は既存
-  (`KanataPodShim.swift:883-902`, PKI 用 share が M13 にある)。
+- The shim is a **macOS host process**. `pod.execInContainer` follows this path:
+  host shim → gRPC (UDS) → vsock → vminitd inside VM → execve inside container netns.
+- Direct access from host to podIP is **not possible due to asymmetric routing in ADR-0005** → host-native probing is not possible.
+- vminitd is an Apple-published OCI image (`vminit:0.33.4`) and **cannot be modified**.
+- Therefore, the only way to establish a TCP connection inside the Pod netns is via `execInContainer`.
+- All containers inside a Pod share the VM root netns (there is no pause container).
+- The mechanism for mounting hostPaths into VMs via virtiofs (`Mount.share`) already exists
+  (`KanataPodShim.swift:883-902`, PKI share from M13).
 
-## 採用方針
+## Adopted Approach
 
-**kanata 製の小さな静的バイナリ `kanata-probe` を virtiofs で全 Pod VM に注入し、
-`execInContainer` で絶対パス起動する。** コンテナイメージのバイナリ・PATH に一切依存しない。
+**Inject a small static binary `kanata-probe` built by kanata into all Pod VMs via virtiofs,
+and invoke it by absolute path via `execInContainer`.** No dependency on the container image's binaries or PATH.
 
-- 言語: **Go** (`CGO_ENABLED=0 GOOS=linux GOARCH=arm64`)。追加ツール無しで完全静的 ARM64。
-  net/http・net 標準で http/tcp probe が自然。起動数 ms。
-- probe も resolv.conf 書き込みも **この 1 バイナリのサブコマンド**で実行する。
+- Language: **Go** (`CGO_ENABLED=0 GOOS=linux GOARCH=arm64`). Fully static ARM64 with no additional tools.
+  net/http and net from the standard library handle http/tcp probes naturally. Startup in milliseconds.
+- Both probing and resolv.conf writing are **subcommands of this single binary**.
 
-## kanata-probe バイナリ仕様
+## kanata-probe Binary Specification
 
-単一マルチコールバイナリ。exit code で結果を返す (0=成功, 非0=失敗)。
+A single multi-call binary. Returns results via exit code (0=success, non-zero=failure).
 
 ```
 kanata-probe httpget --url <URL> --timeout <sec> [--insecure] [--header 'K: V']...
-    HTTP/HTTPS GET。ステータス 200-399 で exit 0、それ以外/接続失敗で exit 1。
-    --insecure で TLS 検証スキップ (kubelet 同等; https のとき付与)。
+    HTTP/HTTPS GET. Exit 0 on status 200-399, exit 1 on anything else or connection failure.
+    --insecure skips TLS verification (equivalent to kubelet behavior; applied for https).
 
 kanata-probe tcp --host <H> --port <P> --timeout <sec>
-    TCP connect 成立で exit 0、失敗/タイムアウトで exit 1。
+    Exit 0 on successful TCP connect, exit 1 on failure or timeout.
 
 kanata-probe writefile --path <PATH>
-    stdin の内容を <PATH> へ書き込む (resolv.conf 用)。成功で exit 0。
-    親ディレクトリ作成・既存上書き。
+    Writes stdin content to <PATH> (for resolv.conf). Exit 0 on success.
+    Creates parent directories; overwrites existing files.
 ```
 
-- 引数は execve 直叩き (シェルを介さない) → クォート/エスケープ不要。
-- ビルド: `-ldflags '-s -w'` でサイズ最小化。出力 1 ファイル。
+- Arguments are passed directly to execve (no shell involved) → no quoting or escaping needed.
+- Build: minimize size with `-ldflags '-s -w'`. Output is a single file.
 
-## 注入方式
+## Injection Method
 
-- 配置先 (host): ビルド成果物を固定パス (例 `.build/kanata-probe/kanata-probe`) に置く。
-- shim は全 Pod VM に、そのバイナリを含むディレクトリを **ro virtiofs share** でマウント。
-  - destination 例: `/run/kanata/bin/` (各コンテナの mnt ns から見えること)。
-  - 既存 `buildVolumeMounts` / `Mount.share` の隣に kanata 専用 share を 1 本追加する。
-- 起動は絶対パス: `/run/kanata/bin/kanata-probe httpget ...`。
+- Placement (host): place the build artifact at a fixed path (e.g., `.build/kanata-probe/kanata-probe`).
+- The shim mounts the directory containing that binary as a **read-only virtiofs share** into all Pod VMs.
+  - Destination example: `/run/kanata/bin/` (visible from each container's mnt ns).
+  - Add one kanata-specific share alongside the existing `buildVolumeMounts` / `Mount.share`.
+- Invoke by absolute path: `/run/kanata/bin/kanata-probe httpget ...`.
 
-### ⚠ 最大リスク: virtiofs mount したバイナリを execve できるか
+### Risk: Can a binary mounted via virtiofs be execve'd?
 
-- virtiofs マウントが noexec の可能性 / 実行ビットの扱いを **Phase 0 で先行検証する**。
-- NG の場合の代替 (優先順):
-  1. mount オプションで exec 許可できるか
-  2. initfs (vminit ext4) 側にバイナリを焼き込む
-  3. コンテナ rootfs overlay の lowerdir に追加投入
-- このスパイクが全体の前提。**ここを最初に潰す。**
+- The possibility of virtiofs mounts being noexec / how execute bits are handled **must be validated first in Phase 0**.
+- Fallback options (in priority order) if this fails:
+  1. Can exec be allowed via mount options?
+  2. Bake the binary into initfs (vminit ext4)
+  3. Inject into the lowerdir of the container rootfs overlay
+- This spike is the prerequisite for everything else. **Resolve this first.**
 
-## Swift 側 書き換え点
+## Swift-Side Changes
 
 ### `Sources/PodController/ProbeRunner.swift`
-- `httpGetProbeCommand` / `tcpSocketProbeCommand` を `sh -c ...` から
-  `["/run/kanata/bin/kanata-probe", "httpget"/"tcp", ...]` に置換。
-- `shSingleQuote` ヘルパは不要化 (execve 直叩き)。
-- バイナリ絶対パスは定数化 (注入 destination と一致させる)。
+- Replace `httpGetProbeCommand` / `tcpSocketProbeCommand` from `sh -c ...` to
+  `["/run/kanata/bin/kanata-probe", "httpget"/"tcp", ...]`.
+- The `shSingleQuote` helper is no longer needed (direct execve).
+- Constant-ize the binary absolute path (must match injection destination).
 
 ### `Sources/kanata-pod-shim/KanataPodShim.swift`
-- `injectResolvConf` (904-942) を `sh -c "printf ... > /etc/resolv.conf"` から
+- Replace `injectResolvConf` (904-942) from `sh -c "printf ... > /etc/resolv.conf"` to
   `["/run/kanata/bin/kanata-probe", "writefile", "--path", "/etc/resolv.conf"]`
-  + stdin に内容、へ置換。
-- VM 構築/コンテナ mount 構築箇所に kanata-probe virtiofs share 注入を追加。
+  with content piped to stdin.
+- Add kanata-probe virtiofs share injection to the VM construction / container mount construction.
 
-## ビルド / 配布
+## Build / Distribution
 
-- `kanata-probe` の Go module を新設 (Swift Package 外、例 `tools/kanata-probe/`)。
-- Makefile に static ARM64 ビルドターゲット追加。kanata 本体ビルドの依存に組み込む。
-- 成果物パス・`.gitignore` を調整。
+- Create a new Go module for `kanata-probe` (outside the Swift Package, e.g., `tools/kanata-probe/`).
+- Add a static ARM64 build target to the Makefile. Wire it as a dependency of the main kanata build.
+- Adjust artifact path and `.gitignore`.
 
-## 検証 (e2e)
+## Verification (e2e)
 
-- **distroless / scratch ベース** (sh/curl/nc/printf 無し) の Pod で:
-  - httpGet probe / tcpSocket probe が PASS する。
-  - resolv.conf 注入が成功する (コンテナ内 /etc/resolv.conf に内容が入る)。
-- 既存の probe e2e がリグレッションしない。
+- Using **distroless / scratch-based** Pods (no sh/curl/nc/printf):
+  - httpGet probe / tcpSocket probe PASS.
+  - resolv.conf injection succeeds (content appears in `/etc/resolv.conf` inside the container).
+- Existing probe e2e tests do not regress.
 
-## チーム分担 (5 / 実装は全員 Sonnet)
+## Team Breakdown (5 / all implementation by Sonnet)
 
-- **P0-spike (inject 担当)**: virtiofs mount バイナリの execve 可否スパイク検証 (最優先)。
-- **probe-bin**: kanata-probe Go バイナリ実装 + Makefile static ARM64 ビルド。
-- **shim-inject**: shim 側 virtiofs 注入配線 + injectResolvConf 置換。
-- **probe-rewrite**: ProbeRunner.swift の http/tcp コマンド生成置換。
-- **e2e**: distroless/scratch 検証 e2e + テスト + リグレッション確認。
+- **P0-spike (inject owner)**: Spike to validate execve of a virtiofs-mounted binary (highest priority).
+- **probe-bin**: kanata-probe Go binary implementation + Makefile static ARM64 build.
+- **shim-inject**: Shim-side virtiofs injection wiring + injectResolvConf replacement.
+- **probe-rewrite**: Replace http/tcp command generation in ProbeRunner.swift.
+- **e2e**: distroless/scratch validation e2e + tests + regression confirmation.
 
-### フェーズ
-- Phase 0: execve 可否スパイク (前提リスク潰し) + probe-bin 最小版を並行。
-- Phase 1: 検証 OK 後、本実装を並行 (probe-bin 完成 / shim-inject / probe-rewrite)。
-- Phase 2: 結線・ビルド通し・e2e。
+### Phases
+- Phase 0: execve feasibility spike (eliminate prerequisite risk) + minimal probe-bin in parallel.
+- Phase 1: After validation, parallel implementation (probe-bin complete / shim-inject / probe-rewrite).
+- Phase 2: Wire together, full build, e2e.

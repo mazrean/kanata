@@ -1,291 +1,288 @@
-# モジュール地図
+# Module Map
 
-`Sources/` 配下の各モジュールの責務・主要な型・依存関係を列挙する。
-モジュール構成の一次情報は `Package.swift` のターゲット定義に基づく。
+Lists the responsibilities, key types, and dependencies of each module under `Sources/`.
+The authoritative source for module structure is the target definitions in `Package.swift`.
 
 ---
 
-## 実行可能ターゲット
+## Executable Targets
 
 ### `kanata`
 
-**役割**: エージェント本体のエントリポイント。CLI フラグ解析・全コンポーネントの初期化・依存注入を担う。
+**Role**: Entry point for the agent binary. Handles CLI flag parsing, initialization of all components, and dependency injection.
 
-**主要な型 / エントリポイント**
+**Key Types / Entry Points**
 
-| ファイル | 内容 |
+| File | Description |
 |---|---|
-| `KanataCommand.swift` | `@main Kanata: AsyncParsableCommand` — CLI フラグ定義・全コンポーネント起動 |
-| `BootEnvironment.swift` | ブート環境の検出・ランタイム条件確認 |
-| `ClientCSRBootstrapper.swift` | bootstrap token → node client cert 取得フロー (ADR-0013) |
-| `Version.swift` | `KanataVersion.current` — `--version` フラグに使用 |
+| `KanataCommand.swift` | `@main Kanata: AsyncParsableCommand` — CLI flag definitions and component startup |
+| `BootEnvironment.swift` | Boot environment detection and runtime condition checks |
+| `ClientCSRBootstrapper.swift` | bootstrap token → node client cert acquisition flow (ADR-0013) |
+| `Version.swift` | `KanataVersion.current` — used by the `--version` flag |
 
-**依存モジュール**: `KanataCore`, `NodeController`, `PodController`, `PodRuntime`, `KubeletServer`, `GatewayVM`, `StaticPodSource`, `ControlPlane`, `ClusterManager`
+**Dependent modules**: `KanataCore`, `NodeController`, `PodController`, `PodRuntime`, `KubeletServer`, `GatewayVM`, `StaticPodSource`, `ControlPlane`, `ClusterManager`
 
 ---
 
-## ライブラリ
+## Libraries
 
 ### `KanataCore`
 
-**役割**: kanata が利用するコア型・ユーティリティ。ロギング初期化・設定・低レベル HTTP クライアントを含む。
+**Role**: Core types and utilities used by kanata. Includes logging initialization, configuration, and a low-level HTTP client.
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `KanataConfig` | エージェント全体の起動設定 (`nodeName`, `kubeconfigPath`, `kubeletPort`, `staticPodPath` 等) |
-| `RawRestClient` | apiserver への生 HTTP/JSON アクセス。SwiftkubeModel の型モデルに縛られず raw JSON PUT が可能 |
-| `PodLogIndex` | Pod UID → ログファイルパスのインデックス |
-| `PortForwardIndex` | portforward セッション管理 |
-| `ImageRefUtils` | OCI イメージ参照の正規化 |
-| `NetworkUtils` | ホスト IP アドレス取得 |
-| `bootstrapLogging()` | swift-log の初期化 |
+| `KanataConfig` | Agent-wide startup configuration (`nodeName`, `kubeconfigPath`, `kubeletPort`, `staticPodPath`, etc.) |
+| `RawRestClient` | Raw HTTP/JSON access to the apiserver. Supports raw JSON PUT without being constrained to SwiftkubeModel types |
+| `PodLogIndex` | Index mapping Pod UID to log file paths |
+| `PortForwardIndex` | Port-forward session management |
+| `ImageRefUtils` | OCI image reference normalization |
+| `NetworkUtils` | Host IP address retrieval |
+| `bootstrapLogging()` | swift-log initialization |
 
-**依存**: `Containerization`, `AsyncHTTPClient`, `SwiftkubeClient`, `Logging`
+**Dependencies**: `Containerization`, `AsyncHTTPClient`, `SwiftkubeClient`, `Logging`
 
 ---
 
 ### `KanataShimAPI`
 
-**役割**: `PodHost`(`PodShimService`) と `PodRuntime` の間の in-process IPC 契約。`shim.proto` の手書き Swift スタブを提供する。ループバック UDS gRPC 経由で使用される。
+**Role**: In-process IPC contract between `PodHost` (`PodShimService`) and `PodRuntime`. Provides hand-written Swift stubs for `shim.proto`. Used over loopback UDS gRPC.
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `ShimMessages.swift` | proto メッセージ型 (`ShimV1_CreatePodRequest` 等) |
-| `ShimService.swift` | `PodShim` gRPC サービスの型定義 |
-| `shim.proto` | IPC プロトコル仕様 (参照用) |
+| `ShimMessages.swift` | Proto message types (`ShimV1_CreatePodRequest`, etc.) |
+| `ShimService.swift` | Type definitions for the `PodShim` gRPC service |
+| `shim.proto` | IPC protocol specification (for reference) |
 
-サービス RPC: `CreatePod`, `Status`, `StopPod`, `Exec` (bidi streaming), `Statistics`。
+Service RPCs: `CreatePod`, `Status`, `StopPod`, `Exec` (bidi streaming), `Statistics`.
 
-**依存**: `GRPCCore`, `GRPCProtobuf`
+**Dependencies**: `GRPCCore`, `GRPCProtobuf`
 
 ---
 
 ### `VmnetSupport`
 
-**役割**: vmnet framework の `VmnetNetwork` 所有を in-process で管理するライブラリ。
-vmnet ネットワーク所有権は `kanata` プロセス内に直接持ち、外部デーモン不要 (M23 Stage A)。
+**Role**: Library that manages ownership of a vmnet framework `VmnetNetwork` in-process.
+vmnet network ownership is held directly within the `kanata` process; no external daemon required (M23 Stage A).
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `VmnetNetworkOwner` | `VmnetNetwork` のライフサイクル管理 |
+| `VmnetNetworkOwner` | Lifecycle management for `VmnetNetwork` |
 
-**依存**: `vmnet` (リンカフレームワーク)
+**Dependencies**: `vmnet` (linker framework)
 
 ---
 
 ### `PodHost`
 
-**役割**: Pod 1 つにつき 1 つの `PodShimService` を in-process で管理するライブラリ。
-`VZVirtualMachine`・`VmnetNetwork`・`LinuxPod` はこのモジュールが所有する。
-ソケットパス: `/tmp/kanata-shim-<pod-uid>.sock` (ループバック UDS gRPC)。
+**Role**: Library that manages one `PodShimService` per Pod in-process.
+`VZVirtualMachine`, `VmnetNetwork`, and `LinuxPod` are owned by this module.
+Socket path: `/tmp/kanata-shim-<pod-uid>.sock` (loopback UDS gRPC).
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `PodShimService` | `PodShim` gRPC サービス実装 (`CreatePod`, `Status`, `StopPod`, `Exec`, `Statistics`) |
-| `CRILogWriter` | CRI ログ形式 (`<ts> <stream> <flags> <msg>`) でコンテナログを書き出す |
+| `PodShimService` | `PodShim` gRPC service implementation (`CreatePod`, `Status`, `StopPod`, `Exec`, `Statistics`) |
+| `CRILogWriter` | Writes container logs in CRI log format (`<ts> <stream> <flags> <msg>`) |
 
-**依存**: `KanataCore`, `KanataShimAPI`, `VmnetSupport`, `Containerization`, `ContainerizationOCI`, `ContainerizationExtras`, `GRPCCore`
+**Dependencies**: `KanataCore`, `KanataShimAPI`, `VmnetSupport`, `Containerization`, `ContainerizationOCI`, `ContainerizationExtras`, `GRPCCore`
 
 ---
 
 ### `NodeController`
 
-**役割**: Kubernetes Node オブジェクトの登録・Lease 更新・NodeStatus PUT を担う。
-マルチノード構成では `NodeDescriptor` ごとに N インスタンス起動する (ADR-0023)。
-各インスタンスは自ノードの `nodeName` / `kubeletPort` / `gatewayIP` / role ラベルを保持する。
+**Role**: Handles Kubernetes Node object registration, Lease renewal, and NodeStatus PUT.
+In a multi-node configuration, N instances are launched per `NodeDescriptor` (ADR-0023).
+Each instance holds the `nodeName`, `kubeletPort`, `gatewayIP`, and role label of its own node.
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `NodeController` | Node 登録ループ・Lease heartbeat。`K8sNodeClient` / `K8sLeaseClient` プロトコルで抽象化されテスタブル |
-| `K8sNodeClient` | `getNode` / `createNode` プロトコル (本番: `KubernetesClient` adapter) |
-| `K8sLeaseClient` | `getLease` / `createLease` / `updateLease` プロトコル |
+| `NodeController` | Node registration loop and Lease heartbeat. Abstracted via `K8sNodeClient` / `K8sLeaseClient` protocols for testability |
+| `K8sNodeClient` | `getNode` / `createNode` protocol (production: `KubernetesClient` adapter) |
+| `K8sLeaseClient` | `getLease` / `createLease` / `updateLease` protocol |
 
-NodeStatus の raw JSON PUT は `RawRestClient` 経由で行う
-(SwiftkubeModel が `declaredFeatures` フィールドを持たないため)。
+NodeStatus raw JSON PUT is performed via `RawRestClient`
+(because SwiftkubeModel does not have the `declaredFeatures` field).
 
-**依存**: `KanataCore`, `SwiftkubeClient`, `SwiftkubeModel`, `Logging`
+**Dependencies**: `KanataCore`, `SwiftkubeClient`, `SwiftkubeModel`, `Logging`
 
 ---
 
 ### `PodController`
 
-**役割**: apiserver から Pod watch イベントを受け取り、`PodRuntime` への起動・削除指示・Pod status 更新・Kubernetes Event 発行を管理する。
-マルチノード構成では `NodeDescriptor` ごとに N インスタンス起動し、`spec.nodeName` でフィルタリングする。
-各インスタンスは `startPod` 時に自ノードの `NodeNetworkContext`(`gatewayIP`, `gatewayUID`)を
-`PodRuntime` に渡し、pod の default route と gateway 紐付けを設定する (ADR-0023 D-5)。
+**Role**: Receives Pod watch events from the apiserver and manages start/delete instructions to `PodRuntime`, Pod status updates, and Kubernetes Event emission.
+In a multi-node configuration, N instances are launched per `NodeDescriptor`, filtering by `spec.nodeName`.
+Each instance passes its node's `NodeNetworkContext` (`gatewayIP`, `gatewayUID`) to `PodRuntime` at `startPod` time, configuring the pod's default route and gateway association (ADR-0023 D-5).
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `PodController` | メイン actor。ワークキュー駆動で reconcile を実行 |
-| `PodInformer` | apiserver の Pod watch stream をラップし `ADDED/MODIFIED/DELETED` を供給 |
-| `ProbeRunner` | liveness / readiness / startup probe の実行 |
-| `Resolver` | Pod の DNS 解決 (resolv.conf 生成) |
-| `TokenManager` | ServiceAccount トークンのローテーション管理 |
+| `PodController` | Main actor. Executes reconcile driven by a work queue |
+| `PodInformer` | Wraps the apiserver Pod watch stream and supplies `ADDED/MODIFIED/DELETED` events |
+| `ProbeRunner` | Executes liveness / readiness / startup probes |
+| `Resolver` | Pod DNS resolution (resolv.conf generation) |
+| `TokenManager` | ServiceAccount token rotation management |
 
-`StaticPodEventSource` に適合するソース (= `StaticPodSource`) を DI で受け取り、
-apiserver watch と同一のワークキューで処理する。
+Accepts a source conforming to `StaticPodEventSource` (= `StaticPodSource`) via DI,
+and processes it in the same work queue as the apiserver watch.
 
-**依存**: `KanataCore`, `PodRuntime`, `StaticPodSource`, `SwiftkubeClient`, `SwiftkubeModel`, `Logging`
+**Dependencies**: `KanataCore`, `PodRuntime`, `StaticPodSource`, `SwiftkubeClient`, `SwiftkubeModel`, `Logging`
 
 ---
 
 ### `PodRuntime`
 
-**役割**: Pod VM のライフサイクル管理。in-process `PodHost` の起動・ループバック gRPC 接続・IP 割当・recover を担う。
+**Role**: Manages Pod VM lifecycle. Handles launching in-process `PodHost`, loopback gRPC connections, IP assignment, and recovery.
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `PodRuntime` | プロトコル: `startPod`, `stopPod`, `statusPod`, `execInPod`, `statistics` 等 |
-| `PodRuntimeImpl` | 実装 actor。`PodHost` 起動・ループバック UDS gRPC client・IP プール管理 |
-| `PodRuntimeImpl+ExecRunner` | exec streaming の実装 |
-| `PodRuntimeImpl+PortForwardIndex` | portforward セッションのインデックス管理 |
+| `PodRuntime` | Protocol: `startPod`, `stopPod`, `statusPod`, `execInPod`, `statistics`, etc. |
+| `PodRuntimeImpl` | Implementation actor. Manages `PodHost` startup, loopback UDS gRPC client, and IP pool |
+| `PodRuntimeImpl+ExecRunner` | exec streaming implementation |
+| `PodRuntimeImpl+PortForwardIndex` | Port-forward session index management |
 
-起動時に孤立ソケット/PID ファイルの検出・掃除も実行する。
-`recoverPods` で kanata 再起動後に既存 in-process shim サービスに再接続する。
+On startup, also detects and cleans up orphaned socket/PID files.
+`recoverPods` reconnects to existing in-process shim services after a kanata restart.
 
-**依存**: `KanataCore`, `KanataShimAPI`, `PodHost`, `VmnetSupport`, `Containerization`, `GRPCCore`, `GRPCNIOTransportHTTP2`, `GRPCProtobuf`, `Logging`
+**Dependencies**: `KanataCore`, `KanataShimAPI`, `PodHost`, `VmnetSupport`, `Containerization`, `GRPCCore`, `GRPCNIOTransportHTTP2`, `GRPCProtobuf`, `Logging`
 
 ---
 
 ### `KubeletServer`
 
-**役割**: kubelet 互換 HTTPS サーバ。apiserver・`kubectl` からの接続を受け付ける。
-マルチノード構成では `NodeDescriptor` ごとに N インスタンスをそれぞれ別ポートで listen する (ADR-0023)。
-serving 証明書の SAN には全ノードの名前が含まれる (ADR-0023 N-12)。
+**Role**: kubelet-compatible HTTPS server. Accepts connections from the apiserver and `kubectl`.
+In a multi-node configuration, N instances each listen on separate ports per `NodeDescriptor` (ADR-0023).
+The serving certificate SAN includes the names of all nodes (ADR-0023 N-12).
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `KubeletServer` | Hummingbird ベースの HTTPS server actor。ルーティング・TLS 設定を管理 |
-| `KubeletServerConfig` | バインドアドレス・ポート・証明書 IP 等の設定 |
-| `CSRManager` | kubelet-serving CSR の提出・取得・ローテーション |
-| `ServingCertHolder` | TLS serving 証明書のホットスワップ管理 |
-| `PeerCertCaptureTLSChannel` / `PeerCertCaptureHandler` | mTLS peer cert のキャプチャ (ADR-0013 壁#7〜#9) |
-| `SubjectAccessReviewer` | exec/logs の認可確認 (SAR 経由、resource=`nodes/proxy`) |
-| `TokenAuthenticator` | Bearer token 認証 (TokenReview API) |
-| `AttachBridge` / `PortForwardBridge` | attach / portforward の WebSocket ↔ shim 接続ブリッジ |
-| `WebSocketCodec` | `v5.channel.k8s.io` WebSocket コーデック |
-| `SPDYFramer` | SPDY 非対応の stub (接続拒否用) |
-| `LogReader` | CRI ログファイルの読み出し (follow モード対応) |
+| `KubeletServer` | Hummingbird-based HTTPS server actor. Manages routing and TLS configuration |
+| `KubeletServerConfig` | Configuration for bind address, port, certificate IP, etc. |
+| `CSRManager` | kubelet-serving CSR submission, retrieval, and rotation |
+| `ServingCertHolder` | Hot-swap management of TLS serving certificates |
+| `PeerCertCaptureTLSChannel` / `PeerCertCaptureHandler` | mTLS peer cert capture (ADR-0013 walls #7–#9) |
+| `SubjectAccessReviewer` | Authorization check for exec/logs (via SAR, resource=`nodes/proxy`) |
+| `TokenAuthenticator` | Bearer token authentication (TokenReview API) |
+| `AttachBridge` / `PortForwardBridge` | WebSocket ↔ shim connection bridge for attach / portforward |
+| `WebSocketCodec` | `v5.channel.k8s.io` WebSocket codec |
+| `SPDYFramer` | SPDY stub (rejects connections; SPDY is not supported) |
+| `LogReader` | CRI log file reader (supports follow mode) |
 
-**依存**: `KanataCore`, `Hummingbird`, `HummingbirdTLS`, `HummingbirdWebSocket`, `NIOExtras`, `Logging`
+**Dependencies**: `KanataCore`, `Hummingbird`, `HummingbirdTLS`, `HummingbirdWebSocket`, `NIOExtras`, `Logging`
 
 ---
 
 ### `GatewayVM`
 
-**役割**: ゲートウェイ VM の管理と、Service/DNS の制御面を提供する。
-マルチノード構成では各ノードが独立した `GatewayVM` インスタンスを持つ (ADR-0023)。
+**Role**: Manages the gateway VM and provides the control plane for Service/DNS.
+In a multi-node configuration, each node has an independent `GatewayVM` instance (ADR-0023).
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `GatewayControl` | プロトコル: `ensureRunning`, `applyNftRuleset`, `applyDNSZone` |
-| `GatewayVM` | `GatewayControl` 実装 actor。ゲートウェイ擬似 Pod の shim を管理。UID・IP・socket はノードごとに独立 |
-| `ServiceInformer` | apiserver から Service watch を行うインフォーマー |
-| `EndpointSliceInformer` | apiserver から EndpointSlice watch を行うインフォーマー |
-| `ServiceProxyController` | Service / EndpointSlice の変化を受け、`ProxyReconciler` / `DnsZoneReconciler` で N 個の GatewayVM へ fan-out |
-| `ProxyReconciler` | nft ルールセットを生成し `GatewayControl.applyNftRuleset` で適用 |
-| `DnsZoneReconciler` | hosts ファイル形式の DNS ゾーンを生成し `GatewayControl.applyDNSZone` で適用 |
-| `RawEndpointSlice` | SwiftkubeModel に存在しない EndpointSlice フィールドを生 JSON でパース |
-| `ResourceMetrics` | ゲートウェイ VM のリソース使用量メトリクス |
+| `GatewayControl` | Protocol: `ensureRunning`, `applyNftRuleset`, `applyDNSZone` |
+| `GatewayVM` | `GatewayControl` implementation actor. Manages the gateway pseudo-Pod shim. UID, IP, and socket are independent per node |
+| `ServiceInformer` | Informer that watches Services from the apiserver |
+| `EndpointSliceInformer` | Informer that watches EndpointSlices from the apiserver |
+| `ServiceProxyController` | Receives Service/EndpointSlice changes and fans out to N GatewayVMs via `ProxyReconciler` / `DnsZoneReconciler` |
+| `ProxyReconciler` | Generates nft rulesets and applies them via `GatewayControl.applyNftRuleset` |
+| `DnsZoneReconciler` | Generates a hosts-file-format DNS zone and applies it via `GatewayControl.applyDNSZone` |
+| `RawEndpointSlice` | Parses EndpointSlice fields not present in SwiftkubeModel from raw JSON |
+| `ResourceMetrics` | Resource usage metrics for the gateway VM |
 
-ゲートウェイ擬似 Pod の UID は単ノード時 `"kanata-gateway"`、マルチノード時 `"kanata-gateway-<nodeName>"`。
-Pod IP はノードごとに `podSubnet.5` / `.6` / `.7` … が割り当てられる。
-gateway VM 自身の default route は `podSubnet.1`(vmnet host bridge)を向く。
-通常 pod の default route は自ノードの GatewayVM IP を向き、GatewayVM が internet への masquerade を担う。
+The gateway pseudo-Pod UID is `"kanata-gateway"` in single-node mode, and `"kanata-gateway-<nodeName>"` in multi-node mode.
+Pod IPs are assigned per node as `podSubnet.5` / `.6` / `.7` / …
+The gateway VM's own default route points to `podSubnet.1` (vmnet host bridge).
+Regular pods' default routes point to their node's GatewayVM IP; the GatewayVM handles masquerade to the internet.
 
-**依存**: `KanataCore`, `KanataShimAPI`, `PodRuntime`, `Containerization`, `SwiftkubeModel`, `GRPCCore`, `GRPCNIOTransportHTTP2`, `Logging`
+**Dependencies**: `KanataCore`, `KanataShimAPI`, `PodRuntime`, `Containerization`, `SwiftkubeModel`, `GRPCCore`, `GRPCNIOTransportHTTP2`, `Logging`
 
 ---
 
 ### `StaticPodSource`
 
-**役割**: static pod manifest ディレクトリを監視し、`PodController` に `StaticPodEvent` を供給する。
+**Role**: Watches the static pod manifest directory and supplies `StaticPodEvent`s to `PodController`.
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `StaticPodEventSource` | プロトコル: `var events: AsyncStream<StaticPodEvent>` |
-| `StaticPodSource` | `StaticPodEventSource` 実装。DispatchSource + 20s ポーリングでディレクトリを監視 |
+| `StaticPodEventSource` | Protocol: `var events: AsyncStream<StaticPodEvent>` |
+| `StaticPodSource` | `StaticPodEventSource` implementation. Watches the directory via DispatchSource + 20s polling |
 | `StaticPodEvent` | `.upserted(core.v1.Pod)` / `.removed(uid:)` |
 
-manifest の SHA-256 から安定 UID を生成する。`kanata.io/static-pod-ip` アノテーションで
-固定 IP を受け取る (ADR-0014 案 B)。apiserver 利用可能時は mirror pod を best-effort で POST する。
+Generates a stable UID from the manifest SHA-256. Accepts a fixed IP via the `kanata.io/static-pod-ip` annotation (ADR-0014 Option B). When the apiserver is available, posts a mirror pod on a best-effort basis.
 
-**依存**: `KanataCore`, `SwiftkubeModel`, `Logging`, `Yams`
+**Dependencies**: `KanataCore`, `SwiftkubeModel`, `Logging`, `Yams`
 
 ---
 
 ### `ControlPlane`
 
-**役割**: CP static pod manifest を Resource Bundle として埋め込み、起動時に実パラメータでレンダリング・書き出す。
+**Role**: Embeds CP static pod manifests as a Resource Bundle, then renders and writes them out with actual parameters at startup.
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `ControlPlaneStaticPods` | `materialize(into:parameters:logger:)` で manifest を `destDir` へ書き出す |
+| `ControlPlaneStaticPods` | `materialize(into:parameters:logger:)` writes manifests to `destDir` |
 | `ControlPlaneStaticPods.Parameters` | `apiserverIP`, `etcdIP`, `pkiDir`, `k8sVersion`, `etcdVersion`, `coreDNSIP`, `coreDNSConfigDir`, `coreDNSVersion` |
-| `render(template:parameters:)` | `{{TOKEN}}` 置換の純関数。テスト可能 |
+| `render(template:parameters:)` | Pure function for `{{TOKEN}}` substitution. Testable |
 
-埋め込みリソース: `Sources/ControlPlane/Resources/control-plane/*.yaml` (etcd / kube-apiserver / kube-controller-manager / kube-scheduler)。
+Embedded resources: `Sources/ControlPlane/Resources/control-plane/*.yaml` (etcd / kube-apiserver / kube-controller-manager / kube-scheduler).
 
-詳細: [../adr/0014-static-pods-and-self-hosted-control-plane.md](../adr/0014-static-pods-and-self-hosted-control-plane.md)
+Details: [../adr/0014-static-pods-and-self-hosted-control-plane.md](../adr/0014-static-pods-and-self-hosted-control-plane.md)
 
-**依存**: `Logging`
+**Dependencies**: `Logging`
 
 ---
 
 ### `ClusterManager`
 
-**役割**: クラスタごとのパス・メタデータを一元管理する。ADR-0021 の F-0 (per-cluster パス設計)。
-クラスタ名ごとに独立した設定ディレクトリ・ソケットパス・ポートを導出する唯一のソース。
+**Role**: Centrally manages paths and metadata per cluster. Implements F-0 (per-cluster path design) from ADR-0021.
+The single source of truth for deriving configuration directories, socket paths, and ports for each cluster name.
 
-**主要な型**
+**Key Types**
 
-| 型 | 内容 |
+| Type | Description |
 |---|---|
-| `ClusterManager` | クラスタの作成・削除・列挙 |
-| `ClusterPaths` | クラスタ名から全パスを導出する値型 |
-| `ClusterDescriptor` | クラスタの永続メタデータ。`nodes: [NodeDescriptor]` でマルチノード構成を保持 |
-| `NodeDescriptor` | ノード 1 件の識別情報(`name`, `role`, `kubeletPort`, `gatewayIP`) |
+| `ClusterManager` | Cluster creation, deletion, and enumeration |
+| `ClusterPaths` | Value type that derives all paths from a cluster name |
+| `ClusterDescriptor` | Persistent cluster metadata. Holds multi-node configuration via `nodes: [NodeDescriptor]` |
+| `NodeDescriptor` | Identity information for a single node (`name`, `role`, `kubeletPort`, `gatewayIP`) |
 | `NodeRole` | `.controlPlane` / `.worker` |
-| `ClusterConfigParser` | kind 互換 YAML (`kind: Cluster`, `nodes[].role`) をパース。未知キーは警告して無視 |
-| `ClusterConfig` | パース結果の値型(`hasControlPlane: Bool`, `workerCount: Int`) |
+| `ClusterConfigParser` | Parses kind-compatible YAML (`kind: Cluster`, `nodes[].role`). Unknown keys are warned and ignored |
+| `ClusterConfig` | Parsed value type (`hasControlPlane: Bool`, `workerCount: Int`) |
 
-`ClusterDescriptor` は後方互換デコードを持ち、`nodes` フィールドが無い旧 JSON は
-ホストノード 1 件の `NodeDescriptor` を自動補完する。
+`ClusterDescriptor` supports backward-compatible decoding; old JSON without the `nodes` field is auto-completed with a single host-node `NodeDescriptor`.
 
-**依存**: `ControlPlane`, `KanataCore`, `Logging`, `Yams`
+**Dependencies**: `ControlPlane`, `KanataCore`, `Logging`, `Yams`
 
 ---
 
-## スパイク (`spikes/`)
+## Spikes (`spikes/`)
 
-実証実験コード。ADR 採択後は削除予定 (ADR-0007)。
+Proof-of-concept code. Scheduled for deletion after the corresponding ADR is accepted (ADR-0007).
 
-| ターゲット | 内容 |
+| Target | Description |
 |---|---|
-| `spike-two-shim` | 2 shim 間通信の実証 (現役: `Sources/spikes/spike-two-shim/`) |
-| `spike-m23-vmnet-census` | M23 vmnet 予約モデル実測 (現役: `Sources/spikes/spike-m23-vmnet-census/`) |
+| `spike-two-shim` | Proof of concept for inter-shim communication (active: `Sources/spikes/spike-two-shim/`) |
+| `spike-m23-vmnet-census` | M23 vmnet reservation model measurement (active: `Sources/spikes/spike-m23-vmnet-census/`) |
 
-以前実施した初期スパイク (spike-s1〜s5, spike-xpc-gate) は ADR 採択後に削除済み。
-各スパイクの結果は `docs/spikes/` に記録されている。
+Earlier spikes (spike-s1–s5, spike-xpc-gate) have been deleted after their ADRs were accepted.
+Results of each spike are recorded in `docs/spikes/`.

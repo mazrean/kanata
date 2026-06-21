@@ -1,97 +1,98 @@
-# ADR-0024 — Ingress の実現 (Ingress Controller + LoadBalancer VIP + host port-forward)
+# ADR-0024 — Ingress Implementation (Ingress Controller + LoadBalancer VIP + host port-forward)
 
-- Status: Accepted (2026-06-21 実装完了)
+- Status: Accepted (2026-06-21 implementation complete)
 - Date: 2026-06-21
 - Deciders: mazrean
-- 関連: ADR-0005 (gateway VM networking), ADR-0011 (gateway netns), ADR-0021 (multi-cluster), ADR-0023 (virtual multi-node)
+- Related: ADR-0005 (gateway VM networking), ADR-0011 (gateway netns), ADR-0021 (multi-cluster), ADR-0023 (virtual multi-node)
 
 ## Context
 
-kubeapplet で HTTP(S) Ingress を使いたい。ただし以下の制約がある。
+We want to use HTTP(S) Ingress in kubeapplet. However, the following constraints apply.
 
-1. **クラウド LB もクラウドコントローラも無い**。`type=LoadBalancer` Service の `status.loadBalancer.ingress` は
-   誰も書き戻さないため、Ingress Controller が Service の外部 IP を参照できない。
-2. **ValidatingWebhookConfiguration の CA 検証が未実装**。ingress-nginx は admission webhook を必須とするため
-   使えない。webhook が不要な Ingress Controller を選ぶ必要がある。
-3. **macOS host → VM IP の直接 TCP 到達は未確証**。`vmnet` が提供する L2 セグメントは
-   pod-host プロセス内に閉じており、host の他プロセスから VM IP への直接到達が保証されない。
-4. **名前解決の自動化はスコープ外**。kind と同様に、Ingress の FQDN を DNS で自動解決する機能(
-   `/etc/hosts` 自動編集・nip.io・クラスタ DNS への自動登録)はこの時点では提供しない方針とした。
-   理由: 常駐デーモンが `/etc/hosts` を書き換える副作用はユーザーが望まない場合が多く、
-   nip.io への外部依存もオフライン開発環境で問題になる。代わりに利用者の手動 hosts 編集 / Host ヘッダ直指定 /
-   EXTERNAL-IP 直叩きで対応できると判断した。
+1. **No cloud LB and no cloud controller manager**. Nobody writes back `status.loadBalancer.ingress` on
+   `type=LoadBalancer` Services, so Ingress Controllers cannot look up a Service's external IP.
+2. **ValidatingWebhookConfiguration CA validation is not implemented**. ingress-nginx requires an admission
+   webhook and therefore cannot be used. We need to choose an Ingress Controller that does not need a webhook.
+3. **Direct TCP reachability from the macOS host to VM IPs is unconfirmed**. The L2 segment provided by `vmnet`
+   is confined within the pod-host process; direct reachability from other host processes to VM IPs is not guaranteed.
+4. **Automatic DNS resolution is out of scope**. As with kind, we will not provide automatic FQDN resolution for
+   Ingress (automatic `/etc/hosts` editing, nip.io, or auto-registration into the cluster DNS) at this time.
+   Rationale: having a resident daemon rewrite `/etc/hosts` is often unwanted, and external dependency on nip.io
+   is problematic in offline development environments. Manual hosts editing, Host header specification,
+   and direct EXTERNAL-IP access are sufficient workarounds.
 
 ## Decision
 
-### A1 — Ingress Controller を Pod として動かす (Traefik 採用)
+### A1 — Run the Ingress Controller as a Pod (Traefik selected)
 
-**採用: Traefik** を `Deployment + Service(type=LoadBalancer)` でクラスタ内に配置する。
+**Selected: Traefik**, deployed inside the cluster as `Deployment + Service(type=LoadBalancer)`.
 
-- ingress-nginx は admission webhook (`ValidatingWebhookConfiguration`) が必須のため制約 2 で使えない。
-  Traefik は webhook を持たず、kubeapplet の現状でもそのままデプロイできる。
-- `hostPort` / `hostNetwork` は使用しない。
-  代わりに B1(VIP) と B2(host port-forward) の2経路で外部到達性を提供する。
-- Traefik は `kubernetes.io/ingress.class` アノテーションまたは `IngressClass` リソースで識別する。
-  Ingress ルーティングルール・TLS 終端は Traefik の標準機能に委ねる。
+- ingress-nginx requires `ValidatingWebhookConfiguration`, ruled out by constraint 2.
+  Traefik has no webhook and can be deployed as-is in the current kubeapplet state.
+- `hostPort` / `hostNetwork` are not used.
+  Instead, two external-reachability paths are provided: B1 (VIP) and B2 (host port-forward).
+- Traefik identifies Ingress resources via the `kubernetes.io/ingress.class` annotation or `IngressClass` resource.
+  Ingress routing rules and TLS termination are delegated to Traefik's standard features.
 
-### B1 — LoadBalancer VIP を L2 ARP で実現
+### B1 — LoadBalancer VIP via L2 ARP
 
-`type=LoadBalancer` の Service に対し、**podSubnet 内のアドレスを VIP として付与する**方式。
+Assign a **VIP from within the podSubnet** to `type=LoadBalancer` Services.
 
-#### IP プラン (1クラスタ 1つの /24 内)
+#### IP Plan (within a single /24 per cluster)
 
-| 末尾オクテット | 用途 |
+| Last octet | Purpose |
 |---|---|
 | `.1` | host bridge (vmnet) |
 | `.2` | apiserver static pod |
 | `.3` | etcd static pod |
 | `.4` | CoreDNS static pod (ADR-0016) |
-| `.5`〜`.5+N-1` | N ノードの gateway VM IP (ADR-0023 D-3: control-plane=.5, worker=.6, .7, …) |
-| `.5+N`〜`.199` | Pod 動的 IP プール (ADR-0023 で従来の .6〜.199 から縮小) |
-| `.200`〜`.250` | LoadBalancer VIP プール (51 個) |
+| `.5` through `.5+N-1` | Gateway VM IPs for N nodes (ADR-0023 D-3: control-plane=.5, worker=.6, .7, ...) |
+| `.5+N` through `.199` | Dynamic pod IP pool (reduced from the previous .6–.199 range in ADR-0023) |
+| `.200` through `.250` | LoadBalancer VIP pool (51 addresses) |
 
-VIP プールのデフォルト範囲(`.200`〜`.250`)は `ClusterDescriptor.loadBalancerVIPStart/End` で
-per-cluster に設定可能。旧 cluster.json にフィールドがない場合はデフォルト値で補完(後方互換)。
+The default VIP pool range (`.200`–`.250`) is configurable per-cluster via `ClusterDescriptor.loadBalancerVIPStart/End`.
+If the field is absent in an existing cluster.json, the default values are used (backward-compatible).
 
-#### VIP 採番: ServiceStatusReconciler (クラウドコントローラ相当)
+#### VIP Assignment: ServiceStatusReconciler (cloud controller equivalent)
 
-`Sources/GatewayVM/ServiceStatusReconciler.swift` が担う。
+Handled by `Sources/GatewayVM/ServiceStatusReconciler.swift`.
 
-- `ServiceInformer` のイベント(`added` / `modified` / `deleted`)を購読する。
-- `type=LoadBalancer` かつ `status.loadBalancer.ingress` 未設定の Service を検出したら
-  `VIPAllocator` から未使用 VIP を採番する。
-- `GET /api/v1/namespaces/<ns>/services/<name>` で `resourceVersion` を取得し、
-  `PATCH /api/v1/namespaces/<ns>/services/<name>/status`(`application/strategic-merge-patch+json`) で
-  `status.loadBalancer.ingress[0].ip` に書き戻す。409 Conflict は最大 5 回リトライ(NodeController パターン)。
-- Service 削除時は `VIPAllocator.release` で VIP をプールに戻す。
-- VIP 集合が変化するたびに `onVIPsChanged` コールバックで呼び出し元に通知する。
-  結線側(C1)は `GatewayVM.applyVirtualIPs` を渡し、control-plane gateway への ip addr add/del を連動させる。
+- Subscribes to `ServiceInformer` events (`added` / `modified` / `deleted`).
+- Detects `type=LoadBalancer` Services with `status.loadBalancer.ingress` unset
+  and allocates an unused VIP from `VIPAllocator`.
+- Retrieves `resourceVersion` via `GET /api/v1/namespaces/<ns>/services/<name>`,
+  then writes back `status.loadBalancer.ingress[0].ip` via
+  `PATCH /api/v1/namespaces/<ns>/services/<name>/status` (`application/strategic-merge-patch+json`).
+  409 Conflicts are retried up to 5 times (following the NodeController pattern).
+- On Service deletion, returns the VIP to the pool via `VIPAllocator.release`.
+- Notifies the caller via an `onVIPsChanged` callback whenever the VIP set changes.
+  The wiring side (C1) passes `GatewayVM.applyVirtualIPs`, which drives ip addr add/del on the control-plane gateway.
 
-#### VIP 採番器: VIPAllocator
+#### VIP Allocator: VIPAllocator
 
-`Sources/GatewayVM/VIPAllocator.swift`。`ServiceStatusReconciler` actor の内部に保持される struct で、
-`Set<String>` ベースの O(1) 採番・解放を提供する。呼び出し元 actor が排他制御を保証する。
+`Sources/GatewayVM/VIPAllocator.swift`. A struct held internally by the `ServiceStatusReconciler` actor,
+providing O(1) allocation and release using a `Set<String>`. The calling actor guarantees mutual exclusion.
 
-#### VIP の NIC 付与: GatewayVM.applyVirtualIPs
+#### VIP Assignment to NIC: GatewayVM.applyVirtualIPs
 
-`Sources/GatewayVM/GatewayVM.swift` の `applyVirtualIPs(_ vips: [String])` が担う。
+Handled by `applyVirtualIPs(_ vips: [String])` in `Sources/GatewayVM/GatewayVM.swift`.
 
-- **control-plane gateway (nodeIndex=0, `.5`) にのみ VIP を集約する**。
-  複数 gateway が同一 IP を持つと L2 ARP 衝突が発生するため。
-- 差分適用: `appliedVIPs` セットと新 VIP セットを比較し、削除分を先に `ip addr del <VIP>/32 dev eth0`、
-  追加分を `ip addr add <VIP>/32 dev eth0` で適用する。同一セットなら no-op にスキップする。
-- **nft DNAT は全 gateway に fan-out** する(既存の `ProxyReconciler` / ADR-0023 D-5 の仕組みを流用)。
-  `ProxyReconciler.buildNftRuleset` が `status.loadBalancer.ingress[].ip` を VIP として読み取り、
-  `ip daddr <VIP> <proto> dport <svcPort> ct state new dnat to <ep>:<targetPort>` を
-  LoadBalancer Service の各ポートに対して生成する。VIP が未設定の場合はスキップし、
-  次回の reconcile で VIP が設定された後に乗せる。
+- **VIPs are consolidated on the control-plane gateway (nodeIndex=0, `.5`) only**.
+  Multiple gateways holding the same IP would cause L2 ARP conflicts.
+- Diff application: compare the `appliedVIPs` set with the new VIP set, first apply `ip addr del <VIP>/32 dev eth0`
+  for removals, then `ip addr add <VIP>/32 dev eth0` for additions. Skip (no-op) if the sets are identical.
+- **nft DNAT is fanned out to all gateways** (reusing the existing `ProxyReconciler` / ADR-0023 D-5 mechanism).
+  `ProxyReconciler.buildNftRuleset` reads `status.loadBalancer.ingress[].ip` as the VIP and generates
+  `ip daddr <VIP> <proto> dport <svcPort> ct state new dnat to <ep>:<targetPort>`
+  for each port of a LoadBalancer Service. Skipped when VIP is not yet set;
+  picked up on the next reconcile once VIP is assigned.
 
-### B2 — host port-forward (kind の extraPortMappings 相当)
+### B2 — Host Port-Forward (equivalent to kind's extraPortMappings)
 
-`cluster.yaml` の `nodes[].extraPortMappings` で host 側ポートと NodePort を対応させる機能。
-**B1 の host→VIP 直接到達が未確証であることへの安全網**として位置付ける。
+A feature to map a host-side port to a NodePort via `nodes[].extraPortMappings` in `cluster.yaml`.
+Positioned as a **safety net for the unconfirmed host→VIP direct reachability of B1 alone**.
 
-#### cluster.yaml 書式
+#### cluster.yaml Format
 
 ```yaml
 kind: Cluster
@@ -99,119 +100,114 @@ apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
   - role: control-plane
     extraPortMappings:
-      - containerPort: 30080   # NodePort 番号
-        hostPort: 8080         # macOS host 側のポート
-        protocol: TCP          # デフォルト: TCP (UDP/SCTP は非対応)
-        listenAddress: 127.0.0.1   # デフォルト: 127.0.0.1
+      - containerPort: 30080   # NodePort number
+        hostPort: 8080         # port on the macOS host
+        protocol: TCP          # default: TCP (UDP/SCTP not supported)
+        listenAddress: 127.0.0.1   # default: 127.0.0.1
   - role: worker
 ```
 
-`containerPort` は ServicePort の `nodePort` 番号と解釈される。
-`listenAddress` のデフォルトは `127.0.0.1` (非特権かつ他ホストから隔離)。
-ユーザーが `0.0.0.0` を指定すれば全インターフェースで listen できる。
+`containerPort` is interpreted as the Service's `nodePort` number.
+Default `listenAddress` is `127.0.0.1` (unprivileged and isolated from other hosts).
+Users may specify `0.0.0.0` to listen on all interfaces.
 
-`ExtraPortMapping` は `Sources/ClusterManager/ExtraPortMapping.swift` で定義。
-`NodeDescriptor.extraPortMappings` として `ClusterDescriptor` に永続化される(旧 cluster.json は空配列で後方互換)。
+`ExtraPortMapping` is defined in `Sources/ClusterManager/ExtraPortMapping.swift`.
+Persisted in `ClusterDescriptor` as `NodeDescriptor.extraPortMappings` (existing cluster.json defaults to empty array for backward compatibility).
 
 #### HostPortProxy
 
-`Sources/kanata/Proxy/HostPortProxy.swift` が実装する。`APIServerProxy` と同一の exec-based relay パターン。
+Implemented in `Sources/kanata/Proxy/HostPortProxy.swift`. Uses the same exec-based relay pattern as `APIServerProxy`.
 
-per-connection の動作:
+Per-connection behavior:
 
-1. `hostPort` で listen しているソケットに接続を受け付ける。
-2. `containerPort`(= NodePort 番号)に一致する `nodePort` を持つ Service を
-   `serviceClient.listServices()` でオンデマンドに検索する。
-3. その Service に対応する `EndpointSlice` を `endpointSliceClient.listEndpointSlices()` で取得し、
-   Ready な IPv4 endpoint アドレスを収集する。
-4. `findPodUID(byPodIP:)` で pod IP → pod UID を解決する。
-5. `findContainerName(byPodIP:)` で pod IP → 最初のアプリコンテナ名を解決する。
-6. `execRunner.startExec(podUID:params:)` で
-   `/run/kanata/bin/kanata-probe portforward --host 127.0.0.1 --port <targetPort>` を exec し、
-   `relayViaExec` で双方向中継する。
+1. Accept a connection on the socket listening on `hostPort`.
+2. Look up on-demand the Service with a `nodePort` matching `containerPort` via `serviceClient.listServices()`.
+3. Retrieve the `EndpointSlice` for that Service via `endpointSliceClient.listEndpointSlices()` and collect Ready IPv4 endpoint addresses.
+4. Resolve pod IP → pod UID via `findPodUID(byPodIP:)`.
+5. Resolve pod IP → first app container name via `findContainerName(byPodIP:)`.
+6. Start `/run/kanata/bin/kanata-probe portforward --host 127.0.0.1 --port <targetPort>` via `execRunner.startExec(podUID:params:)`,
+   then relay bidirectionally via `relayViaExec`.
 
-exec tunnel は VM 内の loopback (`127.0.0.1:targetPort`) に接続するため、
-**host → VM IP の直接 TCP 到達性に一切依存しない**。
-APIServerProxy と同一の `DispatchSource` ベースノンブロッキング I/O + `withTaskGroup` による双方向 relay を使用する。
+Since the exec tunnel connects to the loopback inside the VM (`127.0.0.1:targetPort`),
+**this path has no dependency on direct TCP reachability from host to VM IP**.
+Uses the same `DispatchSource`-based non-blocking I/O + `withTaskGroup` bidirectional relay as `APIServerProxy`.
 
-UDP / SCTP は exec-based tunnel では非対応のためスキップする。
-endpoint 解決はオンデマンド list のため接続ごとにレイテンシが発生する
-(常駐 informer との結合を避けてシンプルさを優先した)。
+UDP / SCTP are not supported via exec-based tunnel and are skipped.
+Endpoint resolution is on-demand per connection, introducing per-connection latency
+(deliberately simple to avoid coupling to a resident informer).
 
-### 名前解決はスコープ外
+### DNS Resolution Is Out of Scope
 
-Ingress の FQDN を自動的に解決する仕組みは提供しない。Context §4 の理由による。
+No mechanism is provided for automatically resolving Ingress FQDNs. See Context §4 for rationale.
 
-利用者は以下のいずれかで対応する:
+Users may use any of the following:
 
-| 方法 | 例 |
+| Method | Example |
 |---|---|
-| `curl -H 'Host: example.com' http://<EXTERNAL-IP>/` | Host ヘッダ直指定 |
-| `/etc/hosts` に手動追記 | `192.168.210.200 example.com` |
-| `extraPortMappings` + localhost アクセス | `http://127.0.0.1:8080/` (B2 経由) |
+| `curl -H 'Host: example.com' http://<EXTERNAL-IP>/` | Direct Host header specification |
+| Manual entry in `/etc/hosts` | `192.168.210.200 example.com` |
+| `extraPortMappings` + localhost access | `http://127.0.0.1:8080/` (via B2) |
 
-## 実装コンポーネント対応表
+## Implementation Component Map
 
-| コンポーネント | ファイル | 担当 |
+| Component | File | Owner |
 |---|---|---|
-| VIP 採番器 | `Sources/GatewayVM/VIPAllocator.swift` | B1 VIPAllocator |
-| クラウドコントローラ相当(VIP 採番・書き戻し) | `Sources/GatewayVM/ServiceStatusReconciler.swift` | B1 ServiceStatusReconciler |
-| gateway NIC への VIP 付与 (ip addr add/del) | `Sources/GatewayVM/GatewayVM.swift` `applyVirtualIPs` | B1 VIP-NIC |
-| nft DNAT ルール生成 (VIP 含む) | `Sources/GatewayVM/ProxyReconciler.swift` | 既存 ProxyReconciler に拡張 |
-| host port-forward proxy | `Sources/kanata/Proxy/HostPortProxy.swift` | B2 HostPortProxy |
-| extraPortMappings 型定義 | `Sources/ClusterManager/ExtraPortMapping.swift` | ExtraPortMapping |
-| cluster.yaml パーサ(extraPortMappings 拡張) | `Sources/ClusterManager/ClusterConfig.swift` | ClusterConfigParser |
-| ノードメタデータ永続化(extraPortMappings 追加) | `Sources/ClusterManager/ClusterDescriptor.swift` | NodeDescriptor |
-| VIP プール導出ヘルパ | `Sources/ClusterManager/ClusterPaths.swift` | ClusterPaths |
-| クラスタ作成 CLI | `Sources/kanata/Commands/CreateCluster.swift` | create cluster --config |
+| VIP allocator | `Sources/GatewayVM/VIPAllocator.swift` | B1 VIPAllocator |
+| Cloud controller equivalent (VIP allocation + write-back) | `Sources/GatewayVM/ServiceStatusReconciler.swift` | B1 ServiceStatusReconciler |
+| VIP assignment to gateway NIC (ip addr add/del) | `Sources/GatewayVM/GatewayVM.swift` `applyVirtualIPs` | B1 VIP-NIC |
+| nft DNAT rule generation (including VIP) | `Sources/GatewayVM/ProxyReconciler.swift` | Extend existing ProxyReconciler |
+| Host port-forward proxy | `Sources/kanata/Proxy/HostPortProxy.swift` | B2 HostPortProxy |
+| extraPortMappings type definition | `Sources/ClusterManager/ExtraPortMapping.swift` | ExtraPortMapping |
+| cluster.yaml parser (extraPortMappings extension) | `Sources/ClusterManager/ClusterConfig.swift` | ClusterConfigParser |
+| Node metadata persistence (extraPortMappings added) | `Sources/ClusterManager/ClusterDescriptor.swift` | NodeDescriptor |
+| VIP pool derivation helper | `Sources/ClusterManager/ClusterPaths.swift` | ClusterPaths |
+| Cluster creation CLI | `Sources/kanata/Commands/CreateCluster.swift` | create cluster --config |
 
 ## Consequences
 
-### 正
+### Positive
 
-- Traefik を使うことで webhook 未実装の制約を回避しつつ、標準的な Kubernetes Ingress リソースをそのまま使える。
-- B2 (host port-forward) により host → VM IP 直接到達が未確証でも確実な通信経路を確保できる。
-- kind の `extraPortMappings` と同一書式を採用したため、既存の kind config をほぼそのまま流用できる。
-- VIP 採番と nft DNAT 生成を分離したため、ADR-0023 D-5 の fan-out 機構(全 gateway に同一ルールセット)をそのまま使い続けられる。
+- Using Traefik works around the webhook-not-implemented constraint while allowing standard Kubernetes Ingress resources to be used as-is.
+- B2 (host port-forward) ensures a reliable communication path even when host→VM IP direct reachability is unconfirmed.
+- Adopting the same format as kind's `extraPortMappings` means existing kind configs can be reused almost unchanged.
+- Separating VIP allocation and nft DNAT generation allows the ADR-0023 D-5 fan-out mechanism (same ruleset to all gateways) to continue as-is.
 
-### 負
+### Negative
 
-- **host → VIP 直接到達(B1 単独の外部到達)は未検証**。vmnet の L2 セグメント外から `.200`〜`.250` 帯への
-  疎通が実機で成立するかは未確認。B2 の exec relay が確実な代替路。
-- **VIP は control-plane gateway 集約のため SPOF** になる。control-plane gateway 停止時に全 VIP が落ちる。
-  複数 gateway 間の VIP 分散(BGP / VRRP 等)はスコープ外。
-- `HostPortProxy` の endpoint 解決はオンデマンド list。接続ごとに Kubernetes API への list が発生し、
-  高頻度接続ではレイテンシが問題になりうる。将来は常駐 informer キャッシュへの切替を検討する。
-- `ServiceStatusReconciler.reconcileDeleted` は `async` でないため `Task { await callback?(vips) }` で
-  非同期発火する。`applyVirtualIPs` は actor 冪等なので安全だが、削除直後の gateway VIP 反映に
-  1 イベントループ遅れが生じる可能性がある。
-- UDP / SCTP の `extraPortMappings` は B2 で非対応(exec-based tunnel が TCP のみ)。UDP が必要な場合は
-  将来の別方式(UDP port-forward)が必要。
+- **Host → VIP direct reachability (B1 standalone external access) is unverified**. Whether traffic from outside the vmnet L2 segment can reach the `.200`–`.250` range on real hardware is unconfirmed. The exec relay in B2 is the reliable alternative path.
+- **VIPs are consolidated on the control-plane gateway, making it a SPOF**. All VIPs go down if the control-plane gateway stops.
+  VIP distribution across multiple gateways (BGP / VRRP, etc.) is out of scope.
+- `HostPortProxy`'s endpoint resolution is on-demand list. Each connection triggers a list call to the Kubernetes API;
+  this may cause latency issues under high connection frequency. A future improvement is switching to a resident informer cache.
+- `ServiceStatusReconciler.reconcileDeleted` is not `async`, so it fires asynchronously via `Task { await callback?(vips) }`.
+  `applyVirtualIPs` is actor-idempotent so this is safe, but gateway VIP removal may lag by one event-loop tick immediately after deletion.
+- UDP / SCTP `extraPortMappings` are not supported by B2 (exec-based tunnel is TCP only). A separate approach (UDP port-forward) will be needed in the future if UDP is required.
 
-### 未解決リスク
+### Unresolved Risks
 
-- Traefik Deployment がスケジュールされるノードの `extraPortMappings` にのみマッピングが有効になる。
-  マルチノード構成で Traefik が worker ノードにスケジュールされ、かつ worker ノードの
-  `extraPortMappings` を設定していない場合、B2 経路が通らない(利用者が設定する必要がある)。
-- VIP プール (.200〜.250) と Pod IP プール (.5+N〜.199) の境界は `ClusterDescriptor.loadBalancerVIPStart`
-  で制御するが、ノード数が増えると gateway IP (.5+N-1) と Pod IP プール下端が近接する。
-  ノード数上限(IP プランの観点から ~10〜20 ノード)を超えるクラスタでは
-  `loadBalancerVIPStart` を手動調整するか、IP プランを見直す必要がある。
+- Mappings are only active for the node on which the Traefik Deployment is scheduled via `extraPortMappings`.
+  In a multi-node configuration where Traefik is scheduled on a worker node but the worker's
+  `extraPortMappings` are not configured, the B2 path will not work (the user must configure it).
+- The boundary between the VIP pool (.200–.250) and the pod IP pool (.5+N–.199) is controlled by
+  `ClusterDescriptor.loadBalancerVIPStart`, but as node count increases, the gateway IP (.5+N-1)
+  and the lower end of the pod IP pool draw closer together.
+  Clusters exceeding the node count limit (~10–20 nodes from an IP plan perspective) will need to
+  manually adjust `loadBalancerVIPStart` or revisit the IP plan.
 
-## Alternatives (却下)
+## Alternatives (Rejected)
 
 ### ingress-nginx
 
-`ValidatingWebhookConfiguration` が必須で、kubeapplet で webhook CA 検証が未実装のため使えない。却下。
+Requires `ValidatingWebhookConfiguration`; webhook CA validation is not implemented in kubeapplet. Rejected.
 
-### hostNetwork / hostPort でコンテナを直接 listen させる
+### hostNetwork / hostPort to have the container listen directly
 
-`hostNetwork: true` または `hostPort` を使えば B2 なしで host 側ポートを直接 listen できる。
-しかし「Pod が host の network namespace を共有する」機能は kubeapplet が対応していない。
-将来の実装候補ではあるが現時点では却下。
+Using `hostNetwork: true` or `hostPort` would allow the host-side port to be listened on directly without B2.
+However, "Pod sharing the host's network namespace" is a feature kubeapplet does not support.
+A future implementation candidate, but rejected for now.
 
-### macOS host から VM IP への直接到達を確保する方式
+### Securing direct host-to-VM-IP reachability
 
-`vmnet` + `NATNetworkInterface` の構成で host から VM の `.200`〜`.250` 帯に到達できれば B1 のみで
-外部到達性が確立する。macOS の vmnet が host ← → guest の L3 ルーティングをどう扱うかは未確認。
-B1 を補完する安全網として B2 を用意し、host 到達性の確認を将来タスクに委ねた。
+If the macOS host could reach the `.200`–`.250` range in a `vmnet` + `NATNetworkInterface` configuration,
+B1 alone would provide external reachability. How macOS vmnet handles host ↔ guest L3 routing is unconfirmed.
+B2 is provided as a safety net complementing B1; confirming host reachability is deferred to a future task.

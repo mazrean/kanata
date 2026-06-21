@@ -1,75 +1,77 @@
-# M20 設計契約 — brew install だけで kubectl から触れる
+# M20 Design Contract — kubectl access from a bare `brew install`
 
-> このドキュメントは M20 実装チーム（5 名）の**共有契約**。各担当はここで定義した
-> インターフェース境界を厳守すること。型シグネチャ・パス・命名はこの文書が単一ソース。
+> This document is the **shared contract** for the M20 implementation team (5 members). Each assignee
+> must strictly observe the interface boundaries defined here. Type signatures, paths, and naming in
+> this document are the single source of truth.
 
-## 背景 / 解決する穴
+## Background / Problem Being Solved
 
-本番経路（`brew install` → launchd 自動起動）には次のギャップがある（実機調査で確定）:
+The production path (`brew install` → launchd auto-start) has the following gaps (confirmed by on-device investigation):
 
-1. launchd plist (`Formula/kanata.rb`) の `kanata` 起動引数は `--kubeconfig` 未指定 =
-   デフォルト `~/.kube/config` を**読む**。本番ではこれが存在せず `KanataCommand.swift:163`
-   の `KubeConfig.from(...)` が throw して即死する。
-2. `controlPlane=on`（デフォルト）の CP materialize (`KanataCommand.swift:299`) は
-   `~/.kanata/pki` に証明書が在る前提だが、本番経路に PKI 生成手段が無い。
-   PKI/admin kubeconfig を作るのは `e2e/cp-bootstrap.sh`（openssl, e2e 専用）**だけ**。
-3. 結果、kubectl から触る context もユーザーに渡らない。
+1. The `kanata` startup arguments in the launchd plist (`Formula/kanata.rb`) do not specify `--kubeconfig` =
+   defaults to **reading** `~/.kube/config`. In production this file does not exist, and `KubeConfig.from(...)`
+   at `KanataCommand.swift:163` throws and exits immediately.
+2. CP materialize with `controlPlane=on` (default) at `KanataCommand.swift:299` assumes certificates exist at
+   `~/.kanata/pki`, but there is no PKI generation step in the production path.
+   The only tool that creates PKI/admin kubeconfig is `e2e/cp-bootstrap.sh` (openssl; e2e-only).
+3. As a result, no kubectl context is delivered to the user.
 
-## 決定（ユーザー承認済み）
+## Decision (approved by user)
 
-- **非破壊マージ**: 生成した admin kubeconfig を `~/.kube/config` に追記する。
-  既存の cluster/context/user は温存し、`current-context` は**変更しない**。
-- **Swift ネイティブ移植**: openssl 依存を排除し、PKI/kubeconfig 生成を Swift で実装。
-  kanata 起動時に PKI 不在なら自動生成する。
+- **Non-destructive merge**: Append the generated admin kubeconfig to `~/.kube/config`.
+  Existing clusters/contexts/users are preserved; `current-context` is **not changed**.
+- **Native Swift port**: Eliminate the openssl dependency; implement PKI/kubeconfig generation in Swift.
+  If PKI is absent at kanata startup, it is generated automatically.
 
-## 全体フロー（self-host モード）
+## Overall Flow (self-host mode)
 
 ```
-kanata 起動 (controlPlane=on, self-host)
-  └─ 1. PKIBootstrapper.ensurePKI(...)        → ~/.kanata/pki/* を冪等生成
-  └─ 2. AdminKubeconfig.generate(...)          → ~/.kanata/admin.kubeconfig
-  └─ 3. KubeconfigMerger.mergeNonDestructive   → ~/.kube/config に context "kanata" 追記
-  └─ 4. kanata 自身の接続先を ~/.kanata/admin.kubeconfig に向ける
-  └─ 5. 既存の KubeConfig.from(...) 以降（CP materialize 等）はそのまま
+kanata startup (controlPlane=on, self-host)
+  +-- 1. PKIBootstrapper.ensurePKI(...)        --> idempotently generates ~/.kanata/pki/*
+  +-- 2. AdminKubeconfig.generate(...)          --> ~/.kanata/admin.kubeconfig
+  +-- 3. KubeconfigMerger.mergeNonDestructive   --> appends context "kanata" to ~/.kube/config
+  +-- 4. redirects kanata's own connection to ~/.kanata/admin.kubeconfig
+  +-- 5. existing KubeConfig.from(...) onwards (CP materialize, etc.) unchanged
 ```
 
-上記 1〜4 は現在の `KubeConfig.from(...)`（`KanataCommand.swift:163`）より**前**に実行する。
+Steps 1–4 above execute **before** the current `KubeConfig.from(...)` at `KanataCommand.swift:163`.
 
-## self-host 判定（回帰防止の要）
+## Self-host detection (regression guard)
 
-- `controlPlane == "on"` かつ `--kubeconfig` がデフォルトのまま → **self-host モード**。
-  PKI/admin kubeconfig を生成し、kanata 自身もそれを使う。
-- `--kubeconfig` が明示指定された（デフォルトと異なる）または `controlPlane == "off"`
-  → **外部クラスタ参加モード**。生成は一切せず既存挙動を維持する（M1〜M19 回帰防止）。
-  - e2e (`e2e-m13.sh` 等) は `--kubeconfig` を明示渡すので必ずこちらに落ちる。
+- `controlPlane == "on"` and `--kubeconfig` left at its default → **self-host mode**.
+  Generate PKI/admin kubeconfig; kanata uses it for its own connections.
+- `--kubeconfig` explicitly specified (differs from default) or `controlPlane == "off"`
+  → **external cluster join mode**. No generation occurs; existing behavior is preserved (M1–M19 regression guard).
+  - e2e scripts (e2e-m13.sh, etc.) always pass `--kubeconfig` explicitly, so they always take this path.
 
-デフォルト判定が脆くならないよう、`--kubeconfig` のデフォルト値はセンチネル定数
-（例 `KanataCommand.defaultKubeconfigPath`）として一箇所に定義し、実値比較で判定する。
+To prevent the default detection from becoming fragile, the default value for `--kubeconfig` must be
+defined as a sentinel constant in one place (e.g., `KanataCommand.defaultKubeconfigPath`) and compared
+by value.
 
-## 命名 / パス定数
+## Naming / Path Constants
 
-| 用途 | 値 |
+| Purpose | Value |
 | --- | --- |
-| PKI ディレクトリ | `~/.kanata/pki`（`cpPkiDir` のデフォルト、既存） |
-| admin kubeconfig（kanata 自身が使う） | `~/.kanata/admin.kubeconfig` |
-| マージ先（ユーザーの kubectl） | `~/.kube/config` |
-| cluster 名 | `kanata` |
-| context 名 | `kanata` |
-| user 名 | `kanata-admin` |
-| apiserver URL | `https://<apiserverIP>:6443`（apiserverIP = podSubnet の `.2`） |
-| 本番 pod-subnet | `192.168.210.0` → apiserver `192.168.210.2` |
-| 証明書有効期限 | 3650 日（cp-bootstrap.sh 踏襲） |
+| PKI directory | `~/.kanata/pki` (default for `cpPkiDir`, existing) |
+| admin kubeconfig (used by kanata itself) | `~/.kanata/admin.kubeconfig` |
+| merge target (user's kubectl) | `~/.kube/config` |
+| cluster name | `kanata` |
+| context name | `kanata` |
+| user name | `kanata-admin` |
+| apiserver URL | `https://<apiserverIP>:6443` (apiserverIP = `.2` of podSubnet) |
+| production pod-subnet | `192.168.210.0` → apiserver `192.168.210.2` |
+| certificate validity | 3650 days (following cp-bootstrap.sh) |
 
-## インターフェース契約（厳守）
+## Interface Contract (strictly enforced)
 
-### 担当 A: `Sources/ControlPlane/PKIBootstrapper.swift`
+### Assignee A: `Sources/ControlPlane/PKIBootstrapper.swift`
 
 ```swift
 public enum PKIBootstrapper {
-    /// PKI 一式を pkiDir に冪等生成する。
-    /// 各証明書は .crt/.key の両方が既存ならスキップ（冪等）。
-    /// cp-bootstrap.sh の PKI 生成と完全等価であること:
-    ///   CN / O(system:masters 等) / SAN / extendedKeyUsage / basicConstraints / 有効期限。
+    /// Idempotently generates a complete PKI set in pkiDir.
+    /// Skips any certificate where both .crt and .key already exist (idempotent).
+    /// Must be fully equivalent to cp-bootstrap.sh PKI generation:
+    ///   CN / O (system:masters, etc.) / SAN / extendedKeyUsage / basicConstraints / validity.
     public static func ensurePKI(
         pkiDir: String,
         apiserverIP: String,
@@ -79,22 +81,22 @@ public enum PKIBootstrapper {
 }
 ```
 
-生成すべきファイル（`e2e/cp-bootstrap.sh` の 1〜14 と完全一致）:
+Files to generate (must exactly match steps 1–14 of `e2e/cp-bootstrap.sh`):
 `ca.{crt,key}`, `etcd/ca.{crt,key}`, `front-proxy-ca.{crt,key}`, `sa.{key,pub}`,
 `apiserver.{crt,key}`, `apiserver-kubelet-client.{crt,key}`,
 `front-proxy-client.{crt,key}`, `etcd/server.{crt,key}`, `etcd/peer.{crt,key}`,
 `etcd/healthcheck-client.{crt,key}`, `apiserver-etcd-client.{crt,key}`,
 `controller-manager.{crt,key}`, `scheduler.{crt,key}`, `admin.{crt,key}`,
-および `controller-manager.conf` / `scheduler.conf`（kubeconfig 形式、担当 B の生成器を流用可）。
+and `controller-manager.conf` / `scheduler.conf` (kubeconfig format; may reuse Assignee B's generator).
 
-実装手段: `apple/swift-certificates` + `swift-crypto`（RSA 2048 / SHA256）。openssl は使わない。
-Package.swift の依存追加は**担当 A のみ**が行う。
+Implementation: `apple/swift-certificates` + `swift-crypto` (RSA 2048 / SHA256). No openssl.
+Only **Assignee A** adds dependencies to `Package.swift`.
 
-### 担当 B: `Sources/ControlPlane/AdminKubeconfig.swift` + `KubeconfigMerger.swift`
+### Assignee B: `Sources/ControlPlane/AdminKubeconfig.swift` + `KubeconfigMerger.swift`
 
 ```swift
 public enum AdminKubeconfig {
-    /// pkiDir の ca.crt/admin.crt/admin.key を base64 埋め込みした kubeconfig を outPath に書く。
+    /// Writes a kubeconfig with ca.crt/admin.crt/admin.key from pkiDir embedded as base64 to outPath.
     @discardableResult
     public static func generate(
         pkiDir: String,
@@ -108,11 +110,11 @@ public enum AdminKubeconfig {
 }
 
 public enum KubeconfigMerger {
-    /// adminKubeconfigPath の cluster/user/context を userKubeconfigPath に非破壊マージ。
-    /// - 既存の同名 entry は上書き（再 install 冪等）。それ以外は温存。
-    /// - current-context は変更しない（無ければ既存維持 / 完全新規時のみ未設定可）。
-    /// - userKubeconfigPath が無ければ新規作成。dir も mkpath。
-    /// - パーミッション 0600、atomic write（一時ファイル + rename）。
+    /// Non-destructively merges the cluster/user/context from adminKubeconfigPath into userKubeconfigPath.
+    /// - Overwrites existing entries with the same name (idempotent on reinstall). All others are preserved.
+    /// - Does not change current-context (keeps existing; may be unset only on a completely new file).
+    /// - Creates userKubeconfigPath if absent, including parent directories.
+    /// - Permissions 0600, atomic write (temp file + rename).
     public static func mergeNonDestructive(
         adminKubeconfigPath: String,
         into userKubeconfigPath: String,
@@ -121,41 +123,41 @@ public enum KubeconfigMerger {
 }
 ```
 
-YAML パース/シリアライズは既存依存の `Yams` を使う。
+Use the existing `Yams` dependency for YAML parsing/serialization.
 
-### 担当 C: `Sources/kanata/KanataCommand.swift` 統合
+### Assignee C: `Sources/kanata/KanataCommand.swift` integration
 
-- `--kubeconfig` のデフォルトをセンチネル定数化し self-host 判定を実装。
-- self-host 時、`KubeConfig.from(...)`（:163）より前に A→B を呼び、
-  kanata 自身が読む kubeconfig パスを `~/.kanata/admin.kubeconfig` に差し替える。
-- 失敗時はログを残して可能な限り継続（CP materialize の既存 catch と整合）。
-- A/B の型シグネチャのみに依存。A/B が未完でもこの契約に対して実装を進めてよい。
+- Make the `--kubeconfig` default a sentinel constant and implement self-host detection.
+- In self-host mode, call A then B before `KubeConfig.from(...)` (line 163), and redirect the kubeconfig path
+  kanata reads to `~/.kanata/admin.kubeconfig`.
+- On failure, log and continue as far as possible (consistent with existing catch around CP materialize).
+- Depends only on the type signatures of A and B. May implement against this contract before A/B are complete.
 
-### 担当 D: 配布 / ドキュメント
+### Assignee D: Distribution / Documentation
 
-- `Formula/kanata.rb`: post_install / caveats を更新（PKI は kanata 起動時に自動生成される旨、
-  kubectl context が `~/.kube/config` に追加され `kubectl config use-context kanata` で切替、を明記）。
-  launchd plist 引数の変更が必要か C と確認（原則不要: controlPlane はデフォルト on）。
-- `docs/user/`: getting-started / installation / configuration / networking を更新。
-  「brew install だけで `kubectl --context kanata get nodes` が通る」導線を記載。
-  current-context は奪わない点を明記。
-- ADR: `docs/adr/0017-context-autogen.md` を新規作成（決定の記録）。
-- コードには触れない。
+- `Formula/kanata.rb`: update post_install / caveats (note that PKI is auto-generated at kanata startup;
+  the kubectl context is added to `~/.kube/config` and switched via `kubectl config use-context kanata`).
+  Confirm with C whether launchd plist arguments need changes (generally not needed: controlPlane defaults to on).
+- `docs/user/`: update getting-started / installation / configuration / networking.
+  Document the flow where `kubectl --context kanata get nodes` works after a bare `brew install`.
+  Explicitly note that current-context is not taken over.
+- ADR: create `docs/adr/0017-context-autogen.md` (decision record).
+- Do not touch code.
 
-### 担当 E: テスト / e2e / 最終検証
+### Assignee E: Tests / e2e / Final Verification
 
-- ユニット: PKI 冪等性（2 回呼んで再生成しない）、生成 cert の CN/O/SAN/EKU 検証、
-  kubeconfig 非破壊マージ（既存 context 温存・current-context 不変・再実行冪等）。
-- 等価性: Swift 生成 cert が cp-bootstrap.sh（openssl）生成と同等に CP を起動できること。
-- e2e: 本番相当（`--kubeconfig` 未指定・controlPlane=on）で `kubectl --context kanata get nodes`
-  がグリーンになるフローを追加。既存 e2e（`--kubeconfig` 明示）が回帰しないことを確認。
-- 最終全体ビルド（`swift build`）と既存テスト green をオーケストレーターへ報告。
-- C 完了後に着手（テスト設計は先行可）。
+- Unit tests: PKI idempotency (calling twice does not regenerate), CN/O/SAN/EKU verification of generated certs,
+  kubeconfig non-destructive merge (existing contexts preserved, current-context unchanged, idempotent on re-run).
+- Equivalence: verify that Swift-generated certs can start the CP equivalently to cp-bootstrap.sh (openssl) certs.
+- e2e: add a flow for production-equivalent mode (`--kubeconfig` not specified, controlPlane=on) where
+  `kubectl --context kanata get nodes` passes. Confirm that existing e2e (explicit `--kubeconfig`) does not regress.
+- Report the final full build (`swift build`) and existing test green status to the orchestrator.
+- Start after C is complete (test design may proceed earlier).
 
-## 実行ウェーブ
+## Execution Waves
 
-- Wave 1（並列）: A, B, D
-- Wave 2: C（A/B 完了後、KanataCommand 統合 + 全体ビルド）
-- Wave 3: E（C 完了後、検証）
+- Wave 1 (parallel): A, B, D
+- Wave 2: C (after A/B complete — KanataCommand integration + full build)
+- Wave 3: E (after C complete — verification)
 
-統合・最終レビュー・ビルド確認はオーケストレーターが行う。
+Integration, final review, and build verification are performed by the orchestrator.

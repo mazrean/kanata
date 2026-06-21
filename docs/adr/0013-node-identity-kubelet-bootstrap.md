@@ -1,4 +1,4 @@
-# ADR-0013 — node identity 化: 完全な kubelet bootstrap フロー
+# ADR-0013 — Node Identity: Complete kubelet Bootstrap Flow
 
 - Status: Accepted
 - Date: 2026-06-16
@@ -6,173 +6,173 @@
 
 ## Context
 
-M10 まで kanata は `~/.kube/config`(kind admin kubeconfig)で全 apiserver アクセスをしていた。
-credentials は `kubernetes-admin`(CN=kubernetes-admin, O=system:masters)であり、
-これは実際の kubelet の identity ではない。
+Through M10, kanata used `~/.kube/config` (the kind admin kubeconfig) for all apiserver access.
+The credentials were for `kubernetes-admin` (CN=kubernetes-admin, O=system:masters),
+which is not the actual kubelet identity.
 
-### M11 で露呈した根本問題
+### Root Problem Exposed in M11
 
-M11 で kubelet-csr-approver(postfinance/kubelet-csr-approver:v1.2.14)を実機デプロイした際、
-kanata が提出した kubelet-serving CSR が **Denied** された。
+When kubelet-csr-approver (postfinance/kubelet-csr-approver:v1.2.14) was deployed on real hardware in M11,
+the kubelet-serving CSR submitted by kanata was **Denied**.
 
-approver のロジック: `Spec.Username`(requestor)が `system:node:` で始まらない → Denied。  
-実際の requestor: `kubernetes-admin` — admin kubeconfig で CSR を出していたため。
+Approver logic: if `Spec.Username` (requestor) does not begin with `system:node:` → Denied.
+Actual requestor: `kubernetes-admin` — CSRs were being submitted using the admin kubeconfig.
 
-手動承認スクリプト(`approve-csr.sh`)はこの identity の嘘を見逃していた。
-M9 の「手動 approve は偽 PASS」と同根: **approver の検証が正当**であり、
-kanata 側が本番想定でない認証を使っていたのが問題だった。
+The manual approval script (`approve-csr.sh`) had concealed this identity lie.
+Same root cause as the "manual approve is a fake PASS" issue in M9: **the approver's validation is correct**;
+the problem was that kanata was using authentication not intended for production.
 
-### 本物の kubelet が行う bootstrap フロー
+### The Bootstrap Flow a Real kubelet Follows
 
-本番の kubelet は以下の順序で identity を確立する:
+A production kubelet establishes its identity in this order:
 
-1. bootstrap token(system:bootstrappers グループ)で apiserver に接続
-2. client CSR(signerName=`kubernetes.io/kube-apiserver-client-kubelet`,
-   CN=`system:node:<node>`, O=`system:nodes`)を提出
-3. kube-controller-manager の csrapprover が自動承認 → node client cert 取得
-4. node client cert(`system:node:<node>`)で apiserver アクセス
-5. serving CSR を **node identity で**提出 → requestor=`system:node:<node>` → approver が承認
+1. Connect to the apiserver using a bootstrap token (system:bootstrappers group)
+2. Submit a client CSR (signerName=`kubernetes.io/kube-apiserver-client-kubelet`,
+   CN=`system:node:<node>`, O=`system:nodes`)
+3. kube-controller-manager's csrapprover auto-approves → obtain node client cert
+4. Use the node client cert (`system:node:<node>`) for subsequent apiserver access
+5. Submit the serving CSR **with node identity** → requestor=`system:node:<node>` → approver approves
 
-kanata は 4 以降に相当する部分を admin identity で代替しており、
-これが approver の拒否で露呈した。
+kanata was substituting admin identity for step 4 onward,
+which the approver rejection exposed.
 
-### 却下案: admin 継続
+### Rejected Alternative: Continue with Admin Identity
 
-admin kubeconfig のまま CSR を提出し続ける選択肢は以下の理由で却下した。
+Continuing to submit CSRs using the admin kubeconfig was rejected for the following reasons:
 
-- kubelet-csr-approver の承認条件(requestor が system:node: で始まる)を満たせない
-- Node Authorizer が機能しない(system:node: グループでないと Node リソースへのアクセスが通らない)
-- 本番クラスタで動かない偽 identity を e2e で合格させ続けることは「偽 PASS」と同質
+- Cannot satisfy kubelet-csr-approver's approval condition (requestor must begin with system:node:)
+- Node Authorizer does not function (access to Node resources requires the system:node: group)
+- Continuing to pass e2e with a fake identity that does not work in production clusters is equivalent to "fake PASS"
 
 ## Decision
 
-**完全な kubelet bootstrap フロー**を M12 で実装する。
+Implement the **complete kubelet bootstrap flow** in M12.
 
-### 1. client CSR bootstrap
+### 1. client CSR Bootstrap
 
-起動時に以下を行う:
+On startup, perform the following:
 
-- bootstrap token(kubeadm で発行: `kubeadm token create`)を使って apiserver に接続
-- client CSR を提出:
+- Connect to the apiserver using a bootstrap token (issued via `kubeadm token create`)
+- Submit the client CSR:
   - `signerName`: `kubernetes.io/kube-apiserver-client-kubelet`
   - `CN`: `system:node:<node>`
   - `O`: `system:nodes`
-- 承認方式: e2e では `kube-controller-manager` の csrapprover が自動承認
-- 取得した node client cert でその後の全 apiserver アクセスを行う
+- Approval method: in e2e, `kube-controller-manager`'s csrapprover auto-approves
+- Use the obtained node client cert for all subsequent apiserver access
 
-bootstrap 失敗はフェイルファースト。admin kubeconfig への暗黙フォールバックは禁止する
-(M10 の自己署名フォールバック禁止と同じ哲学: 偽 PASS の防止)。
+Bootstrap failure is fail-fast. Silent fallback to the admin kubeconfig is prohibited
+(same philosophy as M10's self-signed fallback prohibition: prevent fake PASS).
 
-### 2. コンポーネント init 方式 — Option A(再 init・実行中差し替えなし)
+### 2. Component Init Strategy — Option A (re-init, no runtime swap)
 
-node client cert 取得後、全コンポーネントを **node client(x509)で一度だけ init** する。
-実行中に rawRestClient を差し替えるメソッドは実装しない。
+After obtaining the node client cert, **init all components once using the node client (x509)**.
+No method for swapping rawRestClient at runtime is implemented.
 
-- bootstrap(client CSR → node client cert 取得)完了後、以下を node client で init:  
-  `NodeController` / `PodController` / `CSRManager`(serving) /  
+- After bootstrap (client CSR → node client cert) completes, init the following with the node client:
+  `NodeController` / `PodController` / `CSRManager` (serving) /
   `KubeTokenReviewer` / `KubeSubjectAccessReviewer` / `ServiceProxyController`
-- フラグ: `--bootstrap-mode off|on`(デフォルト off)。`--bootstrap-token` で bootstrap token を渡す。
-  off の場合は既存の admin kubeconfig 動作を維持(回帰防止)。
-- `RawRestClient`(`Sources/KanataCore/RawRestClient.swift`)は authentication が immutable のため
-  新インスタンス生成が正しい設計。macOS は MTELG 必須(x509 は Network.framework 非対応で fatal)。
-- 承認経路: 経路 A(bootstrap token → kube-controller-manager csrapprover 自動承認)で確定。
+- Flag: `--bootstrap-mode off|on` (default: off). Pass the bootstrap token via `--bootstrap-token`.
+  When off, existing admin kubeconfig behavior is preserved (regression prevention).
+- `RawRestClient` (`Sources/KanataCore/RawRestClient.swift`) has immutable authentication, so
+  creating a new instance is the correct design. macOS requires MTELG (x509 is fatal with Network.framework).
+- Approval path: path A (bootstrap token → kube-controller-manager csrapprover auto-approval) is confirmed.
 
-### 3. serving CSR を node identity で提出
+### 3. Submit Serving CSR with Node Identity
 
-既存 `CSRManager`(`Sources/KubeletServer/CSRManager.swift`)の `bootstrap()` 前に
-client CSR フェーズを前置する。serving CSR 提出時の requestor が
-`system:node:<node>` になり、kubelet-csr-approver がそのまま承認できる。
+Prepend the client CSR phase before `bootstrap()` in the existing `CSRManager`
+(`Sources/KubeletServer/CSRManager.swift`). The serving CSR requestor becomes
+`system:node:<node>`, which kubelet-csr-approver can approve directly.
 
-### 4. Node RBAC 追加
+### 4. Additional Node RBAC
 
-node identity では標準 Node Authorizer だけでは不足する権限がある。
-kanata 専用 ClusterRole と ClusterRoleBinding を e2e で apply する。
+The node identity lacks sufficient permissions from the standard Node Authorizer alone.
+Apply a kanata-specific ClusterRole and ClusterRoleBinding in e2e.
 
-**Node Authorizer ネイティブ(実機確認済 2026-06-16、追加 RBAC 不要):**  
-nodes(get/update status)、leases(kube-node-lease)、pods(list/watch/update status/delete)、
-events(create)、serviceaccounts/token(create)、services(list/watch)、
-certificatesigningrequests(create/get)、tokenreviews(create)、subjectaccessreviews(create)
+**Native to Node Authorizer (confirmed on real hardware 2026-06-16, no additional RBAC needed):**
+nodes (get/update status), leases (kube-node-lease), pods (list/watch/update status/delete),
+events (create), serviceaccounts/token (create), services (list/watch),
+certificatesigningrequests (create/get), tokenreviews (create), subjectaccessreviews (create)
 
-**追加 ClusterRole が必要な操作(実機確認済 2026-06-16):**  
-`endpointslices`(list/watch — EndpointSliceInformer。Node Authorizer 対象外。唯一の確定追加権限)、
-`nodes`(create — 初回 Node 登録。taint 付き POST が node identity で許可されることを実機確認)
+**Operations requiring additional ClusterRole (confirmed on real hardware 2026-06-16):**
+`endpointslices` (list/watch — EndpointSliceInformer; outside Node Authorizer scope; the only confirmed additional permission),
+`nodes` (create — needed for initial Node registration; confirmed on real hardware that taint-bearing POST is permitted with node identity)
 
-### 5. node identity が炙り出した潜在バグの修正(壁#5〜#9)
+### 5. Fixes for Latent Bugs Exposed by Node Identity (Walls #5–#9)
 
-admin identity では通っていたが node identity + NodeRestriction/strict 認可で顕在化した M3〜M11 の潜在問題。
-いずれも M12 で修正済み。
+Issues from M3–M11 that passed with admin identity but became visible under node identity + NodeRestriction/strict authorization.
+All fixed in M12.
 
-#### 壁#5 — NodeRestriction: taint 改変禁止
+#### Wall #5 — NodeRestriction: Taint Modification Prohibited
 
-Node Authorizer とは **別レイヤ**の admission plugin。node identity が有効でも弾くケースがある。
+A **separate layer** from Node Authorizer. It can block even when node identity is active.
 
-- **NodeRestriction はノードが自分の Node の taint を改変することを禁じる**。
-  Node status PUT body に `spec.taints` フィールドを含めない = taint 削除と解釈 → `403 "not allowed to modify taints"`。
-- **修正**: `NodeController.buildNodeStatusBody` で既存 `spec.taints` を verbatim 保持して送る。
-- **virtual-kubelet taint は Node create 時に設定する**(NodeRestriction は create の taint を許可)。
-- admin identity では通っていたが node identity で顕在化。M1〜M11 の全 NodeStatus 更新が回帰対象だった。
+- **NodeRestriction prohibits a node from modifying its own Node's taints**.
+  Omitting the `spec.taints` field in a Node status PUT body is interpreted as deleting taints → `403 "not allowed to modify taints"`.
+- **Fix**: preserve existing `spec.taints` verbatim in `NodeController.buildNodeStatusBody`.
+- **virtual-kubelet taint is set at Node create time** (NodeRestriction permits taints in create).
+- Passed with admin identity but became visible with node identity. All M1–M11 NodeStatus updates were regression candidates.
 
-#### 壁#6 — SA token audience 不一致(M3 以来の潜在バグ)
+#### Wall #6 — SA Token Audience Mismatch (latent bug since M3)
 
-- TokenManager が `kubernetes.io` 固定 audience でトークンを要求していたが、
-  Pod volume の audience 指定が空(=デフォルト)の場合と不一致。
-- **修正**: `collectSATokenAudiences` を導入し、Pod spec の audience が空なら空 sentinel を渡す
-  (TokenManager が空 sentinel を受け取ったらデフォルト audience で要求)。
-- node identity で認可が厳格化されたことで露呈した M3 からの潜在バグ。
+- TokenManager was requesting tokens with a hardcoded audience of `kubernetes.io`, but this mismatched
+  when a Pod volume specified no audience (= default).
+- **Fix**: introduce `collectSATokenAudiences`; when the Pod spec audience is empty, pass an empty sentinel
+  (TokenManager requests with the default audience when it receives the empty sentinel).
+- Latent bug from M3, exposed by stricter authorization under node identity.
 
-#### 壁#7〜#9 — peer cert capture の最終設計
+#### Walls #7–#9 — Final Design for Peer Cert Capture
 
-mTLS peer cert capture は 4 方式が失敗し、5 方式目で解決した。
+mTLS peer cert capture failed with 4 approaches before being solved with a 5th.
 
-**失敗した 4 方式**:
+**Failed approaches**:
 
-1. `handshakeCompleted` イベント待ち → handler が pipeline に入る前に発火、取りこぼし
-2. `handlerAdded`(HTTP1 レベル)→ HTTP 接続は取れるが WS 接続の handler に居ない
-3. parent channel lookup → Hummingbird の HTTP/WS は NIO 親子チャネル構造でない
-4. `additionalPeerCertificateVerificationCallback` → no-cert(auth-mode none)接続でクラッシュ
-   (`_makeSSLServerHandler` は client cert REQUIRED 前提のため)
+1. Waiting for the `handshakeCompleted` event → fires before the handler enters the pipeline, missed
+2. `handlerAdded` (HTTP1 level) → works for HTTP connections but not the WS connection handler
+3. Parent channel lookup → Hummingbird's HTTP/WS does not use NIO parent-child channel structure
+4. `additionalPeerCertificateVerificationCallback` → crashes on no-cert (auth-mode none) connections
+   (because `_makeSSLServerHandler` assumes client cert REQUIRED)
 
-**採用した設計(壁#7〜#9 の解決)**:
+**Adopted design (resolving walls #7–#9)**:
 
-- `PeerCertCaptureTLSChannel`: custom `ServerChildChannel` で全接続の TLS を wrap する
-- `PeerCertCaptureHandler.channelRead` で cert を capture:
-  アプリデータは TLS handshake 後にしか流れないため、`channelRead` 時点では cert が確実に取得できる
-- store キーは `remoteAddress`(接続ごとに一意)
-- `optionalVerification` を使用: no-cert 接続でもクラッシュしない
+- `PeerCertCaptureTLSChannel`: a custom `ServerChildChannel` that wraps all connections' TLS
+- `PeerCertCaptureHandler.channelRead` captures the cert:
+  application data only flows after TLS handshake, so at `channelRead` time the cert is reliably available
+- Store key is `remoteAddress` (unique per connection)
+- Uses `optionalVerification`: no-cert connections do not crash
 
-**設計上の注記**:
-- `_makeSSLServerHandler` は使わない(client cert REQUIRED 前提でクラッシュする)
-- serving cert hot-swap(`sslContextCallback` + `ServingCertHolder`)は温存
-- `--auth-mode none`(reviewer=nil)は `.allow` を返すので peer cert 不要のまま回帰なし
+**Design notes**:
+- `_makeSSLServerHandler` is not used (crashes assuming client cert REQUIRED)
+- Serving cert hot-swap (`sslContextCallback` + `ServingCertHolder`) is preserved
+- `--auth-mode none` (reviewer=nil) returns `.allow`, so peer cert is not needed and there is no regression
 
-#### 壁#8 — SAR 認可属性の不一致
+#### Wall #8 — SAR Authorization Attribute Mismatch
 
-- exec/logs 等の認可 SAR で `pods/log`・`pods/exec` を指定していたが、
-  apiserver の `kube-apiserver-kubelet-client`(CN=`kube-apiserver-kubelet-client`,
-  O=`system:kubelet-api-admin`)が持つのは **`nodes/proxy`** であり `pods/*` ではない。
-- `kubectl auth can-i` の実機確認で `nodes/proxy` が正しいと実証。
-- **修正**: `websocketAttrs` 等の認可属性を `nodes/proxy` に訂正。
+- Exec/logs and other authorization SARs were specifying `pods/log` and `pods/exec`, but
+  `kube-apiserver-kubelet-client` (CN=`kube-apiserver-kubelet-client`,
+  O=`system:kubelet-api-admin`) actually holds **`nodes/proxy`**, not `pods/*`.
+- Confirmed via `kubectl auth can-i` on real hardware that `nodes/proxy` is correct.
+- **Fix**: corrected authorization attributes in `websocketAttrs` etc. to `nodes/proxy`.
 
 ## Consequences
 
-**M12 で達成したこと(e2e-m12 T0〜T5 全 PASS・ユニット 275 PASS・off モード回帰クリーン)**:
+**Achievements in M12 (e2e-m12 T0–T5 all PASS, 275 unit tests PASS, --off mode regression clean)**:
 
-- kubelet-csr-approver が serving CSR を **自動承認**できるようになった(M11 の Denied が解消)
-- 全 apiserver 操作が `system:node:<node>` identity 経由になり、本番クラスタでも動作する
-- bootstrap 失敗時はフェイルファースト。admin フォールバック禁止 = 偽 PASS なし
-- `--bootstrap-mode off` デフォルトにより既存 e2e-m1〜m11 は無改変で緑を維持(回帰防止)
-- node identity が炙り出した M3〜M11 の潜在バグ(壁#5〜#9)を修正済み
+- kubelet-csr-approver can now **auto-approve** serving CSRs (M11's Denied is resolved)
+- All apiserver operations go through `system:node:<node>` identity, making them work in production clusters
+- Bootstrap failure is fail-fast. No admin fallback = no fake PASS
+- `--bootstrap-mode off` default means existing e2e-m1 through m11 remain green without modification (regression prevention)
+- Fixed latent bugs from M3–M11 (walls #5–#9) exposed by node identity
 
-**node identity が炙り出した事実**:
+**Facts exposed by node identity**:
 
-- admin identity は NodeRestriction を緩く通していた(taint なし body でも通過)
-- SA token audience 固定は M3 からの潜在バグ。node identity の厳格な認可で露呈
-- mTLS peer cert capture は 4 方式が失敗してから設計が固まる問題だった
-- apiserver の認可属性(`pods/*` → `nodes/proxy`)は admin では見えなかった不一致
+- Admin identity was passing NodeRestriction loosely (body without taints was accepted)
+- Fixed SA token audience was a latent bug since M3, exposed by strict authorization under node identity
+- mTLS peer cert capture required 4 failed approaches before the design settled
+- Authorization attribute mismatch (`pods/*` → `nodes/proxy`) was invisible with admin
 
-**追加 ClusterRole の確定最小セット(実機確認済 2026-06-16)**:
+**Confirmed minimal additional ClusterRole set (confirmed on real hardware 2026-06-16)**:
 
-- `endpointslices` list/watch: Node Authorizer 対象外と実機確認。唯一の真の追加権限
-- `nodes` create: 初回 Node 登録に必要。taint 付き POST が node identity で許可されることを実機確認
-- その他(tokenreviews/SAR/CSR/services): Node Authorizer ネイティブと実機確認。追加 RBAC 不要
-  (実 manifest `kanata-node-rbac.yaml` は defense-in-depth でこれらを保持するが論理的には不要)
+- `endpointslices` list/watch: confirmed on real hardware as outside Node Authorizer scope; the only true additional permission
+- `nodes` create: needed for initial Node registration; confirmed on real hardware that taint-bearing POST is permitted with node identity
+- Others (tokenreviews/SAR/CSR/services): confirmed on real hardware as native to Node Authorizer; no additional RBAC needed
+  (the actual manifest `kanata-node-rbac.yaml` retains these for defense-in-depth, but they are logically unnecessary)

@@ -1,29 +1,29 @@
-# 開発者向けドキュメント
+# Developer Documentation
 
-kanata の内部設計・実装・開発フローについてまとめた開発者向けドキュメント。
-ユーザー向けのインストール・設定は [`../user/`](../user/) を参照。
+Internal design, implementation, and development workflow documentation for kanata.
+For user-facing installation and configuration, see [`../user/`](../user/).
 
 ---
 
-## 目次
+## Table of Contents
 
-| ドキュメント | 内容 |
+| Document | Description |
 |---|---|
-| [architecture.md](architecture.md) | システム全体像。コンポーネント図・kubelet API データフロー・シムプロセス方式・static pod と自前 CP の設計概観 |
-| [modules.md](modules.md) | `Sources/` 配下の全モジュールの責務地図。主要な型・依存関係を列挙 |
-| [build-and-test.md](build-and-test.md) | ビルド・テスト・e2e 実行手順 |
-| [contributing.md](contributing.md) | コントリビュートのガイドライン・コーディング規約・PR の出し方 |
+| [architecture.md](architecture.md) | System overview: component diagram, kubelet API data flow, in-process shim design, static pod and self-hosted CP overview |
+| [modules.md](modules.md) | Responsibility map for all modules under `Sources/`. Lists key types and dependencies |
+| [build-and-test.md](build-and-test.md) | Build, test, and e2e execution instructions |
+| [contributing.md](contributing.md) | Contribution guidelines, coding conventions, and PR workflow |
 
 ---
 
-## 設計記録
+## Design Records
 
-- [`../adr/`](../adr/) — アーキテクチャ決定記録 (ADR)。採択済みの設計判断はここに集約されている
-- [`../spikes/`](../spikes/) — スパイク(実証実験)の記録。ADR の根拠となった実測データを含む
+- [`../adr/`](../adr/) — Architecture Decision Records (ADRs). All accepted design decisions are consolidated here
+- [`../spikes/`](../spikes/) — Spike (proof-of-concept) records. Contains empirical data that informed ADR decisions
 
 ---
 
-## 読む順序の目安
+## Suggested Reading Order
 
-設計を把握したい場合は `architecture.md` → 個別モジュールは `modules.md` → 実際に動かしたい場合は `build-and-test.md` の順が自然。
-重要な設計判断には各ドキュメントから該当 ADR への相対リンクを張っている。
+To understand the design, start with `architecture.md`, then explore individual modules in `modules.md`. When you want to run the project, follow `build-and-test.md`.
+Each document links to the relevant ADR for significant design decisions.

@@ -1,83 +1,83 @@
-# はじめに
+# Getting Started
 
-macOS (Apple Silicon) ホストで Kubernetes クラスタを起動し、`kubectl` から操作できる状態にするまでの最短手順。
+The fastest path to launching a Kubernetes cluster on a macOS (Apple Silicon) host and making it accessible via `kubectl`.
 
-## 前提条件
+## Prerequisites
 
-- macOS 26 (Tahoe) 以上、Apple Silicon (arm64)
+- macOS 26 (Tahoe) or later, Apple Silicon (arm64)
 
-> Kubernetes 1.36 以上が必要な理由は [ネットワーク](./networking.md) を参照。
+> See [Networking](./networking.md) for why Kubernetes 1.36 or later is required.
 
-## 動作モードの概要
+## Overview of operating modes
 
-kanata には 2 つの動作モードがある。
+kanata has two operating modes.
 
-| モード | 条件 | 用途 |
+| Mode | Condition | Purpose |
 |---|---|---|
-| **self-host モード**（デフォルト） | `kanata create cluster <name>` で作成 | kanata 自身がコントロールプレーンを立ち上げる。PKI・kubeconfig を自動生成 |
-| **外部クラスタ参加モード** | `--kubeconfig <パス>` を明示指定 | 既存のクラスタに worker node として参加する。PKI・kubeconfig の自動生成は行わない |
+| **self-host mode** (default) | Created via `kanata create cluster <name>` | kanata itself launches the control plane. PKI and kubeconfig are generated automatically |
+| **External cluster join mode** | `--kubeconfig <path>` explicitly specified | Joins an existing cluster as a worker node. No automatic PKI or kubeconfig generation |
 
-このガイドでは**self-host モード**（デフォルト）を前提に説明する。外部クラスタへの接続方法は [設定](./configuration.md) を参照。
+This guide assumes **self-host mode** (default). See [Configuration](./configuration.md) for how to connect to an external cluster.
 
-## 1. インストール
+## 1. Install
 
 ```bash
 brew tap mazrean/tap
 brew install mazrean/tap/kanata
 ```
 
-`brew install` が完了しても kanata は何も自動起動しない。クラスタは次のステップで作成する。
+After `brew install` completes, kanata does not auto-start anything. Create a cluster in the next step.
 
-詳細は [インストール](./installation.md) を参照。
+See [Installation](./installation.md) for details.
 
-## 2. クラスタを作成する
+## 2. Create a cluster
 
 ```bash
 kanata create cluster dev
 ```
 
-実行すると次の処理が自動的に行われる。
+Running this automatically performs the following steps:
 
-1. サブネット・kubelet ポートを割り当て `~/.kanata/clusters/dev/cluster.json` に保存
-2. PKI 一式を `~/.kanata/clusters/dev/pki/` に生成（冪等）
-3. admin kubeconfig を `~/.kanata/clusters/dev/admin.kubeconfig` に生成
-4. `~/.kube/config` に context `kanata-dev` を非破壊追記
-   - 既存の cluster / context / ユーザーはすべて温存
-   - `current-context` は変更しない
-5. launchd に `io.kanata.kanata.dev` を登録・起動
+1. Allocate a subnet and kubelet port, saved to `~/.kanata/clusters/dev/cluster.json`
+2. Generate the full PKI at `~/.kanata/clusters/dev/pki/` (idempotent)
+3. Generate admin kubeconfig at `~/.kanata/clusters/dev/admin.kubeconfig`
+4. Append context `kanata-dev` to `~/.kube/config` non-destructively
+   - All existing clusters, contexts, and users are preserved
+   - `current-context` is not changed
+5. Register and start `io.kanata.kanata.dev` with launchd
 
-> 初回起動時、macOS がシステム権限 (vmnet フレームワーク) の許可を求める場合がある。
-> システム環境設定 → プライバシーとセキュリティ で許可すること。
+> On first launch, macOS may prompt for system permissions (the vmnet framework).
+> Grant permission under System Settings -> Privacy & Security.
 
-VM 起動とコントロールプレーン（kube-apiserver, etcd, CoreDNS）の初期化が完了するまで 1〜2 分かかる。
+Allow 1-2 minutes for the VMs to start and for the control plane (kube-apiserver, etcd, CoreDNS) to initialize.
 
-起動状況を確認するには:
+To check startup progress:
 
 ```bash
 tail -f /tmp/kanata-dev.log
 ```
 
-## 3. kubectl から接続する
+## 3. Connect from kubectl
 
-context が追記されたら次のコマンドで kanata クラスタを操作できる。
+Once the context has been appended, you can interact with the kanata cluster using:
 
 ```bash
 kubectl --context kanata-dev get nodes
 ```
 
-context を既定にしたい場合:
+To make the context your default:
 
 ```bash
 kubectl config use-context kanata-dev
-# 以降は --context kanata-dev を省略可
+# --context kanata-dev can be omitted from now on
 kubectl get nodes
 ```
 
-kanata を起動したホストのノード名（デフォルトはホスト名）が `Ready` になるまで待つ。通常 1〜2 分かかる。
+Wait until the node name of the host running kanata (defaults to the hostname) shows as `Ready`. This normally takes 1-2 minutes.
 
-## 4. サンプル Pod を起動
+## 4. Run a sample Pod
 
-通常の Pod をそのまま適用できる。kind と同様、特別な nodeSelector / toleration は不要(M24 以降、worker ノードと単一ノードクラスタには NoSchedule taint を付けない)。
+Regular Pods work as-is. Just like kind, no special nodeSelector or toleration is required (since M24, worker nodes and single-node clusters do not have a NoSchedule taint).
 
 ```yaml
 apiVersion: v1
@@ -96,16 +96,16 @@ kubectl --context kanata-dev apply -f hello-kanata.yaml
 kubectl --context kanata-dev get pod hello-kanata -w
 ```
 
-`Running` になったらログを確認する。
+Once it shows `Running`, check the logs.
 
 ```bash
 kubectl --context kanata-dev logs hello-kanata
 # hello from kanata
 ```
 
-## 次のステップ
+## Next steps
 
-- [インストール](./installation.md) — クラスタ管理コマンド・移行手順の詳細
-- [設定](./configuration.md) — self-host / 外部クラスタ参加の切り替え、ポート、サブネットなどの変更方法
-- [ネットワーク](./networking.md) — ClusterIP / クラスタ DNS の仕組みとスコープ外事項
-- [トラブルシュート](./troubleshooting.md) — ノードが Ready にならない場合など
+- [Installation](./installation.md) — cluster management commands and migration procedures
+- [Configuration](./configuration.md) — switching between self-host and external cluster join modes, ports, subnets, and more
+- [Networking](./networking.md) — how ClusterIP and cluster DNS work, and what is out of scope
+- [Troubleshooting](./troubleshooting.md) — what to do when a node does not become Ready

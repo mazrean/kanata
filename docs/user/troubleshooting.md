@@ -1,152 +1,152 @@
-# kanata トラブルシューティング
+# kanata Troubleshooting
 
-よくある失敗パターンと対処法をまとめる。
+Common failure patterns and how to address them.
 
 ---
 
-## 起動しない
+## kanata does not start
 
-### kanata が即座に終了する
+### kanata exits immediately
 
-**症状**: `launchctl bootstrap` 後すぐにデーモンが落ちる。ログに `KubernetesClient init failed` が出る。
+**Symptom**: The daemon crashes immediately after `launchctl bootstrap`. The log shows `KubernetesClient init failed`.
 
-**原因と対処**:
+**Cause and remedy**:
 
-1. kubeconfig が存在しないか、指定パスが間違っている。
+1. The kubeconfig does not exist or the specified path is wrong.
    ```bash
    ls ~/.kube/config
-   # ファイルが存在するか確認
+   # check whether the file exists
    ```
-   `--kubeconfig` フラグで明示的にパスを指定する。
+   Specify the path explicitly with the `--kubeconfig` flag.
 
-2. `--bootstrap-mode on` 指定時に `--bootstrap-token` が未指定。
-   ログに `bootstrap-mode=on requires --bootstrap-token` が出る。bootstrap token を生成して渡す。
+2. When `--bootstrap-mode on` is set, `--bootstrap-token` is not specified.
+   The log shows `bootstrap-mode=on requires --bootstrap-token`. Generate a bootstrap token and pass it.
 
-### vmnet ネットワーク作成に失敗する
+### vmnet network creation fails
 
-kanata のログに vmnet 関連のエラーが出ている。
+The kanata log shows vmnet-related errors.
 
-- kanata が launchd に登録されているか確認する。`launchctl print gui/$(id -u)/io.kanata.kanata.<name>` で状態を確認する。
-- vmnet の操作には `com.apple.security.virtualization` entitlement が必要。`sudo` は不要。kanata は gui ドメインユーザーエージェントとして動作する。
-- 初回起動時に macOS のシステム権限許可プロンプトが表示された場合、システム環境設定 → プライバシーとセキュリティ で許可すること。
+- Check whether kanata is registered with launchd. Use `launchctl print gui/$(id -u)/io.kanata.kanata.<name>` to check the status.
+- vmnet operations require the `com.apple.security.virtualization` entitlement. `sudo` is not needed. kanata runs as a gui-domain user agent.
+- If a macOS system permission prompt appeared on the first launch, grant permission under System Settings -> Privacy & Security.
 
 ---
 
-## ノードが Ready にならない
+## Node does not become Ready
 
-### `kubectl get nodes` でノードが `NotReady` のまま
+### Node stays `NotReady` in `kubectl get nodes`
 
-1. kanata のログを確認する。
+1. Check the kanata log.
    ```bash
-   tail -f /tmp/kanata-<name>.log   # クラスタ名を指定 (例: /tmp/kanata-dev.log)
+   tail -f /tmp/kanata-<name>.log   # specify the cluster name (e.g., /tmp/kanata-dev.log)
    ```
 
-2. kubeconfig の apiserver URL に到達できるか確認する。
+2. Check whether the apiserver URL in kubeconfig is reachable.
    ```bash
    curl -k https://<apiserver-ip>:<port>/healthz
    ```
 
-3. `--control-plane on`(デフォルト)の場合、CP static pod の起動を待っているか確認する。
-   kube-apiserver / etcd / kube-controller-manager / kube-scheduler の 4 つの VM が起動するまで数分かかることがある。ログに `CP embedded manifests materialized` が出ていれば展開は完了している。
+3. When `--control-plane on` (default) is set, check whether it is waiting for the CP static pods to start.
+   It can take a few minutes for all four VMs (kube-apiserver / etcd / kube-controller-manager / kube-scheduler) to start. If the log shows `CP embedded manifests materialized`, deployment has completed.
 
-4. PKI ディレクトリが準備できているか確認する。
+4. Check whether the PKI directory is ready.
    ```bash
    ls ~/.kanata/pki/
-   # ca.crt, apiserver.crt 等が存在するか
+   # check whether ca.crt, apiserver.crt, etc. exist
    ```
-   PKI がない場合は `e2e/cp-bootstrap.sh` を実行して生成する。
+   If there is no PKI, run `e2e/cp-bootstrap.sh` to generate it.
 
-### ノードが `Unknown` になる
+### Node becomes `Unknown`
 
-kanata デーモンが Lease 更新を停止している(プロセスが落ちている)。`tail -f /tmp/kanata-<name>.log` でエラーを確認する。
+The kanata daemon has stopped updating the Lease (the process has crashed). Check for errors with `tail -f /tmp/kanata-<name>.log`.
 
 ---
 
-## Pod が起動しない / Failed になる
+## Pod does not start / becomes Failed
 
-### スコープ外の機能を指定した場合
+### When out-of-scope features are specified
 
-以下の機能を指定すると Pod が `Failed` になり、Event が記録される(kanata の設計上の制限):
+The following features cause Pods to become `Failed` and an Event to be recorded (a kanata design limitation):
 
 - `hostNetwork: true`
 - `hostPID: true` / `hostIPC: true`
 - `privileged: true`
-- `capabilities` / `seccomp` / `SELinux` 指定
-- `hostPath` ボリューム
+- `capabilities` / `seccomp` / `SELinux` settings
+- `hostPath` volumes
 - NetworkPolicy
-- CSI ボリューム / device plugin
+- CSI volumes / device plugins
 
 ```bash
-# イベントを確認してスコープ外の機能を特定する
+# check events to identify the out-of-scope feature
 kubectl describe pod <pod-name>
 kubectl get events --field-selector involvedObject.name=<pod-name>
 ```
 
-### GatewayVM が起動できずに ClusterIP が使えない
+### GatewayVM fails to start and ClusterIP is unavailable
 
-ログに `gateway VM boot failed — ClusterIP routing unavailable` が出ている場合、NAT カーネルイメージが存在しないか壊れている。
+If the log shows `gateway VM boot failed — ClusterIP routing unavailable`, the NAT kernel image is missing or corrupted.
 
 ```bash
 ls .artifacts/nat-kernel/vmlinux
-# ファイルが存在するか確認
+# check whether the file exists
 
-# 存在しない場合は再ビルド
+# if not, rebuild it
 make build-nat-kernel
 ```
 
-### DNS が引けない
+### DNS does not resolve
 
-Pod VM 内から `<svc>.<ns>` の名前解決ができない場合:
+If `<svc>.<ns>` name resolution fails from within a Pod VM:
 
-1. CoreDNS static pod が起動しているか確認する。
+1. Check whether the CoreDNS static pod is running.
    ```bash
    kubectl get pod -A | grep coredns
    ```
 
-2. CoreDNS の設定ディレクトリが存在するか確認する。
+2. Check whether the CoreDNS configuration directory exists.
    ```bash
    ls ~/.kanata/run/coredns/
-   # Corefile と cluster.hosts が存在するか
+   # check whether Corefile and cluster.hosts exist
    ```
 
-3. CoreDNS は起動シーケンス中(kube-apiserver / etcd より後に起動する)は一時的に利用不可になる。通常 Pod は timeout/retry で自然回復する。
+3. CoreDNS is temporarily unavailable during the startup sequence (it starts after kube-apiserver / etcd). Pods normally recover automatically via timeout/retry.
 
-4. CoreDNS が扱えるのはクラスタ内ドメインのみ(外部名前解決は未対応)。`Corefile` には `forward` が意図的に含まれていない(ADR-0011)。外部 URL への curl 等は別途対処が必要。
+4. CoreDNS only handles cluster-internal domains (external name resolution is not supported). The `Corefile` intentionally does not include `forward` (ADR-0011). curl to external URLs requires a separate workaround.
 
 ---
 
-## e2e・開発環境でのハマりポイント
+## Common pitfalls in e2e and development environments
 
-### launchd の二重起動
+### Double-start via launchd
 
-**症状**: `launchctl bootstrap` でエラーが出る、または kanata が 2 プロセス起動している。
+**Symptom**: An error occurs on `launchctl bootstrap`, or kanata is running as 2 processes.
 
-**原因**: 既に同じ plist でブートストラップ済みの状態でもう一度 bootstrap を実行した。
+**Cause**: `bootstrap` was run again on an already-bootstrapped plist.
 
-**対処**:
+**Remedy**:
 ```bash
-# まず bootout して登録を解除してから再登録する (クラスタ名が dev の場合)
+# first run bootout to deregister, then re-register (for a cluster named dev)
 launchctl bootout gui/$(id -u) \
   ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
 launchctl bootstrap gui/$(id -u) \
   ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
 ```
 
-### kindnet と kanata ノードの競合
+### Conflict between kindnet and kanata nodes
 
-**症状**: Docker Desktop がクラッシュする、kind クラスタのネットワークが壊れる。
+**Symptom**: Docker Desktop crashes, or the kind cluster's network breaks.
 
-**原因**: kind クラスタの `kindnet` CNI が kanata ノードの vmnet サブネットに干渉する。
+**Cause**: The `kindnet` CNI of the kind cluster interferes with the vmnet subnet of the kanata node.
 
-**対処**: kanata ノードを含む e2e テストは Docker Desktop ではなく別ホストで実行することを推奨。kind クラスタのノードセレクタ等で kanata ノードに kindnet が侵入しないよう制御する。詳細は ADR-0005 を参照。
+**Remedy**: It is recommended to run e2e tests involving kanata nodes on a separate host rather than Docker Desktop. Use node selectors on kind cluster nodes or similar mechanisms to prevent kindnet from affecting kanata nodes. See ADR-0005 for details.
 
-### e2e で kind kubelet が Pod を受け付けてしまう(偽 PASS)
+### kind kubelet picks up the Pod in e2e (false PASS)
 
-**症状**: `kubectl get pods` で Pod が Running になっているが、実際には kanata 上で実行されていない。
+**Symptom**: `kubectl get pods` shows the Pod as Running, but it is not actually running on kanata.
 
-**原因**: Pod に `nodeSelector: type: virtual-kubelet` または kanata ノードへの toleration が付いていないため、kind の kubelet が Pod をスケジュールしてしまっている。
+**Cause**: The Pod does not have `nodeSelector: type: virtual-kubelet` or a toleration for the kanata node, so the kind kubelet is scheduling the Pod.
 
-**対処**: e2e テスト用 Pod には以下を必ず付与する。
+**Remedy**: Always add the following to e2e test Pods.
 
 ```yaml
 spec:
@@ -158,35 +158,35 @@ spec:
       effect: NoSchedule
 ```
 
-### `--static-pod-path` と `--control-plane on` の競合
+### Conflict between `--static-pod-path` and `--control-plane on`
 
-`--static-pod-path` を明示指定した場合、`--control-plane on`(デフォルト)であっても埋め込み CP manifest の展開はスキップされる。`--static-pod-path` が最高優先。意図通りの動作か確認すること。
-
----
-
-## よくある質問
-
-### kanata は Intel Mac で使えるか
-
-使えない。Apple Silicon (arm64) 必須。Intel Mac は非対応。
-
-### Kubernetes 1.35 以前のクラスタに接続できないか
-
-接続できない。kanata の kubelet 実装は WebSocket(`v5.channel.k8s.io`)のみで SPDY/3.1 を実装しない。K8s 1.36+ が必要。
-
-### Pod から外部インターネットに接続できるか
-
-現時点では未対応(M8 エグレス課題 / ADR-0011)。CoreDNS の `forward` も省かれており、外部名前解決はできない。
-
-### etcd のデータは永続化されるか
-
-現在は永続化されない。kanata 再起動(または etcd static pod の再起動)でデータが消える。将来マイルストーンで対応予定。
+When `--static-pod-path` is explicitly specified, the embedded CP manifest deployment is skipped even when `--control-plane on` (the default) is set. `--static-pod-path` takes the highest priority. Verify that this is the intended behavior.
 
 ---
 
-## 関連ドキュメント
+## Frequently asked questions
 
-- [設定リファレンス](configuration.md) — 全 CLI フラグの一覧
-- [運用ガイド](operations.md) — launchd 運用・ログ・デーモン再起動
-- [ADR-0016 CoreDNS static pod 移設](../adr/0016-coredns-static-pod.md)
-- [ADR-0014 static pod 機構とセルフホスト型 CP](../adr/0014-static-pods-and-self-hosted-control-plane.md)
+### Can kanata run on an Intel Mac?
+
+No. Apple Silicon (arm64) is required. Intel Macs are not supported.
+
+### Can kanata connect to a Kubernetes cluster older than 1.35?
+
+No. kanata's kubelet implementation only provides the WebSocket (`v5.channel.k8s.io`) codec and does not implement SPDY/3.1. K8s 1.36+ is required.
+
+### Can Pods connect to the external internet?
+
+Not at this time (M8 egress issue / ADR-0011). The `forward` directive is also omitted from CoreDNS, so external name resolution is unavailable.
+
+### Is etcd data persisted?
+
+Not currently. Data is lost when kanata restarts (or when the etcd static pod restarts). This is planned for a future milestone.
+
+---
+
+## Related documents
+
+- [Configuration Reference](configuration.md) — complete list of CLI flags
+- [Operations Guide](operations.md) — launchd operations, logs, daemon restart
+- [ADR-0016 CoreDNS static pod migration](../adr/0016-coredns-static-pod.md)
+- [ADR-0014 static pod mechanism and self-hosted CP](../adr/0014-static-pods-and-self-hosted-control-plane.md)

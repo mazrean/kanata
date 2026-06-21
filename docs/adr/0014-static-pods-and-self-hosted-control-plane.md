@@ -1,4 +1,4 @@
-# ADR-0014 — static pod 機構とセルフホスト型コントロールプレーン
+# ADR-0014 — Static pod mechanism and self-hosted control plane
 
 - Status: Draft
 - Date: 2026-06-16
@@ -6,240 +6,258 @@
 
 ## Context
 
-M13 では 2 つのゴールを同時に達成する:
+M13 achieves two goals simultaneously:
 
-1. **static pod 機構**: manifest ディレクトリを監視し、apiserver を介さず `PodRuntime` に直接 Pod を流す。
-   apiserver が到達可能になったら mirror pod を best-effort で生成する。
-2. **セルフホスト型 CP**: etcd / kube-apiserver / kube-controller-manager / kube-scheduler を
-   kanata 上の static pod として起動し、kind に頼わずコントロールプレーンを構築する。
-   最小受け入れ基準: `kubectl get nodes` が通ること。
+1. **Static pod mechanism**: watch a manifest directory and feed pods directly to `PodRuntime`
+   without going through the apiserver. Once the apiserver becomes reachable, create mirror pods
+   on a best-effort basis.
+2. **Self-hosted CP**: start etcd / kube-apiserver / kube-controller-manager / kube-scheduler
+   as static pods on kanata and build a control plane without relying on kind.
+   Minimum acceptance criterion: `kubectl get nodes` succeeds.
 
-### 制約の整理
+### Constraint summary
 
-- **hostNetwork はスコープ外**: README §スコープ外 に明記されており、現在 `validatePodSpec` が
-  `hostNetwork: true` を検出すると Pod Failed にする
-  (`Sources/PodController/PodController.swift:794`)。
-- **CP コンポーネントは hostNetwork を要求する**: etcd / apiserver はデフォルトで
-  ホスト IP / ループバックをリッスンし、kanata 自身が apiserver に到達する必要がある。
-- **vmnet サブネット**: 各 Pod VM は `podSubnet`(例 `192.168.200.0/24`)内の IP を得る。
-  kanata(ホスト Mac)は vmnet ブリッジのゲートウェイ側にいるため、
-  Pod VM の IP には到達できる(`GatewayVM` の DNAT と独立)。
-
----
-
-## CP ネットワーク方式の比較
-
-### 案 A: static pod 限定の hostNetwork 例外パス
-
-static pod に限り `hostNetwork: true` を許可し、apiserver を Mac 側の `127.0.0.1:6443`
-(またはプライマリ IP:6443) でリッスンさせ、kanata の kubeconfig をそこへ向ける。
-
-#### 実現可能性
-
-`validatePodSpec`(`PodController.swift:790`) の `hostNetwork` チェックに static pod 由来の
-フラグを渡して迂回させる必要がある。現在の呼び出しパスは:
-
-```
-PodController.reconcilePod → validatePodSpec(pod)
-```
-
-static pod のメタデータにアノテーション(例 `kanata.io/static-pod: "true"`)を付け、
-`reconcilePod` がそれを検出して `validatePodSpec` をスキップする分岐が最小変更。
-
-ただし hostNetwork の VM レベルでの実現方法が問題になる。kanata は 1 Pod = 1 VM(Apple
-Containerization)で、VM のネットワークは `NATNetworkInterface`(vmnet SHARED モード)に
-接続される(`ADR-0008`)。ホスト側のループバックやプライマリ NIC を VM の netns に
-ブリッジする仕組みは現時点でない。
-
-Containerization フレームワークで VM を Mac の netns に直接配置するには、
-`NATNetworkInterface` の代わりに `BridgedNetworkInterface` または
-ホスト netns sharing を使う必要がある。apple/container や containerization の
-公開 API を確認する限り、現在のバージョン(0.33.4)には hostNetwork 相当の
-`NetworkInterface` 実装が公開されていない。
-
-つまり **VM レベルの hostNetwork 実現が未実証のブロッカー**であり、
-static pod フラグの迂回だけでは動かない。
-
-#### 改修範囲
-
-| ファイル | 変更内容 |
-|---|---|
-| `Sources/PodController/PodController.swift` | `validatePodSpec` に static pod 迂回分岐 |
-| `Sources/PodRuntime/PodRuntimeImpl.swift` (shim 起動) | VM にホスト NIC をアタッチする新 NetworkInterface 実装 |
-| `Sources/kanata-pod-shim/` | CreatePod RPC 拡張: hostNetwork フラグを受け取り netns 設定を変える |
-| `Sources/kanata/main.swift` | kubeconfig の apiserver URL を localhost に切り替える起動フロー |
-
-#### 評価
-
-- 難度: **高**。VM の hostNetwork 実現は containerization の未公開 API または C vmnet
-  直叩きが必要で、スパイクなしには実現可否が不明。
-- 致命的ブロッカー: **あり**。VM レベルの hostNetwork が containerization 0.33.4 で
-  対応できるかどうかが不明(未実証)。
-- 推奨度: **低**
+- **hostNetwork is out of scope**: explicitly noted in README §Out of scope; the current
+  `validatePodSpec` sets Pod Failed when it detects `hostNetwork: true`
+  (`Sources/PodController/PodController.swift:794`).
+- **CP components require hostNetwork**: etcd / apiserver listen on the host IP / loopback by
+  default, and kanata itself must be able to reach the apiserver.
+- **vmnet subnet**: each Pod VM gets an IP inside `podSubnet` (e.g. `192.168.200.0/24`).
+  kanata (the host Mac) is on the gateway side of the vmnet bridge and can therefore reach the
+  Pod VM's IP (independent of `GatewayVM`'s DNAT).
 
 ---
 
-### 案 B: vmnet 固定 IP 割当(推奨)
+## Comparison of CP networking approaches
 
-CP VM に vmnet サブネット内の固定 IP を割り当て、kanata の kubeconfig をその IP に向ける。
-hostNetwork を使わず、既存の Pod 起動経路(NATNetworkInterface + 固定 IP)に乗る。
+### Option A: hostNetwork exception path for static pods only
 
-#### 到達経路の成立確認
+Allow `hostNetwork: true` exclusively for static pods, make the apiserver listen on the Mac's
+`127.0.0.1:6443` (or primary IP:6443), and point kanata's kubeconfig there.
 
-- **kanata → CP VM (apiserver)**: kanata(Mac ホスト)と vmnet サブネット(`podSubnet`)の
-  Pod VM は vmnet ブリッジを共有する。ADR-0008 で確認した通り、kanata-netd が
-  VmnetNetwork を所有し、kanata 本体が `ServiceProxyController` でゲートウェイ IP
-  (`.1`)に到達している実績がある。kanata から VM の固定 IP(例 `192.168.200.2`)への
-  TCP 接続は同一 vmnet セグメント上の直接通信で成立する。
-- **VM 間 (etcd ↔ apiserver など)**: 同一 vmnet セグメント内の VM 間通信は ADR-0008 の
-  S5-4 (ping 5/5 PASS)で実証済み。CP コンポーネントを独立した VM に分けても通信できる。
-- **apiserver → kanata kubelet**: apiserver が kanata の kubelet(`Node.status.addresses`
-  に登録したホスト IP:10250)に接続するパスは既存の M1 以降の動作で成立している。
+#### Feasibility
 
-#### 固定 IP 割当の改修点
+The `hostNetwork` check in `validatePodSpec` (`PodController.swift:790`) needs to be bypassed
+with a flag indicating the pod is a static pod. The current call path is:
 
-現在 `PodRuntimeImpl.allocatePodIP` は `.2`〜`.254` の動的払い出しを行う
-(`Sources/PodRuntime/PodRuntimeImpl.swift:158`)。fixed IP はこの動的プールを避けた
-アドレス(例 `.2`〜`.9` を static pod 専用予約レンジとする)を使い、
-`PodSpec.podIP` に直接指定して `startPod` に渡す。
+```
+PodController.reconcilePod -> validatePodSpec(pod)
+```
 
-`StaticPodSource`(新モジュール)が static pod manifest を読む際、
-`spec.hostIP` アノテーションまたはマニフェスト内のフィールドで固定 IP を指定できるようにする。
-CP bootstrap スクリプト(c 担当)がアノテーションを付けたマニフェストを生成する。
+The minimal change is for `reconcilePod` to detect an annotation (e.g.
+`kanata.io/static-pod: "true"`) on the static pod's metadata and take a branch that skips
+`validatePodSpec`.
 
-#### 改修範囲
+However, how to realize hostNetwork at the VM level is a problem. kanata uses 1 Pod = 1 VM
+(Apple Containerization), where the VM network connects to a `NATNetworkInterface`
+(vmnet SHARED mode) (`ADR-0008`). There is no existing mechanism to bridge the host's loopback
+or primary NIC into the VM's netns.
 
-| ファイル / モジュール | 変更内容 |
+To place a VM directly in the Mac's netns using the Containerization framework, a
+`BridgedNetworkInterface` or host netns sharing would be needed instead of
+`NATNetworkInterface`. Based on the public API of apple/container and containerization at the
+current version (0.33.4), no `NetworkInterface` implementation equivalent to hostNetwork is
+publicly available.
+
+In other words, **VM-level hostNetwork realization is an unproven blocker**; bypassing the
+static pod flag alone is not sufficient.
+
+#### Scope of changes
+
+| File | Change |
 |---|---|
-| `Sources/StaticPodSource/` (新規) | manifest dir 監視 + Pod 生成 |
-| `Sources/PodController/PodController.swift` | `StaticPodEventSource` を受け付ける DI 追加 |
-| `Sources/PodRuntime/PodRuntimeImpl.swift` | 固定 IP のプール予約(reserveStaticIP) |
-| `Sources/kanata/main.swift` | `--static-pod-path` CLI フラグ + StaticPodSource 初期化 |
-| `Sources/KanataCore/KanataConfig.swift` | `staticPodPath: String?` フィールド追加 |
+| `Sources/PodController/PodController.swift` | Static pod bypass branch in `validatePodSpec` |
+| `Sources/PodRuntime/PodRuntimeImpl.swift` (shim startup) | New NetworkInterface implementation to attach host NIC to VM |
+| `Sources/kanata-pod-shim/` | CreatePod RPC extension: receive hostNetwork flag and change netns setup |
+| `Sources/kanata/main.swift` | Startup flow to switch kubeconfig apiserver URL to localhost |
 
-#### 評価
+#### Evaluation
 
-- 難度: **中**。既存の Pod 起動経路に乗り、vmnet・shim の変更は不要。
-  新規は StaticPodSource モジュールと PodController への DI 追加のみ。
-- 致命的ブロッカー: **なし**。vmnet セグメント内 VM→VM / ホスト→VM 通信は実証済み。
-- 推奨度: **高**
+- Difficulty: **High**. VM hostNetwork requires unpublished containerization APIs or direct C
+  vmnet calls; feasibility is unknown without a spike.
+- Fatal blocker: **Yes**. Whether hostNetwork can be supported in containerization 0.33.4 is
+  unknown (unproven).
+- Recommendation: **Low**
+
+---
+
+### Option B: vmnet fixed IP assignment (recommended)
+
+Assign a fixed IP from the vmnet subnet to CP VMs and point kanata's kubeconfig at that IP.
+Does not use hostNetwork; rides the existing pod startup path
+(NATNetworkInterface + fixed IP).
+
+#### Confirming the reachability path
+
+- **kanata to CP VM (apiserver)**: kanata (Mac host) and Pod VMs in the vmnet subnet
+  (`podSubnet`) share the vmnet bridge. As confirmed in ADR-0008, kanata-netd owns
+  VmnetNetwork, and kanata itself has an established record of reaching the gateway IP (`.1`)
+  via `ServiceProxyController`. A TCP connection from kanata to a VM's fixed IP
+  (e.g. `192.168.200.2`) is direct communication on the same vmnet segment.
+- **VM-to-VM (etcd to apiserver, etc.)**: VM-to-VM communication within the same vmnet segment
+  is proven by ADR-0008 S5-4 (ping 5/5 PASS). CP components can communicate even when placed
+  in separate VMs.
+- **apiserver to kanata kubelet**: the path where the apiserver connects to kanata's kubelet
+  (host IP:10250 registered in `Node.status.addresses`) has been operational since M1.
+
+#### Changes needed for fixed IP assignment
+
+The current `PodRuntimeImpl.allocatePodIP` dynamically allocates addresses in the `.2`–`.254`
+range (`Sources/PodRuntime/PodRuntimeImpl.swift:158`). Fixed IPs use addresses outside this
+dynamic pool (e.g. reserve `.2`–`.9` as a static-pod-only range), and are passed directly to
+`startPod` via `PodSpec.podIP`.
+
+`StaticPodSource` (new module) will allow the fixed IP to be specified via a
+`spec.hostIP` annotation or a field in the manifest when reading static pod manifests. The CP
+bootstrap script (responsibility c) generates manifests with the annotation attached.
+
+#### Scope of changes
+
+| File / module | Change |
+|---|---|
+| `Sources/StaticPodSource/` (new) | manifest dir watching + Pod generation |
+| `Sources/PodController/PodController.swift` | DI addition to accept `StaticPodEventSource` |
+| `Sources/PodRuntime/PodRuntimeImpl.swift` | Reserve static IPs from pool (`reserveStaticIP`) |
+| `Sources/kanata/main.swift` | `--static-pod-path` CLI flag + StaticPodSource initialization |
+| `Sources/KanataCore/KanataConfig.swift` | Add `staticPodPath: String?` field |
+
+#### Evaluation
+
+- Difficulty: **Medium**. Rides the existing pod startup path; no changes to vmnet or shim.
+  Only new code is the StaticPodSource module and DI addition to PodController.
+- Fatal blocker: **None**. VM-to-VM / host-to-VM communication within the vmnet segment is
+  proven.
+- Recommendation: **High**
 
 ---
 
 ## Decision
 
-**案 B(vmnet 固定 IP)を採用する。**
+**Option B (vmnet fixed IP) is adopted.**
 
-理由:
-- 案 A は VM レベルの hostNetwork 実現に未実証の containerization API 拡張が必要であり、
-  スパイクなしにはブロッカーを解消できない。
-- 案 B は既存の NATNetworkInterface / vmnet 経路をそのまま使い、kanata→VM TCP が
-  同一セグメントで成立することは ADR-0008 の実証から推論できる。
-- `PodSpec.podIP` による固定 IP 指定は GatewayVM が既に `podSubnet.1` で行っている
-  実績がある(`GatewayVM.swift`)。
+Rationale:
+- Option A requires unproven containerization API extensions to realize VM-level hostNetwork, and
+  the blocker cannot be cleared without a spike.
+- Option B uses the existing NATNetworkInterface / vmnet path as-is; kanata-to-VM TCP succeeding
+  on the same segment can be inferred from the ADR-0008 proof.
+- Fixed IP assignment via `PodSpec.podIP` has an established precedent in `GatewayVM.swift`,
+  where GatewayVM already uses `podSubnet.1`.
 
-kubeconfig の apiserver URL は `https://<固定IP>:6443` に向ける。
-kanata 自身の kubeconfig は static pod で起動した apiserver を向くため、
-bootstrap 順序(先に PKI + manifest を置いてから kanata を起動)を CP bootstrap スクリプトが担う。
+The kubeconfig apiserver URL points to `https://<fixed-IP>:6443`.
+Because kanata's own kubeconfig points to the apiserver started by a static pod, the bootstrap
+order (place PKI + manifests before starting kanata) is the responsibility of the CP bootstrap
+script.
 
-### CP Pod 構成方針: kubeadm 準拠 4 独立 Pod + per-VM 固定 IP
+### CP pod configuration: kubeadm-compatible 4 independent pods + per-VM fixed IPs
 
-**kubeadm と同様に 4 つの独立した static pod として CP コンポーネントを起動する。**
-各コンポーネントが 1 Pod = 1 VM を占有する。固定 IP を割り当てるのは apiserver と etcd のみ。
-controller-manager / scheduler は apiserver のクライアントであり、固定 IP 不要(`kanata.io/static-pod-ip` アノテーションなし)。
+**Start CP components as 4 independent static pods, matching kubeadm's structure.**
+Each component occupies 1 Pod = 1 VM. Fixed IPs are assigned only to apiserver and etcd.
+controller-manager / scheduler are clients of the apiserver and do not need fixed IPs (no
+`kanata.io/static-pod-ip` annotation).
 
 ```
-kube-apiserver Pod    (固定 IP: 192.168.200.2) — 0.0.0.0:6443
-etcd Pod              (固定 IP: 192.168.200.3) — 0.0.0.0:2379
-                       apiserver → etcd 192.168.200.3:2379
-kube-controller-manager Pod (固定 IP なし) → apiserver 192.168.200.2:6443
-kube-scheduler Pod          (固定 IP なし) → apiserver 192.168.200.2:6443
-kanata (Mac ホスト)         → apiserver 192.168.200.2:6443
+kube-apiserver Pod    (fixed IP: 192.168.200.2) -- 0.0.0.0:6443
+etcd Pod              (fixed IP: 192.168.200.3) -- 0.0.0.0:2379
+                       apiserver -> etcd 192.168.200.3:2379
+kube-controller-manager Pod (no fixed IP) -> apiserver 192.168.200.2:6443
+kube-scheduler Pod          (no fixed IP) -> apiserver 192.168.200.2:6443
+kanata (Mac host)           -> apiserver 192.168.200.2:6443
 ```
 
-**apiserver→etcd の通信は etcd VM の固定 IP `192.168.200.3:2379` を指す。`127.0.0.1` ではない。**
-VM 間通信(apiserver→etcd)は ADR-0008 S5-4 の同一 vmnet セグメント内 ping 5/5 PASS を根拠とするが、TCP 疎通は M13 e2e で初めて実機確認される。
+**apiserver-to-etcd communication targets the etcd VM's fixed IP `192.168.200.3:2379`, not
+`127.0.0.1`.** VM-to-VM communication (apiserver to etcd) is based on the same-vmnet-segment
+ping 5/5 PASS in ADR-0008 S5-4; TCP connectivity will first be verified by the M13 e2e.
 
-#### kubeadm manifest との差異
+#### Differences from kubeadm manifests
 
-kubeadm が生成する manifest には `hostNetwork: true` と `hostPath`(PKI ファイルマウント)が
-含まれており、どちらも現行 kanata のスコープ外である。M13 では **static pod 限定の許容**として扱う:
+kubeadm-generated manifests contain `hostNetwork: true` and `hostPath` (PKI file mounts), both
+of which are out of scope for the current kanata. In M13 these are treated as **static-pod-only
+exceptions**:
 
-- `hostNetwork: true`: static pod 由来の Pod(`kanata.io/static-pod: "true"` アノテーション)に
-  限り `validatePodSpec` の hostNetwork チェックを迂回する。ただし VM 側では実際に
-  hostNetwork を実現するのではなく、vmnet 固定 IP で代替する(アノテーションは
-  「hostNetwork 要求を固定 IP で読み替える」フラグとして機能する)。
-- `hostPath`(PKI): **案 C(virtiofs hostPath 共有)を採用する**。Mac ホストの PKI ディレクトリ
-  (例 `/etc/kanata/pki`)を virtiofs でマウントし、CP VM 内の `/etc/kubernetes/pki` に対応させる。
-  kanata の hostPath allowlist に PKI パスを追加し、static pod 限定で virtiofs マウントを許可する。
+- `hostNetwork: true`: for pods originating from a static pod
+  (`kanata.io/static-pod: "true"` annotation), bypass the `validatePodSpec` hostNetwork check.
+  However, on the VM side, actual hostNetwork is not realized; instead, a vmnet fixed IP is used
+  as a substitute (the annotation acts as a flag meaning "interpret hostNetwork request as a
+  fixed IP").
+- `hostPath` (PKI): **Option C (virtiofs hostPath sharing) is adopted.** Mount the Mac host's
+  PKI directory (e.g. `/etc/kanata/pki`) via virtiofs and map it to `/etc/kubernetes/pki` inside
+  each CP VM. A PKI path must be added to kanata's hostPath allowlist; virtiofs mounting is
+  permitted for static pods only.
 
-#### 固定 IP の割当レンジ
+#### Fixed IP assignment ranges
 
-| 用途 | IP | 備考 |
+| Purpose | IP | Notes |
 |---|---|---|
-| GatewayVM | `192.168.200.1` | vmnet ブリッジ GW |
-| kube-apiserver | `192.168.200.2` | `kanata.io/static-pod-ip` で固定 |
-| etcd | `192.168.200.3` | `kanata.io/static-pod-ip` で固定 |
-| 予約(CP 拡張用) | `.4`〜`.9` | 未使用 |
-| 通常 Pod 動的払い出し | `.10`〜`.254` | PodRuntimeImpl 動的割当 |
+| GatewayVM | `192.168.200.1` | vmnet bridge GW |
+| kube-apiserver | `192.168.200.2` | fixed via `kanata.io/static-pod-ip` |
+| etcd | `192.168.200.3` | fixed via `kanata.io/static-pod-ip` |
+| Reserved (CP extension) | `.4`–`.9` | unused |
+| Normal pod dynamic allocation | `.10`–`.254` | PodRuntimeImpl dynamic allocation |
 
-controller-manager / scheduler は固定 IP なし(apiserver のクライアントのみ。`kanata.io/static-pod-ip` アノテーション不要)。
-固定 IP は manifest の `kanata.io/static-pod-ip` アノテーションで指定し、
-PodController が `PodSpec.podIP` に注入する。
+controller-manager / scheduler have no fixed IP (clients of the apiserver only; no
+`kanata.io/static-pod-ip` annotation). Fixed IPs are specified via the
+`kanata.io/static-pod-ip` annotation in the manifest; PodController injects them into
+`PodSpec.podIP`.
 
-### mirror pod 方針
+### Mirror pod policy
 
-- apiserver が利用可能な場合、static pod 起動後に `kubernetes.io/config.mirror` アノテーション
-  付きの mirror pod を POST する。
-- apiserver が不在でも kanata は動作し続ける(best-effort)。
-- mirror pod の `metadata.name` = `<static-pod-name>-<nodeName>`(kubelet 準拠)。
-- mirror pod の UID は `StaticPodSource` が生成した安定した UUID を使う(manifest の内容を
-  sha256 ハッシュして決定論的に生成)。
+- When the apiserver is available, POST a mirror pod with the
+  `kubernetes.io/config.mirror` annotation after starting the static pod.
+- kanata continues to operate even when the apiserver is absent (best-effort).
+- mirror pod `metadata.name` = `<static-pod-name>-<nodeName>` (kubelet-compatible).
+- mirror pod UID uses a stable UUID generated by `StaticPodSource` (derived deterministically
+  by sha256-hashing the manifest content).
 
 ---
 
 ## Consequences
 
-- `hostNetwork` は通常 Pod では引き続きスコープ外。static pod に限り `validatePodSpec` を迂回するが、VM 側は vmnet 固定 IP で代替する(実際のホスト netns 共有は行わない)。
-- kanata の kubeconfig は CP 起動後に差し替えるか、起動時フラグ `--kubeconfig` で
-  CP apiserver を指す kubeconfig を渡す。既存の `--kubeconfig` フラグがそのまま使える。
-- etcd データは Pod VM 内の emptyDir 相当(VM 再起動で消える)を M13 では許容する。
-  永続化(hostPath allowlist / virtiofs)は将来マイルストーンで対応。
-- 固定 IP は GatewayVM(`.1`)/ apiserver(`.2`)/ etcd(`.3`)/ 予約(`.4`〜`.9`)と明示的に分離する。通常 Pod の動的 IP 払い出しは `.10`〜`.254` とし、衝突を防ぐ。controller-manager / scheduler は動的払い出しレンジを使用する。
-- **VM↔VM TCP 到達(apiserver→etcd:2379)が load-bearing**: apiserver VM(`192.168.200.2`)が
-  etcd VM(`192.168.200.3:2379`)に TCP 接続できることが CP 全体の前提になる。
-  ADR-0008 S5-4 で ping(ICMP)は実証済みだが、TCP は未実機確認。
-  e2e-m13 で初めて検証される最大のリスク点。失敗した場合は vmnet ルーティング設定の見直しが必要。
-- **VM 4 台分のメモリ**: CP を 4 独立 Pod(etcd/apiserver/controller-manager/scheduler)で
-  起動すると、Mac ホスト上に CP 用の Linux VM が 4 台追加で立ち上がる。各 VM のメモリは
-  最低でも etcd: 256 MB、apiserver: 512 MB、cm/scheduler: 各 256 MB 程度が必要で、
-  合計 ~1.3 GB 以上の追加メモリ圧力が生じる。開発機スペックによっては制約になりうる。
-- PKI 配送は**案 C(virtiofs hostPath 共有)を採用。bootstrap が `cp-bootstrap.sh` で実装済み**。Mac ホストの PKI ディレクトリを virtiofs で各 CP VM の `/etc/kubernetes/pki` にマウントする。kanata hostPath allowlist への PKI パス追加が必要。
-- e2e(e2e-m13.sh)は kind に依存せず、kanata + 自前 CP で `kubectl get nodes` を通す
-  最小構成を検証する。
+- `hostNetwork` remains out of scope for normal pods. `validatePodSpec` is bypassed for static
+  pods only, but the VM side uses a vmnet fixed IP as a substitute (no actual host netns sharing).
+- kanata's kubeconfig is either swapped after CP startup or the CP-pointing kubeconfig is passed
+  via the existing `--kubeconfig` flag at startup.
+- etcd data is stored in an emptyDir equivalent inside the Pod VM (lost on VM restart) in M13.
+  Persistence (hostPath allowlist / virtiofs) is addressed in a future milestone.
+- Fixed IPs are explicitly separated: GatewayVM (`.1`) / apiserver (`.2`) / etcd (`.3`) /
+  reserved (`.4`–`.9`). Dynamic IP allocation for normal pods uses `.10`–`.254` to prevent
+  collisions. controller-manager / scheduler use the dynamic allocation range.
+- **VM-to-VM TCP reachability (apiserver to etcd:2379) is load-bearing**: the CP as a whole
+  depends on the apiserver VM (`192.168.200.2`) being able to establish a TCP connection to the
+  etcd VM (`192.168.200.3:2379`). ICMP (ping) is proven in ADR-0008 S5-4, but TCP has not been
+  verified on real hardware. This is the largest risk point; it will first be verified by e2e-m13.
+  If it fails, vmnet routing configuration will need to be revisited.
+- **Memory for 4 VMs**: starting CP as 4 independent pods (etcd/apiserver/controller-manager/
+  scheduler) brings up 4 additional Linux VMs on the Mac host. Each VM requires at minimum
+  approximately etcd: 256 MB, apiserver: 512 MB, cm/scheduler: 256 MB each, totaling ~1.3 GB
+  or more of additional memory pressure. This may be a constraint on lower-spec developer machines.
+- PKI delivery uses **Option C (virtiofs hostPath sharing), implemented in `cp-bootstrap.sh`**.
+  The Mac host's PKI directory is mounted via virtiofs to `/etc/kubernetes/pki` in each CP VM.
+  The PKI path must be added to kanata's hostPath allowlist.
+- e2e (e2e-m13.sh) verifies the minimum configuration of kanata + self-hosted CP passing
+  `kubectl get nodes` without depending on kind.
 
 ---
 
-## 追記 — CP static pod manifest の Resource Bundle 埋め込み(M16 対応)
+## Addendum — Resource Bundle embedding of CP static pod manifests (M16)
 
 - Date: 2026-06-18
 - Status: Accepted
 
-### 背景と動機
+### Background and motivation
 
-M13 では `cp-bootstrap.sh` の heredoc が CP static pod manifest を `$STATIC_POD_DIR` に
-生成し、kanata が `--static-pod-path` でそのディレクトリを読んでいた。
-この方式には以下の課題がある:
+In M13, `cp-bootstrap.sh` heredocs generated CP static pod manifests into `$STATIC_POD_DIR`,
+which kanata read via `--static-pod-path`. This approach had the following drawbacks:
 
-- kanata 起動前にスクリプトを手動実行する必要があり、デフォルト起動フローが煩雑。
-- manifest とバイナリのバージョンが分離していて、バージョン不整合が生じやすい。
+- The script had to be run manually before starting kanata, making the default startup flow
+  cumbersome.
+- The manifests and binary were managed separately, making version mismatches easy to introduce.
 
-### 決定内容
+### Decision
 
-**CP static pod manifest 4 本を kanata の Resource Bundle として埋め込み、
-起動時にデフォルトで materialize して読み込む。**
+**Embed the 4 CP static pod manifests in kanata's Resource Bundle and materialize them on
+startup by default.**
 
-#### 埋め込みファイル
+#### Embedded files
 
 ```
 Sources/kanata/Resources/control-plane/
@@ -249,10 +267,10 @@ Sources/kanata/Resources/control-plane/
   kube-scheduler.yaml
 ```
 
-4 ファイルは `cp-bootstrap.sh` の heredoc 本文と同一内容で、
-シェル変数だけを以下のプレースホルダトークンに置換してある:
+The 4 files have the same content as the `cp-bootstrap.sh` heredoc body, with shell variables
+replaced by the following placeholder tokens:
 
-| シェル変数 | プレースホルダ |
+| Shell variable | Placeholder |
 |---|---|
 | `${CP_APISERVER_IP}` | `{{CP_APISERVER_IP}}` |
 | `${CP_ETCD_IP}` | `{{CP_ETCD_IP}}` |
@@ -260,55 +278,58 @@ Sources/kanata/Resources/control-plane/
 | `${K8S_VERSION}` | `{{K8S_VERSION}}` |
 | `${ETCD_VERSION}` | `{{ETCD_VERSION}}` |
 
-#### 起動時フロー(デフォルト: `--control-plane on`)
+#### Startup flow (default: `--control-plane on`)
 
-1. kanata は起動時に `ControlPlaneStaticPods.materialize(into:parameters:logger:)` を呼び出す。
-2. `Bundle.module` の `control-plane/*.yaml` を読み、5 トークンを実引数で置換する。
-3. 置換後のファイルを `--cp-manifest-dir`(デフォルト `~/.kanata/static-pods`)に書き出す。
-4. そのディレクトリを `StaticPodSource` に渡して CP コンポーネントを起動する。
+1. kanata calls `ControlPlaneStaticPods.materialize(into:parameters:logger:)` on startup.
+2. Read `control-plane/*.yaml` from `Bundle.module` and substitute the 5 tokens with real
+   arguments.
+3. Write the substituted files to `--cp-manifest-dir` (default `~/.kanata/static-pods`).
+4. Pass that directory to `StaticPodSource` to start the CP components.
 
-#### 優先順位
+#### Priority
 
-以下の 3 軸で決定する(上が優先):
+Determined by the following 3 axes (higher takes precedence):
 
-| 条件 | 動作 |
+| Condition | Behavior |
 |---|---|
-| `--static-pod-path` が明示指定 | 埋め込み materialize を **行わず**、指定ディレクトリをそのまま使う |
-| `--control-plane on`(デフォルト) | 埋め込みテンプレートを `--cp-manifest-dir` へ materialize して使う |
-| `--control-plane off` | static pod を無効にする(CP を起動しない) |
+| `--static-pod-path` is explicitly specified | **Skip** embedded materialize; use the specified directory as-is |
+| `--control-plane on` (default) | Materialize the embedded template to `--cp-manifest-dir` and use it |
+| `--control-plane off` | Disable static pods (do not start CP) |
 
-`--static-pod-path` 明示指定は最高優先であり、`--control-plane` の設定によらず埋め込み処理をスキップする。
+An explicit `--static-pod-path` has the highest priority and skips embedded processing regardless
+of the `--control-plane` setting.
 
-#### CLI フラグ一覧
+#### CLI flags
 
-| フラグ | デフォルト | 説明 |
+| Flag | Default | Description |
 |---|---|---|
-| `--control-plane` | `on` | `on` で埋め込み CP を使う。`off` で CP なし |
-| `--cp-pki-dir` | `~/.kanata/pki` | PKI ファイルのディレクトリ(`{{PKI_DIR}}` に代入) |
-| `--cp-manifest-dir` | `~/.kanata/static-pods` | materialize 先ディレクトリ |
-| `--cp-apiserver-ip` | `` (podSubnet から `.2` を導出) | apiserver VM の固定 IP |
-| `--cp-etcd-ip` | `` (podSubnet から `.3` を導出) | etcd VM の固定 IP |
-| `--cp-k8s-version` | `v1.36.0` | K8s コンポーネントのイメージタグ |
-| `--cp-etcd-version` | `3.5.16-0` | etcd のイメージタグ |
+| `--control-plane` | `on` | `on` uses the embedded CP; `off` runs without CP |
+| `--cp-pki-dir` | `~/.kanata/pki` | Directory for PKI files (substituted for `{{PKI_DIR}}`) |
+| `--cp-manifest-dir` | `~/.kanata/static-pods` | Destination directory for materialize |
+| `--cp-apiserver-ip` | (derived as `.2` from podSubnet) | Fixed IP of the apiserver VM |
+| `--cp-etcd-ip` | (derived as `.3` from podSubnet) | Fixed IP of the etcd VM |
+| `--cp-k8s-version` | `v1.36.0` | Image tag for K8s components |
+| `--cp-etcd-version` | `3.5.16-0` | Image tag for etcd |
 
-#### 責務分界
+#### Responsibility boundaries
 
-| 責務 | 担当 |
+| Responsibility | Owner |
 |---|---|
-| CP static pod manifest の materialize | kanata 本体(`ControlPlaneStaticPods.swift`) |
-| PKI/kubeconfig 生成(openssl) | `cp-bootstrap.sh` の PKI 部(変更なし) |
-| bootstrap token 登録 | `cp-bootstrap.sh` + e2e スクリプト(変更なし) |
+| Materializing CP static pod manifests | kanata binary (`ControlPlaneStaticPods.swift`) |
+| PKI/kubeconfig generation (openssl) | PKI section of `cp-bootstrap.sh` (unchanged) |
+| Bootstrap token registration | `cp-bootstrap.sh` + e2e scripts (unchanged) |
 
-`cp-bootstrap.sh` は PKI/kubeconfig 生成のみを担う。
-manifest 生成は kanata 本体(`ControlPlane` ターゲット)へ移管済みであり、
-`cp-bootstrap.sh` の manifest 生成 heredoc は削除された。
+`cp-bootstrap.sh` handles only PKI/kubeconfig generation. Manifest generation has been
+transferred to the kanata binary (`ControlPlane` target), and the manifest-generation heredoc
+in `cp-bootstrap.sh` has been removed.
 
 ### Consequences
 
-- kanata のデフォルト起動で CP が立ち上がるため、`cp-bootstrap.sh` は PKI/kubeconfig 生成のみを
-  事前に実行すればよい(manifest 生成不要)。
-- `e2e-m13.sh` は埋め込みデフォルト経路(`--control-plane on`)に切り替え済み。
-  `--static-pod-path` による明示指定は引き続き動作するが、e2e での利用はなくなった。
-- `cp-bootstrap.sh` の manifest 生成 heredoc は削除済みであり、二重管理は解消された。
-- バイナリに manifest が含まれるため、テンプレート変更はバイナリ再ビルドが必要になる。
-  これはバージョン整合が自然に取れるトレードオフとして受け入れる。
+- Because CP starts on the default kanata startup, `cp-bootstrap.sh` only needs to be run once
+  beforehand for PKI/kubeconfig generation (no manifest generation required).
+- `e2e-m13.sh` has switched to the embedded default path (`--control-plane on`). Explicit
+  specification via `--static-pod-path` continues to work, but is no longer used in e2e.
+- The manifest-generation heredoc in `cp-bootstrap.sh` has been removed; dual management is
+  eliminated.
+- Because the binary contains the manifests, template changes require a binary rebuild. This
+  tradeoff is accepted as it naturally ensures version alignment.

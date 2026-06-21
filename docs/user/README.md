@@ -1,14 +1,14 @@
-# ユーザーガイド
+# User Guide
 
-kanata を macOS 上で使うために必要な情報をまとめたドキュメント一覧。
+A collection of documents covering everything you need to use kanata on macOS.
 
-## 目次
+## Table of contents
 
-| ドキュメント | 内容 |
+| Document | Content |
 |---|---|
-| [はじめに](./getting-started.md) | インストールからサンプル Pod 起動までの最短手順 |
-| [インストール](./installation.md) | Homebrew 導入、前提条件、launchd 登録・起動・停止・削除の詳細 |
-| [設定](./configuration.md) | CLI フラグの全一覧と各オプションの意味・デフォルト値 |
-| [運用](./operations.md) | ログ確認、デーモン再起動、アップグレード、状態確認 |
-| [ネットワーク](./networking.md) | Pod IP、ClusterIP、クラスタ DNS の仕組みとスコープ外事項 |
-| [トラブルシュート](./troubleshooting.md) | よくある問題と診断手順 |
+| [Getting Started](./getting-started.md) | The fastest path from installation to running a sample Pod |
+| [Installation](./installation.md) | Homebrew setup, prerequisites, and details on launchd registration, startup, shutdown, and deletion |
+| [Configuration](./configuration.md) | Complete list of CLI flags with descriptions and default values |
+| [Operations](./operations.md) | Viewing logs, restarting the daemon, upgrading, and checking status |
+| [Networking](./networking.md) | How Pod IP, ClusterIP, and cluster DNS work, and what is out of scope |
+| [Troubleshooting](./troubleshooting.md) | Common problems and diagnostic procedures |

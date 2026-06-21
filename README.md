@@ -1,55 +1,55 @@
 # kanata
 
-macOS (Apple Silicon) ホストを Kubernetes クラスタのワーカーノードとして参加させる Swift 製ノードエージェント。
+A Swift-based node agent that joins a macOS (Apple Silicon) host to a Kubernetes cluster as a worker node.
 
-- 1 Pod = 1 軽量 Linux VM(Apple Containerization フレームワーク)
-- kubelet 互換 API(Node 登録 / Lease / Pod 実行 / logs / exec / stats)を Swift でフルスクラッチ実装
-- Service (ClusterIP) / クラスタ DNS はゲートウェイ VM 内の kube-proxy + CoreDNS で実現
+- 1 Pod = 1 lightweight Linux VM (Apple Containerization framework)
+- kubelet-compatible API (Node registration / Lease / Pod execution / logs / exec / stats) implemented from scratch in Swift
+- Service (ClusterIP) / cluster DNS provided via kube-proxy + CoreDNS running inside a gateway VM
 
-## インストール (Homebrew)
+## Installation (Homebrew)
 
-macOS 26 / Apple Silicon 環境では Homebrew でインストールできる。
+kanata can be installed via Homebrew on macOS 26 / Apple Silicon.
 
-**前提条件**
+**Prerequisites**
 
-| 項目 | 要件 |
+| Item | Requirement |
 |---|---|
-| OS | macOS 26 (Tahoe) 以上 |
-| アーキテクチャ | Apple Silicon (arm64) 必須。Intel Mac は非対応 |
+| OS | macOS 26 (Tahoe) or later |
+| Architecture | Apple Silicon (arm64) required. Intel Macs are not supported |
 
 ```bash
-# tap を追加してインストール
+# add the tap and install
 brew tap mazrean/tap
 brew install mazrean/tap/kanata
 ```
 
-`brew install` が完了しても kanata は何も自動起動しない。クラスタは `kanata create cluster <name>` で明示的に作成する。
+After `brew install` completes, kanata does not auto-start anything. Create a cluster explicitly with `kanata create cluster <name>`.
 
-> 初回起動時、macOS がシステム権限 (vmnet フレームワーク) の許可を求める場合がある。システム環境設定 → プライバシーとセキュリティ で許可すること。
+> On first launch, macOS may prompt for system permissions (the vmnet framework). Grant permission under System Settings -> Privacy & Security.
 
-**クラスタの作成**
+**Create a cluster**
 
 ```bash
 kanata create cluster dev
 ```
 
-クラスタ名ごとに独立した launchd サービス (`io.kanata.kanata.<name>`) が登録・起動される。
+An independent launchd service (`io.kanata.kanata.<name>`) is registered and started for each cluster name.
 
-**ログの確認**
+**View logs**
 
 ```bash
-tail -f /tmp/kanata-<name>.log   # クラスタ名を指定 (例: /tmp/kanata-dev.log)
+tail -f /tmp/kanata-<name>.log   # specify the cluster name (e.g., /tmp/kanata-dev.log)
 ```
 
-**起動状態の確認**
+**Check startup state**
 
 ```bash
 launchctl print gui/$(id -u)/io.kanata.kanata.<name>
 ```
 
-**アンインストール**
+**Uninstall**
 
-`brew uninstall` の前に全クラスタを削除すること。
+Delete all clusters before running `brew uninstall`.
 
 ```bash
 kanata delete cluster dev
@@ -58,34 +58,34 @@ brew uninstall mazrean/tap/kanata
 
 ---
 
-## 必要環境
+## Requirements
 
-| 項目 | 要件 |
+| Item | Requirement |
 |---|---|
-| OS | macOS 26 以上(Apple Silicon) |
-| Xcode | Xcode 26 以上(Swift 6.2 以上)、または **CLT 26.5** でも代替可(`export DEVELOPER_DIR=/Library/Developer/CommandLineTools`) |
-| Kubernetes | **1.36 以上**(下記参照) |
-| その他ツール | mise(kind 0.32.0 / kubectl 1.36.1 / protoc 31 を管理)、Docker(kind クラスタ用) |
+| OS | macOS 26 or later (Apple Silicon) |
+| Xcode | Xcode 26 or later (Swift 6.2 or later), or **CLT 26.5** as an alternative (`export DEVELOPER_DIR=/Library/Developer/CommandLineTools`) |
+| Kubernetes | **1.36 or later** (see below) |
+| Other tools | mise (manages kind 0.32.0 / kubectl 1.36.1 / protoc 31), Docker (for kind clusters) |
 
-### Kubernetes 1.36+ が必要な理由
+### Why Kubernetes 1.36+ is required
 
-kanata の kubelet 実装は `v5.channel.k8s.io` WebSocket コーデックのみを提供し、SPDY/3.1 を実装しない。K8s 1.35 以前の apiserver は exec/attach のバックエンド接続に SPDY を使うため、kanata と通信できない。
+kanata's kubelet implementation only provides the `v5.channel.k8s.io` WebSocket codec and does not implement SPDY/3.1. The apiservers of K8s 1.35 and earlier use SPDY for backend connections on exec/attach, making them incompatible with kanata.
 
-K8s 1.36 で KEP-4006 Phase 2(`ExtendWebSocketsToKubelet`)が Beta・デフォルト有効になり、kubelet が `Node.status.declaredFeatures` に `"ExtendWebSocketsToKubelet"` を宣言すると apiserver が WebSocket パススルーで接続するようになった。kanata はこの機能に依存する(スパイク S3 で実証)。
+In K8s 1.36, KEP-4006 Phase 2 (`ExtendWebSocketsToKubelet`) became Beta and enabled by default, allowing the apiserver to use WebSocket pass-through when the kubelet declares `"ExtendWebSocketsToKubelet"` in `Node.status.declaredFeatures`. kanata depends on this feature (validated in spike S3).
 
-## CP(コントロールプレーン)埋め込み起動
+## CP (control plane) embedded startup
 
-kanata はデフォルトで CP static pod を埋め込みリソースから起動する。
-無効化するには `--control-plane off` を指定する。
+By default, kanata starts CP static pods from embedded resources.
+Use `--control-plane off` to disable this.
 
 ```bash
-# デフォルト動作: 埋め込みテンプレートから manifest を生成して CP を起動
+# Default behavior: generate manifests from the embedded template and start CP
 kanata --kubeconfig ~/.kanata/m13-cp.kubeconfig
 
-# CP を無効化して外部クラスタに接続するだけの用途
+# Disable CP and only connect to an external cluster
 kanata --control-plane off --kubeconfig /path/to/kubeconfig
 
-# PKI ディレクトリや IP を変更したい場合
+# Change the PKI directory or IPs
 kanata \
   --cp-pki-dir     ~/.kanata/pki \
   --cp-manifest-dir ~/.kanata/static-pods \
@@ -95,101 +95,102 @@ kanata \
   --cp-etcd-version 3.5.16-0
 ```
 
-PKI/kubeconfig は事前に `e2e/cp-bootstrap.sh` で生成する必要がある(openssl 依存)。
-`cp-bootstrap.sh` は PKI・kubeconfig のみを生成し、manifest 生成は kanata が起動時に自動で行う。
+PKI/kubeconfig must be generated in advance with `e2e/cp-bootstrap.sh` (requires openssl).
+`cp-bootstrap.sh` generates only the PKI and kubeconfig; manifest generation is handled automatically by kanata at startup.
 
-`--static-pod-path` を明示指定した場合は埋め込みを使わず、指定ディレクトリの manifest をそのまま使う。
+When `--static-pod-path` is specified explicitly, the embedded manifests are not used and the manifests in the specified directory are used as-is.
 
-## スコープ外
+## Out of scope
 
-以下の機能は kanata の対象外。指定された場合は Pod を `Failed` にして Event を記録する:
+The following features are outside the scope of kanata. If specified, the Pod is set to `Failed` and an Event is recorded:
 
 - NetworkPolicy
-- CSI ボリューム / device plugin
+- CSI volumes / device plugins
 - hostNetwork / hostPID / hostIPC
-- privileged コンテナ / capabilities / seccomp / SELinux(指定時は Pod Failed + Event)
-- hostPath(将来 allowlist 方式でのみ検討)
-- 他ノードからの Pod IP 直接到達(Pod IP は Mac ローカルの vmnet サブネット内)
-- SPDY / K8s 1.35 以前のクラスタへの接続
+- Privileged containers / capabilities / seccomp / SELinux (Pod Failed + Event if specified)
+- hostPath (considered for the future via an allowlist approach only)
+- Direct Pod IP access from other nodes (Pod IPs exist within the Mac-local vmnet subnet)
+- SPDY / connections to K8s 1.35 or earlier clusters
 
-ConfigMap / Secret / emptyDir / downwardAPI / projected ボリュームは M3 で対応する。
+ConfigMap / Secret / emptyDir / downwardAPI / projected volumes are supported as of M3.
 
-## マイルストーン
+## Milestones
 
-| M | 内容 | 受け入れ基準 |
+| M | Content | Acceptance criteria |
 |---|------|--------------|
-| M0 | スパイク S1–S4 | docs/spikes/ に結果と判断を記録 |
-| M1 | Node 登録 + Lease | `kubectl get nodes` で Ready、kanata 停止で NotReady 遷移 |
-| M2 | 単一コンテナ Pod 実行 | toleration 付き Pod が Running、`kubectl get pod -o wide` に Pod IP |
-| M3 | Pod 機能完備 | multi-container / initContainers / env / ConfigMap / Secret / emptyDir / downwardAPI |
+| M0 | Spikes S1-S4 | Results and decisions recorded in docs/spikes/ |
+| M1 | Node registration + Lease | `kubectl get nodes` shows Ready; NotReady transition when kanata stops |
+| M2 | Single-container Pod execution | Pod with toleration is Running; Pod IP shown in `kubectl get pod -o wide` |
+| M3 | Full Pod features | multi-container / initContainers / env / ConfigMap / Secret / emptyDir / downwardAPI |
 | M4 | logs | `kubectl logs -f` |
-| M5 | exec / attach / portforward | `kubectl exec -it` で対話シェル |
-| M6 | restartPolicy / probes / graceful termination | CrashLoop 再現、readiness 反映、SIGTERM 猶予 |
-| M7 | ゲートウェイ VM | Pod から `<svc>.<ns>` 解決と ClusterIP 通信。NodePort はホスト到達 |
-| M8 | 運用品質 | kubectl top(/metrics/resource)、イメージ GC、デーモン再起動後の Pod 状態復元 |
+| M5 | exec / attach / portforward | Interactive shell via `kubectl exec -it` |
+| M6 | restartPolicy / probes / graceful termination | CrashLoop reproduced, readiness reflected, SIGTERM grace period |
+| M7 | Gateway VM | `<svc>.<ns>` resolution and ClusterIP communication from Pods. NodePort reachable from host |
+| M8 | Production quality | kubectl top (/metrics/resource), image GC, Pod state recovery after daemon restart |
 
-## リポジトリ構成
+## Repository structure
 
 ```
 .
-├── Sources/
-│   ├── kanata/           # メインデーモン
-│   ├── KanataCore/       # 共有ライブラリ
-│   ├── KanataShimAPI/    # shim.proto + 生成コード
-│   ├── NodeController/   # Node 登録 / Lease
-│   ├── PodController/    # Pod watch + reconciler
-│   ├── PodRuntime/       # VM ライフサイクル
-│   ├── KubeletServer/    # kubelet HTTP/WebSocket サーバ
-│   ├── GatewayVM/        # ゲートウェイ VM 管理
-│   └── spikes/           # M0 スパイク(ADR 採択後に削除)
-├── Tests/
-├── docs/
-│   ├── adr/              # アーキテクチャ決定記録
-│   └── spikes/           # スパイク結果レポート
-├── e2e/kind/             # kind クラスタ定義
-├── signing/              # コード署名 entitlements
-├── images/gateway/       # ゲートウェイ VM コンテナイメージ
-├── .artifacts/
-│   ├── kernel/           # kata prebuilt カーネル(make fetch-kernel でダウンロード)
-│   └── nat-kernel/       # gateway VM 用 NAT カーネル(make build-nat-kernel でビルド)
-├── Package.swift
-├── Makefile
-└── .mise.toml
++-- Sources/
+|   +-- kanata/           # main daemon
+|   +-- KanataCore/       # shared library
+|   +-- KanataShimAPI/    # shim.proto + generated code
+|   +-- NodeController/   # Node registration / Lease
+|   +-- PodController/    # Pod watch + reconciler
+|   +-- PodRuntime/       # VM lifecycle
+|   +-- KubeletServer/    # kubelet HTTP/WebSocket server
+|   +-- GatewayVM/        # gateway VM management
+|   +-- spikes/           # M0 spikes (deleted after ADR adoption)
++-- Tests/
++-- docs/
+|   +-- adr/              # architecture decision records
+|   +-- spikes/           # spike result reports
++-- e2e/kind/             # kind cluster definitions
++-- signing/              # code signing entitlements
++-- images/gateway/       # gateway VM container image
++-- .artifacts/
+|   +-- kernel/           # kata prebuilt kernel (downloaded with make fetch-kernel)
+|   +-- nat-kernel/       # NAT kernel for gateway VM (built with make build-nat-kernel)
++-- Package.swift
++-- Makefile
++-- .mise.toml
 ```
 
-## 開発セットアップ
+## Development setup
 
 ```bash
-# ツールチェーン: CLT 26.5 を使う場合
+# toolchain: when using CLT 26.5
 export DEVELOPER_DIR=/Library/Developer/CommandLineTools
 
-# mise ツールのインストール + kata カーネルのダウンロード
+# install mise tools + download kata kernel
 make bootstrap
 
-# ゲートウェイ VM 用 NAT カーネルをビルド(Docker 必要、初回のみ)
+# build the NAT kernel for gateway VM (requires Docker, first time only)
 make fetch-nat-kernel-source
 make build-nat-kernel
 
-# ビルド + コード署名
+# build + code sign
 make build
 
-# ユニットテスト
+# unit tests
 make test
 
-# kind クラスタ起動(S3/S4 スパイク実行前に必要)
+# start kind cluster (required before running S3/S4 spikes)
 make kind-up
 ```
 
-### ゲートウェイ VM カーネルについて
+### About the gateway VM kernel
 
-kata prebuilt カーネルは `CONFIG_NF_NAT` が無効のため、ゲートウェイ VM での DNAT/masquerade
-が動作しない。`make build-nat-kernel` で `containerization` upstream の `kernel/config-arm64`
-(NAT モジュール有効)を使って linux-6.18.5 をビルドする (Docker が必要、所要時間 ~10 分)。
-成果物: `.artifacts/nat-kernel/vmlinux`。詳細: `docs/adr/0005-gateway-vm-networking.md`
+The kata prebuilt kernel has `CONFIG_NF_NAT` disabled, so DNAT/masquerade
+does not work in the gateway VM. `make build-nat-kernel` builds linux-6.18.5
+using the `containerization` upstream `kernel/config-arm64`
+(with NAT modules enabled). (Requires Docker, takes approximately 10 minutes.)
+Output: `.artifacts/nat-kernel/vmlinux`. Details: `docs/adr/0005-gateway-vm-networking.md`
 
-## ドキュメント
+## Documentation
 
-| ガイド | 内容 |
+| Guide | Content |
 |---|---|
-| [ユーザーガイド](./docs/user/README.md) | インストール・設定・運用・ネットワーク・トラブルシュート |
-| [開発者ガイド](./docs/dev/README.md) | アーキテクチャ・ビルド・テスト・コントリビュート |
+| [User Guide](./docs/user/README.md) | Installation, configuration, operations, networking, and troubleshooting |
+| [Developer Guide](./docs/dev/README.md) | Architecture, build, testing, and contributing |

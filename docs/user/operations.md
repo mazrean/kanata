@@ -1,34 +1,34 @@
-# kanata 運用ガイド
+# kanata Operations Guide
 
-kanata を macOS 上で継続稼働させるための運用手順。インストール後の日常操作・ログ確認・障害対応の基本をまとめる。
+Operational procedures for running kanata continuously on macOS. Covers daily operations, log inspection, and basic incident response after installation.
 
 ---
 
-## launchd デーモン構成
+## launchd daemon configuration
 
-クラスタごとに 1 つの launchd サービスが動作する。
+One launchd service runs per cluster.
 
-| サービス名 | plist ファイル | 実行バイナリ | 役割 |
+| Service name | plist file | Binary | Role |
 |---|---|---|---|
-| `io.kanata.kanata.<name>` | `~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist` | `kanata` | vmnet ネットワーク管理・Pod VM 起動・kubelet エージェント本体 |
+| `io.kanata.kanata.<name>` | `~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist` | `kanata` | vmnet network management, Pod VM startup, and the kubelet agent itself |
 
-`kanata create cluster <name>` を実行すると plist が自動生成され launchd に登録・起動される。手動での `launchctl bootstrap` は不要。
+Running `kanata create cluster <name>` auto-generates the plist, registers it with launchd, and starts it. Manual `launchctl bootstrap` is not needed.
 
-手動で再登録する必要がある場合(例: plist のみ残っていて再起動したいとき)は以下を実行する。
+If you need to re-register manually (e.g., only the plist remains and you want to restart):
 
 ```bash
 launchctl bootstrap gui/$(id -u) \
   ~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist
 ```
 
-### 停止
+### Stop
 
 ```bash
 launchctl bootout gui/$(id -u) \
   ~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist
 ```
 
-### 再起動
+### Restart
 
 ```bash
 launchctl bootout gui/$(id -u) \
@@ -39,63 +39,63 @@ launchctl bootstrap gui/$(id -u) \
 
 ---
 
-## ログ確認
+## Viewing logs
 
-クラスタごとにログファイルが分かれる。
+Log files are separate per cluster.
 
-| ファイル | 内容 |
+| File | Content |
 |---|---|
-| `/tmp/kanata-<name>.log` | クラスタ `<name>` の kanata ログ |
+| `/tmp/kanata-<name>.log` | kanata log for cluster `<name>` |
 
 ```bash
-# リアルタイムで tail する (クラスタ名が dev の場合)
+# tail in real time (for a cluster named dev)
 tail -f /tmp/kanata-dev.log
 ```
 
-ログレベルは現在 `debug` 固定。kanata が標準出力(= ログファイル)に debug ログを書き出す。
+The log level is currently fixed to `debug`. kanata writes debug logs to stdout (the log file).
 
 ---
 
-## kanata の責務
+## kanata responsibilities
 
-| 責務 | 担当 |
+| Responsibility | Owner |
 |---|---|
-| vmnet ネットワーク作成・所有 | kanata (インプロセス) |
-| Pod VM へのネットワーク接続 | kanata (インプロセス) |
-| Pod IP 払い出し | kanata |
-| GatewayVM 起動・NAT・ClusterIP プロキシ | kanata |
-| CoreDNS static pod 管理 | kanata |
-| Node 登録 / Lease 更新 | kanata |
-| Pod ライフサイクル管理 | kanata |
+| vmnet network creation and ownership | kanata (in-process) |
+| Network connectivity to Pod VMs | kanata (in-process) |
+| Pod IP allocation | kanata |
+| GatewayVM startup, NAT, and ClusterIP proxy | kanata |
+| CoreDNS static pod management | kanata |
+| Node registration / Lease renewal | kanata |
+| Pod lifecycle management | kanata |
 
-vmnet ネットワーク管理を含むすべての機能が `kanata` シングルバイナリ内で動作する。
+All features, including vmnet network management, run within the `kanata` single binary.
 
 ---
 
-## イメージ GC
+## Image GC
 
-OCI イメージキャッシュは `--artifacts-dir`(デフォルト: `.artifacts`)以下に格納される。
+The OCI image cache is stored under `--artifacts-dir` (default: `.artifacts`).
 
 ```
 <artifacts-dir>/
-  images/       # OCI イメージキャッシュ・rootfs イメージ
-  kernel/       # Pod VM 用 Linux カーネル
-  nat-kernel/   # GatewayVM 用 NAT カーネル
+  images/       # OCI image cache and rootfs images
+  kernel/       # Linux kernel for Pod VMs
+  nat-kernel/   # NAT kernel for GatewayVM
 ```
 
-現時点では自動 GC 機能はない(M8 未実装)。不要なイメージを手動で削除する場合は `<artifacts-dir>/images/` 以下を操作する。操作は kanata 停止後に行うこと。
+No automatic GC is available at this time (M8 not implemented). To manually remove unused images, operate on files under `<artifacts-dir>/images/`. Do this only while kanata is stopped.
 
 ---
 
-## デーモン再起動後の Pod 状態復元
+## Pod state recovery after daemon restart
 
-kanata 再起動後、既存の実行中 Pod の状態は自動的に復元される。`PodRuntime` は起動時に実行中 Pod の VM 状態を再取得し、継続して管理する。
+After kanata restarts, the state of existing running Pods is automatically restored. `PodRuntime` retrieves the VM state of running Pods on startup and continues managing them.
 
-kanata を再起動すると vmnet ネットワークが一時中断されるため、既存 Pod VM のネットワーク接続は kanata の再起動完了まで一時的に失われる点に注意する。
+Note that when kanata restarts, the vmnet network is temporarily interrupted, so existing Pod VM network connectivity is temporarily lost until the restart completes.
 
 ---
 
-## 関連ドキュメント
+## Related documents
 
-- [設定リファレンス](configuration.md) — 全 CLI フラグの一覧
-- [トラブルシューティング](troubleshooting.md) — よくある失敗と FAQ
+- [Configuration Reference](configuration.md) — complete list of CLI flags
+- [Troubleshooting](troubleshooting.md) — common failures and FAQ

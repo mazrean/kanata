@@ -1,4 +1,4 @@
-# ADR-0022 — vmnet 予約モデル再設計: pod-host への network 所有と VM の集約
+# ADR-0022 — vmnet reservation model redesign: consolidating network ownership and VMs into pod-host
 
 - Status: Proposed
 - Date: 2026-06-20
@@ -6,251 +6,316 @@
 
 ## Context
 
-### 問題: multi-cluster が vmnet 予約上限で詰まる
+### Problem: multi-cluster hitting the vmnet reservation limit
 
-ADR-0021 (M21) でクラスタごとに独立プロセス (`io.kanata.*.<name>`) を起動できるようにした。
-しかし vmnet ネットワーク所有モデルが「1 pod = 1 vmnet 予約」のままのため、
-同時に立てられるクラスタ数が vmnet 予約上限に縛られている。
+ADR-0021 (M21) made it possible to start an independent process (`io.kanata.*.<name>`) per
+cluster. However, because the vmnet network ownership model remains "1 pod = 1 vmnet reservation,"
+the number of clusters that can run simultaneously is constrained by the vmnet reservation limit.
 
-現状 1 クラスタが消費する vmnet 予約は **7+N** である:
+Currently, 1 cluster consumes **7+N** vmnet reservations:
 
-| 予約の出どころ | 個数 | 所在 |
+| Source of reservation | Count | Location |
 |---|---|---|
-| netd の `vmnet_network_create` | 1 | `kanata-netd/main.swift:179` |
-| gateway 擬似 pod の shim (`create_with_serialization`) | 1 | `KanataPodShim.swift:588` |
-| CP static pod (apiserver / etcd / cm / scheduler / coredns) の shim | 5 | 各 shim が 1 予約 |
-| app pod N 本の shim | N | 各 shim が 1 予約 |
+| netd's `vmnet_network_create` | 1 | `kanata-netd/main.swift:179` |
+| gateway pseudo-pod shim (`create_with_serialization`) | 1 | `KanataPodShim.swift:588` |
+| CP static pod (apiserver / etcd / cm / scheduler / coredns) shims | 5 | 1 reservation per shim |
+| app pod N shims | N | 1 reservation per shim |
 
-netd の `vmnet_network_create` が 1、残り 6+N が各 shim **別プロセス**による独立予約である。
-予約が「別プロセスごとに 1」起きる仕組みは下の「真因の精密化」を参照
-(`create_with_serialization` を呼ぶこと自体ではなく、shim が別 OS プロセスであることが効いている)。
+netd's `vmnet_network_create` accounts for 1; the remaining 6+N come from **separate processes**
+making independent reservations per shim. The mechanism by which separate-process reservations
+accumulate is described in "Root cause refinement" below (it is not `create_with_serialization`
+itself but the fact that the shim is a separate OS process that matters).
 
-K クラスタを同時に立てると合計 `K * (7+N)` の予約が要る。掛け算で上限到達する。
-M21 でプロセスはクラスタごとに分かれたが、予約消費モデルは旧来のままで、
-「同時クラスタ数」を直接縛る要因が残った。
+Running K clusters simultaneously requires `K * (7+N)` reservations total, which exhausts the
+limit multiplicatively. M21 separated processes per cluster, but the old reservation consumption
+model remained, leaving "simultaneous cluster count" as a direct constraint.
 
-### 根本原因: macOS 26 の「network はプロセス所有」制約
+### Root cause: macOS 26 "network is owned by the process" restriction
 
-`VZVmnetNetworkDeviceAttachment.h` の注記:
+From `VZVmnetNetworkDeviceAttachment.h`:
 
 > "a VM can only use the `network` that is created by the **same application process**.
 > If a VM created by one application tries to use a `network` created by another application,
 > starting the interface will fail."
 
-ADR-0008 はこの制約を「netd が `vmnet_network_create` で network を所有 →
-`vmnet_network_copy_serialization` の raw `xpc_object_t` を XPC で配布 →
-各 shim が `vmnet_network_create_with_serialization` で **自プロセス内に network を復元**」
-という方式で回避した。L2 identity は共有される。
+ADR-0008 worked around this restriction with the scheme: "netd owns the network via
+`vmnet_network_create` → distributes the raw `xpc_object_t` of `vmnet_network_copy_serialization`
+over XPC → each shim **restores the network in its own process** via
+`vmnet_network_create_with_serialization`." The L2 identity is shared.
 
-**真因の精密化(spike-m23-vmnet-census で確定、2026-06-20)**:
-当初は「`create_with_serialization` が予約を 1 つずつ消費する」と理解していたが、
-これは**同一プロセス内では誤り**である。実測では同一 blob を同一プロセス内で 3 回 deserialize しても
-**予約消費は 0**(残予約が不変)だった。正しくは:
+**Root cause refinement (confirmed in spike-m23-vmnet-census, 2026-06-20)**:
+The initial understanding — "`create_with_serialization` consumes one reservation per call" —
+was **incorrect within the same process**. Measurements showed that deserializing the same blob
+3 times within the same process consumed **0 reservations** (remaining reservations were
+unchanged). The correct understanding is:
 
-> **vmnet 予約は「プロセス × 別 network」に紐づく。** 同一プロセス内の deserialize は無料。
+> **vmnet reservations are tied to "process × distinct network."** Deserializing within the
+> same process is free.
 
-したがって現行モデルで予約が増える本当の理由は「`create_with_serialization` を呼ぶこと」ではなく、
-**1 pod = 1 別プロセス(shim)であること**。各 shim が**別 OS プロセス**として network を保持するから、
-プロセスごとに 1 予約を起こす(= **cross-process が真因**)。
-これにより案Aの効きどころは「deserialize をやめる」ことではなく「**VM を 1 プロセスに集約する**」ことだと整理し直される。
-統合案で `create_with_serialization` / netd / NetdXPC を捨てるのは、予約面というより**簡素化**(プロセス・XPC 配布の削減)の利得である。
-※ cross-process あたりの予約コスト(別プロセス N 個で予約が N 増えること)は本 spike では直接未測であり、
-根拠は既存の `spike-two-shim` と実運用で観測された vmnet 1001 枯渇症状である(**要確認**)。
+Therefore, the true reason reservations grow in the current model is not that
+`create_with_serialization` is called but that **1 pod = 1 separate process (shim)**. Each shim
+holds a network as a **separate OS process**, which incurs 1 reservation per process
+(= **cross-process is the root cause**).
+This refines the rationale for Option A: the goal is not "stop deserializing" but
+"**consolidate VMs into 1 process**." Dropping `create_with_serialization` / netd / NetdXPC in
+the integrated option is primarily a **simplification** benefit (fewer processes, less XPC
+distribution), not a reservation-reduction win.
+Note: the per-cross-process reservation cost (N separate processes incurring N reservations) was
+not directly measured in this spike; the evidence is the existing `spike-two-shim` and the
+vmnet 1001 exhaustion symptoms observed in production (**requires confirmation**).
 
-- vmnet 予約の寿命 = `vmnet_network_ref`。`CFRelease` で解放され、**プロセス死では解放されない**。
-- ホスト全体の同時 `vmnet_network_create` 上限 = **32**(spike 実測、33 個目で 1001=VMNET_FAILURE)。
-- 枯渇するとリーク予約は回収不可で、**reboot が必要**になる。
-- M22 で netd / shim / `delete cluster` に `@_silgen_name("CFRelease")` + SIGTERM ハンドラによる
-  graceful 解放を入れ、`create → delete → create` を reboot 無しで回せるようにした
-  (`kanata-netd/main.swift:98-115`, `KanataPodShim.swift:538-557`)。
-  ただしこれは「予約を確実に返す」対策であって「予約数を減らす」ものではない。
+- vmnet reservation lifetime = `vmnet_network_ref`. Released by `CFRelease`;
+  **not released when the process dies**.
+- Host-wide concurrent `vmnet_network_create` limit = **32** (spike measurement; the 33rd call
+  returns 1001=VMNET_FAILURE).
+- On exhaustion, leaked reservations cannot be reclaimed; a **reboot is required**.
+- M22 added graceful release via `@_silgen_name("CFRelease")` + SIGTERM handlers to netd /
+  shim / `delete cluster`, enabling `create → delete → create` cycles without a reboot
+  (`kanata-netd/main.swift:98-115`, `KanataPodShim.swift:538-557`).
+  This ensures reservations are reliably returned but does not reduce the reservation count.
 
-### 関連 ADR
+### Related ADRs
 
-- **ADR-0004**: 1 pod = 1 shim プロセス。VM を親 crash から守るための分離。本 ADR が集約する対象。
-- **ADR-0008**: netd が network 所有 + shim へ serialization 配布。本 ADR がこの「プロセス跨ぎ共有」を見直す。
-- **ADR-0021**: per-cluster プロセス化。本 ADR はその上に「予約をクラスタ単位に削減する」層を重ねる。
+- **ADR-0004**: 1 pod = 1 shim process. Isolation to protect VMs from parent crashes. This
+  ADR covers the consolidation of that model.
+- **ADR-0008**: netd owns the network + distributes serialization to shims. This ADR revisits
+  the "cross-process sharing" aspect.
+- **ADR-0021**: per-cluster processes. This ADR adds a layer on top to reduce reservations to
+  the cluster level.
 
 ## Decision
 
-### 案A 採用: VM を network 所有プロセスに集約する
+### Adopting Option A: consolidate VMs into the network-owning process
 
-macOS 26 の「network はプロセス所有」制約に逆らわず、**network を所有するプロセスが VM も抱える**。
+Rather than fighting macOS 26's "network is owned by the process" restriction, the
+**network-owning process also hosts the VMs**.
 
-- **per-cluster の 1 プロセスが network を 1 つ `vmnet_network_create` で作り、
-  その同一 `vmnet_network_ref` に当該クラスタ全 pod の `VZVirtualMachine` /
-  `NATNetworkInterface(reference:)` をぶら下げる。**
-- 予約は **クラスタ単位 (K クラスタ = K 予約)** に激減する。
-  `K * (7+N)` → `K`(統合案の場合。後述の別新設案では `2K`)。
-- 各 pod は引き続き **独立 microVM**。失うのは「pod ごとに別 OS プロセス」の分離のみ。
-- これは apple/container 本来のモデル(1 つの network manager プロセスが多数 VM をホスト)に沿う。
+- **A single per-cluster process creates one network via `vmnet_network_create` and attaches all
+  pods in that cluster to it as `VZVirtualMachine` / `NATNetworkInterface(reference:)` on the
+  same `vmnet_network_ref`.**
+- Reservations drop to **per cluster (K clusters = K reservations)**.
+  `K * (7+N)` → `K` (integrated option; `2K` for the alternative new-process option described
+  later).
+- Each pod remains an **independent microVM**. The only loss is "separate OS process per pod."
+- This aligns with apple/container's native model (1 network manager process hosting many VMs).
 
-この「per-cluster の network 所有兼 VM ホストプロセス」を本 ADR では **pod-host** と呼ぶ。
+This "per-cluster network-owning + VM-hosting process" is referred to in this ADR as the
+**pod-host**.
 
-### 重要な分岐: netd を pod-host に統合するか / 別新設するか
+### Key fork: integrate netd into pod-host vs. create a separate new process
 
-| | 統合案 (第一候補) | 別新設案 (案B) |
+| | Integrated option (first candidate) | Separate new-process option (Option B) |
 |---|---|---|
-| 構成 | netd を廃止し、pod-host が `vmnet_network_create` を直接所有 | netd を残し、pod-host を別プロセスとして新設 |
-| pod-host の network 取得 | `vmnet_network_create` を自分で呼ぶ | netd から blob を受けて `create_with_serialization` |
-| 予約数 / クラスタ | **1** | 2 (netd 1 + pod-host が deserialize で 1) |
-| `create_with_serialization` | **一切使わない** | 使う(予約が増える) |
-| 既存資産 | netd / XPC blob 配布を捨てる | netd・NetdXPC をそのまま温存 |
+| Configuration | Abolish netd; pod-host directly owns `vmnet_network_create` | Keep netd; add pod-host as a new separate process |
+| How pod-host obtains network | Calls `vmnet_network_create` itself | Receives blob from netd and calls `create_with_serialization` |
+| Reservations per cluster | **1** | 2 (netd: 1 + pod-host deserialization: 1) |
+| `create_with_serialization` | **Not used at all** | Used (increases reservations) |
+| Existing assets | Discard netd / XPC blob distribution | Keep netd and NetdXPC as-is |
 
-**予約数最小は統合案** である。pod-host が `vmnet_network_create` で network を直接所有すれば、
-`create_with_serialization` を一切使わずに済み、クラスタあたり予約 1 で同一 network に全 VM をぶら下げられる。
-ADR-0008 のプロセス跨ぎ serialization 共有は、本来「VM を別プロセスに住まわせる」ための回避策だったので、
-VM を network 所有プロセスに戻すなら不要になる。
+**The integrated option minimizes reservations.** If pod-host directly owns the network via
+`vmnet_network_create`, it can attach all VMs to the same network without ever calling
+`create_with_serialization`, achieving 1 reservation per cluster.
+The cross-process serialization sharing in ADR-0008 was always a workaround for "hosting VMs in
+separate processes"; if VMs are returned to the network-owning process, it is no longer needed.
 
-したがって **第一候補は統合案 (netd 消滅、pod-host が `vmnet_network_create` 直接所有)** とする。
+Therefore **the first candidate is the integrated option (netd eliminated; pod-host directly
+owns `vmnet_network_create`)**.
 
-**実測で確定(spike-m23-vmnet-census、macOS 26 実機 2026-06-20。詳細 `docs/spikes/07-m23-vmnet-census.md`)**:
+**Confirmed by measurement (spike-m23-vmnet-census, macOS 26 real hardware, 2026-06-20.
+Details in `docs/spikes/07-m23-vmnet-census.md`)**:
 
-- 同時 `vmnet_network_create` の実上限 = **32**(33 個目で 1001=VMNET_FAILURE)。= 統合案での同時クラスタ数上限。
-- 1 回の `vmnet_network_create` で得た**同一 ref を 3 つの `NATNetworkInterface(reference:)` に共有**して
-  3 VM を起動 → 全 VM 起動・各 VM→gateway ping PASS・VM↔VM ping PASS(L2 共有維持)・起動前後の残予約が不変 →
-  **3 VM でも予約は 1**(案A が技術的に成立)。pod 数に依らず予約は network 単位。
-- 同一プロセス内 `create_with_serialization` は**予約を消費しない(0)**:同一 blob を 3 回 deserialize しても残予約不変。
-  → 予約は「deserialize 回数」ではなく「プロセス × 別 network」に紐づく(別新設案 / 旧モデルの真因の裏取り)。
+- Concurrent `vmnet_network_create` real limit = **32** (33rd call returns 1001=VMNET_FAILURE).
+  = maximum simultaneous clusters under the integrated option.
+- Shared a **single ref obtained from 1 `vmnet_network_create`** across 3
+  `NATNetworkInterface(reference:)` and started 3 VMs → all VMs started, each VM-to-gateway
+  ping PASS, VM-to-VM ping PASS (L2 sharing maintained), remaining reservations unchanged
+  before and after startup → **3 VMs consumed only 1 reservation** (Option A technically
+  confirmed). Reservations are per network, not per pod count.
+- In-process `create_with_serialization` **consumes 0 reservations**: deserializing the same
+  blob 3 times within the same process left remaining reservations unchanged.
+  → Reservations are tied to "process × distinct network," not to deserialize count (confirming
+  the root cause of the separate-new-process option / old model).
 
-これにより「統合案 1 予約/クラスタ」は上限 32 に対し受け入れ基準(2 クラスタ同時)を**実測で満たす**
-(理論上は最大 32 クラスタ相当の余裕、pod 数に依らず)。**実測ゲートは達成済み**であり、本実装に入れる。
+This confirms by measurement that "1 reservation per cluster in the integrated option" satisfies
+the acceptance criterion (2 simultaneous clusters) against the limit of 32 (theoretically up to
+32 simultaneous clusters regardless of pod count). **The measurement gate is met**; implementation
+can proceed.
 
-### pod-host の定義とライフサイクル
+### pod-host definition and lifecycle
 
-run-node プロセス (`kanata run-node --cluster <name>`, launchd `io.kanata.kanata.<name>`) は、
-既に PodController / PodRuntime (`PodRuntimeImpl`) / GatewayVM を内包している
-(`KanataCommand.swift:591` `PodRuntimeImpl(...)`, `:724` `GatewayVM(...)`)。
-shim は `PodRuntimeImpl` がこの同一プロセスから spawn しているだけで、責務の中心は既に run-node 側にある。
+The run-node process (`kanata run-node --cluster <name>`, launchd `io.kanata.kanata.<name>`)
+already hosts PodController / PodRuntime (`PodRuntimeImpl`) / GatewayVM
+(`KanataCommand.swift:591` `PodRuntimeImpl(...)`, `:724` `GatewayVM(...)`). The shim is simply
+spawned from this same process by `PodRuntimeImpl`; the center of responsibility is already on
+the run-node side.
 
-**本 ADR は run-node プロセス自身を pod-host に昇格させる** ことを軸にする:
+**This ADR promotes the run-node process itself to pod-host**:
 
-- run-node が `vmnet_network_create` で network を 1 つ所有する(統合案)。
-- `PodRuntimeImpl` が shim を spawn する代わりに、**プロセス内で `LinuxPod` を直接起動**する。
-- netd ジョブ (`io.kanata.netd.<name>`) は統合により **廃止 or 縮退**する。
-  - 廃止: pod-host が network を直接持つので netd プロセスは不要。launchd plist (`LaunchdManager.netdPlistContent`) と
-    bootstrap (`bootstrapNetd`) を pod-host 起動に一本化する。`create_with_serialization` 経路と NetdXPC も削除候補。
-  - 縮退: 互換のため netd を残すが network は所有させず、メタデータ配布のみに格下げ(原則は廃止を推す)。
-- launchd は **1 クラスタ 1 ジョブ** (pod-host) になり、ADR-0021 の `io.kanata.netd.<name>` + `io.kanata.kanata.<name>`
-  の 2 ジョブ構成は 1 ジョブに簡素化される(要 `LaunchdManager` / `Create/DeleteCluster` 改修)。
+- run-node owns one network via `vmnet_network_create` (integrated option).
+- Instead of spawning shims, `PodRuntimeImpl` **starts `LinuxPod` directly in-process**.
+- The netd job (`io.kanata.netd.<name>`) is **abolished or downgraded** by the consolidation.
+  - Abolished: pod-host holds the network directly, so the netd process is unnecessary.
+    Consolidate launchd plist (`LaunchdManager.netdPlistContent`) and bootstrap
+    (`bootstrapNetd`) into a single pod-host startup. `create_with_serialization` path and
+    NetdXPC are also candidates for removal.
+  - Downgraded: keep netd for compatibility but remove network ownership, demoting it to
+    metadata distribution only (abolition is preferred).
+- launchd becomes **1 cluster = 1 job** (pod-host), simplifying the 2-job structure
+  (`io.kanata.netd.<name>` + `io.kanata.kanata.<name>`) from ADR-0021 to 1 job (requires
+  `LaunchdManager` / `Create/DeleteCluster` changes).
 
-### 既存コンポーネントの移行
+### Migration of existing components
 
-中核は **「1 pod = 1 shim プロセス」→「pod-host プロセス内の 1 pod インスタンス」** への置換である。
-現状 `PodRuntimeImpl` は shim を spawn し、`KanataShimAPI` の gRPC over UDS
-(`CreatePod` / `StopPod` / `Status` / `Statistics` / `Exec`) で通信している
-(`PodRuntimeImpl.swift` 全体)。`bootVM`(`KanataPodShim.swift:575`)が VM 起動の実体である。
+The core change is replacing **"1 pod = 1 shim process"** with
+**"1 pod instance in-process on pod-host"**. Currently, `PodRuntimeImpl` spawns shims and
+communicates with them via `KanataShimAPI` gRPC over UDS (`CreatePod` / `StopPod` / `Status` /
+`Statistics` / `Exec`) (`PodRuntimeImpl.swift` throughout). `bootVM`
+(`KanataPodShim.swift:575`) is the actual VM startup implementation.
 
-`PodRuntime` protocol (`PodRuntime.swift:109`) の境界は **維持できる見込み**。
+The `PodRuntime` protocol (`PodRuntime.swift:109`) boundary **appears maintainable**.
 `startPod` / `stopPod` / `getPodStatus` / `recoverPods` / `allocatePodIP` / `setExitCallback` /
-`stopAllPods` は実装の内部(shim spawn か プロセス内起動か)を隠せる抽象になっている。
-PodController 以上は無改修で済む見込み(要確認: `recoverPods` の意味論変化 — 後述)。
+`stopAllPods` form an abstraction that can hide the internal implementation (shim spawn vs.
+in-process startup). PodController and above should require no changes (requires verification:
+semantic change to `recoverPods` — described below).
 
-移行方式に 2 案ある:
+Two migration approaches exist:
 
-| | gRPC 内製化 (プロセス内 Swift API) | loopback 維持 (UDS gRPC を残す) |
+| | In-process Swift API (replace gRPC) | Maintain loopback (keep UDS gRPC) |
 |---|---|---|
-| `CreatePod` 等 | `bootVM` ロジックを `PodRuntimeImpl` 内の関数に取り込み、直接 `LinuxPod` を起動 | pod-host 内に gRPC サーバを残し、自分自身に UDS で接続 |
-| 予約・プロセス削減 | **最大**(shim プロセスが消える) | プロセスは消えるが gRPC スタックは残る |
-| shim ロジックの温存 | `KanataPodShim.swift` を関数として移植する作業が要る | `PodShimService` をほぼそのまま再利用できる |
-| Exec stream 互換 | bidi streaming をプロセス内 async API で組み直す(`Exec` のブリッジ群を再実装) | `Exec` の bidi stream をそのまま温存できる |
-| crash 分離 (ADR-0004) | pod ごとの OS プロセス分離は失う(VM 分離は維持) | 同上(loopback でもプロセスは 1 つ) |
+| `CreatePod` etc. | Port `bootVM` logic into a function in `PodRuntimeImpl`; start `LinuxPod` directly | Keep a gRPC server in pod-host; connect to self over UDS |
+| Reservation/process reduction | **Maximum** (shim processes eliminated) | Processes eliminated but gRPC stack remains |
+| Preserving shim logic | Requires porting `KanataPodShim.swift` as functions | Can reuse `PodShimService` mostly as-is |
+| Exec stream compatibility | Rebuild bidi streaming as in-process async API (re-implement `Exec` bridge code) | Can preserve `Exec` bidi stream as-is |
+| Crash isolation (ADR-0004) | Lose per-pod OS process isolation (VM isolation maintained) | Same (process is 1 even with loopback) |
 
-**第一候補は gRPC 内製化** とする。予約・プロセス削減が本タスクの主目的であり、
-loopback はプロセスを 1 つにしても gRPC スタックと UDS を残すため、簡素化の利得が薄い。
-ただし `Exec` の bidi streaming(`KanataPodShim.swift:275-444` の Task A/B/C 構成)は移植が重いので、
-**Exec だけ loopback を一時的に残す折衷**も実装段階の選択肢として許容する(要 PoC 検証)。
+**In-process Swift API is the first candidate.** The main purpose of this task is to reduce
+reservations and processes; keeping the loopback option still leaves the gRPC stack and UDS even
+with a single process, providing thin simplification gains.
+However, since porting the `Exec` bidi streaming (`KanataPodShim.swift:275-444` Task A/B/C
+structure) is heavy, **a hybrid that temporarily keeps only Exec on loopback** is also an
+acceptable implementation-stage option (requires PoC verification).
 
-集約プロセス内で保つべき既存の振る舞い(いずれも現在 shim / `PodRuntimeImpl` が担保):
+Existing behaviors to maintain within the consolidated process (currently guaranteed by shim /
+`PodRuntimeImpl`):
 
-- **crash 再起動 / restartPolicy / backoff**: `triggerRestart` / `performRestart`
-  (`PodRuntimeImpl.swift:1197-1394`)の「shim 停止 → 再 spawn」を「VM 停止 → 同一プロセス内で再起動」に置換する。
-  CrashLoopBackOff の restartCount / backoff / lastState はそのまま維持できる。
-- **exit code 伝播**: shim は `<socket>.exit` ファイルにコンテナ代表 exit code を書き、
-  `PodRuntimeImpl.readShimExitCode` が読んでいる(`KanataPodShim.swift:560`, `PodRuntimeImpl.swift:1174`)。
-  プロセス内では `waitContainer` の戻り値を直接保持できるので、ファイル経由を**メモリ内状態**に置換できる。
-  ただし pod-host crash 後の復元用に永続化は残す判断もある(要確認)。
-- **virtiofs 注入**: kanata-probe の `Mount.share`(`KanataPodShim.swift:739`)/ resolv.conf 注入
-  (`injectResolvConf`) はプロセス内 `LinuxPod` 起動ロジックにそのまま移る。
-- **per-pod IP 割当**: `PodRuntimeImpl.allocateIP`(`:747`)は既に pod-host 側 (`PodRuntimeImpl`) にあり、変更不要。
-- **NATNetworkInterface 生成**: 現在は shim が blob を deserialize して `refBox.ref` で生成
-  (`KanataPodShim.swift:702`)。統合案では pod-host が所有する `vmnet_network_ref` を
-  全 pod の `NATNetworkInterface(reference:)` に直接渡す(deserialize 不要)。
+- **Crash restart / restartPolicy / backoff**: replace the "shim stop → re-spawn" logic in
+  `triggerRestart` / `performRestart` (`PodRuntimeImpl.swift:1197-1394`) with "VM stop → restart
+  in-process." restartCount / backoff / lastState for CrashLoopBackOff can be preserved as-is.
+- **Exit code propagation**: the shim writes the representative container exit code to a
+  `<socket>.exit` file, which `PodRuntimeImpl.readShimExitCode` reads
+  (`KanataPodShim.swift:560`, `PodRuntimeImpl.swift:1174`). In-process, the return value of
+  `waitContainer` can be held directly in memory, replacing file-based propagation with
+  **in-memory state**. However, persisting for recovery after pod-host crash is also an option
+  (requires confirmation).
+- **virtiofs injection**: `Mount.share` for kanata-probe (`KanataPodShim.swift:739`) /
+  resolv.conf injection (`injectResolvConf`) move to the in-process `LinuxPod` startup logic
+  as-is.
+- **Per-pod IP allocation**: `PodRuntimeImpl.allocateIP` (`:747`) is already on the pod-host
+  side (`PodRuntimeImpl`) and requires no changes.
+- **NATNetworkInterface creation**: currently the shim deserializes a blob and creates it via
+  `refBox.ref` (`KanataPodShim.swift:702`). In the integrated option, pod-host passes the
+  `vmnet_network_ref` it owns directly to each pod's `NATNetworkInterface(reference:)` (no
+  deserialization needed).
 
-### vmnet ライフサイクルと安全性
+### vmnet lifecycle and safety
 
-統合案では単一プロセスが **1 つの `vmnet_network_ref` と N 個の `NATNetworkInterface`** を持つ。
+In the integrated option, a single process holds **1 `vmnet_network_ref` and N
+`NATNetworkInterface` instances**.
 
-graceful 解放順序(M22 の netd / shim 方式を踏襲):
+Graceful release order (following the M22 netd / shim approach):
 
-1. SIGTERM 受信 → `signal(SIGTERM, SIG_IGN)` で default disposition を無効化してから
-   DispatchSource / `sigwait` でハンドラ起動(`kanata-netd/main.swift:98`, `KanataPodShim.swift:81`)。
-2. 全 pod VM を `pod.stop()` で停止(VM → network の順序を厳守。interface を先に落とす)。
-   `stopAllPods`(`PodRuntimeImpl.swift:392`)が既にこの並行停止を担う。
-3. 最後に **`vmnet_network_ref` を 1 回だけ `CFRelease`**。
-   - 統合案は ref が 1 つなので二重解放ガードは単純(`vmnetReleased` フラグ 1 個。`KanataPodShim.swift:131`)。
-   - interface 側は ARC 管理。ref のみ `@_silgen_name("CFRelease")` で明示解放する。
-4. **SIGKILL 厳禁**(リーク → 枯渇 → reboot)。pod-host は SIGKILL を受けないよう launchd の
-   graceful stop に依存する。`stopAllPods` が SIGKILL を使わないのは既に担保済み(`PodRuntime.swift:148`)。
+1. Receive SIGTERM → disable default disposition with `signal(SIGTERM, SIG_IGN)`, then trigger
+   handler via DispatchSource / `sigwait`
+   (`kanata-netd/main.swift:98`, `KanataPodShim.swift:81`).
+2. Stop all pod VMs with `pod.stop()` (strictly observe VM → network order; bring down
+   interfaces first). `stopAllPods` (`PodRuntimeImpl.swift:392`) already handles this concurrent
+   stop.
+3. Finally **`CFRelease` the `vmnet_network_ref` exactly once**.
+   - In the integrated option there is only one ref, so a double-release guard is simple (a
+     single `vmnetReleased` flag; `KanataPodShim.swift:131`).
+   - Interfaces are ARC-managed. Only the ref is explicitly released via
+     `@_silgen_name("CFRelease")`.
+4. **SIGKILL is strictly prohibited** (causes leak → exhaustion → reboot). pod-host must rely
+   on launchd's graceful stop to avoid receiving SIGKILL. `stopAllPods` is already guaranteed
+   not to use SIGKILL (`PodRuntime.swift:148`).
 
-懸念(要設計): pod-host は多数 VM を抱えるため、SIGTERM から全 VM stop + ref 解放までの時間が
-shim 1 個より長い。launchd の `ExitTimeOut` / grace を十分に取らないと SIGKILL に格上げされてリークする。
-M22 の grace 設計を pod 数に応じてスケールさせる必要がある(要確認)。
+Concern (requires design work): because pod-host hosts many VMs, the time from SIGTERM to
+all-VMs-stopped + ref-released is longer than for a single shim. If launchd's `ExitTimeOut` /
+grace period is insufficient, it will escalate to SIGKILL and cause a leak. The M22 grace design
+must scale with the pod count (requires confirmation).
 
-### SPOF / 分離トレードオフ
+### SPOF / isolation tradeoff
 
-- **SPOF**: pod-host が crash すると、そのクラスタの全 pod のネットワーク(と統合案では VM も)が消滅する。
-  現状の netd SPOF(ADR-0008「kanata-netd が crash するとノード全 Pod のネットワークが消滅」)と
-  **同等 or やや悪化**(VM も道連れになるため)。
-- **pod ごとのプロセス分離の喪失**: ADR-0004 の「親 crash でも VM 生存」「pod ごとに別 OS プロセス」は失われる。
-  ただし VM レベルの分離(各 pod が独立 microVM)は維持される。
-- **許容理由**: apple/container が「1 network manager プロセスが多数 VM をホスト」モデルで本番出荷しており、
-  上流実績がある。multi-cluster を可能にする利得がプロセス分離の喪失を上回ると判断する。
-- 影響の局所化: pod-host は **per-cluster** なので、1 クラスタの pod-host crash が他クラスタに波及しない
-  (ADR-0021 のプロセス分離はクラスタ間で維持される)。
+- **SPOF**: if pod-host crashes, all pods in that cluster lose their network (and, in the
+  integrated option, their VMs too). This is **equivalent to or slightly worse than** the current
+  netd SPOF (ADR-0008: "if kanata-netd crashes, all pod networks on the node are lost"),
+  because VMs are also brought down.
+- **Loss of per-pod process isolation**: ADR-0004's "VM survives parent crash" and "separate OS
+  process per pod" guarantees are lost. However, VM-level isolation (each pod in its own
+  independent microVM) is maintained.
+- **Justification**: apple/container ships in production with a "1 network manager process
+  hosting many VMs" model, providing upstream precedent. The benefit of enabling multi-cluster
+  outweighs the loss of process isolation.
+- Impact localization: pod-host is **per-cluster**, so a pod-host crash in one cluster does not
+  propagate to other clusters (cross-cluster process isolation from ADR-0021 is maintained).
 
 ## Consequences
 
-### 正
+### Positive
 
-- vmnet 予約消費が **VM 数 → network 単位(クラスタ単位)** に削減され、multi-cluster が成立する。
-  統合案ならクラスタあたり予約 1。2 クラスタ同時 (dev/test) が受け入れ基準。
-- launchd ジョブが 1 クラスタ 2 → 1(統合案)に簡素化される。netd / NetdXPC / `create_with_serialization`
-  経路を削除でき、ADR-0008 の複雑な XPC blob 配布が不要になる。
-- shim プロセス群が消え、UDS ソケット / PID ファイル / ready ファイルの管理(`PodRuntimeImpl` の spawn 周辺)が縮む。
-- apple/container 本来のモデルに整合する。
+- vmnet reservation consumption drops from **per VM count to per network (per cluster)**,
+  making multi-cluster viable. The integrated option uses 1 reservation per cluster. 2
+  simultaneous clusters (dev/test) is the acceptance criterion.
+- launchd jobs per cluster: 2 → 1 (integrated option). netd / NetdXPC / the
+  `create_with_serialization` path can be deleted, eliminating the complex XPC blob distribution
+  from ADR-0008.
+- Shim processes are gone, shrinking the UDS socket / PID file / ready-file management (spawn
+  boilerplate in `PodRuntimeImpl`).
+- Aligns with apple/container's native model.
 
-### 負
+### Negative
 
-- ADR-0004 の「pod ごと OS プロセス分離」「親 crash で VM 生存」を失う。pod-host が SPOF になる(クラスタ内)。
-- pod-host crash 時の復元(`recoverPods`)の意味論が変わる。現状は「生存 shim に再接続」だが、
-  統合案では VM が pod-host と運命を共にするため、crash 後は VM ごと再起動になる(要再設計)。
-- 多数 VM を 1 プロセスが抱えるため、メモリ / EventLoop / graceful 停止時間が pod 数に比例して増える。
-  SIGTERM → 全停止 → 解放のウィンドウ設計が新たなリスク。
-- `Exec` の bidi streaming をプロセス内 API へ移す移植コストが高い(折衷で loopback 残しも可)。
+- Lose ADR-0004's "per-pod OS process isolation" and "VM survives parent crash." pod-host
+  becomes a SPOF (within the cluster).
+- The semantics of `recoverPods` change on pod-host crash. Currently "reconnect to surviving
+  shims"; in the integrated option, VMs share pod-host's fate on crash, so recovery after crash
+  means restarting VMs from scratch (requires redesign).
+- As a single process hosts many VMs, memory / EventLoop / graceful shutdown time scale with
+  pod count. The SIGTERM → all-stopped → released window design is a new risk.
+- Porting `Exec` bidi streaming to an in-process API is heavy (hybrid loopback option permitted).
 
-### 検証ゲート(Done の定義)
+### Verification gates (definition of Done)
 
-1. **実測 spike (`spike-m23-vmnet-census`)** — **達成済み(2026-06-20、`docs/spikes/07-m23-vmnet-census.md`)**。
-   同時 `vmnet_network_create` 上限 = **32**、1 ref を **3 VM** に共有して全起動・ping PASS・予約 = **1**、
-   同一プロセス内 deserialize の予約消費 = **0**。統合案が 2 クラスタ同時を満たすことを定量確認した。
-2. **2 クラスタ同時起動 e2e**(残): dev/test を同時に `create cluster` し、両 control plane Ready、
-   `kubectl --context kanata-<name> get nodes/pods -A` が両方で正常、`vmnet 1001`(枯渇)が出ないこと。
-3. **reboot 無し回帰**(残): `create → delete → create` を reboot 無しで連続実行できる(M22 回帰確認)。
-4. **既存 e2e 緑**(残): M12〜M22(control plane 起動・cm/scheduler Running 含む)。
+1. **Measurement spike (`spike-m23-vmnet-census`)** — **Achieved (2026-06-20,
+   `docs/spikes/07-m23-vmnet-census.md`)**.
+   Concurrent `vmnet_network_create` limit = **32**, shared 1 ref across **3 VMs** with all
+   VMs started, ping PASS, reservations = **1**; in-process deserialize reservation consumption
+   = **0**. Quantitatively confirmed that the integrated option satisfies 2 simultaneous clusters.
+2. **2-cluster simultaneous startup e2e** (remaining): create dev/test clusters simultaneously;
+   both control planes become Ready; `kubectl --context kanata-<name> get nodes/pods -A` returns
+   correctly for both; no `vmnet 1001` (exhaustion) errors.
+3. **Reboot-free regression** (remaining): `create → delete → create` can run consecutively
+   without a reboot (M22 regression confirmation).
+4. **Existing e2e green** (remaining): M12–M22 (including control plane startup and
+   cm/scheduler Running).
 
 ## Alternatives
 
-### 案B: pod-host を別新設し netd を残置
+### Option B: create a separate new pod-host process and keep netd
 
-pod-host を新プロセスとして立て、network は netd が `vmnet_network_create` で所有し続け、
-pod-host が `create_with_serialization` で deserialize して VM をぶら下げる。
+Introduce pod-host as a new process, with netd continuing to own the network via
+`vmnet_network_create`, and pod-host deserializing it via `create_with_serialization` to host
+VMs.
 
-- 利点: netd / NetdXPC / ADR-0008 の資産をそのまま温存できる。移行が小さい。
-- 欠点: `create_with_serialization` の予約が 1 つ残るため、クラスタあたり予約 **2**(netd + pod-host)。
-  統合案の 2 倍で、同時クラスタ数上限が半分になる。本タスクの主目的(予約最小化)に劣る。
-- 統合案の実装コスト(netd 廃止に伴う配線変更)が許容できない場合の保険として残す。**却下寄り**。
+- Advantage: netd / NetdXPC / ADR-0008 assets can be kept as-is; migration is smaller.
+- Disadvantage: one `create_with_serialization` reservation remains, so reservations per cluster
+  = **2** (netd + pod-host). That is twice the integrated option, halving the maximum
+  simultaneous cluster count. Inferior to the integrated option for this task's primary goal
+  (minimizing reservations).
+- Kept as a fallback if the implementation cost of the integrated option (re-wiring for netd
+  abolition) proves unacceptable. **Leaning toward rejection.**
 
-### 現状維持(1 pod = 1 shim)
+### Status quo (1 pod = 1 shim)
 
-- 却下。`K * (7+N)` の予約消費で multi-cluster が vmnet 上限に達する(本 ADR の動機そのもの)。
+- Rejected. `K * (7+N)` reservation consumption hits the vmnet limit with multi-cluster
+  (the motivation for this ADR itself).

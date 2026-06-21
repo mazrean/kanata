@@ -1,76 +1,76 @@
-# 設計: CoreDNS static pod 移設
+# Design: Migrating CoreDNS to a Static Pod
 
 - Date: 2026-06-18
 - Status: Confirmed
-- Milestone: M18 (予定)
-- 関連 ADR: ADR-0016-coredns-static-pod.md
+- Milestone: M18 (planned)
+- Related ADR: ADR-0016-coredns-static-pod.md
 
 ---
 
-## 概要
+## Overview
 
-CoreDNS を GatewayVM の第2コンテナ(virtiofs 経由)から、CP static pod 機構
-(`ControlPlaneStaticPods`) に乗せた独立 Pod へ移設する。
+Migrate CoreDNS from the GatewayVM's second container (delivered via virtiofs) to a standalone Pod
+managed by the CP static pod mechanism (`ControlPlaneStaticPods`).
 
-移設により:
-- GatewayVM の責務が「NAT / プロキシ」に限定される(DNS 依存が消える)
-- CoreDNS の再起動がゲートウェイ VM のライフサイクルに非依存になる
-- manifest がバイナリに埋め込まれ、バージョン整合が自動的に保たれる
+Benefits of the migration:
+- GatewayVM responsibilities are scoped to "NAT / proxy" only (DNS dependency removed)
+- CoreDNS restarts become independent of the gateway VM lifecycle
+- Manifests are embedded in the binary, ensuring version consistency automatically
 
 ---
 
 ## 1. CoreDNS Pod IP
 
-| 用途 | IP | 備考 |
+| Purpose | IP | Notes |
 |---|---|---|
-| GatewayVM | `podSubnet.1` | vmnet ブリッジ GW (変更なし) |
-| kube-apiserver | `podSubnet.2` | `kanata.io/static-pod-ip` で固定 (変更なし) |
-| etcd | `podSubnet.3` | `kanata.io/static-pod-ip` で固定 (変更なし) |
-| **CoreDNS (新規)** | **`podSubnet.4`** | `kanata.io/static-pod-ip` で固定 |
-| 予約 (CP 拡張用) | `.5`〜`.9` | 未使用 |
-| 通常 Pod 動的払い出し | `.10`〜`.254` | PodRuntimeImpl 動的割当 |
+| GatewayVM | `podSubnet.1` | vmnet bridge GW (no change) |
+| kube-apiserver | `podSubnet.2` | Fixed via `kanata.io/static-pod-ip` (no change) |
+| etcd | `podSubnet.3` | Fixed via `kanata.io/static-pod-ip` (no change) |
+| **CoreDNS (new)** | **`podSubnet.4`** | Fixed via `kanata.io/static-pod-ip` |
+| Reserved (CP expansion) | `.5`–`.9` | Unused |
+| Dynamic allocation for regular Pods | `.10`–`.254` | Dynamically assigned by PodRuntimeImpl |
 
-manifest 内でのトークン名: `{{CP_DNS_IP}}`
+Token name in manifest: `{{CP_DNS_IP}}`
 
-KanataCommand.swift で `podSubnet.4` を既定値として導出する
-(例: podSubnet=`192.168.200.0` → `192.168.200.4`)。
-CLI フラグ `--cp-dns-ip` で上書き可能にする。
+Derive `podSubnet.4` as the default in `KanataCommand.swift`
+(e.g., podSubnet=`192.168.200.0` → `192.168.200.4`).
+Override with CLI flag `--cp-dns-ip`.
 
 ---
 
-## 2. CoreDNS manifest (coredns.yaml) と config dir の配送方式
+## 2. CoreDNS Manifest (coredns.yaml) and Config Dir Delivery
 
-### 2-1. manifest トークン一覧
+### 2-1. Manifest Token List
 
-`coredns.yaml` に追加するトークン:
+Tokens to add to `coredns.yaml`:
 
-| トークン | 値の例 | 内容 |
+| Token | Example Value | Description |
 |---|---|---|
-| `{{CP_DNS_IP}}` | `192.168.200.4` | CoreDNS Pod の固定 IP |
-| `{{COREDNS_CONFIG_DIR}}` | `~/.kanata/run/coredns` | ホスト側設定ディレクトリのパス |
-| `{{K8S_VERSION}}` | `v1.36.0` | (既存) |
+| `{{CP_DNS_IP}}` | `192.168.200.4` | Fixed IP of the CoreDNS Pod |
+| `{{COREDNS_CONFIG_DIR}}` | `~/.kanata/run/coredns` | Path to the host-side config directory |
+| `{{K8S_VERSION}}` | `v1.36.0` | (existing) |
 
-### 2-2. ホスト側設定ディレクトリ
+### 2-2. Host-Side Config Directory
 
-既定パス: `~/.kanata/run/coredns`
-(runDir 配下。`runDir` のデフォルト `~/.kanata/run` + `/coredns`)
+Default path: `~/.kanata/run/coredns`
+(Under runDir. Default `runDir` = `~/.kanata/run` + `/coredns`)
 
-manifest 内では `hostPath.path: {{COREDNS_CONFIG_DIR}}` として展開される。
-Swift 側では `coreDNSConfigDir` パラメータとして `ControlPlaneStaticPods.Parameters` に追加し、
-`KanataCommand` の `--cp-dns-config-dir` フラグ(既定: `<runDir>/coredns`)で上書きできる。
+Expanded in the manifest as `hostPath.path: {{COREDNS_CONFIG_DIR}}`.
+On the Swift side, add a `coreDNSConfigDir` parameter to `ControlPlaneStaticPods.Parameters`,
+overridable via the `KanataCommand` flag `--cp-dns-config-dir` (default: `<runDir>/coredns`).
 
-### 2-3. Corefile の生成タイミングと責務
+### 2-3. Corefile Generation Timing and Ownership
 
-| フェーズ | 担当 | 処理 |
+| Phase | Owner | Action |
 |---|---|---|
-| kanata 起動時 (materialize) | `ControlPlaneStaticPods.materialize()` | `coredns.yaml` を展開するだけ。Corefile は生成しない |
-| GatewayVM 起動前 | `GatewayVM.ensureRunning()` が現在呼ぶ `prepareCoreDNSConfigDir()` | この呼び出しを **CoreDNS static pod 向けへ移設する** |
-| static pod 起動前 | `KanataCommand.run()` (materialize 直後) | **`prepareCoreDNSConfigDir(at: coreDNSConfigDir)`** を呼び出し Corefile と空の `cluster.hosts` を書く |
-| DNS ゾーン更新時 | `DnsZoneReconciler.applyDNSZone()` | `<coreDNSConfigDir>/cluster.hosts` をアトミック書き換え (変更なし) |
+| kanata startup (materialize) | `ControlPlaneStaticPods.materialize()` | Expands `coredns.yaml` only; does not generate Corefile |
+| Before GatewayVM startup | `prepareCoreDNSConfigDir()` currently called by `GatewayVM.ensureRunning()` | **Relocate this call for CoreDNS static pod** |
+| Before static pod startup | `KanataCommand.run()` (immediately after materialize) | Calls **`prepareCoreDNSConfigDir(at: coreDNSConfigDir)`** to write the Corefile and an empty `cluster.hosts` |
+| DNS zone update | `DnsZoneReconciler.applyDNSZone()` | Atomically rewrites `<coreDNSConfigDir>/cluster.hosts` (no change) |
 
-Corefile の内容は `GatewayVM.prepareCoreDNSConfigDir()` が現在生成するものと同一
-(hosts plugin + reload 5s + cache + errors + log)。
-forward は引き続き省く(ADR-0011 の知見)。
+Corefile content is identical to what `GatewayVM.prepareCoreDNSConfigDir()` currently generates
+(hosts plugin + reload 5s + cache + errors + log).
+The `forward` directive continues to be omitted (per ADR-0011 findings).
 
 ```
 . {
@@ -84,7 +84,7 @@ forward は引き続き省く(ADR-0011 の知見)。
 }
 ```
 
-### 2-4. coredns.yaml の概略
+### 2-4. coredns.yaml Overview
 
 ```yaml
 apiVersion: v1
@@ -99,7 +99,7 @@ spec:
   containers:
   - name: coredns
     image: docker.io/coredns/coredns:{{K8S_VERSION}}
-    # distroless のため sh なし。Corefile は hostPath 経由で存在する。
+    # distroless: no shell. Corefile is present via hostPath mount.
     command: ["/coredns", "-conf", "/etc/coredns/Corefile"]
     volumeMounts:
     - name: coredns-config
@@ -112,186 +112,186 @@ spec:
   restartPolicy: Always
 ```
 
-> `docker.io/coredns/coredns` のタグには K8s と無関係のバージョンを使うため、
-> `{{K8S_VERSION}}` は CoreDNS 用のトークン `{{COREDNS_VERSION}}` に分離すること。
-> 既定値: `1.12.1`。CLI フラグ: `--cp-coredns-version`。
+> The `docker.io/coredns/coredns` tag uses a version independent of the K8s version,
+> so `{{K8S_VERSION}}` should be split into a dedicated CoreDNS token `{{COREDNS_VERSION}}`.
+> Default value: `1.12.1`. CLI flag: `--cp-coredns-version`.
 
-### 2-5. GatewayVM の変更
+### 2-5. GatewayVM Changes
 
-`GatewayVM.swift` から以下を **削除**:
-- `coreDNSContainerID` コンテナの `ContainerSpec`
-- `coreDNSVolumeName` / `coreDNSMountPath` 定数
-- `coreDNSConfigDirName` 定数
-- `prepareCoreDNSConfigDir(at:)` メソッド (→ 移植先: `ControlPlaneStaticPods` または `KanataCommand`)
-- `startPod` の `volumes` から `VolumeSpec(name: coreDNSVolumeName, hostPath: configDir)`
+**Remove** the following from `GatewayVM.swift`:
+- `ContainerSpec` for the `coreDNSContainerID` container
+- `coreDNSVolumeName` / `coreDNSMountPath` constants
+- `coreDNSConfigDirName` constant
+- `prepareCoreDNSConfigDir(at:)` method (→ relocated to `ControlPlaneStaticPods` or `KanataCommand`)
+- `VolumeSpec(name: coreDNSVolumeName, hostPath: configDir)` from `startPod`'s `volumes`
 
-`GatewayControl.applyDNSZone()` プロトコルメソッドは **残す**。
-`GatewayVM.applyDNSZone()` の実装は、`configDir` パスを `<runDir>/coredns`
-(CoreDNS static pod 側の config dir) に付け替えて書き続ける。
+The `GatewayControl.applyDNSZone()` protocol method **remains**.
+The `GatewayVM.applyDNSZone()` implementation continues writing, with `configDir` updated to `<runDir>/coredns`
+(the CoreDNS static pod config dir).
 
 ---
 
-## 3. kube-dns (10.96.0.10) → CoreDNS Pod IP への切替
+## 3. Switching kube-dns (10.96.0.10) to the CoreDNS Pod IP
 
-### 3-1. 現状
+### 3-1. Current State
 
-`ProxyReconciler.buildNftRuleset()` は `clusterDNS`(デフォルト `10.96.0.10`) の
-ClusterIP を持つ Service を検出したとき、endpoint ベース DNAT を生成せず、
-`gatewayIP:53`(GatewayVM の IP) への固定 DNAT を生成する。
+`ProxyReconciler.buildNftRuleset()` detects the Service with `clusterDNS` (default `10.96.0.10`)
+and generates a fixed DNAT to `gatewayIP:53` (the GatewayVM IP) instead of an endpoint-based DNAT.
 
 ```
 ip daddr 10.96.0.10 udp dport 53 ct state new dnat to <gatewayIP>:53
 ip daddr 10.96.0.10 tcp dport 53 ct state new dnat to <gatewayIP>:53
 ```
 
-GatewayVM 内の CoreDNS が `:53` でリッスンしているため、クエリが届く。
+CoreDNS inside the GatewayVM listens on `:53`, so queries reach it.
 
-### 3-2. 移設後の経路
+### 3-2. Routing After Migration
 
-CoreDNS static pod の IP(`podSubnet.4`) が直接ロジカル宛先になる。
-CoreDNS VM は vmnet セグメント内にあり、kanata ホスト(Mac)から TCP/UDP 到達が成立する
-(ADR-0014 案 B の根拠と同じ経路)。
+The CoreDNS static pod IP (`podSubnet.4`) becomes the direct logical destination.
+The CoreDNS VM resides within the vmnet segment; TCP/UDP from the kanata host (Mac) can reach it
+(same routing rationale as ADR-0014 option B).
 
-nft DNAT の書き換え:
+nft DNAT rewrite:
 
 ```
-# 移設後
+# After migration
 ip daddr 10.96.0.10 udp dport 53 ct state new dnat to <coreDNSIP>:53
 ip daddr 10.96.0.10 tcp dport 53 ct state new dnat to <coreDNSIP>:53
 ```
 
-### 3-3. 変更点
+### 3-3. Changes
 
-`ProxyReconciler.init()` に `coreDNSIP: String` パラメータを追加し、
-DNAT 先を `gatewayIP` から `coreDNSIP` に差し替える。
+Add a `coreDNSIP: String` parameter to `ProxyReconciler.init()` and replace
+the DNAT target from `gatewayIP` to `coreDNSIP`.
 
-`KanataCommand.run()` の `ProxyReconciler` 初期化箇所を更新:
+Update the `ProxyReconciler` initialization in `KanataCommand.run()`:
 ```swift
 ProxyReconciler(
     gatewayControl: gatewayVM,
     clusterDNS: "10.96.0.10",
-    coreDNSIP: coreDNSIP,   // 追加 (podSubnet.4 から導出)
+    coreDNSIP: coreDNSIP,   // added (derived from podSubnet.4)
     logger: ...
 )
 ```
 
-EndpointSlice の変更は不要。kube-dns Service の endpoint は変更せず、
-nft DNAT が CoreDNS Pod IP へクエリを転送する。
+No EndpointSlice changes required. The kube-dns Service endpoint is not modified;
+the nft DNAT forwards queries to the CoreDNS Pod IP.
 
 ---
 
-## 4. 起動順序と bootstrap
+## 4. Startup Order and Bootstrap
 
 ```
-kanata 起動
+kanata startup
   │
-  ├─ 1. podSubnet 確定 (netd 整合)
+  ├─ 1. podSubnet determined (netd alignment)
   │
   ├─ 2. prepareCoreDNSConfigDir(at: coreDNSConfigDir)
-  │      Corefile と空の cluster.hosts を書く
-  │      (static pod 起動前にホスト側ファイルを確保)
+  │      Writes Corefile and empty cluster.hosts
+  │      (prepares host-side files before static pod startup)
   │
   ├─ 3. ControlPlaneStaticPods.materialize(into: cpManifestDir, parameters: ...)
-  │      coredns.yaml を含む 5 本を展開
+  │      Expands 5 manifests including coredns.yaml
   │
-  ├─ 4. GatewayVM.ensureRunning()  ← CoreDNS コンテナ削除後はシンプル化
+  ├─ 4. GatewayVM.ensureRunning()  ← simplified after CoreDNS container removal
   │
-  ├─ 5. StaticPodSource 開始 → coredns.yaml を検出 → PodController へ
+  ├─ 5. StaticPodSource starts → detects coredns.yaml → hands off to PodController
   │
-  └─ 6. PodController → PodRuntime → CoreDNS VM 起動 (IP: podSubnet.4)
-           virtiofs で /etc/coredns → <coreDNSConfigDir> をマウント
+  └─ 6. PodController → PodRuntime → CoreDNS VM starts (IP: podSubnet.4)
+           virtiofs mounts /etc/coredns → <coreDNSConfigDir>
 ```
 
-### 注意点
+### Notes
 
-- **CoreDNS VM 起動完了前に ProxyReconciler が nft ルールを適用する可能性がある。**
-  これは既存の CP Pod (apiserver/etcd)と同様の状況。CoreDNS Pod がまだ起動していない間は
-  DNS クエリが DROP されるが、CoreDNS VM が Ready になれば自然に回復する。
-  `dnsPolicy: ClusterFirst` の通常 Pod は timeout → retry するため、問題は限定的。
+- **ProxyReconciler may apply nft rules before the CoreDNS VM finishes starting.**
+  This is the same situation as existing CP Pods (apiserver/etcd). DNS queries will be
+  dropped until the CoreDNS VM becomes Ready, but recovery is automatic once it is.
+  Regular Pods with `dnsPolicy: ClusterFirst` will timeout and retry, so the impact is limited.
 
-- **GatewayVM 起動前に** `prepareCoreDNSConfigDir` を呼ぶ必要はなくなる
-  (CoreDNS は GatewayVM とは別の static pod VM になるため)。
-  ただし、virtiofs は `startPod` 時点のディレクトリスナップショットをマウントするため、
-  CoreDNS Pod の `startPod` より前にディレクトリとファイルを用意しておく必要がある。
-  `prepareCoreDNSConfigDir` は materialize と同じフェーズ (ステップ 2) に実行する。
+- It is no longer necessary to call `prepareCoreDNSConfigDir` **before GatewayVM startup**
+  (CoreDNS is now a separate static pod VM, independent of GatewayVM).
+  However, since virtiofs mounts a directory snapshot at `startPod` time, the directory
+  and files must be prepared before the CoreDNS Pod's `startPod` is called.
+  Run `prepareCoreDNSConfigDir` in the same phase as materialize (step 2).
 
 ---
 
-## 5. 影響範囲と回帰リスク
+## 5. Affected Scope and Regression Risks
 
-### 影響範囲
+### Affected Scope
 
-| コンポーネント | 変更内容 | リスク |
+| Component | Change | Risk |
 |---|---|---|
-| `Sources/ControlPlane/Resources/control-plane/coredns.yaml` | 新規追加 | 低 — manifest 追加のみ |
-| `Sources/ControlPlane/ControlPlaneStaticPods.swift` | `templateNames` に `"coredns"` 追加、`Parameters` に `coreDNSConfigDir`, `coreDNSVersion`, `coreDNSIP` 追加 | 低 |
-| `Sources/kanata/KanataCommand.swift` | `--cp-dns-ip`, `--cp-dns-config-dir`, `--cp-coredns-version` フラグ追加、`prepareCoreDNSConfigDir` 呼び出し追加、`ProxyReconciler` 初期化変更 | 中 — 既存フラグ群に倣うパターン |
-| `Sources/GatewayVM/GatewayVM.swift` | CoreDNS コンテナ削除、`prepareCoreDNSConfigDir` 削除、`applyDNSZone` の configDir パス変更 | 中 — GatewayVM の Pod 構成変更 |
-| `Sources/GatewayVM/ProxyReconciler.swift` | DNAT 先を `gatewayIP` から `coreDNSIP` パラメータへ変更 | 低 — 局所的な変更 |
-| `Sources/PodRuntime/PodRuntimeImpl.swift` | `reattachGateway` 内の `coredns` ContainerSpec 削除 | 低 |
+| `Sources/ControlPlane/Resources/control-plane/coredns.yaml` | New addition | Low — manifest addition only |
+| `Sources/ControlPlane/ControlPlaneStaticPods.swift` | Add `"coredns"` to `templateNames`; add `coreDNSConfigDir`, `coreDNSVersion`, `coreDNSIP` to `Parameters` | Low |
+| `Sources/kanata/KanataCommand.swift` | Add `--cp-dns-ip`, `--cp-dns-config-dir`, `--cp-coredns-version` flags; add `prepareCoreDNSConfigDir` call; update `ProxyReconciler` init | Medium — follows the pattern of existing flags |
+| `Sources/GatewayVM/GatewayVM.swift` | Remove CoreDNS container; remove `prepareCoreDNSConfigDir`; update `applyDNSZone` configDir path | Medium — Pod configuration change in GatewayVM |
+| `Sources/GatewayVM/ProxyReconciler.swift` | Change DNAT target from `gatewayIP` to `coreDNSIP` parameter | Low — localized change |
+| `Sources/PodRuntime/PodRuntimeImpl.swift` | Remove `coredns` `ContainerSpec` from `reattachGateway` | Low |
 
-### 回帰リスク
+### Regression Risks
 
-| リスク | 内容 | 緩和策 |
+| Risk | Description | Mitigation |
 |---|---|---|
-| CoreDNS VM ↔ ホスト TCP 疎通 | podSubnet.4 の VM への UDP/TCP が GatewayVM 経由と同様に到達するか | ADR-0014 案B と同じ vmnet 経路。M13 e2e で apiserver(podSubnet.2)が実証済み |
-| virtiofs noexec | CoreDNS static pod の virtiofs hostPath マウントが実行可能か | GatewayVM の CoreDNS virtiofs は既に noexec なし(M15 調査済み) |
-| DNS 未解決期間 | CoreDNS VM 起動完了前に Pod が DNS を要求する場合 | timeout/retry で自然回復。CP Pod は dnsPolicy=None 推奨 |
-| M14 probe in-VM | probe は VM 内から exec するため DNS 依存なし。影響なし | — |
-| M12 node identity | kubelet の node cert は DNS 非依存。影響なし | — |
-| GatewayVM 回復 (recoverPods) | reattachGateway の ContainerSpec から coredns を削除する必要あり | PodRuntimeImpl.swift の修正対象に明記 |
-| `applyDNSZone` の configDir パス | 移設後は `<runDir>/coredns` を書く。GatewayVM は直接書く経路のまま | configDir 変数の差し替えのみ。ロジック変更なし |
+| CoreDNS VM ↔ host TCP reachability | Whether UDP/TCP to podSubnet.4 VM arrives the same way as via GatewayVM | Same vmnet path as ADR-0014 option B. Proven with apiserver (podSubnet.2) in M13 e2e |
+| virtiofs noexec | Whether virtiofs hostPath mount for CoreDNS static pod is executable | GatewayVM's CoreDNS virtiofs already has no noexec (verified in M15) |
+| DNS unavailability window | If a Pod requests DNS before CoreDNS VM is Ready | Natural recovery via timeout/retry. CP Pods should use dnsPolicy=None |
+| M14 probe in-VM | Probes exec from inside the VM, so no DNS dependency. No impact | — |
+| M12 node identity | kubelet node cert is DNS-independent. No impact | — |
+| GatewayVM recovery (recoverPods) | coredns must be removed from ContainerSpec in reattachGateway | Explicitly listed in PodRuntimeImpl.swift changes |
+| `applyDNSZone` configDir path | After migration, writes to `<runDir>/coredns`. GatewayVM continues writing via the direct path | Only a variable substitution; no logic change |
 
 ---
 
-## 6. ファイル単位の変更指示 (実装担当割り当て)
+## 6. Per-File Change Instructions (Assignee Breakdown)
 
-### manifest-eng (タスク #2 担当)
+### manifest-eng (Task #2)
 
-**責務**: coredns.yaml 埋め込み・manifest 拡張・CLI フラグ追加・`prepareCoreDNSConfigDir` 移設
+**Responsibility**: coredns.yaml embedding, manifest extension, CLI flag addition, `prepareCoreDNSConfigDir` relocation
 
-| ファイル | 変更内容 |
+| File | Change |
 |---|---|
-| `Sources/ControlPlane/Resources/control-plane/coredns.yaml` | 新規作成。`{{CP_DNS_IP}}`, `{{COREDNS_CONFIG_DIR}}`, `{{COREDNS_VERSION}}` トークンを含む manifest |
-| `Sources/ControlPlane/ControlPlaneStaticPods.swift` | `Parameters` に `coreDNSIP: String`, `coreDNSConfigDir: String`, `coreDNSVersion: String` フィールド追加。`render()` にトークン置換追加。`templateNames` に `"coredns"` 追加 |
-| `Sources/kanata/KanataCommand.swift` | `--cp-dns-ip`(既定: `podSubnet.4`), `--cp-dns-config-dir`(既定: `<runDir>/coredns`), `--cp-coredns-version`(既定: `1.12.1`) フラグ追加。`materialize()` 呼び出しに新パラメータを渡す。materialize 後に `prepareCoreDNSConfigDir(at: coreDNSConfigDir)` を呼び出す(呼び出し先は GatewayVM または新規ヘルパ関数) |
+| `Sources/ControlPlane/Resources/control-plane/coredns.yaml` | New file. Manifest with `{{CP_DNS_IP}}`, `{{COREDNS_CONFIG_DIR}}`, `{{COREDNS_VERSION}}` tokens |
+| `Sources/ControlPlane/ControlPlaneStaticPods.swift` | Add `coreDNSIP: String`, `coreDNSConfigDir: String`, `coreDNSVersion: String` fields to `Parameters`. Add token substitution in `render()`. Add `"coredns"` to `templateNames` |
+| `Sources/kanata/KanataCommand.swift` | Add `--cp-dns-ip` (default: `podSubnet.4`), `--cp-dns-config-dir` (default: `<runDir>/coredns`), `--cp-coredns-version` (default: `1.12.1`) flags. Pass new parameters to `materialize()` call. Call `prepareCoreDNSConfigDir(at: coreDNSConfigDir)` after materialize (callee: GatewayVM or a new helper function) |
 
-`prepareCoreDNSConfigDir` の移植先: `KanataCommand` に `private func prepareCoreDNSConfigDir(at: String) throws` として inline 定義する (GatewayVM からロジックをコピー。Corefile 内容は同一)。
+Relocation target for `prepareCoreDNSConfigDir`: define inline in `KanataCommand` as
+`private func prepareCoreDNSConfigDir(at: String) throws` (copy logic from GatewayVM; Corefile content is identical).
 
-### gateway-eng (タスク #3 担当)
+### gateway-eng (Task #3)
 
-**責務**: GatewayVM から CoreDNS を除去し、cluster.hosts 書き込み先を新 config dir へ切替
+**Responsibility**: Remove CoreDNS from GatewayVM and switch the cluster.hosts write target to the new config dir
 
-| ファイル | 変更内容 |
+| File | Change |
 |---|---|
-| `Sources/GatewayVM/GatewayVM.swift` | `coreDNSContainerID`, `coreDNSVolumeName`, `coreDNSMountPath`, `coreDNSConfigDirName` 定数削除。`prepareCoreDNSConfigDir()` メソッド削除。`startPod` の containers 配列から CoreDNS `ContainerSpec` 削除。volumes 配列から `VolumeSpec(name: coreDNSVolumeName, ...)` 削除。`applyDNSZone()` の `configDir` を `"\(runDir)/coredns"` に変更 (固定文字列、または init パラメータで注入) |
-| `Sources/PodRuntime/PodRuntimeImpl.swift` | `reattachGateway()` の containers 配列から `ContainerSpec(name: "coredns", ...)` 削除 |
+| `Sources/GatewayVM/GatewayVM.swift` | Remove constants `coreDNSContainerID`, `coreDNSVolumeName`, `coreDNSMountPath`, `coreDNSConfigDirName`. Remove `prepareCoreDNSConfigDir()` method. Remove CoreDNS `ContainerSpec` from `startPod` containers array. Remove `VolumeSpec(name: coreDNSVolumeName, ...)` from volumes array. Change `applyDNSZone()` `configDir` to `"\(runDir)/coredns"` (hard-coded string or injected via init parameter) |
+| `Sources/PodRuntime/PodRuntimeImpl.swift` | Remove `ContainerSpec(name: "coredns", ...)` from `reattachGateway()` containers array |
 
-### routing-eng (タスク #4 担当)
+### routing-eng (Task #4)
 
-**責務**: nft DNAT の向き先を CoreDNS Pod IP へ切替
+**Responsibility**: Switch nft DNAT target to the CoreDNS Pod IP
 
-| ファイル | 変更内容 |
+| File | Change |
 |---|---|
-| `Sources/GatewayVM/ProxyReconciler.swift` | `init()` のパラメータ `coreDNSIP: String` を追加(既定: `gatewayIP` から変更)。DNAT ルール生成箇所の `\(gatewayIP):53` を `\(coreDNSIP):53` に差し替え。ヘッダコメントの DNS 特別扱い説明を更新 |
-| `Sources/kanata/KanataCommand.swift` | `ProxyReconciler` 初期化に `coreDNSIP: coreDNSIP` を渡す |
+| `Sources/GatewayVM/ProxyReconciler.swift` | Add `coreDNSIP: String` parameter to `init()` (replacing the `gatewayIP` default). Replace `\(gatewayIP):53` in DNAT rule generation with `\(coreDNSIP):53`. Update header comment explaining the DNS special-case handling |
+| `Sources/kanata/KanataCommand.swift` | Pass `coreDNSIP: coreDNSIP` to `ProxyReconciler` initialization |
 
 ---
 
-## 7. 設計の確定事項まとめ
+## 7. Summary of Confirmed Design Decisions
 
-| 項目 | 確定値 |
+| Item | Confirmed Value |
 |---|---|
-| CoreDNS Pod IP | `podSubnet.4` (例: `192.168.200.4`) |
-| manifest トークン (IP) | `{{CP_DNS_IP}}` |
-| manifest トークン (config dir) | `{{COREDNS_CONFIG_DIR}}` |
-| config dir 既定パス | `<runDir>/coredns` (= `~/.kanata/run/coredns`) |
-| CLI フラグ (IP) | `--cp-dns-ip` |
-| CLI フラグ (config dir) | `--cp-dns-config-dir` |
-| CLI フラグ (CoreDNS バージョン) | `--cp-coredns-version` |
-| CoreDNS イメージ既定 | `docker.io/coredns/coredns:1.12.1` |
-| Corefile 生成タイミング | kanata 起動時 materialize 直後 (static pod 起動前) |
-| Corefile 生成責務 | `KanataCommand.prepareCoreDNSConfigDir(at:)` |
-| DnsZoneReconciler の書き込み先 | `<runDir>/coredns/cluster.hosts` (変更なし、パスのみ変更) |
-| nft DNAT 先 | `ProxyReconciler` の `coreDNSIP` パラメータ (`podSubnet.4`) |
-| EndpointSlice 変更 | 不要 |
+| CoreDNS Pod IP | `podSubnet.4` (e.g., `192.168.200.4`) |
+| Manifest token (IP) | `{{CP_DNS_IP}}` |
+| Manifest token (config dir) | `{{COREDNS_CONFIG_DIR}}` |
+| Config dir default path | `<runDir>/coredns` (= `~/.kanata/run/coredns`) |
+| CLI flag (IP) | `--cp-dns-ip` |
+| CLI flag (config dir) | `--cp-dns-config-dir` |
+| CLI flag (CoreDNS version) | `--cp-coredns-version` |
+| CoreDNS image default | `docker.io/coredns/coredns:1.12.1` |
+| Corefile generation timing | Immediately after materialize at kanata startup (before static pod starts) |
+| Corefile generation owner | `KanataCommand.prepareCoreDNSConfigDir(at:)` |
+| DnsZoneReconciler write target | `<runDir>/coredns/cluster.hosts` (no change; path only updated) |
+| nft DNAT target | `coreDNSIP` parameter in `ProxyReconciler` (`podSubnet.4`) |
+| EndpointSlice changes | Not required |

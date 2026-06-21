@@ -1,43 +1,43 @@
-# M19 設計: brew install 完結アーキテクチャ
+# M19 Design: Self-Contained brew install Architecture
 
-- 作成日: 2026-06-18
-- 作成者: architect
-- 対象マイルストーン: M19
-- ステータス: 確定
+- Created: 2026-06-18
+- Author: architect
+- Target milestone: M19
+- Status: Confirmed
 
 ---
 
-## 1. 目標
+## 1. Goal
 
 ```
 brew tap mazrean/tap
 brew install mazrean/tap/kanata
 ```
 
-この 2 コマンドだけで、launchd 登録・起動まで完結する。ユーザーは `launchctl` を手動で叩かない。
+These 2 commands alone complete launchd registration and startup. Users do not need to run `launchctl` manually.
 
 ---
 
-## 2. 前提の整理とドキュメントバグの指摘
+## 2. Prerequisite Clarifications and Documented Bug Reports
 
-### 2.1 sudo 不要の根拠
+### 2.1 Why sudo is not required
 
-`kanata-netd` が vmnet フレームワークを操作できるのは `com.apple.security.virtualization` entitlement を持つからであり、root 権限は不要。
+`kanata-netd` can operate the vmnet framework because it holds the `com.apple.security.virtualization` entitlement — root privileges are not required.
 
-- `signing/vm.entitlements` に当該 entitlement が記述されている。
-- `Makefile` の `kanata-install` / `netd-install` は両方とも `launchctl bootstrap gui/$(id -u)` を使用しており、`sudo` は一切ない。
-- netd も gui domain ユーザーエージェントとして動作する。gui domain の Mach service 接続が io.kanata.netd で行われるため、kanata と同一 domain に置く必要がある。
+- This entitlement is declared in `signing/vm.entitlements`.
+- `Makefile` targets `kanata-install` / `netd-install` both use `launchctl bootstrap gui/$(id -u)` — no `sudo` anywhere.
+- netd also runs as a gui domain user agent. Because the Mach service connection is made as `io.kanata.netd` in the gui domain, it must be placed in the same domain as kanata.
 
-### 2.2 ドキュメントバグ
+### 2.2 Documentation Bugs
 
-以下ファイルの「`sudo` 必須」記述はアーキテクチャ上の制約ではなく**誤り**。ドキュメント担当(Task #4)が修正する。
+The "requires `sudo`" statements in the files below are **incorrect** — they are not architectural constraints. The documentation owner (Task #4) should fix them.
 
-| ファイル | 誤記箇所 |
+| File | Incorrect Location |
 |---|---|
 | `docs/adr/0015-homebrew-release-distribution.md` §6 | `sudo launchctl bootstrap gui/$(id -u)` |
-| `docs/user/installation.md` | 同上 |
+| `docs/user/installation.md` | Same |
 
-正しくは:
+Correct form:
 
 ```bash
 launchctl bootstrap gui/$(id -u) \
@@ -46,62 +46,64 @@ launchctl bootstrap gui/$(id -u) \
 
 ---
 
-## 3. post_install での自動登録: 実行順序と Ruby コード断片
+## 3. Auto-Registration in post_install: Execution Order and Ruby Code Snippet
 
-### 3.1 実行順序
+### 3.1 Execution Order
 
 ```
-install ブロック(sandbox 外で実行)
-  1. バイナリを bin/ に配置
-  2. share/kanata/ にカーネル・plist・entitlements を配置
-  3. codesign で 3 バイナリに vm.entitlements を再署名 ← 先に完了させる
+install block (runs outside sandbox)
+  1. Place binary in bin/
+  2. Place kernel, plist, entitlements in share/kanata/
+  3. Re-sign 3 binaries with vm.entitlements via codesign ← must complete first
 
-post_install ブロック(sandbox の扱いは §6 参照)
-  4. var/kanata/artifacts, var/kanata/run を mkpath
-  5. launchctl bootout gui/<uid> io.kanata.netd.plist  (|| true で握り潰す)
+post_install block (sandbox handling: see §6)
+  4. mkpath var/kanata/artifacts, var/kanata/run
+  5. launchctl bootout gui/<uid> io.kanata.netd.plist  (suppress with || true)
   6. launchctl bootstrap gui/<uid> io.kanata.netd.plist
-  7. launchctl bootout gui/<uid> io.kanata.kanata.plist (|| true で握り潰す)
+  7. launchctl bootout gui/<uid> io.kanata.kanata.plist (suppress with || true)
   8. launchctl bootstrap gui/<uid> io.kanata.kanata.plist
 ```
 
-netd を先に登録する理由: kanata の起動に `io.kanata.netd` Mach service が必要なため。
+Reason netd is registered first: kanata startup requires the `io.kanata.netd` Mach service.
 
-### 3.2 Ruby コード断片
+### 3.2 Ruby Code Snippet
 
-実装担当(Task #2)がこの断片を `Formula/kanata.rb` の `post_install` に組み込む。
+The implementer (Task #2) incorporates this snippet into `post_install` in `Formula/kanata.rb`.
 
 ```ruby
 def post_install
-  # 作業ディレクトリを作成
+  # Create working directories
   (var/"kanata/artifacts").mkpath
   (var/"kanata/run").mkpath
 
   uid = `id -u`.strip
 
-  # netd を登録(冪等: 先に bootout して衝突を防ぐ)
+  # Register netd (idempotent: bootout first to avoid conflicts)
   netd_plist = (share/"kanata/io.kanata.netd.plist").to_s
-  quiet_system "launchctl", "bootout", "gui/#{uid}", netd_plist  # 未登録時の失敗を握り潰す
+  quiet_system "launchctl", "bootout", "gui/#{uid}", netd_plist  # suppress failure if not registered
   system "launchctl", "bootstrap", "gui/#{uid}", netd_plist
 
-  # kanata を登録(同上)
+  # Register kanata (same)
   kanata_plist = (share/"kanata/io.kanata.kanata.plist").to_s
-  quiet_system "launchctl", "bootout", "gui/#{uid}", kanata_plist  # 未登録時の失敗を握り潰す
+  quiet_system "launchctl", "bootout", "gui/#{uid}", kanata_plist  # suppress failure if not registered
   system "launchctl", "bootstrap", "gui/#{uid}", kanata_plist
 end
 ```
 
-`quiet_system` は非 0 終了でも stderr 出力を抑制し abort しない。`bootout` の失敗(サービス未登録時)を静かに無視する意図に合致する。`bootstrap` 側は失敗を明示するため `system` のままとする。ただし §6 の sandbox リスクにより、呼び出しが `Operation not permitted` で失敗する可能性がある。その場合は §7 のフォールバックに切り替える。
+`quiet_system` suppresses stderr and does not abort on non-zero exit. This matches the intent of silently ignoring `bootout` failures (service not yet registered). `system` is kept for the `bootstrap` side to surface failures explicitly. However, per the sandbox risk in §6, calls may fail with `Operation not permitted`. In that case, fall back to §7.
 
 ---
 
-## 4. 冪等性
+## 4. Idempotency
 
-Homebrew は `brew upgrade` のたびに `post_install` を実行する。再登録で衝突しないよう、各サービスを **bootout → bootstrap** の順で登録する。
+Homebrew runs `post_install` on every `brew upgrade`. To avoid conflicts on re-registration,
+each service is registered in the order **bootout → bootstrap**.
 
-- `bootout` が失敗(サービス未登録)しても無視する。
-- `bootstrap` は plist の `Label` が既に登録済みの場合 `Operation not permitted` を返す。これを防ぐために bootout が必須。
+- Failure of `bootout` (service not yet registered) is ignored.
+- `bootstrap` returns `Operation not permitted` if the `Label` in the plist is already registered.
+  The bootout before it prevents this.
 
-この設計は `Makefile` の `kanata-install` / `netd-install` と同じパターン:
+This design mirrors the `Makefile` `kanata-install` / `netd-install` pattern:
 
 ```makefile
 @launchctl bootout gui/$$(id -u) $(KANATA_PLIST) 2>/dev/null || true
@@ -110,92 +112,108 @@ Homebrew は `brew upgrade` のたびに `post_install` を実行する。再登
 
 ---
 
-## 5. uninstall 時の残留問題と対処方針
+## 5. Residual Issues After Uninstall and Handling Strategy
 
-### 5.1 問題
+### 5.1 Problem
 
-`brew uninstall` はバイナリと `share/kanata/` を削除するが、LaunchAgent の登録は残る。`KeepAlive: true` のため、launchd はバイナリが消えた後も起動を試み続けてエラーを繰り返す。
+`brew uninstall` removes binaries and `share/kanata/`, but the LaunchAgent registration remains.
+With `KeepAlive: true`, launchd keeps trying to start the binary after it's gone and repeatedly errors.
 
-### 5.2 Homebrew API の制約
+### 5.2 Homebrew API Limitation
 
-Homebrew の安定 formula API に **uninstall フック**は存在しない。`def uninstall` は DSL に定義されていない。Cask には `uninstall` ディレクティブがあるが Formula にはない。
+The stable Homebrew formula API has **no uninstall hook**. `def uninstall` is not defined in the DSL.
+Cask has an `uninstall` directive, but Formula does not.
 
-### 5.3 採用する対処方針: caveats 案内のみ
+### 5.3 Adopted Strategy: caveats notice only
 
-**`service` ブロックは採用しない**。理由は §6.2 で詳述する。
+**The `service` block is not adopted.** Rationale is detailed in §6.2.
 
-uninstall 前の停止手段は caveats による手動 `launchctl bootout` 案内のみとする。
+The only way to stop the service before uninstalling is via manual `launchctl bootout` instructions in caveats.
 
-#### caveats で手動 bootout 手順を案内
+#### Inform users of manual bootout procedure via caveats
 
 ```
-アンインストール前に launchd 登録を解除してください:
+Before uninstalling, deregister the launchd services:
   launchctl bootout gui/$(id -u) \
     $(brew --prefix)/share/kanata/io.kanata.kanata.plist
   launchctl bootout gui/$(id -u) \
     $(brew --prefix)/share/kanata/io.kanata.netd.plist
 
-その後:
+Then:
   brew uninstall mazrean/tap/kanata
 ```
 
-#### Makefile との整合
+#### Consistency with Makefile
 
-`Makefile` の `kanata-uninstall` / `netd-uninstall` は開発者用であり、Homebrew ユーザーとは経路が分かれる。両者は独立して動作する。
+`Makefile` targets `kanata-uninstall` / `netd-uninstall` are for developers and follow a separate
+path from Homebrew users. Both operate independently.
 
-**なぜ `brew services stop` では停止できないか**: `service do` DSL が生成する launchd label は `homebrew.mxcl.kanata` であり、`post_install` が登録するジョブ `io.kanata.kanata` とは**別のジョブ**になる。`brew services stop` は `homebrew.mxcl.kanata` を操作するだけで `io.kanata.kanata` には届かない。
-
----
-
-## 6. Homebrew `service do` DSL / `brew services` との関係
-
-### 6.1 なぜ `post_install` で直接 launchctl を呼ぶか
-
-`brew services start kanata` は `brew install` とは別コマンドである。M19 の要件「`brew install` 単独で完結」を満たすには `post_install` での直接登録が唯一の手段。
-
-`service` ブロックのみを定義してユーザーに `brew services start` を求める方式は要件を満たさない。
-
-### 6.2 `service` ブロックを**採用しない**
-
-`service do` DSL が生成する launchd label は `homebrew.mxcl.kanata` であり、`post_install` が登録するジョブ `io.kanata.kanata` とは**完全に別のジョブ**になる。これにより以下の問題が生じる:
-
-- `brew services start kanata` を実行すると `homebrew.mxcl.kanata` が**別プロセスとして二重起動**する。両ジョブとも `KeepAlive: true` のため、vmnet / VM リソースが競合し動作が壊れる。
-- `brew services stop kanata` は `homebrew.mxcl.kanata` を止めるだけで `io.kanata.kanata` は停止しない。アンインストール前停止の導線として機能しない。
-
-以上より `service` ブロックは Formula に含めない。`brew services` とは完全に無関係に動作する設計とする。
+**Why `brew services stop` cannot stop the service**: The launchd label generated by the `service do` DSL
+is `homebrew.mxcl.kanata`, which is a **different job** from the `io.kanata.kanata` job registered by `post_install`.
+`brew services stop` only operates on `homebrew.mxcl.kanata` and does not reach `io.kanata.kanata`.
 
 ---
 
-## 7. post_install と sandbox: リスク評価とフォールバック
+## 6. Relationship with Homebrew `service do` DSL / `brew services`
 
-### 7.1 リスク
+### 6.1 Why launchctl is called directly in `post_install`
 
-Homebrew の `install` フェーズは `sandbox-exec` 下で実行される。`post_install` が同じ sandbox profile 下で動作するかどうかについて、公式ドキュメントに明示的な記述はない。
+`brew services start kanata` is a separate command from `brew install`.
+The M19 requirement — "complete with `brew install` alone" — can only be met
+by registering directly in `post_install`.
 
-既知の事実:
-- `test` ブロック内で `launchctl bootstrap gui/...` を呼ぶと `Operation not permitted` になる(Issue #5393)。
-- Homebrew の sandbox profile は `launchctl` の service bootstrap サブコマンドを許可しない可能性がある。
-- `SUPPORTED_NETWORK_ACCESS_PHASES = [:build, :test, :postinstall]` という定数が存在し、postinstall が区別されているが、sandbox の有効/無効とは別の制御。
+Defining only a `service` block and asking users to run `brew services start` does not satisfy the requirement.
 
-### 7.2 QA が実機で確認すること
+### 6.2 The `service` block is **not adopted**
 
-**QA が実機で要検証**:
+The launchd label generated by the `service do` DSL is `homebrew.mxcl.kanata`,
+which is a **completely different job** from the `io.kanata.kanata` job registered by `post_install`.
+This causes the following problems:
+
+- Running `brew services start kanata` **starts a duplicate process** as `homebrew.mxcl.kanata`.
+  Both jobs have `KeepAlive: true`, causing vmnet / VM resource conflicts that break behavior.
+- `brew services stop kanata` only stops `homebrew.mxcl.kanata` and does not stop `io.kanata.kanata`.
+  It cannot serve as a shutdown path before uninstalling.
+
+For these reasons, the `service` block is not included in the Formula.
+The design operates entirely independently of `brew services`.
+
+---
+
+## 7. post_install and sandbox: Risk Assessment and Fallback
+
+### 7.1 Risk
+
+The Homebrew `install` phase runs under `sandbox-exec`. Whether `post_install` runs under the same
+sandbox profile is not explicitly documented.
+
+Known facts:
+- Calling `launchctl bootstrap gui/...` inside a `test` block results in `Operation not permitted` (Issue #5393).
+- Homebrew's sandbox profile may not allow the service bootstrap subcommand of `launchctl`.
+- A constant `SUPPORTED_NETWORK_ACCESS_PHASES = [:build, :test, :postinstall]` exists and distinguishes
+  postinstall, but this is a separate control from sandbox enable/disable.
+
+### 7.2 What QA must verify on a real machine
+
+**QA must verify on a real machine**:
 
 ```bash
 brew reinstall mazrean/tap/kanata
-# → post_install での launchctl が成功するか確認
-# → 成功: 自動登録が機能する
-# → 失敗(Operation not permitted): §7.3 のフォールバックを採用
+# → Confirm whether launchctl in post_install succeeds
+# → Success: auto-registration works
+# → Failure (Operation not permitted): adopt fallback in §7.3
 ```
 
-### 7.3 フォールバック: caveats 案内への切り替え
+### 7.3 Fallback: Switch to caveats notice
 
-`post_install` での launchctl が sandbox に阻まれる場合は、`post_install` から launchctl 呼び出しを削除し、caveats に手順を案内するだけとする。この場合、ユーザー体験は現状の「手動登録」から変わらない。
+If launchctl in `post_install` is blocked by the sandbox, remove the launchctl calls from
+`post_install` and only show instructions in caveats. In this case, the user experience
+does not change from the current "manual registration" flow.
 
 ```ruby
 def caveats
   <<~EOS
-    launchd に登録して起動するには:
+    To register and start with launchd:
       launchctl bootstrap gui/$(id -u) \\
         #{opt_share}/kanata/io.kanata.netd.plist
       launchctl bootstrap gui/$(id -u) \\
@@ -206,22 +224,22 @@ end
 
 ---
 
-## 8. 実装担当への指示
+## 8. Instructions for Implementers
 
-| タスク | 担当 | 参照 |
+| Task | Owner | Reference |
 |---|---|---|
-| `Formula/kanata.rb` に §3.2 の `post_install` を実装。`service` ブロックを §6.2 に従い追加。| Task #2 | §3, §6 |
-| `Makefile` の `kanata-uninstall` / `netd-uninstall` との整合確認 | Task #3 | §5 |
-| `docs/adr/0015` §6, `docs/user/installation.md` の sudo 誤記修正 | Task #4 | §2.2 |
-| `brew reinstall` で post_install launchctl が成功するか実機確認。`brew services` との二重登録衝突チェック | Task #5 | §6.2, §7.2 |
+| Implement §3.2 `post_install` in `Formula/kanata.rb`. Add `service` block per §6.2. | Task #2 | §3, §6 |
+| Verify consistency with `Makefile` `kanata-uninstall` / `netd-uninstall` | Task #3 | §5 |
+| Fix sudo misdocumentation in `docs/adr/0015` §6 and `docs/user/installation.md` | Task #4 | §2.2 |
+| Verify on a real machine that launchctl succeeds in `brew reinstall` post_install. Check for double-registration conflict with `brew services`. | Task #5 | §6.2, §7.2 |
 
 ---
 
-## 9. 設計判断の要約
+## 9. Summary of Design Decisions
 
-1. **post_install で直接 launchctl**: `brew install` 単独完結の唯一の手段。
-2. **bootout → bootstrap の順**: 冪等性を保証。Makefile と同じパターン。
-3. **netd 先登録**: kanata が Mach service に依存するため。
-4. **sudo 不要**: entitlement 署名により root 不要。既存ドキュメントの sudo 記述はバグ。
-5. **service ブロックは不採用**: `service do` DSL の label `homebrew.mxcl.kanata` は `io.kanata.kanata` とは別ジョブになり、`brew services start` で二重起動・`brew services stop` で停止不能という二重の footgun が発生する。uninstall 前停止は caveats の `launchctl bootout` 案内のみとする。
-6. **sandbox 不確定**: post_install で launchctl が blocked になるリスクあり。QA 実機確認後にフォールバックを選択。
+1. **Direct launchctl in post_install**: The only way to complete with `brew install` alone.
+2. **bootout → bootstrap order**: Guarantees idempotency. Same pattern as Makefile.
+3. **Register netd first**: kanata depends on the Mach service.
+4. **sudo not required**: Entitlement signing makes root unnecessary. Existing documentation's sudo references are bugs.
+5. **service block not adopted**: The `service do` DSL label `homebrew.mxcl.kanata` is a different job from `io.kanata.kanata`, creating a double footgun — double process on `brew services start` and inability to stop on `brew services stop`. Stopping before uninstall is handled only via `launchctl bootout` in caveats.
+6. **sandbox uncertain**: Risk that launchctl in post_install may be blocked. Verify on a real machine with QA; select fallback based on outcome.

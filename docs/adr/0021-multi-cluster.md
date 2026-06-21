@@ -1,4 +1,4 @@
-# ADR-0021 — マルチクラスタ対応 (kind 互換 named clusters)
+# ADR-0021 — Multi-cluster support (kind-compatible named clusters)
 
 - Status: Accepted
 - Date: 2026-06-19
@@ -6,24 +6,24 @@
 
 ## Context
 
-M19/M20 で `brew install` から launchd 自動起動・kubeconfig 自動追記まで完結したが、
-現行アーキテクチャは「シングルトン 1 クラスタ」を前提としている。
+M19/M20 completed the flow from `brew install` to automatic launchd startup and kubeconfig
+auto-population, but the current architecture assumes a "singleton single cluster."
 
-具体的なシングルトン固定値:
+Specific singleton hard-coded values:
 
-| 項目 | 固定値 | 所在 |
+| Item | Hard-coded value | Location |
 |---|---|---|
-| launchd netd ラベル | `io.kanata.netd` | `NetdXPC/NetdXPC.swift:21`, `kanata-netd/main.swift:86` |
-| launchd kanata ラベル | `io.kanata.kanata` | `Formula/kanata.rb`, `Makefile:739` |
-| netd Mach service 名 | `io.kanata.netd` | `NetdXPC/NetdXPC.swift:21` |
-| 状態ルート | `~/.kanata/` | `KanataCommand.swift:56,81,130,134` |
-| kubelet ポート | `10250` | `KanataCommand.swift:68` |
+| launchd netd label | `io.kanata.netd` | `NetdXPC/NetdXPC.swift:21`, `kanata-netd/main.swift:86` |
+| launchd kanata label | `io.kanata.kanata` | `Formula/kanata.rb`, `Makefile:739` |
+| netd Mach service name | `io.kanata.netd` | `NetdXPC/NetdXPC.swift:21` |
+| state root | `~/.kanata/` | `KanataCommand.swift:56,81,130,134` |
+| kubelet port | `10250` | `KanataCommand.swift:68` |
 | pod-subnet | `192.168.210.0` (Formula) | `Formula/kanata.rb:73,113` |
-| kubeconfig context 名 | `kanata` | `KanataCommand.swift:219` |
-| kubeconfig cluster 名 | `kanata` | `KanataCommand.swift:219` |
-| kubeconfig user 名 | `kanata-admin` | `KanataCommand.swift:220` |
+| kubeconfig context name | `kanata` | `KanataCommand.swift:219` |
+| kubeconfig cluster name | `kanata` | `KanataCommand.swift:219` |
+| kubeconfig user name | `kanata-admin` | `KanataCommand.swift:220` |
 
-目標: `kind` と同等の named cluster 操作体験を実現する。
+Goal: achieve the same named-cluster operating experience as `kind`.
 
 ```
 kanata create cluster dev
@@ -32,160 +32,167 @@ kubectl --context kanata-dev get nodes
 kubectl --context kanata-staging get nodes
 ```
 
-**確定済みアーキテクチャ決定(本 ADR で再検討しない):**
+**Architecture decisions already settled (not revisited in this ADR):**
 
-1. **プロセスモデル = 1 クラスタ 1 独立プロセス**。
-   `kanata create cluster <name>` がサブネット割当・per-cluster launchd ラベル・状態ディレクトリを確定し、
-   plist を生成して launchd bootstrap する。
-   各クラスタは独立した `kanata run-node --cluster <name>` プロセスを持つ(今日の `run()` 本体を移植)。
+1. **Process model = 1 cluster, 1 independent process.**
+   `kanata create cluster <name>` finalizes subnet assignment, per-cluster launchd labels, and the
+   state directory, generates a plist, and bootstraps it with launchd.
+   Each cluster has its own independent `kanata run-node --cluster <name>` process (porting today's
+   `run()` body).
 
-2. **明示的 create のみ**。`brew install` は自動クラスタ生成を行わない。
-   M19/M20 の `post_install` 自動 bootstrap は廃止。plist の事前生成も不要。
+2. **Explicit create only.** `brew install` does not auto-generate clusters.
+   The `post_install` auto-bootstrap introduced in M19/M20 is removed. Pre-generated plists are
+   also unnecessary.
 
-3. **1 クラスタ 1 ノード(v1)**。現行のセルフホスト node==control-plane 構造を維持。
-   状態モデルは将来のマルチノードを妨げない設計にするが、実装はしない。
+3. **1 cluster, 1 node (v1).** Retain the current self-hosted node==control-plane structure.
+   The state model is designed not to block future multi-node support, but it is not implemented.
 
 ---
 
 ## Decision
 
-### A. Per-cluster 命名・パス体系
+### A. Per-cluster naming and path conventions
 
-#### A-1. クラスタ名のサニタイズ規則
+#### A-1. Cluster name sanitization rules
 
-クラスタ名は CLI で受け取る任意文字列。launchd ラベル・ファイルパス・Mach service 名に埋め込むため、
-以下の規則でサニタイズする:
+Cluster names are arbitrary strings received from the CLI. Because they are embedded in launchd
+labels, file paths, and Mach service names, they are sanitized by the following rules:
 
-- 使用可能文字: `[a-z0-9-]`(小文字英数字とハイフン)
-- 長さ上限: 63 文字
-- 先頭・末尾をハイフンにしてはいけない
-- 入力が上記を満たさない場合は `kanata create cluster` が即エラーを返す
+- Allowed characters: `[a-z0-9-]` (lowercase alphanumeric and hyphens)
+- Maximum length: 63 characters
+- Must not start or end with a hyphen
+- If the input does not satisfy the above, `kanata create cluster` returns an error immediately
 
-`ClusterPaths.sanitize(name:)` が唯一のサニタイズ関数。全モジュールはこの関数を経由した
-検証済み名前を使う。
+`ClusterPaths.sanitize(name:)` is the sole sanitization function. All modules use names that
+have passed through this function.
 
-#### A-2. Per-cluster リソース一覧
+#### A-2. Per-cluster resource list
 
-| リソース | シングルトン(現在) | Per-cluster 形式 | 導出元 |
+| Resource | Singleton (current) | Per-cluster format | Derived from |
 |---|---|---|---|
-| launchd netd ラベル | `io.kanata.netd` | `io.kanata.netd.<name>` | `ClusterPaths.netdLabel` |
-| launchd node ラベル | `io.kanata.kanata` | `io.kanata.kanata.<name>` | `ClusterPaths.nodeLabel` |
-| netd Mach service 名 | `io.kanata.netd` | `io.kanata.netd.<name>` | `ClusterPaths.netdServiceName` |
-| 状態ルートディレクトリ | `~/.kanata/` | `~/.kanata/clusters/<name>/` | `ClusterPaths.stateDir` |
-| run ディレクトリ | `~/.kanata/run/` | `~/.kanata/clusters/<name>/run/` | `ClusterPaths.runDir` |
-| PKI ディレクトリ | `~/.kanata/pki/` | `~/.kanata/clusters/<name>/pki/` | `ClusterPaths.pkiDir` |
-| static-pods ディレクトリ | `~/.kanata/static-pods/` | `~/.kanata/clusters/<name>/static-pods/` | `ClusterPaths.staticPodsDir` |
-| CoreDNS config ディレクトリ | `<runDir>/coredns/` | `~/.kanata/clusters/<name>/run/coredns/` | `ClusterPaths.coreDNSConfigDir` |
+| launchd netd label | `io.kanata.netd` | `io.kanata.netd.<name>` | `ClusterPaths.netdLabel` |
+| launchd node label | `io.kanata.kanata` | `io.kanata.kanata.<name>` | `ClusterPaths.nodeLabel` |
+| netd Mach service name | `io.kanata.netd` | `io.kanata.netd.<name>` | `ClusterPaths.netdServiceName` |
+| state root directory | `~/.kanata/` | `~/.kanata/clusters/<name>/` | `ClusterPaths.stateDir` |
+| run directory | `~/.kanata/run/` | `~/.kanata/clusters/<name>/run/` | `ClusterPaths.runDir` |
+| PKI directory | `~/.kanata/pki/` | `~/.kanata/clusters/<name>/pki/` | `ClusterPaths.pkiDir` |
+| static-pods directory | `~/.kanata/static-pods/` | `~/.kanata/clusters/<name>/static-pods/` | `ClusterPaths.staticPodsDir` |
+| CoreDNS config directory | `<runDir>/coredns/` | `~/.kanata/clusters/<name>/run/coredns/` | `ClusterPaths.coreDNSConfigDir` |
 | admin.kubeconfig | `~/.kanata/admin.kubeconfig` | `~/.kanata/clusters/<name>/admin.kubeconfig` | `ClusterPaths.adminKubeconfigPath` |
-| cluster メタデータ | (なし) | `~/.kanata/clusters/<name>/cluster.json` | `ClusterPaths.clusterMetadataPath` |
+| cluster metadata | (none) | `~/.kanata/clusters/<name>/cluster.json` | `ClusterPaths.clusterMetadataPath` |
 | netd plist | `share/kanata/io.kanata.netd.plist` | `~/.kanata/clusters/<name>/io.kanata.netd.<name>.plist` | `ClusterPaths.netdPlistPath` |
 | node plist | `share/kanata/io.kanata.kanata.plist` | `~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist` | `ClusterPaths.nodePlistPath` |
-| kubelet ポート | `10250` | 後述 A-4 参照 | `ClusterDescriptor.kubeletPort` |
-| pod subnet | `192.168.210.0` | 後述 A-5 参照 | `ClusterDescriptor.subnet` |
-| kubeconfig context 名 | `kanata` | `kanata-<name>` | `ClusterPaths.contextName` |
-| kubeconfig cluster 名 | `kanata` | `kanata-<name>` | `ClusterPaths.kubeClusterName` |
-| kubeconfig user 名 | `kanata-admin` | `kanata-<name>-admin` | `ClusterPaths.kubeUserName` |
+| kubelet port | `10250` | See A-4 below | `ClusterDescriptor.kubeletPort` |
+| pod subnet | `192.168.210.0` | See A-5 below | `ClusterDescriptor.subnet` |
+| kubeconfig context name | `kanata` | `kanata-<name>` | `ClusterPaths.contextName` |
+| kubeconfig cluster name | `kanata` | `kanata-<name>` | `ClusterPaths.kubeClusterName` |
+| kubeconfig user name | `kanata-admin` | `kanata-<name>-admin` | `ClusterPaths.kubeUserName` |
 
-**注**: gateway UID (`kanata-gateway`)・gateway socket・CoreDNS config dir はいずれも
-`runDir` 相対パスで既に導出されている(`GatewayVM.swift`, `PodRuntimeImpl.swift:69`)。
-`runDir` が per-cluster になれば、これらは自動的に分離される。変更不要。
+**Note**: The gateway UID (`kanata-gateway`), gateway socket, and CoreDNS config dir are all
+already derived from paths relative to `runDir` (`GatewayVM.swift`, `PodRuntimeImpl.swift:69`).
+Once `runDir` becomes per-cluster, these are automatically isolated. No changes needed.
 
 #### A-3. kubeconfig context/current-context
 
-- context 名: `kanata-<name>`  — kind の `kind-<name>` に対応する
-- cluster 名: `kanata-<name>`
-- user 名: `kanata-<name>-admin`
+- context name: `kanata-<name>`  — corresponds to kind's `kind-<name>`
+- cluster name: `kanata-<name>`
+- user name: `kanata-<name>-admin`
 
-`create cluster` 時の振る舞い:
-- `~/.kube/config` に `kanata-<name>` context を **非破壊追記**(`KubeconfigMerger.mergeNonDestructive` と同一ロジック)
-- `current-context` は変更しない
+Behavior on `create cluster`:
+- Non-destructively append the `kanata-<name>` context to `~/.kube/config`
+  (same logic as `KubeconfigMerger.mergeNonDestructive`)
+- Do not change `current-context`
 
-`delete cluster` 時の振る舞い:
-- `~/.kube/config` から `kanata-<name>` の cluster / user / context エントリを除去
-- 削除したエントリが `current-context` だった場合は `current-context` を空文字にする
+Behavior on `delete cluster`:
+- Remove the `kanata-<name>` cluster / user / context entries from `~/.kube/config`
+- If the deleted entry was `current-context`, set `current-context` to an empty string
 
-#### A-4. kubelet ポート割当
+#### A-4. kubelet port assignment
 
-**方式: レジストリスキャン + 最小空きポート**
+**Method: registry scan + smallest available port**
 
-- ベースポート: `10250`
-- 範囲: `10250 + 0` 〜 `10250 + 99`(最大 100 クラスタ)
-- 割当ロジック: `ClusterRegistry` に登録済みの全クラスタの `kubeletPort` を収集し、
-  `10250` から昇順に走査して未使用の最小値を採用する
-- 割当はクラスタ作成時(`create cluster`)に決定し `cluster.json` に永続化する
-- 理由: offset 計算は削除後の「穴」を再利用できない。最小空きポートなら穴を再利用できる
+- Base port: `10250`
+- Range: `10250 + 0` to `10250 + 99` (up to 100 clusters)
+- Assignment logic: collect `kubeletPort` from all registered clusters in `ClusterRegistry`,
+  scan upward from `10250`, and take the smallest unused value
+- Assignment is determined at cluster creation (`create cluster`) and persisted in `cluster.json`
+- Rationale: offset calculation cannot reuse "holes" left by deletions; smallest-available can
 
-#### A-5. Subnet 割当
+#### A-5. Subnet assignment
 
-**方式: 192.168.<N>.0/24、N は 100〜199 レンジから最小空き値**
+**Method: 192.168.<N>.0/24, N is the smallest available value in the 100–199 range**
 
-- 範囲: `192.168.100.0/24` 〜 `192.168.199.0/24`
-- 割当ロジック: `SubnetAllocator` が登録済みクラスタの subnet を収集し、
-  N=100 から昇順に走査して未使用の最小値を採用する
-- 永続化: `ClusterDescriptor.subnet` として `cluster.json` に保存(永続化ファイルは per-cluster json に集約、別ファイルは作らない)
-- 衝突回避: `SubnetAllocator.allocate()` は `ClusterRegistry` 全体をロックして走査する(actor で排他保証)
-- netd M14 整合: netd が vmnet から実 subnet を read-back した場合は `ClusterDescriptor.subnet` を
-  `actualSubnet` で上書き更新する(`ClusterRegistry.updateSubnet(name:actualSubnet:)`)
-- 理由: 192.168.0.0〜99 は既存環境が使いやすいよう避ける。200 以上は M19/M20 の
-  既存デフォルト `192.168.210.0` を上回るため衝突リスクが高い
+- Range: `192.168.100.0/24` to `192.168.199.0/24`
+- Assignment logic: `SubnetAllocator` collects subnets from all registered clusters,
+  scans upward from N=100, and takes the smallest unused value
+- Persistence: saved as `ClusterDescriptor.subnet` in `cluster.json`
+  (all per-cluster values are consolidated into a single per-cluster JSON file; no separate files)
+- Collision avoidance: `SubnetAllocator.allocate()` holds a full lock on `ClusterRegistry`
+  while scanning (exclusivity guaranteed by actor)
+- netd M14 alignment: if netd reads back the actual subnet from vmnet,
+  overwrite `ClusterDescriptor.subnet` with `actualSubnet`
+  (`ClusterRegistry.updateSubnet(name:actualSubnet:)`)
+- Rationale: 192.168.0.0–99 is left free for existing environments. 200+ risks colliding with
+  the legacy default `192.168.210.0` from M19/M20
 
-**注**: 既存の brew install デフォルト `192.168.210.0` は新 create cluster 経路では使われない。
-削除対象の M19/M20 auto-bootstrap が持っていた値であり、新クラスタはすべて `192.168.1xx.0` を使う。
+**Note**: The existing brew install default `192.168.210.0` is not used in the new `create
+cluster` path. It belonged to the M19/M20 auto-bootstrap that is being removed; all new clusters
+use `192.168.1xx.0`.
 
 ---
 
-### B. ClusterManager モジュール API
+### B. ClusterManager module API
 
-**新規モジュール**: `Sources/ClusterManager/`
+**New module**: `Sources/ClusterManager/`
 
-Package.swift に `.target(name: "ClusterManager", dependencies: [...])` を追加する。
-`kanata` ターゲットが `ClusterManager` に依存し、`ClusterManager` は `NetdXPC`・
-`ControlPlane`・`KanataCore` に依存する。
+Add `.target(name: "ClusterManager", dependencies: [...])` to Package.swift.
+The `kanata` target depends on `ClusterManager`, which depends on `NetdXPC`, `ControlPlane`,
+and `KanataCore`.
 
 #### B-1. ClusterDescriptor
 
 ```swift
 // Sources/ClusterManager/ClusterDescriptor.swift
 
-/// ディスクに永続化されるクラスタメタデータ。
-/// cluster.json として ~/.kanata/clusters/<name>/cluster.json に保存される。
+/// Cluster metadata persisted to disk.
+/// Saved as cluster.json at ~/.kanata/clusters/<name>/cluster.json.
 public struct ClusterDescriptor: Codable, Sendable {
-    /// サニタイズ済みクラスタ名 ([a-z0-9-], 63 文字以内)
+    /// Sanitized cluster name ([a-z0-9-], up to 63 characters)
     public var name: String
 
-    /// vmnet サブネットベース (例: "192.168.100.0")
+    /// vmnet subnet base (e.g. "192.168.100.0")
     public var subnet: String
 
-    /// kubelet HTTPS ポート (10250〜10349 の範囲)
+    /// kubelet HTTPS port (in range 10250–10349)
     public var kubeletPort: Int
 
-    /// kubeconfig context 名 (= "kanata-<name>")
+    /// kubeconfig context name (= "kanata-<name>")
     public var contextName: String
 
-    /// netd Mach service 名 (= "io.kanata.netd.<name>")
+    /// netd Mach service name (= "io.kanata.netd.<name>")
     public var netdServiceName: String
 
-    /// launchd netd ラベル (= "io.kanata.netd.<name>")
+    /// launchd netd label (= "io.kanata.netd.<name>")
     public var netdLabel: String
 
-    /// launchd node ラベル (= "io.kanata.kanata.<name>")
+    /// launchd node label (= "io.kanata.kanata.<name>")
     public var nodeLabel: String
 
-    /// 状態ルートディレクトリ (= "~/.kanata/clusters/<name>/")
+    /// state root directory (= "~/.kanata/clusters/<name>/")
     public var stateDir: String
 
-    /// クラスタ作成日時 (ISO 8601)
+    /// Cluster creation timestamp (ISO 8601)
     public var createdAt: Date
 
-    /// クラスタ状態
+    /// Cluster status
     public var status: ClusterStatus
 }
 
 public enum ClusterStatus: String, Codable, Sendable {
-    case creating   // create cluster 実行中
-    case running    // launchd 登録済み・プロセス稼働中
-    case stopped    // launchd bootout 済み
-    case deleting   // delete cluster 実行中
+    case creating   // create cluster in progress
+    case running    // registered with launchd; process running
+    case stopped    // launchd bootout complete
+    case deleting   // delete cluster in progress
 }
 ```
 
@@ -194,10 +201,10 @@ public enum ClusterStatus: String, Codable, Sendable {
 ```swift
 // Sources/ClusterManager/ClusterPaths.swift
 
-/// クラスタ名から全パス・ラベル・名前を導出する純粋な計算プロパティ群。
-/// 他モジュールは絶対にパスをハードコードせず、必ずここを通す。
+/// Pure computed properties that derive all paths, labels, and names from a cluster name.
+/// No other module should hard-code paths; always go through here.
 public struct ClusterPaths: Sendable {
-    public let name: String   // サニタイズ済み
+    public let name: String   // sanitized
     private let home: String  // NSHomeDirectory()
 
     public init(name: String, home: String = NSHomeDirectory()) throws {
@@ -212,7 +219,7 @@ public struct ClusterPaths: Sendable {
     public var nodeLabel: String       { "io.kanata.kanata.\(name)" }
     public var netdServiceName: String { "io.kanata.netd.\(name)" }
 
-    // MARK: - ディレクトリ / ファイルパス
+    // MARK: - Directories / file paths
 
     public var clustersRoot: String    { "\(home)/.kanata/clusters" }
     public var stateDir: String        { "\(clustersRoot)/\(name)" }
@@ -225,18 +232,18 @@ public struct ClusterPaths: Sendable {
     public var netdPlistPath: String   { "\(stateDir)/io.kanata.netd.\(name).plist" }
     public var nodePlistPath: String   { "\(stateDir)/io.kanata.kanata.\(name).plist" }
 
-    // MARK: - kubeconfig 名前
+    // MARK: - kubeconfig names
 
     public var contextName: String     { "kanata-\(name)" }
     public var kubeClusterName: String { "kanata-\(name)" }
     public var kubeUserName: String    { "kanata-\(name)-admin" }
 
-    // MARK: - サニタイズ / バリデーション
+    // MARK: - Sanitization / validation
 
-    /// クラスタ名が命名規則を満たすか検証する。
-    /// 満たさない場合は ClusterNameError を throw する。
+    /// Validates that the cluster name satisfies the naming rules.
+    /// Throws ClusterNameError if it does not.
     public static func validate(name: String) throws {
-        // [a-z0-9-], 1〜63 文字, 先頭・末尾はハイフン不可
+        // [a-z0-9-], 1–63 characters, must not start or end with a hyphen
     }
 }
 
@@ -250,9 +257,9 @@ public struct ClusterNameError: Error, CustomStringConvertible {
 ```swift
 // Sources/ClusterManager/ClusterRegistry.swift
 
-/// ~/.kanata/clusters/ 配下の cluster.json を走査して ClusterDescriptor を管理する。
-/// per-cluster cluster.json を正とする。別途 index ファイルは持たない。
-/// actor で排他制御し、マルチプロセス同時アクセスは考慮外(v1)。
+/// Manages ClusterDescriptors by scanning cluster.json files under ~/.kanata/clusters/.
+/// The per-cluster cluster.json is the source of truth; no separate index file is kept.
+/// Exclusive access is provided by the actor; concurrent multi-process access is out of scope (v1).
 public actor ClusterRegistry {
     private let clustersRoot: String
 
@@ -260,19 +267,19 @@ public actor ClusterRegistry {
         self.clustersRoot = clustersRoot
     }
 
-    /// 登録済み全クラスタの ClusterDescriptor を返す。
+    /// Returns ClusterDescriptors for all registered clusters.
     public func list() throws -> [ClusterDescriptor]
 
-    /// 指定名のクラスタを返す。存在しなければ nil。
+    /// Returns the cluster with the given name, or nil if it does not exist.
     public func get(name: String) throws -> ClusterDescriptor?
 
-    /// 新規クラスタを永続化する。同名が既にあれば ClusterRegistryError.alreadyExists を throw。
+    /// Persists a new cluster. Throws ClusterRegistryError.alreadyExists if the name is taken.
     public func add(_ descriptor: ClusterDescriptor) throws
 
-    /// クラスタメタデータを更新する(status 変更・subnet 上書き等)。
+    /// Updates cluster metadata (status change, subnet override, etc.).
     public func update(_ descriptor: ClusterDescriptor) throws
 
-    /// クラスタを削除する。cluster.json のみ削除(ディレクトリ削除は ClusterLifecycle が行う)。
+    /// Removes a cluster. Deletes only cluster.json (directory removal is done by ClusterLifecycle).
     public func remove(name: String) throws
 }
 
@@ -288,18 +295,18 @@ public enum ClusterRegistryError: Error {
 ```swift
 // Sources/ClusterManager/SubnetAllocator.swift
 
-/// 192.168.100.0/24 〜 192.168.199.0/24 の範囲でサブネットを排他的に割り当てる。
-/// ClusterRegistry に依存し、登録済み全クラスタの subnet を参照して最小空き N を決定する。
+/// Exclusively allocates subnets in the 192.168.100.0/24–192.168.199.0/24 range.
+/// Depends on ClusterRegistry; inspects the subnets of all registered clusters to pick the
+/// smallest available N.
 public struct SubnetAllocator: Sendable {
 
-    /// 使用中サブネット (192.168.<N>.0 形式) の集合をもとに、
-    /// 次の空きサブネットを返す。範囲は N=100〜199。
-    /// 空きがなければ SubnetExhaustedError を throw する。
+    /// Given the set of in-use subnets (in "192.168.<N>.0" form), returns the next free subnet.
+    /// Range is N=100–199. Throws SubnetExhaustedError if none is available.
     public static func allocate(usedSubnets: Set<String>) throws -> String
 
-    /// サブネット文字列 (例: "192.168.105.0") を解放する(ClusterRegistry.remove 後に不要になる)。
-    /// 実際の解放は ClusterRegistry から該当クラスタが消えた時点で自動的に反映されるため、
-    /// このメソッドは主にテスト用途。
+    /// Releases a subnet string (e.g. "192.168.105.0") (becomes unnecessary after
+    /// ClusterRegistry.remove). In practice, release is automatically reflected once the cluster
+    /// disappears from ClusterRegistry; this method is primarily for testing.
     public static func free(subnet: String, from usedSubnets: inout Set<String>)
 }
 
@@ -313,28 +320,28 @@ public struct SubnetExhaustedError: Error, CustomStringConvertible {
 ```swift
 // Sources/ClusterManager/LaunchdManager.swift
 
-/// クラスタ per-cluster plist の生成と launchd への登録・削除を行う。
+/// Generates per-cluster plists and registers/removes them with launchd.
 public struct LaunchdManager: Sendable {
 
-    // MARK: - Plist 生成
+    // MARK: - Plist generation
 
-    /// netd plist の XML 文字列を生成して返す。
-    /// plist は ClusterPaths.netdPlistPath に書き出す前に呼ぶ。
+    /// Generates and returns the XML string for the netd plist.
+    /// Call before writing to ClusterPaths.netdPlistPath.
     public static func netdPlistContent(
         paths: ClusterPaths,
         descriptor: ClusterDescriptor,
-        netdBinaryPath: String,     // kanata-netd の絶対パス
+        netdBinaryPath: String,     // absolute path to kanata-netd
         kernelPath: String,
         natKernelPath: String,
         artifactsDir: String,
         homeDir: String
     ) -> String
 
-    /// node (kanata run-node) plist の XML 文字列を生成して返す。
+    /// Generates and returns the XML string for the node (kanata run-node) plist.
     public static func nodePlistContent(
         paths: ClusterPaths,
         descriptor: ClusterDescriptor,
-        kanataBinaryPath: String,   // kanata の絶対パス
+        kanataBinaryPath: String,   // absolute path to kanata
         shimBinaryPath: String,
         kernelPath: String,
         natKernelPath: String,
@@ -342,65 +349,66 @@ public struct LaunchdManager: Sendable {
         homeDir: String
     ) -> String
 
-    // MARK: - launchd 操作
+    // MARK: - launchd operations
 
-    /// netd を bootstrap する。bootout → bootstrap の順(冪等)。
+    /// Bootstraps netd. Order: bootout then bootstrap (idempotent).
     public static func bootstrapNetd(paths: ClusterPaths, userID: uid_t) throws
 
-    /// node を bootstrap する。bootout → bootstrap の順(冪等)。
+    /// Bootstraps the node. Order: bootout then bootstrap (idempotent).
     public static func bootstrapNode(paths: ClusterPaths, userID: uid_t) throws
 
-    /// netd を bootout する。未登録なら何もしない。
+    /// Boots out netd. No-op if not registered.
     public static func bootoutNetd(paths: ClusterPaths, userID: uid_t) throws
 
-    /// node を bootout する。未登録なら何もしない。
+    /// Boots out the node. No-op if not registered.
     public static func bootoutNode(paths: ClusterPaths, userID: uid_t) throws
 }
 ```
 
-#### B-6. 既存定数の移行対応
+#### B-6. Migration of existing constants
 
-以下の既存定数は **`ClusterPaths` から導出する値に置き換える**。
-定数自体は削除または `@deprecated` にする。
+The existing constants listed below are **replaced with values derived from `ClusterPaths`**.
+The constants themselves are deleted or marked `@deprecated`.
 
-| 既存定数 | ファイル | 置き換え先 |
+| Existing constant | File | Replacement |
 |---|---|---|
-| `netdServiceName = "io.kanata.netd"` | `NetdXPC/NetdXPC.swift:21` | `ClusterPaths.netdServiceName` を引数で渡す |
+| `netdServiceName = "io.kanata.netd"` | `NetdXPC/NetdXPC.swift:21` | Pass `ClusterPaths.netdServiceName` as an argument |
 | `Kanata.adminKubeconfigPath` | `KanataCommand.swift:56` | `ClusterPaths.adminKubeconfigPath` |
-| `Kanata.defaultKubeconfigPath` | `KanataCommand.swift:51` | 変更なし(外部クラスタ参加モードで引き続き使用) |
+| `Kanata.defaultKubeconfigPath` | `KanataCommand.swift:51` | No change (still used in external-cluster join mode) |
 | `clusterName: "kanata"` | `KanataCommand.swift:219` | `ClusterPaths.kubeClusterName` |
 | `contextName: "kanata"` | `KanataCommand.swift:219` | `ClusterPaths.contextName` |
 | `userName: "kanata-admin"` | `KanataCommand.swift:220` | `ClusterPaths.kubeUserName` |
 
-`NetdClient.init()` が使っている `netdServiceName` 定数は **引数付き init** を追加して対応する:
+The `netdServiceName` constant used by `NetdClient.init()` is addressed by adding an
+**init with an argument**:
 
 ```swift
-// NetdXPC.swift に追加(既存の init() は後方互換のため残す)
+// Added to NetdXPC.swift (the existing init() is kept for backward compatibility)
 public init(serviceName: String) { ... }
 ```
 
 ---
 
-### C. CLI 設計
+### C. CLI design
 
-#### C-1. サブコマンド木
+#### C-1. Subcommand tree
 
 ```
-kanata                              ← Kanata (AsyncParsableCommand)
-├── create                          ← Create (ParsableCommand)
-│   └── cluster <name> [flags]      ← CreateCluster (AsyncParsableCommand)
-├── delete                          ← Delete (ParsableCommand)
-│   └── cluster <name>              ← DeleteCluster (AsyncParsableCommand)
-├── get                             ← Get (ParsableCommand)
-│   └── clusters                    ← GetClusters (AsyncParsableCommand)
-├── kubeconfig [<name>]             ← Kubeconfig (AsyncParsableCommand)
-└── run-node                        ← RunNode (AsyncParsableCommand) [内部サブコマンド]
+kanata                              <- Kanata (AsyncParsableCommand)
+├── create                          <- Create (ParsableCommand)
+│   └── cluster <name> [flags]      <- CreateCluster (AsyncParsableCommand)
+├── delete                          <- Delete (ParsableCommand)
+│   └── cluster <name>              <- DeleteCluster (AsyncParsableCommand)
+├── get                             <- Get (ParsableCommand)
+│   └── clusters                    <- GetClusters (AsyncParsableCommand)
+├── kubeconfig [<name>]             <- Kubeconfig (AsyncParsableCommand)
+└── run-node                        <- RunNode (AsyncParsableCommand) [internal subcommand]
     --cluster <name>
-    (+ 既存の --kernel-path / --node-name / ... フラグ群)
+    (+ existing --kernel-path / --node-name / ... flags)
 ```
 
-今日の `Kanata.run()` 本体は `RunNode.run()` に移植する。
-`Kanata` 自体は `CommandConfiguration(subcommands: [...])` を持つルートグループになる。
+Today's `Kanata.run()` body is ported into `RunNode.run()`.
+`Kanata` itself becomes the root group with `CommandConfiguration(subcommands: [...])`.
 
 #### C-2. kanata create cluster
 
@@ -411,14 +419,14 @@ struct CreateCluster: AsyncParsableCommand {
     @Argument(help: "Cluster name ([a-z0-9-], max 63 chars).")
     var name: String
 
-    // オプション: 省略時は SubnetAllocator / kubelet port allocator が自動決定
+    // Optional: omit to have SubnetAllocator / kubelet port allocator decide automatically
     @Option(help: "Pod subnet base (default: auto-allocate from 192.168.100.0/24 range).")
     var podSubnet: String = ""
 
     @Option(help: "kubelet port (default: auto-allocate from 10250+).")
     var kubeletPort: Int = 0
 
-    // 以下は run-node と同一デフォルト値
+    // Same defaults as run-node
     @Option(help: "Path to the Linux kernel image.")
     var kernelPath: String = ...
 
@@ -435,22 +443,22 @@ struct CreateCluster: AsyncParsableCommand {
 }
 ```
 
-create cluster の処理順序:
-1. `ClusterPaths.validate(name:)` でバリデーション
-2. `ClusterRegistry.get(name:)` で重複確認
-3. `SubnetAllocator.allocate(usedSubnets:)` でサブネット確定(--pod-subnet 指定時はスキップ)
-4. kubelet ポート確定(--kubelet-port 指定時はスキップ)
-5. `ClusterDescriptor` 構築 + `ClusterRegistry.add(_:)` で永続化(status: .creating)
-6. `FileManager` で stateDir 以下を mkpath
-7. `PKIBootstrapper.ensurePKI(...)` で PKI 生成
-8. `AdminKubeconfig.generate(...)` で admin.kubeconfig 生成
-9. `KubeconfigMerger.mergeNonDestructive(...)` で `~/.kube/config` に追記
-10. `LaunchdManager.netdPlistContent(...)` → `netdPlistPath` に書き出し
-11. `LaunchdManager.nodePlistContent(...)` → `nodePlistPath` に書き出し
-12. `LaunchdManager.bootstrapNetd(...)` — netd を先に起動
-13. `LaunchdManager.bootstrapNode(...)` — node を起動
-14. `ClusterRegistry.update(...)` で status: .running
-15. "Cluster <name> created. Use: kubectl --context kanata-<name> get nodes" を表示
+create cluster processing order:
+1. Validate with `ClusterPaths.validate(name:)`
+2. Check for duplicates with `ClusterRegistry.get(name:)`
+3. Finalize subnet with `SubnetAllocator.allocate(usedSubnets:)` (skip if --pod-subnet specified)
+4. Finalize kubelet port (skip if --kubelet-port specified)
+5. Build `ClusterDescriptor` + persist with `ClusterRegistry.add(_:)` (status: .creating)
+6. `FileManager` mkpath under stateDir
+7. Generate PKI with `PKIBootstrapper.ensurePKI(...)`
+8. Generate admin.kubeconfig with `AdminKubeconfig.generate(...)`
+9. Append to `~/.kube/config` with `KubeconfigMerger.mergeNonDestructive(...)`
+10. `LaunchdManager.netdPlistContent(...)` → write to netdPlistPath
+11. `LaunchdManager.nodePlistContent(...)` → write to nodePlistPath
+12. `LaunchdManager.bootstrapNetd(...)` — start netd first
+13. `LaunchdManager.bootstrapNode(...)` — start node
+14. `ClusterRegistry.update(...)` with status: .running
+15. Print "Cluster <name> created. Use: kubectl --context kanata-<name> get nodes"
 
 #### C-3. kanata delete cluster
 
@@ -466,15 +474,15 @@ struct DeleteCluster: AsyncParsableCommand {
 }
 ```
 
-delete cluster の処理順序:
-1. `ClusterRegistry.get(name:)` で存在確認(なければエラー)
-2. `--force` でなければ確認プロンプト
-3. `ClusterRegistry.update(...)` で status: .deleting
-4. `LaunchdManager.bootoutNode(...)` — node を先に停止
-5. `LaunchdManager.bootoutNetd(...)` — netd を停止
-6. `~/.kube/config` から `kanata-<name>` エントリを削除(KubeconfigMerger に削除 API 追加)
-7. `FileManager.removeItem(at: stateDir)` で状態ディレクトリ全削除
-8. `ClusterRegistry.remove(name:)` でメタデータ削除
+delete cluster processing order:
+1. Confirm existence with `ClusterRegistry.get(name:)` (error if not found)
+2. Show confirmation prompt unless `--force`
+3. `ClusterRegistry.update(...)` with status: .deleting
+4. `LaunchdManager.bootoutNode(...)` — stop node first
+5. `LaunchdManager.bootoutNetd(...)` — stop netd
+6. Remove `kanata-<name>` entries from `~/.kube/config` (add a remove API to KubeconfigMerger)
+7. `FileManager.removeItem(at: stateDir)` to delete the entire state directory
+8. `ClusterRegistry.remove(name:)` to delete metadata
 
 #### C-4. kanata get clusters
 
@@ -487,7 +495,7 @@ struct GetClusters: AsyncParsableCommand {
 }
 ```
 
-出力形式(デフォルト):
+Default output format:
 ```
 NAME        STATUS    KUBELET-PORT  SUBNET           CONTEXT
 dev         running   10250         192.168.100.0    kanata-dev
@@ -506,48 +514,49 @@ struct Kubeconfig: AsyncParsableCommand {
 }
 ```
 
-引数なしで全 kanata context を `~/.kube/config` に再マージ(冪等)。
-引数あり(`<name>`)で指定クラスタの admin.kubeconfig を stdout に出力。
+With no argument: re-merge all kanata contexts into `~/.kube/config` (idempotent).
+With `<name>`: print the admin.kubeconfig for the specified cluster to stdout.
 
-#### C-6. kanata run-node (内部サブコマンド)
+#### C-6. kanata run-node (internal subcommand)
 
 ```swift
 struct RunNode: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "run-node",
-        // 内部コマンドであることを明示; `kanata --help` に表示させない
+        // Mark as internal; hide from `kanata --help`
         shouldDisplay: false
     )
 
     @Option(help: "Cluster name (required).")
     var cluster: String
 
-    // 以下は既存 Kanata の全フラグをそのまま移植(後方互換維持)
+    // All existing Kanata flags are ported as-is (maintaining backward compatibility)
     @Option var kernelPath: String = ...
     @Option var nodeName: String = ...
     @Option var kubeletPort: Int = 10250
     @Option var netdService: String = "io.kanata.netd"
     @Option var runDir: String = ...
     @Option var podSubnet: String = ...
-    // ... 以下略 ...
+    // ... and so on ...
 
     mutating func run() async throws {
-        // 今日の Kanata.run() 本体をそのまま移植
-        // ClusterDescriptor を読み込み、各フラグのデフォルト値をそれで上書きする
-        // (plist の ProgramArguments が明示的に渡す値を優先)
+        // Port today's Kanata.run() body here as-is
+        // Load ClusterDescriptor and use it to override flag defaults
+        // (values explicitly passed in plist ProgramArguments take precedence)
     }
 }
 ```
 
-`run-node` が `ClusterDescriptor` をロードするタイミング: 起動直後に
-`ClusterRegistry.get(cluster:)` を呼び、`descriptor.subnet` / `descriptor.kubeletPort` / 各パスを
-ロードする。plist の `ProgramArguments` に明示された値はそれを上書きできる(後方互換)。
+When `run-node` loads `ClusterDescriptor`: immediately after startup, call
+`ClusterRegistry.get(cluster:)` and load `descriptor.subnet` / `descriptor.kubeletPort` / all
+paths. Values explicitly set in the plist's `ProgramArguments` can override these (backward
+compatibility).
 
 ---
 
-### D. launchd ライフサイクル
+### D. launchd lifecycle
 
-#### D-1. plist テンプレート
+#### D-1. Plist templates
 
 **netd plist** (`io.kanata.netd.<name>.plist`):
 
@@ -626,68 +635,70 @@ struct RunNode: AsyncParsableCommand {
 </plist>
 ```
 
-**注意**: `--pod-subnet`・`--kubelet-port`・`--run-dir` 等の per-cluster 値は `run-node` 内で
-`ClusterDescriptor` から直接ロードするため、plist の `ProgramArguments` には含めない。
-これにより plist の再生成なしに `cluster.json` の更新だけで値を変更できる。
+**Note**: Per-cluster values such as `--pod-subnet`, `--kubelet-port`, and `--run-dir` are loaded
+directly from `ClusterDescriptor` inside `run-node`, so they are not included in the plist's
+`ProgramArguments`. This allows values to be changed by updating `cluster.json` alone, without
+regenerating the plist.
 
-#### D-2. bootstrap/bootout 順序
+#### D-2. bootstrap/bootout order
 
 **create**:
-1. netd plist を書き出す
-2. node plist を書き出す
-3. `launchctl bootstrap gui/<UID> <netd-plist>` — netd 先行起動(Mach service 先にアドバタイズ)
-4. `launchctl bootstrap gui/<UID> <node-plist>` — node 起動
+1. Write the netd plist
+2. Write the node plist
+3. `launchctl bootstrap gui/<UID> <netd-plist>` — start netd first (advertise Mach service first)
+4. `launchctl bootstrap gui/<UID> <node-plist>` — start node
 
 **delete**:
-1. `launchctl bootout gui/<UID> <node-plist>` — node を先に停止
-2. `launchctl bootout gui/<UID> <netd-plist>` — netd を停止
-3. plist ファイルは stateDir 削除時に消える
+1. `launchctl bootout gui/<UID> <node-plist>` — stop node first
+2. `launchctl bootout gui/<UID> <netd-plist>` — stop netd
+3. Plist files are removed when stateDir is deleted
 
-**冪等性**: bootstrap 前に bootout を試みる(`2>/dev/null || true` 相当)。
+**Idempotency**: attempt bootout before bootstrap (equivalent to `2>/dev/null || true`).
 
-#### D-3. brew install との関係
+#### D-3. Relationship with brew install
 
-`brew install` は **plist を生成しない**。`post_install` は `var/kanata/` ディレクトリ作成のみ。
-クラスタ名が brew install 時点では未知であるため、plist は `create cluster` 時に初めて生成される。
+`brew install` **does not generate plists**. `post_install` only creates the `var/kanata/`
+directory. Because the cluster name is not known at install time, plists are generated for the
+first time during `create cluster`.
 
-M19/M20 の `post_install` における `launchctl bootstrap` 呼び出しは **削除する**。
+The `launchctl bootstrap` call in the M19/M20 `post_install` is **removed**.
 
 ---
 
-### E. PKI / kubeconfig / CP manifest で変更が必要な値
+### E. Values that need to change in PKI / kubeconfig / CP manifests
 
-以下のハードコード値を per-cluster パラメータに変更する。
+The hard-coded values below are changed to per-cluster parameters.
 
 #### E-1. PKIBootstrapper
 
-現在:
+Current:
 ```swift
 PKIBootstrapper.ensurePKI(pkiDir: cpPkiDir, apiserverIP: apiserverIP, etcdIP: etcdIP, logger: logger)
 ```
 
-変更点:
-- `pkiDir` は `ClusterPaths.pkiDir` から渡す(変更なし、引数として既に外部化済み)
-- CA の CN `"kubernetes"` は全クラスタ共通のまま(変更不要)
-- `apiserverIP` / `etcdIP` はサブネットから `.2`/`.3` を導出する既存ロジックを維持
+Changes:
+- `pkiDir` is passed from `ClusterPaths.pkiDir` (no change; already externalized as an argument)
+- The CA CN `"kubernetes"` remains common across all clusters (no change needed)
+- The existing logic that derives `.2`/`.3` from the subnet for `apiserverIP` / `etcdIP` is kept
 
-変更不要。`pkiDir` が per-cluster になれば自動的に分離される。
+No changes required. Once `pkiDir` becomes per-cluster, isolation is automatic.
 
 #### E-2. AdminKubeconfig
 
-現在:
+Current:
 ```swift
 AdminKubeconfig.generate(
     pkiDir: cpPkiDir,
     apiserverIP: apiserverIP,
-    outPath: Kanata.adminKubeconfigPath,   // 固定 "~/.kanata/admin.kubeconfig"
-    clusterName: "kanata",                  // 固定
-    contextName: "kanata",                  // 固定
-    userName: "kanata-admin",               // 固定
+    outPath: Kanata.adminKubeconfigPath,   // hard-coded "~/.kanata/admin.kubeconfig"
+    clusterName: "kanata",                  // hard-coded
+    contextName: "kanata",                  // hard-coded
+    userName: "kanata-admin",               // hard-coded
     logger: logger
 )
 ```
 
-変更後:
+After:
 ```swift
 AdminKubeconfig.generate(
     pkiDir: paths.pkiDir,
@@ -700,15 +711,16 @@ AdminKubeconfig.generate(
 )
 ```
 
-`AdminKubeconfig.generate` の **シグネチャは変更なし**。呼び出し側で `ClusterPaths` から値を渡す。
+The **signature of `AdminKubeconfig.generate` does not change**. The caller passes values from
+`ClusterPaths`.
 
 #### E-3. KubeconfigMerger
 
-`mergeNonDestructive` は変更なし。
-**追加 API**: 削除用 `removeCluster(name:from:logger:)` を追加する。
+`mergeNonDestructive` is unchanged.
+**Added API**: add `removeCluster(name:from:logger:)` for deletion.
 
 ```swift
-// KubeconfigMerger に追加
+// Added to KubeconfigMerger
 public static func removeCluster(
     contextName: String,
     clusterName: String,
@@ -718,32 +730,34 @@ public static func removeCluster(
 ) throws
 ```
 
-#### E-4. ControlPlaneStaticPods / manifest テンプレート
+#### E-4. ControlPlaneStaticPods / manifest templates
 
-現在の manifest テンプレートに含まれる固定値:
+Hard-coded values in the current manifest templates:
 
-| 項目 | 現在の値 | 変更後 |
+| Item | Current value | After |
 |---|---|---|
-| `--service-cluster-ip-range` | `10.96.0.0/12` | `ClusterDescriptor` のフィールドとして保持(v1 は `10.96.0.0/12` 固定、拡張に備えてパラメータ化) |
-| `--cluster-domain` | `cluster.local` | 同上(v1 固定) |
-| `--etcd-servers` URL | `etcd` 固定 IP | per-cluster subnet から `.3` を導出する既存ロジックを維持 |
-| `clusterDNS` | `10.96.0.10` | `ClusterDescriptor.clusterDNS`(v1 は `10.96.0.10` 固定) |
+| `--service-cluster-ip-range` | `10.96.0.0/12` | Stored as a field on `ClusterDescriptor` (fixed at `10.96.0.0/12` in v1; parameterized for future extension) |
+| `--cluster-domain` | `cluster.local` | Same (fixed in v1) |
+| `--etcd-servers` URL | fixed `etcd` IP | Existing logic that derives `.3` from the per-cluster subnet is maintained |
+| `clusterDNS` | `10.96.0.10` | `ClusterDescriptor.clusterDNS` (fixed at `10.96.0.10` in v1) |
 
-v1 では `serviceCIDR`・`clusterDomain`・`clusterDNS` は全クラスタ `10.96.0.0/12` / `cluster.local` / `10.96.0.10` 固定。
-将来の拡張に備えて `ClusterDescriptor` にフィールドを追加するが、v1 では変更できない。
+In v1, `serviceCIDR`, `clusterDomain`, and `clusterDNS` are fixed at `10.96.0.0/12` /
+`cluster.local` / `10.96.0.10` for all clusters. Fields are added to `ClusterDescriptor` to
+allow future extension, but they cannot be changed in v1.
 
-**変更が必要なのは `pkiDir` / `apiserverIP` / `etcdIP` / `coreDNSIP` / `coreDNSConfigDir`** のみ。
-これらはすでに `ControlPlaneStaticPods.Parameters` の引数として外部化されており、
-`ClusterPaths` から渡せばよい。`ControlPlaneStaticPods.materialize` のシグネチャ変更は不要。
+**The only values that need to change are `pkiDir` / `apiserverIP` / `etcdIP` / `coreDNSIP` /
+`coreDNSConfigDir`.** These are already externalized as arguments to
+`ControlPlaneStaticPods.Parameters`; passing them from `ClusterPaths` is sufficient. No signature
+change to `ControlPlaneStaticPods.materialize` is needed.
 
 #### E-5. NetdXPC / NetdClient
 
 ```swift
-// NetdXPC.swift の変更
-// 既存: public let netdServiceName = "io.kanata.netd"
-// 維持するが @deprecated 注釈を付ける
+// Changes to NetdXPC.swift
+// Existing: public let netdServiceName = "io.kanata.netd"
+// Keep but add @deprecated annotation
 
-// NetdClient に追加
+// Added to NetdClient
 public init(serviceName: String) {
     let conn = xpc_connection_create_mach_service(serviceName, nil, 0)
     xpc_connection_set_event_handler(conn) { _ in }
@@ -752,226 +766,238 @@ public init(serviceName: String) {
 }
 ```
 
-`kanata-netd/main.swift` の `netdServiceName` 参照を `--netd-service` CLI 引数に置き換える:
+Replace the `netdServiceName` reference in `kanata-netd/main.swift` with a `--netd-service` CLI
+argument:
 ```swift
-// kanata-netd が起動時に受け取る Mach service 名
+// Mach service name advertised by kanata-netd at startup
 @Option(help: "Mach service name to advertise.")
-var netdService: String = "io.kanata.netd"  // 後方互換デフォルト
+var netdService: String = "io.kanata.netd"  // backward-compatible default
 ```
 
-`PodRuntimeImpl` はすでに `netdService: String` を引数で受け取っているため変更なし
-(`PodRuntimeImpl.swift:68`)。
+`PodRuntimeImpl` already receives `netdService: String` as an argument, so no changes needed
+(`PodRuntimeImpl.swift:68`).
 
 ---
 
-### F. 作業分解
+### F. Work breakdown
 
-依存順序でソートした 14 作業項目。並列実行できるものは同一グループに記載する。
+14 work items sorted by dependency order. Items that can run in parallel are listed in the same
+group.
 
-#### グループ 0 — 基盤(全作業項目がここに依存)
+#### Group 0 — Foundation (all items depend on this)
 
-**F-0: ClusterManager モジュール骨格 + ClusterPaths**
-- オーナー: (1 名専任)
-- ファイル: `Sources/ClusterManager/` (新規), `Package.swift`
-- 成果物: `ClusterPaths`, `ClusterNameError`, `ClusterDescriptor`, `ClusterStatus` を実装し
-  `ClusterManager` ターゲットを `Package.swift` に登録する
-- 依存: なし
-- 公開 API: `ClusterPaths.init(name:home:)`, `ClusterPaths.validate(name:)`, `ClusterDescriptor`
+**F-0: ClusterManager module skeleton + ClusterPaths**
+- Owner: (1 dedicated person)
+- Files: `Sources/ClusterManager/` (new), `Package.swift`
+- Deliverables: implement `ClusterPaths`, `ClusterNameError`, `ClusterDescriptor`,
+  `ClusterStatus`, and register the `ClusterManager` target in `Package.swift`
+- Dependencies: none
+- Public API: `ClusterPaths.init(name:home:)`, `ClusterPaths.validate(name:)`,
+  `ClusterDescriptor`
 
-**Package.swift はこのオーナーが単独管理する。他の全 F-N は追加依存を F-0 オーナーに PR で依頼する。**
+**Package.swift is exclusively managed by this owner. All other F-N owners must request
+dependency additions from the F-0 owner via PR.**
 
 ---
 
-#### グループ 1 — レジストリ + アロケータ(F-0 完了後)
+#### Group 1 — Registry + allocator (after F-0)
 
 **F-1: ClusterRegistry**
-- オーナー: (1 名専任)
-- ファイル: `Sources/ClusterManager/ClusterRegistry.swift`
-- 成果物: `ClusterRegistry` actor (list/get/add/update/remove)、cluster.json の Codable シリアライズ
-- 依存: F-0
-- 公開 API: `ClusterRegistry` の全 public メソッド
+- Owner: (1 dedicated person)
+- Files: `Sources/ClusterManager/ClusterRegistry.swift`
+- Deliverables: `ClusterRegistry` actor (list/get/add/update/remove), Codable serialization of
+  cluster.json
+- Dependencies: F-0
+- Public API: all public methods of `ClusterRegistry`
 
 **F-2: SubnetAllocator + kubelet port allocator**
-- オーナー: (1 名専任)
-- ファイル: `Sources/ClusterManager/SubnetAllocator.swift`
-- 成果物: `SubnetAllocator.allocate(usedSubnets:)`, port allocator ロジック
-- 依存: F-0
-- 公開 API: `SubnetAllocator.allocate(usedSubnets:)`
+- Owner: (1 dedicated person)
+- Files: `Sources/ClusterManager/SubnetAllocator.swift`
+- Deliverables: `SubnetAllocator.allocate(usedSubnets:)`, port allocator logic
+- Dependencies: F-0
+- Public API: `SubnetAllocator.allocate(usedSubnets:)`
 
-これら 2 作業は F-0 後に並列実行できる。
+These two items can run in parallel after F-0.
 
 ---
 
-#### グループ 2 — launchd + KubeconfigMerger 拡張(F-1 完了後)
+#### Group 2 — launchd + KubeconfigMerger extension (after F-1)
 
 **F-3: LaunchdManager**
-- オーナー: (1 名専任)
-- ファイル: `Sources/ClusterManager/LaunchdManager.swift`
-- 成果物: `LaunchdManager.netdPlistContent(...)`, `LaunchdManager.nodePlistContent(...)`,
-  `bootstrap/bootout` ラッパー関数群
-- 依存: F-0, F-1
-- 公開 API: `LaunchdManager` の全 public static メソッド
+- Owner: (1 dedicated person)
+- Files: `Sources/ClusterManager/LaunchdManager.swift`
+- Deliverables: `LaunchdManager.netdPlistContent(...)`, `LaunchdManager.nodePlistContent(...)`,
+  bootstrap/bootout wrapper functions
+- Dependencies: F-0, F-1
+- Public API: all public static methods of `LaunchdManager`
 
-**F-4: KubeconfigMerger 拡張 (removeCluster)**
-- オーナー: (1 名専任)
-- ファイル: `Sources/ControlPlane/KubeconfigMerger.swift`
-- 成果物: `KubeconfigMerger.removeCluster(contextName:clusterName:userName:from:logger:)`
-- 依存: F-0(ClusterPaths を引数型として使う)
-- 公開 API: `removeCluster(...)` の追加
+**F-4: KubeconfigMerger extension (removeCluster)**
+- Owner: (1 dedicated person)
+- Files: `Sources/ControlPlane/KubeconfigMerger.swift`
+- Deliverables: `KubeconfigMerger.removeCluster(contextName:clusterName:userName:from:logger:)`
+- Dependencies: F-0 (uses ClusterPaths as argument type)
+- Public API: addition of `removeCluster(...)`
 
-**F-5: NetdXPC / kanata-netd サービス名パラメータ化**
-- オーナー: (1 名専任)
-- ファイル: `Sources/NetdXPC/NetdXPC.swift`, `Sources/kanata-netd/main.swift`
-- 成果物: `NetdClient.init(serviceName:)` 追加, `kanata-netd` に `--netd-service` フラグ追加
-- 依存: F-0
-- 公開 API: `NetdClient.init(serviceName:)`, `netdServiceName` に `@available(*, deprecated)` 注釈
+**F-5: NetdXPC / kanata-netd service name parameterization**
+- Owner: (1 dedicated person)
+- Files: `Sources/NetdXPC/NetdXPC.swift`, `Sources/kanata-netd/main.swift`
+- Deliverables: add `NetdClient.init(serviceName:)`, add `--netd-service` flag to `kanata-netd`
+- Dependencies: F-0
+- Public API: `NetdClient.init(serviceName:)`, add `@available(*, deprecated)` to `netdServiceName`
 
-グループ 2 の F-3/F-4/F-5 は F-1 完了後に並列実行できる(F-4/F-5 は F-1 不要のため F-0 後でも可)。
-
----
-
-#### グループ 3 — CLI + run-node リファクタ(F-1/F-2/F-3 完了後)
-
-**F-6: RunNode サブコマンド(KanataCommand.swift リファクタ)**
-- オーナー: (1 名専任・他が触れない)
-- ファイル: `Sources/kanata/KanataCommand.swift`
-- 成果物: `Kanata` をルートグループに変更し、既存 `run()` を `RunNode.run()` に移植。
-  `--cluster` フラグ追加。`ClusterDescriptor` をロードして各パスに差し込む。
-- 依存: F-0, F-1, F-3, F-5
-- 公開 API: なし(実行バイナリ)
-
-**KanataCommand.swift はこのオーナーが単独管理する。**
-
-**F-7: CreateCluster / DeleteCluster / GetClusters / Kubeconfig サブコマンド**
-- オーナー: (1 名専任)
-- ファイル: `Sources/kanata/Commands/CreateCluster.swift` (新規),
-  `Sources/kanata/Commands/DeleteCluster.swift` (新規),
-  `Sources/kanata/Commands/GetClusters.swift` (新規),
-  `Sources/kanata/Commands/Kubeconfig.swift` (新規)
-- 成果物: 各サブコマンドの実装
-- 依存: F-0, F-1, F-2, F-3, F-4, F-6
-- 公開 API: なし(実行バイナリ)
-
-F-6 と F-7 は `KanataCommand.swift` と別ファイルなら並列実行できるが、
-`Kanata` の `subcommands:` リストへの追記が必要なため F-6 完了後のほうが安全。
+F-3/F-4/F-5 in group 2 can run in parallel after F-1 (F-4 and F-5 do not require F-1, so they
+can start after F-0).
 
 ---
 
-#### グループ 4 — Formula/Makefile 更新(F-7 完了後)
+#### Group 3 — CLI + run-node refactor (after F-1/F-2/F-3)
 
-**F-8: Formula/kanata.rb 更新(post_install 廃止)**
-- オーナー: (1 名専任・他が触れない)
-- ファイル: `Formula/kanata.rb`
-- 成果物: `post_install` から launchd bootstrap を削除。caveats を新 CLI に対応した内容に更新。
-- 依存: F-7
-- 公開 API: なし
+**F-6: RunNode subcommand (KanataCommand.swift refactor)**
+- Owner: (1 dedicated person; no one else touches this file)
+- Files: `Sources/kanata/KanataCommand.swift`
+- Deliverables: change `Kanata` to a root group, port the existing `run()` into `RunNode.run()`.
+  Add `--cluster` flag. Load `ClusterDescriptor` and inject it into each path.
+- Dependencies: F-0, F-1, F-3, F-5
+- Public API: none (executable binary)
 
-**Formula/kanata.rb はこのオーナーが単独管理する。**
+**KanataCommand.swift is exclusively managed by this owner.**
 
-**F-9: Makefile 更新**
-- オーナー: (1 名専任・他が触れない)
-- ファイル: `Makefile`
-- 成果物: `kanata-install` / `netd-install` ターゲットを新 CLI (`kanata create cluster`) を呼ぶ形に変更。
-  または開発者専用の `make install-dev` として別途定義し既存ターゲットは deprecate。
-- 依存: F-7
+**F-7: CreateCluster / DeleteCluster / GetClusters / Kubeconfig subcommands**
+- Owner: (1 dedicated person)
+- Files: `Sources/kanata/Commands/CreateCluster.swift` (new),
+  `Sources/kanata/Commands/DeleteCluster.swift` (new),
+  `Sources/kanata/Commands/GetClusters.swift` (new),
+  `Sources/kanata/Commands/Kubeconfig.swift` (new)
+- Deliverables: implementations of each subcommand
+- Dependencies: F-0, F-1, F-2, F-3, F-4, F-6
+- Public API: none (executable binary)
 
-**Makefile はこのオーナーが単独管理する。**
-
----
-
-#### グループ 5 — テスト + e2e 更新(F-6/F-7 完了後)
-
-**F-10: ClusterManager 単体テスト**
-- オーナー: (1 名専任)
-- ファイル: `Tests/ClusterManagerTests/` (新規)
-- 成果物: `ClusterPaths`, `ClusterRegistry`, `SubnetAllocator`, `LaunchdManager` の単体テスト
-- 依存: F-0, F-1, F-2, F-3
-
-**F-11: ControlPlane テスト更新**
-- オーナー: (1 名専任)
-- ファイル: `Tests/ControlPlaneTests/`
-- 成果物: `PKIBootstrapper`, `AdminKubeconfig`, `KubeconfigMerger` テストを
-  per-cluster パス(`ClusterPaths` 使用)に対応させる。`removeCluster` テストを追加。
-- 依存: F-0, F-4
-
-**F-12: e2e スクリプト更新**
-- オーナー: (1 名専任)
-- ファイル: `e2e/*.sh`
-- 成果物: `kanata create cluster <name>` / `kanata delete cluster <name>` を使う形に e2e を更新。
-  `--kubeconfig` 明示渡しの外部クラスタ参加モードは引き続き維持(回帰防止)。
-- 依存: F-7
+F-6 and F-7 can run in parallel if F-7 only touches files other than `KanataCommand.swift`, but
+appending to the `subcommands:` list in `Kanata` requires F-6 to be complete first.
 
 ---
 
-#### グループ 6 — ADR / docs 更新
+#### Group 4 — Formula/Makefile update (after F-7)
 
-**F-13: ADR-0015 / ADR-0017 の Superseded 注記追加**
-- オーナー: (1 名専任)
-- ファイル: `docs/adr/0015-homebrew-release-distribution.md`,
+**F-8: Formula/kanata.rb update (remove post_install)**
+- Owner: (1 dedicated person; no one else touches this file)
+- Files: `Formula/kanata.rb`
+- Deliverables: remove launchd bootstrap from `post_install`; update caveats to reflect the new CLI
+- Dependencies: F-7
+- Public API: none
+
+**Formula/kanata.rb is exclusively managed by this owner.**
+
+**F-9: Makefile update**
+- Owner: (1 dedicated person; no one else touches this file)
+- Files: `Makefile`
+- Deliverables: update `kanata-install` / `netd-install` targets to call the new CLI
+  (`kanata create cluster`), or define them separately as a developer-only `make install-dev`
+  and deprecate the existing targets.
+- Dependencies: F-7
+
+**Makefile is exclusively managed by this owner.**
+
+---
+
+#### Group 5 — Tests + e2e update (after F-6/F-7)
+
+**F-10: ClusterManager unit tests**
+- Owner: (1 dedicated person)
+- Files: `Tests/ClusterManagerTests/` (new)
+- Deliverables: unit tests for `ClusterPaths`, `ClusterRegistry`, `SubnetAllocator`,
+  `LaunchdManager`
+- Dependencies: F-0, F-1, F-2, F-3
+
+**F-11: ControlPlane test update**
+- Owner: (1 dedicated person)
+- Files: `Tests/ControlPlaneTests/`
+- Deliverables: update `PKIBootstrapper`, `AdminKubeconfig`, `KubeconfigMerger` tests to use
+  per-cluster paths (`ClusterPaths`); add `removeCluster` tests
+- Dependencies: F-0, F-4
+
+**F-12: e2e script update**
+- Owner: (1 dedicated person)
+- Files: `e2e/*.sh`
+- Deliverables: update e2e to use `kanata create cluster <name>` / `kanata delete cluster <name>`.
+  Retain the external-cluster join mode with explicit `--kubeconfig` (regression prevention).
+- Dependencies: F-7
+
+---
+
+#### Group 6 — ADR / docs update
+
+**F-13: Add Superseded note to ADR-0015 / ADR-0017**
+- Owner: (1 dedicated person)
+- Files: `docs/adr/0015-homebrew-release-distribution.md`,
   `docs/adr/0017-context-autogen.md`,
-  `docs/user/installation.md` (更新)
-- 成果物: 廃止・変更点の記録。新 CLI のユーザー向け説明。
-- 依存: F-7
+  `docs/user/installation.md` (update)
+- Deliverables: record deprecations and changes; write user-facing description of the new CLI
+- Dependencies: F-7
 
 ---
 
-#### ホットスポットファイル (単独オーナー必須)
+#### Hot-spot files (require a single exclusive owner)
 
-| ファイル | 理由 | オーナー割当 |
+| File | Reason | Owner |
 |---|---|---|
-| `Sources/kanata/KanataCommand.swift` | CLI ルートの全体構造を変える。全サブコマンドが間接的に影響を受ける | F-6 オーナー |
-| `Package.swift` | target / dependency 追加が全員に影響する | F-0 オーナー |
-| `Makefile` | `kanata-install` / `netd-install` ターゲット変更が開発者フローに直撃 | F-9 オーナー |
-| `Formula/kanata.rb` | post_install 変更が brew ユーザーに直撃 | F-8 オーナー |
+| `Sources/kanata/KanataCommand.swift` | Changes the entire structure of the CLI root; all subcommands are indirectly affected | F-6 owner |
+| `Package.swift` | Adding targets / dependencies affects everyone | F-0 owner |
+| `Makefile` | Changes to `kanata-install` / `netd-install` targets directly impact the developer workflow | F-9 owner |
+| `Formula/kanata.rb` | post_install changes directly impact brew users | F-8 owner |
 
 ---
 
-### G. 後方互換 / 回帰注記
+### G. Backward compatibility / regression notes
 
-#### G-1. 外部クラスタ参加モードの維持
+#### G-1. Retaining external-cluster join mode
 
-`kanata run-node --cluster <name>` 内で、`ClusterDescriptor` が存在しない場合(= `--cluster` 未指定
-または旧 `kanata` 直接起動)は **外部クラスタ参加モード**にフォールバックし、
-`--kubeconfig` フラグを優先する。
+When `kanata run-node --cluster <name>` cannot find a `ClusterDescriptor` (i.e. `--cluster` is
+not specified or the old `kanata` is invoked directly), it **falls back to external-cluster join
+mode** and prefers the `--kubeconfig` flag.
 
-e2e スクリプト(`e2e-m13.sh` 等)は `--kubeconfig` を明示渡しするため、
-必ず外部クラスタ参加モードになる。この経路は M1〜M20 と完全後方互換。
+e2e scripts (such as `e2e-m13.sh`) pass `--kubeconfig` explicitly, so they always enter
+external-cluster join mode. This path is fully backward-compatible with M1–M20.
 
-#### G-2. 既存 ControlPlaneTests の影響
+#### G-2. Impact on existing ControlPlaneTests
 
-`PKIBootstrapper`, `AdminKubeconfig`, `KubeconfigMerger`, `ControlPlaneStaticPods` の
-シグネチャは変更しない。テストで渡すパスを `ClusterPaths` ベースのパスに変更するだけで対応できる。
-既存テストは **F-11** でまとめて更新し、F-4 より先に回帰させない。
+Signatures for `PKIBootstrapper`, `AdminKubeconfig`, `KubeconfigMerger`, and
+`ControlPlaneStaticPods` are not changed. Tests only need to update the paths they pass to use
+`ClusterPaths`-based paths. Existing tests are updated as a batch in **F-11** and must not
+regress before F-4 lands.
 
-#### G-3. netd Mach service 名の後方互換
+#### G-3. Backward compatibility of netd Mach service name
 
-`netdServiceName = "io.kanata.netd"` 定数は残す(非推奨注釈のみ)。
-`kanata-netd` の `--netd-service` フラグのデフォルト値を `"io.kanata.netd"` にすることで、
-既存の `make netd-install` / plist が変更なしに動き続ける。
+The `netdServiceName = "io.kanata.netd"` constant is kept (deprecated annotation only).
+Setting the default value of the `--netd-service` flag in `kanata-netd` to `"io.kanata.netd"`
+allows existing `make netd-install` plists to continue working without modification.
 
-#### G-4. self-host 判定ロジック
+#### G-4. Self-host detection logic
 
-現在の `isSelfHostMode` 判定(`controlPlane == "on" && kubeconfig == defaultKubeconfigPath`)は
-`RunNode` に移植する際、**`--cluster` が指定されている場合は常に self-host モード**になるよう変更する。
-`--cluster` 未指定で旧フラグセットを使う場合は従来ロジックを維持する。
+The current `isSelfHostMode` check (`controlPlane == "on" && kubeconfig == defaultKubeconfigPath`)
+is changed when ported to `RunNode`: **if `--cluster` is specified, always enter self-host mode**.
+When `--cluster` is not specified and the old flag set is used, the existing logic is preserved.
 
-#### G-5. M14 netd subnet 整合
+#### G-5. M14 netd subnet alignment
 
-`queryNetdSubnet()` が `NetdClient()` をデフォルトコンストラクタで呼んでいる箇所を
-`NetdClient(serviceName: paths.netdServiceName)` に変更する。
-変更ファイルは `KanataCommand.swift` のみ(F-6 オーナーが担当)。
+Occurrences of `queryNetdSubnet()` that call `NetdClient()` with the default constructor are
+changed to `NetdClient(serviceName: paths.netdServiceName)`.
+Only `KanataCommand.swift` is affected (handled by the F-6 owner).
 
 ---
 
 ## Consequences
 
-- `brew install` 後にクラスタが自動起動しなくなる。ユーザーは `kanata create cluster <name>` を実行する必要がある。
-- 複数クラスタが同一ホストで独立プロセスとして稼働でき、`kubectl --context kanata-<name>` で切り替えられる。
-- クラスタ名を命名できるため、`dev` / `staging` / `ci` 等の用途別 cluster 管理が可能になる。
-- `ClusterPaths` が唯一のパス導出源となり、ハードコードされたパス・ラベルが排除される。
-- `Package.swift` への `ClusterManager` ターゲット追加により、ビルド時間が若干増加する。
-- `~/.kanata/clusters/` 以下のディレクトリ構造が v1 の永続化形式として確定する。
-  将来のスキーマ変更は `ClusterDescriptor` の Codable 移行で対応する。
-- e2e テスト(`--kubeconfig` 明示渡し)は変更なしで回帰しない。
-- 既存ユーザーが M19/M20 のシングルトン launchd 登録(label `io.kanata.kanata`)を持っている場合、
-  移行手順が必要になる。ユーザー向けドキュメントで明示する(F-13 担当)。
+- After `brew install`, a cluster no longer starts automatically. Users must run
+  `kanata create cluster <name>`.
+- Multiple clusters can run as independent processes on the same host, switchable with
+  `kubectl --context kanata-<name>`.
+- Named clusters enable purpose-specific cluster management (e.g. `dev` / `staging` / `ci`).
+- `ClusterPaths` becomes the sole source of path derivation, eliminating hard-coded paths and
+  labels.
+- Adding the `ClusterManager` target to `Package.swift` slightly increases build time.
+- The directory structure under `~/.kanata/clusters/` is fixed as the v1 persistence format.
+  Future schema changes are handled by Codable migration of `ClusterDescriptor`.
+- e2e tests (with explicit `--kubeconfig`) are not affected by the regression.
+- Existing users with the M19/M20 singleton launchd registration (label `io.kanata.kanata`) will
+  need a migration procedure, which is documented explicitly (handled in F-13).

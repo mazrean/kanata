@@ -1,4 +1,4 @@
-# ADR-0004 — kanata-pod-shim: シムプロセス方式と UDS gRPC IPC
+# ADR-0004 — kanata-pod-shim: Shim Process per Pod with UDS gRPC IPC
 
 - Status: Accepted
 - Date: 2026-06-12
@@ -6,79 +6,66 @@
 
 ## Context
 
-`containerization` の `VZVirtualMachine` はそれを生成したプロセスのアドレス空間に生存する。
-kanata (メインデーモン) が crash/restart したとき、管理下の VM を生かし続けるには
-VM を別プロセス (shim) に住まわせる必要がある。
+`containerization`'s `VZVirtualMachine` lives in the address space of the process that created it. To keep managed VMs alive across kanata (main daemon) crashes or restarts, the VMs must reside in a separate process (shim).
 
-S4 スパイク (`docs/spikes/04-shim-liveness.md`) で以下を実証した:
+The S4 spike (`docs/spikes/04-shim-liveness.md`) proved the following:
 
-- **T4**: parent が `exit(0)` で終了しても、shim プロセスと VM は生存し続ける
-- **T5**: parent が `kill -9` を受けても、shim プロセスと VM は生存し続ける
-- 新たな parent プロセスが同一 UDS ソケットに接続し `Status` RPC を呼ぶと、
-  `vmState=running` かつ `bootTime` が不変であることを確認 — 同一 VM インスタンスが
-  生き続けていることの証拠
-- `ping <VM IP>` が parent 死亡前後で一貫して成功 — VmnetNetwork を shim が所有することで
-  ネットワーク接続が維持される
+- **T4**: the shim process and VM survive even after the parent exits with `exit(0)`
+- **T5**: the shim process and VM survive even after the parent receives `kill -9`
+- A new parent process connects to the same UDS socket and calls the `Status` RPC; `vmState=running` and an unchanged `bootTime` confirm the same VM instance is still alive
+- `ping <VM IP>` succeeds consistently before and after parent death — network connectivity is maintained because the shim owns the VmnetNetwork
 
-macOS では子プロセスは親の終了時に自動 kill されない (孤立プロセスは init が adopt する)。
-`setsid()` の成否に関わらず、shim は親の死で終了しない。
+On macOS, child processes are not automatically killed when the parent exits (orphaned processes are adopted by init). Regardless of whether `setsid()` succeeds, the shim does not die with its parent.
 
 ## Decision
 
-### 採用: シムプロセス方式
+### Adopted: Shim Process Model
 
-Pod 1 つにつき 1 shim プロセス (`kanata-pod-shim`) を spawn する。
-VZVirtualMachine、VmnetNetwork、およびコンテナのライフサイクルはすべて shim が所有する。
+Spawn one shim process (`kanata-pod-shim`) per Pod. The shim owns the lifecycle of the VZVirtualMachine, VmnetNetwork, and all containers.
 
 ### IPC: grpc-swift-2 + UDS gRPC
 
-- grpc-swift-2 (2.4.1) + `GRPCNIOTransportHTTP2` の `.unixDomainSocket(path:)` を使用
-- `KanataShimAPI` proto (PodShim サービス): `Status`, `StopVM` を M0/M1 で実装
-- `Exec` RPC は M1 送り (`vsock` + vminitd `CreateProcess` との組み合わせで実装)
+- grpc-swift-2 (2.4.1) + `GRPCNIOTransportHTTP2` `.unixDomainSocket(path:)`
+- `KanataShimAPI` proto (PodShim service): `Status`, `StopVM` implemented in M0/M1
+- `Exec` RPC deferred to M1 (to be implemented in combination with `vsock` + vminitd `CreateProcess`)
 
-### spawn 規律
+### Spawn Discipline
 
-- M1 では `posix_spawn + POSIX_SPAWN_SETSID` を使用 (M0 スパイクでは `Foundation.Process`)
-- macOS では `setsid()` が `-1` を返すケース (= 既にプロセスグループリーダー) があるが、
-  S4 の実証より shim の生存はこれに依存しないことが確認済み
+- M1 uses `posix_spawn + POSIX_SPAWN_SETSID` (M0 spike used `Foundation.Process`)
+- On macOS, `setsid()` may return `-1` (i.e., the process is already a group leader), but the S4 proof shows shim liveness does not depend on this
 
-### ソケットパス・PID ファイル
+### Socket Path and PID File
 
-- ソケット: `/tmp/kanata-shim-<pod-uid>.sock` (M1 で最終確定)
-- PID ファイル: `/tmp/kanata-shim-<pod-uid>.pid` (orphan 検出に使用)
-- `bootTime`: `LinuxPod.create()` + `startContainer()` 完了直後の Unix タイムスタンプ
-  (kanata restart 時の「同一 VM インスタンス」判定に使用)
+- Socket: `/tmp/kanata-shim-<pod-uid>.sock` (finalized in M1)
+- PID file: `/tmp/kanata-shim-<pod-uid>.pid` (used for orphan detection)
+- `bootTime`: Unix timestamp recorded immediately after `LinuxPod.create()` + `startContainer()` completes (used to identify the same VM instance after a kanata restart)
 
-### orphan ポリシー (T6 で実証)
+### Orphan Policy (proven in T6)
 
-kanata 起動時に次の順序で orphan を掃除する:
+On kanata startup, clean up orphans in this order:
 
-1. PID ファイルを読んでプロセス生存確認 (`kill(pid, 0)`)
-2. 死んでいれば socket + pid ファイルを削除
-3. 同パスに新 shim を起動
+1. Read the PID file and check whether the process is alive (`kill(pid, 0)`)
+2. If dead, delete the socket and PID file
+3. Spawn a new shim at the same path
 
-### proto codegen
+### Proto Codegen
 
-M0 では `KanataShimAPI` を手書きで実装 (スパイク承認済み)。
-M1 以降で `protoc-gen-swift` + `protoc-gen-grpc-swift-2` による codegen に差し替える。
+In M0, `KanataShimAPI` is hand-written (spike approved). Starting M1, replace with codegen via `protoc-gen-swift` + `protoc-gen-grpc-swift-2`.
 
 ## Consequences
 
-- kanata が crash/restart しても Pod VM は動き続ける — restart 後に同じ UDS に再接続して引き継げる
-- VmnetNetwork を shim が所有するため、kanata 側のネットワーク参照は shim 経由になる
-- **解決済み (2026-06-13): クロスプロセス VmnetNetwork 共有** — S5 スパイク S5-4 で
-  `vmnet_network_configuration_disable_dhcp` + raw `xpc_object_t` 直接渡しにより VM 間 ping 5/5 PASS を実証。
-  ADR-0008 にてネットワークオーナープロセス + raw xpc_object_t 配布方式を確定。
-  (`docs/adr/0008-network-ownership.md`, `docs/spikes/05-cross-process-vmnet.md`)
-- `Exec` RPC は M1 で実装 — M0 では exec を shim 経由で行わない
-- shim プロセス数 = Pod 数のため、プロセス起動コストとソケット数がスケールに比例する
+- Pod VMs continue running across kanata crashes/restarts — after restart, kanata reconnects to the same UDS and resumes management
+- The shim owns the VmnetNetwork; kanata accesses the network through the shim
+- **Resolved (2026-06-13): cross-process VmnetNetwork sharing** — S5 spike S5-4 proved VM-to-VM ping 5/5 PASS using `vmnet_network_configuration_disable_dhcp` + direct raw `xpc_object_t` passthrough. ADR-0008 establishes the network-owner process + raw xpc_object_t distribution design. (`docs/adr/0008-network-ownership.md`, `docs/spikes/05-cross-process-vmnet.md`)
+- `Exec` RPC is implemented in M1 — not done through the shim in M0
+- Shim process count scales linearly with Pod count, so process startup cost and socket count scale proportionally
 
-## 実証データ
+## Proof Data
 
-S4 スパイク全テスト結果: `docs/spikes/04-shim-liveness.md`
+Full S4 spike test results: `docs/spikes/04-shim-liveness.md`
 
-| テスト | 内容 | 結果 |
+| Test | Description | Result |
 |---|---|---|
-| T4 | parent clean exit → shim+VM 生存 → 新 parent 再接続 + bootTime 不変 + ping ok | PASS |
-| T5 | parent SIGKILL → shim+VM 生存 → 新 parent 再接続 + bootTime 不変 + ping ok | PASS |
-| T6 | orphan (dead shim) cleanup + 同ソケットに respawn | PASS |
+| T4 | parent clean exit → shim+VM survives → new parent reconnects + bootTime unchanged + ping ok | PASS |
+| T5 | parent SIGKILL → shim+VM survives → new parent reconnects + bootTime unchanged + ping ok | PASS |
+| T6 | orphan (dead shim) cleanup + respawn at same socket | PASS |

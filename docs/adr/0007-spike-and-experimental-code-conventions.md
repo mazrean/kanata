@@ -1,4 +1,4 @@
-# ADR-0007 — スパイクコードとレポートの規約
+# ADR-0007 — Spike Code and Report Conventions
 
 - Status: Accepted
 - Date: 2026-06-12
@@ -6,43 +6,43 @@
 
 ## Context
 
-M0 では設計の成否を左右する未知数(LinuxPod 複数コンテナ / WebSocket exec パススルー / vmnet ルーティング / シムプロセス生存性)を実験コード(スパイク)で解消する。スパイクコードとその成果を一貫した形式で管理するルールが必要。
+M0 uses experimental code (spikes) to resolve unknowns that determine whether the design succeeds (LinuxPod multi-container / WebSocket exec passthrough / vmnet routing / shim process liveness). Rules for managing spike code and its outputs in a consistent format are needed.
 
 ## Decision
 
-### コード配置
+### Code Layout
 
-- スパイク実行可能ターゲットは `Sources/spikes/<name>/` 配下に置く
-- スパイク間で共有するユーティリティは `Sources/spikes/SpikeSupport/` にまとめ、各ターゲットが依存する
-- `Package.swift` のターゲット名は `spike-s<N>-<slug>` の形式にする(例: `spike-s3-exec-server`)
-- **スパイクコードは対応 ADR が Accepted になった後に削除する**。削除 PR には対応する ADR 番号を明記する
+- Spike executable targets live under `Sources/spikes/<name>/`
+- Utilities shared across spikes are collected in `Sources/spikes/SpikeSupport/` and depended on by individual targets
+- Target names in `Package.swift` follow the format `spike-s<N>-<slug>` (e.g. `spike-s3-exec-server`)
+- **Spike code must be deleted after the corresponding ADR is Accepted**. The deletion PR must reference the relevant ADR number
 
-### レポート形式
+### Report Format
 
-スパイク結果は `docs/spikes/NN-<name>.md` に記録する。必須セクション:
+Spike results are recorded in `docs/spikes/NN-<name>.md`. Required sections:
 
-1. **GO / NO-GO 判定** — 成立条件を満たしたか否か、理由
-2. **計測値** — boot 時間・RTT・メモリフットプリントなど定量データ
-3. **再現手順** — `make spike-sN` から結果確認までのコマンド列
-4. **未解決事項** — 判明した新たな未知数と次のスパイク番号または M フェーズへの参照
+1. **GO / NO-GO verdict** — whether success conditions were met and why
+2. **Measurements** — quantitative data such as boot time, RTT, memory footprint
+3. **Reproduction steps** — command sequence from `make spike-sN` to result verification
+4. **Open items** — newly discovered unknowns with a reference to the next spike number or milestone
 
-### 結果表の記載規約
+### Result Table Convention
 
-**結果表(GO/NO-GO 判定表・テストマトリクスなど)に書いてよいのは「実行した事実」のみ。**
+**Result tables (GO/NO-GO verdict tables, test matrices, etc.) must record only executed facts.**
 
-- 実行コマンドと実出力(stdout/stderr)を記録する
-- kubectl などの exit code を明示する
-- 実行していない項目は `✅` や `PASS` を付けてはならない
-- 推定・論理的判断・「おそらく動く」などの表現は「未検証」と明示する
-- 「再実行で確認可能」は結果として認められない — 実行してから記録する
+- Record the actual command and its output (stdout/stderr)
+- Explicitly state the exit code from kubectl and similar tools
+- Do not mark unexecuted items with checkmarks or `PASS`
+- Estimates, logical inferences, and "probably works" statements must be labeled "unverified"
+- "Can be confirmed by re-running" is not an acceptable result — run it first, then record it
 
-この規約はすべてのスパイクレポートに適用される(遡及含む)。
+This convention applies to all spike reports (retroactively).
 
-### Makefile ターゲット
+### Makefile Targets
 
-各スパイクは `make spike-s<N>` で実行できるターゲットを持つ。exit code で GO(0)/NO-GO(非 0)を表現し、CI でゲートできるようにする。
+Each spike has a `make spike-s<N>` target. GO (0) / NO-GO (non-zero) is expressed via exit code so CI can gate on it.
 
 ## Consequences
 
-- スパイクターゲットが `Package.swift` に残り続けると `swift build` の対象が増えるが、削除規約によって M0 完了後にはクリーンになる
-- `SpikeSupport` は本番コードに依存させない(本番コード → スパイクの逆依存を禁止)
+- Spike targets accumulate in `Package.swift` and increase the `swift build` scope, but the deletion convention keeps things clean after M0 completes
+- `SpikeSupport` must not depend on production code (reverse dependency from production code → spikes is prohibited)

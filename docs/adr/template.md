@@ -1,17 +1,17 @@
-# ADR-NNNN — タイトル
+# ADR-NNNN — Title
 
 - Status: Draft / Accepted / Deprecated / Superseded by ADR-XXXX
 - Date: YYYY-MM-DD
-- Deciders: (担当者・承認者)
+- Deciders: (owner / approver)
 
 ## Context
 
-意思決定の背景・制約・問題設定。
+Background, constraints, and problem statement for the decision.
 
 ## Decision
 
-採択した内容とその根拠。
+The chosen approach and its rationale.
 
 ## Consequences
 
-採択により生まれる効果・トレードオフ・今後の制約。
+Effects, trade-offs, and future constraints introduced by this decision.
