@@ -57,6 +57,10 @@ public actor CSRManager {
     /// cert/key 保存ディレクトリ。
     private let runDir: String
 
+    /// CSR/SAN に追加する DNS 名のリスト(マルチノード時の全ノード名など)。
+    /// ADR-0023 N-12: apiserver が各 kubelet ポートへ TLS 接続する際の証明書検証に使う。
+    private let additionalDNSNames: [String]
+
     // MARK: - Init
 
     public init(
@@ -66,6 +70,7 @@ public actor CSRManager {
         runDir: String,
         expirationSeconds: Int = 86400,
         approvalTimeoutSeconds: Int = 60,
+        additionalDNSNames: [String] = [],
         logger: Logger
     ) {
         self.nodeName = nodeName
@@ -74,6 +79,7 @@ public actor CSRManager {
         self.runDir = runDir
         self.expirationSeconds = expirationSeconds
         self.approvalTimeoutSeconds = approvalTimeoutSeconds
+        self.additionalDNSNames = additionalDNSNames
         self.logger = logger
     }
 
@@ -95,8 +101,12 @@ public actor CSRManager {
     ///
     /// `bootstrap()` の前に holder の初期値として自己署名 cert を使う。
     /// bootstrap 成功後に holder の cert が CSR 署名済みに差し替わる。
-    public static func makeHolder(ip: String) throws -> ServingCertHolder {
-        let (cert, key) = try generateSelfSignedCert(ip: ip)
+    ///
+    /// - Parameters:
+    ///   - ip: 証明書の SAN に含める主 IP アドレス。
+    ///   - additionalDNSNames: 追加する DNS SAN エントリ(マルチノード時の全ノード名など)。
+    public static func makeHolder(ip: String, additionalDNSNames: [String] = []) throws -> ServingCertHolder {
+        let (cert, key) = try generateSelfSignedCert(ip: ip, additionalDNSNames: additionalDNSNames)
         return ServingCertHolder(cert: cert, key: key)
     }
 
@@ -142,7 +152,7 @@ public actor CSRManager {
         let csrName = "kanata-\(nodeName)-\(Int(Date().timeIntervalSince1970))"
 
         // 1. CSR + 秘密鍵を生成
-        let (csrPEM, keyPEM) = try generateCSR(ip: ip, nodeName: nodeName)
+        let (csrPEM, keyPEM) = try generateCSR(ip: ip, nodeName: nodeName, additionalDNSNames: additionalDNSNames)
 
         // 2. CSR を提出
         try await submitCSR(csrName: csrName, csrPEM: csrPEM)
@@ -169,10 +179,23 @@ public actor CSRManager {
     ///
     /// `generateSelfSignedCert` から `-x509` を除き、
     /// `-subj "/O=system:nodes/CN=system:node:<nodeName>"` + SAN を付与。
-    private func generateCSR(ip: String, nodeName: String) throws -> (csrPEM: String, keyPEM: String) {
+    ///
+    /// - Parameters:
+    ///   - ip: 証明書の SAN に含める主 IP アドレス。
+    ///   - nodeName: ノード名。SAN の DNS エントリと CN に使用する。
+    ///   - additionalDNSNames: 追加する DNS SAN エントリ(マルチノード時の他ノード名など)。
+    ///     ADR-0023 N-12: apiserver が各 kubelet ポートへ TLS 接続する際の証明書検証に使う。
+    private func generateCSR(ip: String, nodeName: String, additionalDNSNames: [String] = []) throws -> (csrPEM: String, keyPEM: String) {
         let tmpDir = FileManager.default.temporaryDirectory
         let keyPath = tmpDir.appendingPathComponent("kanata-kubelet-csr-key.pem").path
         let csrPath = tmpDir.appendingPathComponent("kanata-kubelet.csr").path
+
+        // SAN エントリを構築する。nodeName は常に含め、追加 DNS 名を後ろに連結する。
+        var sanParts = ["IP:\(ip)", "IP:127.0.0.1", "DNS:\(nodeName)"]
+        for dns in additionalDNSNames where !dns.isEmpty && dns != nodeName {
+            sanParts.append("DNS:\(dns)")
+        }
+        let san = sanParts.joined(separator: ",")
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
@@ -181,7 +204,7 @@ public actor CSRManager {
             "-keyout", keyPath, "-out", csrPath,
             "-nodes",
             "-subj", "/O=system:nodes/CN=system:node:\(nodeName)",
-            "-addext", "subjectAltName=IP:\(ip),IP:127.0.0.1,DNS:\(nodeName)",
+            "-addext", "subjectAltName=\(san)",
         ]
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice

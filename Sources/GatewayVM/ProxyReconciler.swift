@@ -35,7 +35,9 @@ public actor ProxyReconciler {
 
     // MARK: Dependencies
 
-    private let gatewayControl: any GatewayControl
+    /// nft ルールセット適用先の gateway 群(ADR-0023 D-5 fan-out)。
+    /// シングルノード時は1要素。マルチノード時は N 要素(各ノードの GatewayVM)。
+    private let gatewayControls: [any GatewayControl]
     private let clusterDNS: String   // e.g. "10.96.0.10"
     private let coreDNSIP: String    // e.g. "192.168.210.4" (podSubnet.4)
     private let logger: Logger
@@ -45,12 +47,13 @@ public actor ProxyReconciler {
     /// 前回 applyNftRuleset に渡したルールセット文字列。
     /// 次回 reconcile 時に生成した文字列と一致すれば gRPC exec をスキップする。
     /// 初回は nil → 必ず適用。
+    /// fan-out 先が N 個でも生成するルールセットは全 gateway で同一なのでキャッシュは1つ。
     private var lastAppliedRuleset: String? = nil
 
     // MARK: - init
 
     /// - Parameters:
-    ///   - gatewayControl: nft ルールセットの送信先
+    ///   - gatewayControls: nft ルールセットの送信先 gateway 群。全てに並行 apply する。
     ///   - clusterDNS: クラスタ DNS の ClusterIP (デフォルト: `10.96.0.10`)。
     ///     この IP を clusterIP とする Service には endpoint ベース DNAT を生成せず、
     ///     `coreDNSIP:53` への固定 DNAT を生成する。
@@ -58,12 +61,12 @@ public actor ProxyReconciler {
     ///     clusterDNS 向けの DNAT 先として使う。
     ///   - logger: ロガー
     public init(
-        gatewayControl: any GatewayControl,
+        gatewayControls: [any GatewayControl],
         clusterDNS: String = "10.96.0.10",
         coreDNSIP: String,
         logger: Logger
     ) {
-        self.gatewayControl = gatewayControl
+        self.gatewayControls = gatewayControls
         self.clusterDNS = clusterDNS
         self.coreDNSIP = coreDNSIP
         self.logger = logger
@@ -88,20 +91,44 @@ public actor ProxyReconciler {
         let ruleset = buildNftRuleset(services: services, endpointSlices: endpointSlices)
 
         // 冪等スキップ: 前回と同一ルールセットなら apply を省略する
+        // 全 gateway に同一ルールを push するため、ルールセット文字列1つでキャッシュが成立する。
         if ruleset == lastAppliedRuleset {
             logger.debug("ProxyReconciler: nft ruleset unchanged, skipping apply")
             return
         }
 
-        do {
-            try await gatewayControl.applyNftRuleset(ruleset)
+        // N 個の gateway に並行 apply する(ADR-0023 D-5 fan-out)。
+        // 1つでも失敗したらキャッシュを更新しない(次回 reconcile で全 gateway に再試行する)。
+        let ruleCount = ruleset.components(separatedBy: "\n").count
+        var applyFailed = false
+        await withTaskGroup(of: (String, Error?).self) { group in
+            for gw in gatewayControls {
+                let gwRef = gw
+                group.addTask {
+                    do {
+                        try await gwRef.applyNftRuleset(ruleset)
+                        return ("", nil)
+                    } catch {
+                        return ("\(error)", error)
+                    }
+                }
+            }
+            for await (errMsg, err) in group {
+                if err != nil {
+                    applyFailed = true
+                    logger.error("ProxyReconciler: failed to apply nft ruleset to a gateway",
+                                 metadata: ["error": .string(errMsg)])
+                }
+            }
+        }
+
+        if !applyFailed {
             lastAppliedRuleset = ruleset
-            logger.info("ProxyReconciler: nft ruleset applied",
-                        metadata: ["rules": .stringConvertible(ruleset.components(separatedBy: "\n").count)])
-        } catch {
-            // apply 失敗時はキャッシュを更新しない(次回 reconcile で再試行させる)
-            logger.error("ProxyReconciler: failed to apply nft ruleset",
-                         metadata: ["error": .string("\(error)")])
+            logger.info("ProxyReconciler: nft ruleset applied to all gateways",
+                        metadata: [
+                            "gateways": .stringConvertible(gatewayControls.count),
+                            "rules": .stringConvertible(ruleCount),
+                        ])
         }
     }
 

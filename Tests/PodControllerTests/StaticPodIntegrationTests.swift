@@ -127,6 +127,7 @@ private func makeControllerWithStaticPod(
         rawRestClient: rawClient,
         podRuntime: rt,
         resolver: resolver,
+        nodeNetworkContext: NodeNetworkContext(gatewayIP: "192.168.64.5", gatewayUID: "kanata-gateway-test"),
         staticPodSource: staticPodSource,
         mirrorPodClient: mirrorPodClient,
         logger: Logger(label: "test.static")
@@ -404,6 +405,7 @@ struct StaticPodIntegrationTests {
             rawRestClient: pathClient,
             podRuntime: runtime,
             resolver: resolver,
+            nodeNetworkContext: NodeNetworkContext(gatewayIP: "192.168.64.5", gatewayUID: "kanata-gateway-test"),
             staticPodSource: source,
             logger: Logger(label: "test.mirrorput")
         )
@@ -541,6 +543,7 @@ struct MirrorPodRetryTests {
             rawRestClient: pathClient,
             podRuntime: runtime,
             resolver: resolver,
+            nodeNetworkContext: NodeNetworkContext(gatewayIP: "192.168.64.5", gatewayUID: "kanata-gateway-test"),
             staticPodSource: source,
             mirrorPodClient: mirrorClient,
             logger: Logger(label: "test.retry")
@@ -640,6 +643,7 @@ struct MirrorPodRetryTests {
             rawRestClient: restClient,
             podRuntime: runtime,
             resolver: resolver,
+            nodeNetworkContext: NodeNetworkContext(gatewayIP: "192.168.64.5", gatewayUID: "kanata-gateway-test"),
             staticPodSource: source,
             mirrorPodClient: mirrorClient,
             logger: Logger(label: "test.singleretry")

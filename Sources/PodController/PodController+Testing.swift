@@ -35,7 +35,7 @@ public final class FakePodRuntime: PodRuntime, @unchecked Sendable {
 
     public init() {}
 
-    public func startPod(pod: PodSpec) async throws -> PodRuntimeStatus {
+    public func startPod(pod: PodSpec, nodeContext: NodeNetworkContext) async throws -> PodRuntimeStatus {
         if let err = startError { throw err }
         let status = PodRuntimeStatus(
             podUID: pod.uid,

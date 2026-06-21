@@ -231,6 +231,8 @@ let package = Package(
             dependencies: [
                 "ControlPlane",
                 "KanataCore",
+                .product(name: "Logging", package: "swift-log"),
+                .product(name: "Yams", package: "Yams"),
             ],
             path: "Sources/ClusterManager"
         ),

@@ -31,9 +31,16 @@ import VmnetSupport
 // MARK: - PodRuntimeImpl
 
 public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
-    /// ゲートウェイ擬似 Pod の固定 UID。
-    /// recoverPods / getPodStatus の status 報告から除外するために使う。
+    /// ゲートウェイ擬似 Pod の固定 UID (シングルノード後方互換)。
+    /// マルチノードでは "kanata-gateway-<nodeName>" 形式になるが、
+    /// 単一ノード時の GatewayVM が引き続きこの値を使う。
+    /// recoverPods / getPodStatus の status 報告から除外するために gatewayUIDs に登録する。
     public static let gatewayUID = "kanata-gateway"
+
+    /// 起動中または起動済みの全 gateway VM の UID セット。
+    /// getPodStatus / collectMetrics が gateway エントリを除外するために使う。
+    /// GatewayVM が ensureRunning → startPod を呼ぶ前に registerGatewayUID を呼ぶ。
+    private var gatewayUIDs: Set<String> = []
 
     private let kernelPath: String
     private let artifactsDir: String
@@ -211,17 +218,27 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         exitCallback = callback
     }
 
-    // MARK: - gatewaySocketPath
+    // MARK: - gatewaySocketPath / registerGatewayUID
 
     /// ゲートウェイ擬似 Pod の shim socket パスを返す。
     /// GatewayVM が Exec RPC を直接 UDS に送るために使う。
     /// ゲートウェイ shim が起動済みの場合のみ非 nil。
-    public func gatewaySocketPath() -> String? {
-        guard let entry = runningShims[Self.gatewayUID] else { return nil }
+    ///
+    /// マルチノード対応: uid 引数で任意の gateway UID を指定できる。
+    /// シングルノード後方互換のため uid を省略した場合は `Self.gatewayUID` を使う。
+    public func gatewaySocketPath(uid: String) -> String? {
+        guard let entry = runningShims[uid] else { return nil }
         return entry.socketPath
     }
 
-    /// ゲートウェイ擬似 Pod の IP (.1) が既に割り当て済みかどうかを確認し、
+    /// gateway VM の UID を登録する。
+    /// getPodStatus / collectMetrics が gateway エントリを status 報告から除外するために使う。
+    /// GatewayVM が ensureRunning → startPod を呼ぶ前に呼ぶ。
+    public func registerGatewayUID(_ uid: String) {
+        gatewayUIDs.insert(uid)
+    }
+
+    /// ゲートウェイ擬似 Pod の IP が既に割り当て済みかどうかを確認し、
     /// 未登録なら allocatedIPs に追加して二重払い出しを防ぐ。
     /// GatewayVM が ensureRunning で startPod を呼ぶ前に呼ぶ。
     public func reserveGatewayIP(_ ip: String) {
@@ -247,7 +264,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     // MARK: - startPod
 
-    public func startPod(pod: PodSpec) async throws -> PodRuntimeStatus {
+    public func startPod(pod: PodSpec, nodeContext: NodeNetworkContext) async throws -> PodRuntimeStatus {
         try FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
 
         // 起動中フラグをセット。getPodStatus が "Pending" を返すことで
@@ -267,11 +284,21 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let socketPath = "\(runDir)/\(pod.uid).sock"
         let pidFilePath = "\(runDir)/\(pod.uid).pid"
 
+        // gateway VM かどうかを判定し、適切な gateway IP を選択する。
+        // gateway VM 自身は owner.actualGateway (.1 = vmnet host bridge) を使う。
+        // pod は nodeContext.gatewayIP (自ノードの gateway VM IP) を使う。
+        // これにより pod の Linux default route が自ノードの gateway VM を向き、
+        // nft prerouting の DNAT が正しく適用される (ADR-0005 / N-0 設計)。
+        let isGatewayPod = gatewayUIDs.contains(pod.uid)
+
         logger.info("PodRuntime: starting pod", metadata: [
             "uid": .string(pod.uid),
             "ip": .string(ip),
             "socket": .string(socketPath),
             "mode": .string("in-process"),
+            "is_gateway": .stringConvertible(isGatewayPod),
+            "node_gateway_ip": .string(nodeContext.gatewayIP),
+            "node_gateway_uid": .string(nodeContext.gatewayUID),
         ])
 
         guard #available(macOS 26.0, *) else {
@@ -284,7 +311,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let bootTime: Date
         do {
             (service, serverTask, bootTime) = try await bootInProcess(
-                uid: pod.uid, pod: pod, assignedIP: ip, socketPath: socketPath
+                uid: pod.uid, pod: pod, assignedIP: ip, socketPath: socketPath,
+                nodeContext: nodeContext, isGatewayPod: isGatewayPod
             )
         } catch {
             startingPods.remove(pod.uid)
@@ -303,7 +331,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             bootTime: bootTime,
             pod: pod,
             inProcessService: InProcessServiceBox(service),
-            serverTask: serverTask
+            serverTask: serverTask,
+            nodeContext: nodeContext
         )
         runningShims[pod.uid] = entry
         startingPods.remove(pod.uid)
@@ -503,6 +532,16 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         return []
     }
 
+    // MARK: - findPodUID
+
+    /// 指定コンテナ名を含む起動中 pod の UID を返す。
+    /// APIServerProxy が exec-based tunnel で apiserver pod を特定するために使う。
+    public func findPodUID(containerName: String) -> String? {
+        runningShims.values.first { entry in
+            entry.pod.containers.contains { $0.name == containerName }
+        }?.uid
+    }
+
     // MARK: - M23 Stage B: in-process pod 起動
 
     /// in-process モードで 1 pod の VM を起動する。
@@ -510,12 +549,28 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     /// - socketPath 上に Exec loopback gRPC server を立てる (GatewayVM / KubeletServer の Exec 経路温存)
     /// - createPodCore を直接 await 呼びして VM をブート
     /// 戻り値: (service, serverTask, bootTime)
+    ///
+    /// gateway IP の選択規則 (ADR-0005 / N-0):
+    ///   isGatewayPod=true  → owner.actualGateway (.1 = vmnet host bridge)
+    ///                         gateway VM 自身が default route を .1 に向けることで
+    ///                         インターネット egress が macOS vmnet NAT を経由する。
+    ///   isGatewayPod=false → nodeContext.gatewayIP (自ノードの gateway VM IP)
+    ///                         pod VM の Linux default route が gateway VM を向き、
+    ///                         ClusterIP 宛パケットが gateway VM の nft prerouting DNAT に当たる。
     @available(macOS 26.0, *)
     private func bootInProcess(
-        uid: String, pod: PodSpec, assignedIP: String, socketPath: String
+        uid: String, pod: PodSpec, assignedIP: String, socketPath: String,
+        nodeContext: NodeNetworkContext, isGatewayPod: Bool
     ) async throws -> (PodHost.PodShimService, Task<Void, Never>, Date) {
         let owner = try ensureNetworkOwner()
         let refBox = owner.makeRefBox()
+
+        // gateway IP 選択:
+        //   gateway VM 自身 / useHostGateway=true (CP 静的 Pod) → host bridge (.1)
+        //   それ以外の pod → 自ノード gateway VM IP
+        // CP 静的 Pod が host bridge を使うことで vmnet DHCP が MAC→IP を正しく登録し、
+        // ホスト (APIServerProxy 等) から直接 ARP/TCP アクセスできるようになる。
+        let vmnetGateway = (isGatewayPod || nodeContext.useHostGateway) ? owner.actualGateway : nodeContext.gatewayIP
 
         // onPodExited: VM 内 app コンテナが全終了 (自然終了/crash) したとき呼ばれる。
         // 明示停止 (stoppingPods) でなければ exitCallback 経由で reconcile → restart 判定に回す。
@@ -527,7 +582,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             injectedVmnetSource: .injected(
                 ref: refBox,
                 subnet: owner.actualSubnet,
-                gateway: owner.actualGateway
+                gateway: vmnetGateway
             ),
             inProcess: true,
             onPodExited: { code in
@@ -1176,7 +1231,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 assignedIP: ip, bootTime: entry.bootTime, pod: pod,
                 restartCount: restartCount, backoffSeconds: entry.backoffSeconds,
                 backoffDeadline: Date().addingTimeInterval(entry.backoffSeconds),
-                lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt
+                lastExitCode: entry.lastExitCode, lastFinishedAt: entry.lastFinishedAt,
+                nodeContext: entry.nodeContext
             )
             runningShims[uid] = retryEntry
         }
@@ -1187,12 +1243,17 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             return
         }
 
+        // nodeContext を引き継ぐ。再起動時もノード文脈(gateway IP/UID)は変わらない。
+        let nodeContext = entry.nodeContext
+        let isGatewayPod = gatewayUIDs.contains(uid)
+
         let service: PodHost.PodShimService
         let serverTask: Task<Void, Never>
         let bootTime: Date
         do {
             (service, serverTask, bootTime) = try await bootInProcess(
-                uid: uid, pod: pod, assignedIP: ip, socketPath: socketPath
+                uid: uid, pod: pod, assignedIP: ip, socketPath: socketPath,
+                nodeContext: nodeContext, isGatewayPod: isGatewayPod
             )
         } catch {
             restoreRetryEntry(reason: "boot: \(error)")
@@ -1217,7 +1278,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             backoffSeconds: entry.backoffSeconds,
             backoffDeadline: entry.backoffDeadline,
             lastExitCode: entry.lastExitCode,
-            lastFinishedAt: entry.lastFinishedAt
+            lastFinishedAt: entry.lastFinishedAt,
+            nodeContext: nodeContext
         )
         runningShims[uid] = newEntry
 
@@ -1254,6 +1316,10 @@ struct ShimEntry: Sendable {
     var lastExitCode: Int32?
     /// 前インスタンスの終了時刻。K8s lastState.terminated.finishedAt に対応。
     var lastFinishedAt: Date?
+    /// このエントリが属するノードの gateway 文脈。
+    /// startPod に渡された NodeNetworkContext をそのまま保持する。
+    /// 再起動時に bootInProcess へ引き継ぐ。
+    var nodeContext: NodeNetworkContext
 
     init(
         uid: String,
@@ -1268,7 +1334,8 @@ struct ShimEntry: Sendable {
         backoffSeconds: Double = 10.0,
         backoffDeadline: Date? = nil,
         lastExitCode: Int32? = nil,
-        lastFinishedAt: Date? = nil
+        lastFinishedAt: Date? = nil,
+        nodeContext: NodeNetworkContext = NodeNetworkContext(gatewayIP: "", gatewayUID: "")
     ) {
         self.uid = uid
         self.socketPath = socketPath
@@ -1283,6 +1350,7 @@ struct ShimEntry: Sendable {
         self.backoffDeadline = backoffDeadline
         self.lastExitCode = lastExitCode
         self.lastFinishedAt = lastFinishedAt
+        self.nodeContext = nodeContext
     }
 
     /// in-process サービスが生存しているかを確認する。サービスが stopped でなければ生存とみなす。
@@ -1321,7 +1389,7 @@ extension PodRuntimeImpl: MetricsProvider {
     /// gateway UID と停止済み shim は対象外。
     public func collectMetrics() async -> NodeMetricsSnapshot {
         let entries = runningShims.values.filter { entry in
-            entry.uid != Self.gatewayUID && entry.isAlive
+            !gatewayUIDs.contains(entry.uid) && entry.isAlive
         }
         let timestamp = Date()
 

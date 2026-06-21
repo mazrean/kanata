@@ -8,6 +8,7 @@
         gc-artifacts \
         kind-up kind-down \
         e2e-m23 e2e-m23-census \
+        e2e-multinode \
         test clean distclean \
         release sign-release generate-version
 
@@ -479,6 +480,31 @@ e2e-m23: build
 e2e-m23-census: build spike-m23-census-build
 	@echo "==> e2e-m23-census: census 込みで M23 受け入れテスト実行"
 	KANATA_E2E_HARDWARE=1 CENSUS_BIN=$(M23_BIN) bash e2e/e2e-m23-multicluster-vmnet.sh
+
+# ---------------------------------------------------------------------------
+# e2e-multinode — ADR-0023 N-15: マルチノード受け入れテスト
+#
+# 検証ゲート:
+#   T1: create cluster --config 3node.yaml → control-plane + worker×2 の 3 Node Ready
+#   T2: 各 worker に nodeSelector で pod をスケジュール → Running、logs/exec 通過
+#   T3: ノード跨ぎ pod-to-pod 通信 PASS
+#   T4: ClusterIP Service が各ノードの pod から解決・到達
+#   T5: --config 省略時 1 ノード後方互換 + 既存 CP Running
+#
+# 前提:
+#   - make build 済み + entitlement 署名済み kanata バイナリ
+#   - KANATA_E2E_HARDWARE=1 (VM + launchd 実機必須)
+#
+# 環境変数:
+#   KANATA_E2E_HARDWARE=1   必須
+#   CP_BOOT_TIMEOUT         (任意) create cluster timeout 秒 (デフォルト 300)
+#   POD_READY_TIMEOUT       (任意) pod Running 待機 timeout 秒 (デフォルト 120)
+#   CLUSTER_NAME            (任意) テスト用クラスタ名 (デフォルト multinode-e2e)
+#   COMPAT_CLUSTER          (任意) 後方互換テスト用クラスタ名 (デフォルト compat-e2e)
+# ---------------------------------------------------------------------------
+e2e-multinode: build
+	@echo "==> e2e-multinode: ADR-0023 マルチノード受け入れテスト (実機必須)"
+	KANATA_E2E_HARDWARE=1 bash e2e/e2e-multinode.sh
 
 # ---------------------------------------------------------------------------
 # gc-artifacts — オフライン rootfs .img 一掃 (clean/distclean の中間)

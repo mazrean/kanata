@@ -2,6 +2,7 @@
 //
 // kanata create cluster <name> [flags]
 // ADR-0021 §C-2: クラスタ作成サブコマンド。
+// ADR-0023 N-11: --config <yaml> でマルチノードクラスタを宣言できるよう拡張。
 
 import ArgumentParser
 import ClusterManager
@@ -21,6 +22,11 @@ struct CreateCluster: AsyncParsableCommand {
 
     @Argument(help: "Cluster name ([a-z0-9-], max 63 chars).")
     var name: String
+
+    /// kind 互換 YAML 設定ファイル。省略時は 1 ノード(ホスト control-plane のみ)。
+    /// ADR-0023 D-2: kind: Cluster / nodes[].role: control-plane|worker を受理する。
+    @Option(name: .customLong("config"), help: "Path to a kind-compatible cluster config YAML (optional). Omit for single-node (host control-plane only).")
+    var configPath: String = ""
 
     /// Pod サブネット。省略時は SubnetAllocator が 192.168.100.0〜199.0 から自動割当。
     @Option(help: "Pod subnet base (default: auto-allocate from 192.168.100.0/24 range).")
@@ -84,7 +90,32 @@ struct CreateCluster: AsyncParsableCommand {
             throw ValidationError("cluster '\(name)' already exists")
         }
 
-        // 3. サブネット確定
+        // 3. --config YAML パース → ClusterConfig (hasControlPlane + workerCount)
+        //    省略時は 1 ノード(ホスト control-plane のみ)とみなす(後方互換)。
+        let clusterConfig: ClusterConfig
+        if !configPath.isEmpty {
+            let yamlContent: String
+            do {
+                yamlContent = try String(contentsOfFile: configPath, encoding: .utf8)
+            } catch {
+                throw ValidationError("failed to read config file '\(configPath)': \(error)")
+            }
+            let parser = ClusterConfigParser(logger: logger)
+            do {
+                clusterConfig = try parser.parse(yamlContent)
+            } catch {
+                throw ValidationError("invalid cluster config '\(configPath)': \(error)")
+            }
+        } else {
+            // --config 省略 = 1 ノード(後方互換)
+            clusterConfig = ClusterConfig(hasControlPlane: true, workerCount: 0)
+        }
+
+        // config から論理ノード数を決定する。
+        // control-plane は常に 1 件(ホストノード)。worker は workerCount 件。
+        let totalNodeCount = 1 + clusterConfig.workerCount
+
+        // 4. サブネット確定
         let subnet: String
         if !podSubnet.isEmpty {
             subnet = podSubnet
@@ -100,29 +131,68 @@ struct CreateCluster: AsyncParsableCommand {
             )
         }
 
-        // 4. kubelet ポート確定
+        // 5. kubelet ポート帯確定
+        //    マルチノードでは totalNodeCount 個の連続ポートが必要(base〜base+nodeCount-1)。
+        //    ADR-0023 D-3: control-plane=base, worker1=base+1, worker2=base+2, …
         let resolvedKubeletPort: Int
         if kubeletPort != 0 {
-            // 明示指定: OS レベルで既に占有されていないか確認する。
-            // 旧シングルトン io.kanata.kanata が :10250 を掴んでいると
-            // ここで早期に失敗し、意味のあるエラーを出せる。
-            guard KubeletPortAllocator.isPortAvailable(kubeletPort) else {
-                throw ValidationError(
-                    "kubelet port \(kubeletPort) is already in use by another process "
-                    + "(possibly a legacy `io.kanata.kanata` singleton holding :\(kubeletPort)). "
-                    + "Free it (see docs/user/troubleshooting.md) or choose a different --kubelet-port."
-                )
+            // 明示指定: 帯内の全ポートが OS レベルで空いているか確認する。
+            for offset in 0..<totalNodeCount {
+                let port = kubeletPort + offset
+                guard KubeletPortAllocator.isPortAvailable(port) else {
+                    throw ValidationError(
+                        "kubelet port \(port) (base=\(kubeletPort) + offset \(offset)) is already in use. "
+                        + "Free it (see docs/user/troubleshooting.md) or choose a different --kubelet-port."
+                    )
+                }
             }
             resolvedKubeletPort = kubeletPort
         } else {
             let existing = try await registry.list()
             let usedPorts = Set(existing.map(\.kubeletPort))
-            // allocate は OS レベルの bind probe で実占有も回避する(porter 実装)。
-            // 旧シングルトンが :10250 を掴んでいる場合も自動的にスキップされる。
-            resolvedKubeletPort = try KubeletPortAllocator.allocate(usedPorts: usedPorts)
+            // usedNodeCounts: 各クラスタの base → nodeCount の辞書
+            let usedNodeCounts: [Int: Int] = existing.reduce(into: [:]) { dict, desc in
+                dict[desc.kubeletPort] = desc.nodes.count
+            }
+            if totalNodeCount == 1 {
+                // 単一ノード: 既存の allocate でポートを 1 個割当(後方互換)
+                resolvedKubeletPort = try KubeletPortAllocator.allocate(usedPorts: usedPorts)
+            } else {
+                // マルチノード: allocateBand で連続ポート帯を確保
+                resolvedKubeletPort = try KubeletPortAllocator.allocateBand(
+                    usedPorts: usedPorts,
+                    usedNodeCounts: usedNodeCounts,
+                    count: totalNodeCount
+                )
+            }
         }
 
-        // 5. ClusterDescriptor 構築 + 永続化 (status: .creating)
+        // 5b. NodeDescriptor 配列を構築する (ADR-0023 D-3 / D-7)
+        //    - control-plane (ホスト): name=nodeName, role=.controlPlane, port=base, gateway=subnet.5
+        //    - worker i (1-indexed): name=<cluster>-worker[i], role=.worker, port=base+i, gateway=subnet.(5+i)
+        let subnetPrefix = subnet.split(separator: ".").prefix(3).map(String.init).joined(separator: ".")
+        var nodeDescriptors: [NodeDescriptor] = []
+
+        // control-plane ノード
+        nodeDescriptors.append(NodeDescriptor(
+            name: nodeName,
+            role: .controlPlane,
+            kubeletPort: resolvedKubeletPort,
+            gatewayIP: "\(subnetPrefix).5"
+        ))
+
+        // worker ノード
+        for i in 1...max(1, clusterConfig.workerCount) where i <= clusterConfig.workerCount {
+            let workerName = i == 1 ? "\(name)-worker" : "\(name)-worker\(i)"
+            nodeDescriptors.append(NodeDescriptor(
+                name: workerName,
+                role: .worker,
+                kubeletPort: resolvedKubeletPort + i,
+                gatewayIP: "\(subnetPrefix).\(5 + i)"
+            ))
+        }
+
+        // 6a. ClusterDescriptor 構築 + 永続化 (status: .creating)
         var descriptor = ClusterDescriptor(
             name: name,
             subnet: subnet,
@@ -131,7 +201,8 @@ struct CreateCluster: AsyncParsableCommand {
             nodeLabel: paths.nodeLabel,
             stateDir: paths.stateDir,
             createdAt: Date(),
-            status: .creating
+            status: .creating,
+            nodes: nodeDescriptors
         )
         try await registry.add(descriptor)
 
@@ -226,13 +297,14 @@ struct CreateCluster: AsyncParsableCommand {
             logger: logger
         )
 
-        // 12. admin.kubeconfig 生成(server は 127.0.0.1 固定: AdminKubeconfig.swift で解決)
+        // 12. admin.kubeconfig 生成(server は 127.0.0.1:<per-cluster proxy port>)
         try AdminKubeconfig.generate(
             pkiDir: paths.pkiDir,
             outPath: paths.adminKubeconfigPath,
             clusterName: paths.kubeClusterName,
             contextName: paths.contextName,
             userName: paths.kubeUserName,
+            serverPort: descriptor.apiserverProxyPort,
             logger: logger
         )
 
@@ -389,6 +461,12 @@ private func waitForControlPlane(
                     print("  ✓ \(component)")
                 case .progress(let ready, let total):
                     _ = (ready, total) // 現在は componentReady で個別表示しているため省略
+                case .serviceAccountWaiting(let attempt):
+                    if attempt == 1 || attempt % 5 == 0 {
+                        print("  Waiting for default ServiceAccount... (attempt \(attempt))")
+                    }
+                case .defaultServiceAccountReady:
+                    print("  ✓ default ServiceAccount ready")
                 }
             }
             return (r, nil)

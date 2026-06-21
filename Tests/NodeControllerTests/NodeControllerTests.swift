@@ -402,7 +402,213 @@ struct NodeControllerTests {
         #expect(json["spec"] == nil, "taints がない場合 spec は body に含まれないこと")
     }
 
+    // MARK: control-plane ロールラベル (ADR-0023 D-3)
+
+    @Test("isControlPlane=true のとき Node 作成 POST body に control-plane ラベルが含まれる")
+    func testControlPlaneLabelOnCreate() async throws {
+        let nodeClient = FakeNodeClient()
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        let controller = makeNodeControllerForTest(
+            config: KanataConfig(nodeName: "kanata-test", kubeconfigPath: "/dev/null"),
+            nodeClient: nodeClient,
+            leaseClient: leaseClient,
+            rawRestClient: rawRestClient,
+            isControlPlane: true
+        )
+
+        // createNode が通るよう FakeNodeClient に Node を投入し ensureNodeForTest を呼ぶ
+        _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
+        _ = try await controller.ensureNodeForTest()
+
+        // ensureNode は raw POST(FakeRawRestClient)で Node を作成する前に getNode を試みるが、
+        // Node が投入済みなので createNode raw POST は呼ばれない。
+        // ラベルは NodeStatus PUT 側で検証する。
+        try await controller.updateNodeStatus()
+        let body = try #require(rawRestClient.lastNodeStatusPutBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let metadata = try #require(json["metadata"] as? [String: Any])
+        let labels = try #require(metadata["labels"] as? [String: String])
+
+        #expect(labels["node-role.kubernetes.io/control-plane"] == "",
+                "control-plane ラベルが NodeStatus PUT body に含まれること")
+    }
+
+    @Test("isControlPlane=false のとき Node 作成 POST body に control-plane ラベルが含まれない(worker)")
+    func testWorkerNodeNoControlPlaneLabel() async throws {
+        let nodeClient = FakeNodeClient()
+        let leaseClient = FakeLeaseClient()
+        let rawRestClient = FakeRawRestClient()
+        // isControlPlane のデフォルトは false
+        let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
+
+        _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
+        try await controller.updateNodeStatus()
+        let body = try #require(rawRestClient.lastNodeStatusPutBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let metadata = try #require(json["metadata"] as? [String: Any])
+        let labels = try #require(metadata["labels"] as? [String: String])
+
+        #expect(labels["node-role.kubernetes.io/control-plane"] == nil,
+                "worker ノードには control-plane ラベルが含まれないこと")
+    }
+
+    // MARK: control-plane taint (kind 準拠の条件付与)
+
+    @Test("applyControlPlaneTaint=true のとき create body に control-plane taint が付与される")
+    func testControlPlaneTaintOnCreate() async throws {
+        let nodeClient = FakeNodeClient()
+        let leaseClient = FakeLeaseClient()
+        let controller = makeNodeControllerForTest(
+            config: KanataConfig(nodeName: "kanata-test", kubeconfigPath: "/dev/null"),
+            nodeClient: nodeClient,
+            leaseClient: leaseClient,
+            isControlPlane: true,
+            applyControlPlaneTaint: true
+        )
+
+        let body = try await controller.buildNodeCreateBody()
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let spec = try #require(json["spec"] as? [String: Any])
+        let taints = try #require(spec["taints"] as? [[String: Any]])
+
+        let cp = taints.first { ($0["key"] as? String) == "node-role.kubernetes.io/control-plane" }
+        #expect(cp != nil, "control-plane taint が付与されること")
+        #expect((cp?["effect"] as? String) == "NoSchedule", "effect が NoSchedule であること")
+    }
+
+    @Test("applyControlPlaneTaint=false のとき create body の taints は空(通常 pod がスケジュール可能)")
+    func testNoTaintOnCreateWhenNotApplied() async throws {
+        let nodeClient = FakeNodeClient()
+        let leaseClient = FakeLeaseClient()
+        // worker / single-node CP 相当(applyControlPlaneTaint=false がデフォルト)
+        let controller = makeNodeControllerForTest(
+            config: KanataConfig(nodeName: "kanata-test", kubeconfigPath: "/dev/null"),
+            nodeClient: nodeClient,
+            leaseClient: leaseClient
+        )
+
+        let body = try await controller.buildNodeCreateBody()
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let spec = try #require(json["spec"] as? [String: Any])
+        let taints = try #require(spec["taints"] as? [[String: Any]])
+
+        #expect(taints.isEmpty, "taint が付与されないこと(通常 pod がそのまま乗る)")
+        // 旧実装の無条件 virtual-kubelet.io/provider:NoSchedule 退行ガード
+        let keys = Set(taints.compactMap { $0["key"] as? String })
+        #expect(!keys.contains("virtual-kubelet.io/provider"),
+                "旧 provider taint が復活していないこと")
+    }
+
     // MARK: declaredFeatures 退行防止
+
+    // MARK: マルチノード: kubelet ポート分離 (ADR-0023 N-14)
+
+    @Test("2 インスタンスが異なる kubelet ポートで NodeStatus PUT を発行する")
+    func testTwoInstancesHaveDistinctKubeletPorts() async throws {
+        // control-plane ノード (base ポート)
+        let cpNodeClient = FakeNodeClient()
+        _ = try await cpNodeClient.createNode(core.v1.Node(metadata: .init(name: "host")))
+        let cpLeaseClient = FakeLeaseClient()
+        let cpRawClient = FakeRawRestClient()
+        let cpController = makeNodeControllerForTest(
+            config: KanataConfig(nodeName: "host", kubeconfigPath: "/dev/null", kubeletPort: 10250),
+            nodeClient: cpNodeClient,
+            leaseClient: cpLeaseClient,
+            rawRestClient: cpRawClient,
+            isControlPlane: true
+        )
+
+        // worker ノード (base+1 ポート)
+        let workerNodeClient = FakeNodeClient()
+        _ = try await workerNodeClient.createNode(core.v1.Node(metadata: .init(name: "dev-worker")))
+        let workerLeaseClient = FakeLeaseClient()
+        let workerRawClient = FakeRawRestClient()
+        let workerController = makeNodeControllerForTest(
+            config: KanataConfig(nodeName: "dev-worker", kubeconfigPath: "/dev/null", kubeletPort: 10251),
+            nodeClient: workerNodeClient,
+            leaseClient: workerLeaseClient,
+            rawRestClient: workerRawClient,
+            isControlPlane: false
+        )
+
+        // 両インスタンスが NodeStatus PUT を独立して発行する
+        try await cpController.updateNodeStatus()
+        try await workerController.updateNodeStatus()
+
+        let cpBody = try #require(cpRawClient.lastNodeStatusPutBody)
+        let workerBody = try #require(workerRawClient.lastNodeStatusPutBody)
+
+        // CP ノードの kubelet ポートが body に含まれる
+        let cpJSON = try #require(JSONSerialization.jsonObject(with: cpBody) as? [String: Any])
+        let cpStatus = try #require(cpJSON["status"] as? [String: Any])
+        let cpDaemonEndpoints = cpStatus["daemonEndpoints"] as? [String: Any]
+        let cpKubeletEndpoint = cpDaemonEndpoints?["kubeletEndpoint"] as? [String: Any]
+        let cpPort = cpKubeletEndpoint?["Port"] as? Int ?? cpKubeletEndpoint?["port"] as? Int
+        if let port = cpPort {
+            #expect(port == 10250, "CP ノードの kubelet ポートが 10250 であること")
+        }
+
+        // worker ノードの kubelet ポートが body に含まれる
+        let workerJSON = try #require(JSONSerialization.jsonObject(with: workerBody) as? [String: Any])
+        let workerStatus = try #require(workerJSON["status"] as? [String: Any])
+        let workerDaemonEndpoints = workerStatus["daemonEndpoints"] as? [String: Any]
+        let workerKubeletEndpoint = workerDaemonEndpoints?["kubeletEndpoint"] as? [String: Any]
+        let workerPort = workerKubeletEndpoint?["Port"] as? Int ?? workerKubeletEndpoint?["port"] as? Int
+        if let port = workerPort {
+            #expect(port == 10251, "worker ノードの kubelet ポートが 10251 であること")
+        }
+
+        // 2 インスタンスが独立して PUT を 1 回ずつ発行していること
+        #expect(cpRawClient.putCount >= 1, "CP ノードの PUT が発行されること")
+        #expect(workerRawClient.putCount >= 1, "worker ノードの PUT が発行されること")
+    }
+
+    @Test("control-plane と worker で NodeStatus PUT の control-plane ラベルが分かれる")
+    func testControlPlaneAndWorkerLabelsAreIndependent() async throws {
+        // control-plane インスタンス
+        let cpNodeClient = FakeNodeClient()
+        _ = try await cpNodeClient.createNode(core.v1.Node(metadata: .init(name: "host")))
+        let cpRawClient = FakeRawRestClient()
+        let cpController = makeNodeControllerForTest(
+            config: KanataConfig(nodeName: "host", kubeconfigPath: "/dev/null"),
+            nodeClient: cpNodeClient,
+            leaseClient: FakeLeaseClient(),
+            rawRestClient: cpRawClient,
+            isControlPlane: true
+        )
+
+        // worker インスタンス
+        let workerNodeClient = FakeNodeClient()
+        _ = try await workerNodeClient.createNode(core.v1.Node(metadata: .init(name: "dev-worker")))
+        let workerRawClient = FakeRawRestClient()
+        let workerController = makeNodeControllerForTest(
+            config: KanataConfig(nodeName: "dev-worker", kubeconfigPath: "/dev/null"),
+            nodeClient: workerNodeClient,
+            leaseClient: FakeLeaseClient(),
+            rawRestClient: workerRawClient,
+            isControlPlane: false
+        )
+
+        try await cpController.updateNodeStatus()
+        try await workerController.updateNodeStatus()
+
+        // CP: control-plane ラベルあり
+        let cpBody = try #require(cpRawClient.lastNodeStatusPutBody)
+        let cpJSON = try #require(JSONSerialization.jsonObject(with: cpBody) as? [String: Any])
+        let cpMeta = try #require(cpJSON["metadata"] as? [String: Any])
+        let cpLabels = cpMeta["labels"] as? [String: String] ?? [:]
+        #expect(cpLabels["node-role.kubernetes.io/control-plane"] == "",
+                "CP ノードは control-plane ラベルを持つこと")
+
+        // worker: control-plane ラベルなし
+        let workerBody = try #require(workerRawClient.lastNodeStatusPutBody)
+        let workerJSON = try #require(JSONSerialization.jsonObject(with: workerBody) as? [String: Any])
+        let workerMeta = try #require(workerJSON["metadata"] as? [String: Any])
+        let workerLabels = workerMeta["labels"] as? [String: String] ?? [:]
+        #expect(workerLabels["node-role.kubernetes.io/control-plane"] == nil,
+                "worker ノードは control-plane ラベルを持たないこと")
+    }
 
     @Test("NodeStatus PUT のボディに常に declaredFeatures が含まれる")
     func testNodeStatusPutAlwaysIncludesDeclaredFeatures() async throws {

@@ -67,6 +67,18 @@ public actor NodeController {
     private let rawRestClient: any RawRestClient
     private let logger: Logger
 
+    /// ノードが control-plane ロールかどうか。
+    /// true のとき `node-role.kubernetes.io/control-plane: ""` ラベルを付与する。
+    /// ADR-0023 D-1/D-3: worker ノードは false。
+    private let isControlPlane: Bool
+
+    /// control-plane taint (`node-role.kubernetes.io/control-plane:NoSchedule`) を
+    /// Node に付与するか。kind 準拠: worker が存在するクラスタの control-plane ノードでのみ true。
+    /// single-node(CP のみ)クラスタでは false にし、kind 同様 taint を外すことで
+    /// toleration を持たない通常 pod も CP ノードへスケジュール可能にする。
+    /// worker ノードには元々 taint を付けない(通常 pod がそのまま乗る)。
+    private let applyControlPlaneTaint: Bool
+
     /// Lease の namespace (Kubernetes 規約固定)
     private let leaseNamespace = "kube-node-lease"
     /// Lease を renew する間隔
@@ -75,18 +87,29 @@ public actor NodeController {
     private let leaseDurationSeconds: Int32 = 40
 
     /// 本番用イニシャライザ。rawRestClient は必須。
+    ///
+    /// - Parameters:
+    ///   - isControlPlane: `true` のとき `node-role.kubernetes.io/control-plane: ""`
+    ///     ラベルを Node に付与する (ADR-0023 D-3)。デフォルトは `false`(後方互換)。
     public init(
         config: KanataConfig,
         nodeClient: any K8sNodeClient,
         leaseClient: any K8sLeaseClient,
         rawRestClient: any RawRestClient,
-        logger: Logger
+        logger: Logger,
+        isControlPlane: Bool = false,
+        applyControlPlaneTaint: Bool = false
     ) {
         self.config = config
         self.nodeClient = nodeClient
         self.leaseClient = leaseClient
         self.rawRestClient = rawRestClient
-        self.logger = logger
+        // Logger に nodeName を付与してノード間のログを分離する (ADR-0023 D-4)。
+        var nodeLogger = logger
+        nodeLogger[metadataKey: "node"] = .string(config.nodeName)
+        self.logger = nodeLogger
+        self.isControlPlane = isControlPlane
+        self.applyControlPlaneTaint = applyControlPlaneTaint
     }
 
     // MARK: - Public API
@@ -102,7 +125,9 @@ public actor NodeController {
     public func start() async throws {
         logger.info("NodeController starting", metadata: ["node": .string(config.nodeName)])
 
-        let tolerant = config.staticPodPath != nil
+        // kanata は常に同一プロセス内で CP(apiserver/etcd 静的 pod)を起動するため、
+        // worker ノードを含む全 NodeController が apiserver 就緒まで待機する必要がある。
+        let tolerant = true
 
         let node: core.v1.Node
         if tolerant {
@@ -200,26 +225,45 @@ public actor NodeController {
 
     /// Node 作成用 raw JSON ボディを組み立てる。
     /// labels / taint / spec を含む完全な Node オブジェクトを送る。
-    private func buildNodeCreateBody() throws -> Data {
+    ///
+    /// control-plane ノード (`isControlPlane=true`) の場合は
+    /// `node-role.kubernetes.io/control-plane: ""` ラベルを追加する (ADR-0023 D-3)。
+    /// taint は `applyControlPlaneTaint` のときだけ付与する(下記参照)。
+    /// `internal`(`private` から緩和): @testable import で create body の taint を直接検証するため。
+    func buildNodeCreateBody() throws -> Data {
+        var labels: [String: String] = [
+            "kubernetes.io/os": "linux",
+            "kubernetes.io/arch": "arm64",
+            "type": "virtual-kubelet",
+        ]
+        if isControlPlane {
+            // control-plane ロールラベル。空文字が Kubernetes の慣例。
+            labels["node-role.kubernetes.io/control-plane"] = ""
+        }
+        // taint 方針 (kind/kubeadm 準拠、ADR-0023):
+        //   - worker ノード: taint なし → toleration を持たない通常 pod がそのまま乗る。
+        //   - control-plane ノード: worker が存在するクラスタでのみ
+        //     node-role.kubernetes.io/control-plane:NoSchedule を付与する。
+        //     single-node(CP のみ)クラスタでは kind 同様 taint を外し、
+        //     通常 pod も CP ノードへスケジュール可能にする(applyControlPlaneTaint で制御)。
+        // 旧実装は全ノードに virtual-kubelet.io/provider:NoSchedule を無条件付与しており、
+        // 純 kanata クラスタ(M24)で通常 pod が一切スケジュールできない不具合があった。
+        var taints: [[String: String]] = []
+        if applyControlPlaneTaint {
+            taints.append([
+                "effect": "NoSchedule",
+                "key": "node-role.kubernetes.io/control-plane",
+            ])
+        }
         let body: [String: Any] = [
             "apiVersion": "v1",
             "kind": "Node",
             "metadata": [
                 "name": config.nodeName,
-                "labels": [
-                    "kubernetes.io/os": "linux",
-                    "kubernetes.io/arch": "arm64",
-                    "type": "virtual-kubelet",
-                ] as [String: String],
+                "labels": labels,
             ] as [String: Any],
             "spec": [
-                "taints": [
-                    [
-                        "effect": "NoSchedule",
-                        "key": "virtual-kubelet.io/provider",
-                        "value": "containerization",
-                    ] as [String: String],
-                ] as [[String: String]],
+                "taints": taints,
             ] as [String: Any],
         ]
         return try JSONSerialization.data(withJSONObject: body)
@@ -408,15 +452,23 @@ public actor NodeController {
             "name": config.nodeName,
             "resourceVersion": resourceVersion,
         ]
-        if let labels = node.metadata?.labels, !labels.isEmpty {
+        if var labels = node.metadata?.labels, !labels.isEmpty {
+            // 既存 Node の labels を引き継ぎつつ、control-plane ラベルが欠落していれば補完する。
+            if isControlPlane {
+                labels["node-role.kubernetes.io/control-plane"] = ""
+            }
             metadata["labels"] = labels as [String: String]
         } else {
-            // Node に labels がない場合でも kanata の既定 labels を付与する。
-            metadata["labels"] = [
+            // Node に labels がない場合でも kanata の既定 labels を付与する (ADR-0023 D-3)。
+            var defaultLabels: [String: String] = [
                 "kubernetes.io/os": "linux",
                 "kubernetes.io/arch": "arm64",
                 "type": "virtual-kubelet",
-            ] as [String: String]
+            ]
+            if isControlPlane {
+                defaultLabels["node-role.kubernetes.io/control-plane"] = ""
+            }
+            metadata["labels"] = defaultLabels
         }
 
         // NodeRestriction 有効時、spec.taints を body に含めないと

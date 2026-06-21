@@ -103,14 +103,20 @@ final class PathRoutedHealthClient: RawRestClient, @unchecked Sendable {
     /// nil の場合は常に error をスロー(大 LIST 失敗シミュレーション)。
     private var listPodsResponses: [Response]?
 
+    /// /serviceaccounts/ GET 用シーケンス応答(Phase C)。
+    /// デフォルトは常に 200(default SA は既存)で、既存の happy-path テストを通す。
+    private var serviceAccountResponses: [Response]
+
     init(
         healthResponses: [Response],
         podResponders: [String: [Response]],
-        listPodsResponses: [Response]? = nil
+        listPodsResponses: [Response]? = nil,
+        serviceAccountResponses: [Response] = [.http(statusCode: 200, body: nil)]
     ) {
         self.healthResponses = healthResponses
         self.podResponders = podResponders
         self.listPodsResponses = listPodsResponses
+        self.serviceAccountResponses = serviceAccountResponses
     }
 
     private func nextHealth() -> Response {
@@ -156,6 +162,14 @@ final class PathRoutedHealthClient: RawRestClient, @unchecked Sendable {
         return r
     }
 
+    private func nextServiceAccount() -> Response {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !serviceAccountResponses.isEmpty else { return .http(statusCode: 200, body: nil) }
+        if serviceAccountResponses.count == 1 { return serviceAccountResponses[0] }
+        return serviceAccountResponses.removeFirst()
+    }
+
     func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
         let response: Response
         if path == "/readyz" || path == "/livez" {
@@ -165,6 +179,8 @@ final class PathRoutedHealthClient: RawRestClient, @unchecked Sendable {
             response = nextPod(name: name)
         } else if path == "/api/v1/namespaces/kube-system/pods" {
             response = nextListPods()
+        } else if path.contains("/serviceaccounts/") {
+            response = nextServiceAccount()
         } else {
             response = .http(statusCode: 404, body: nil)
         }
@@ -664,6 +680,78 @@ struct ControlPlaneReadinessTests {
         #expect(result.success,
                 "大 listPods が常に失敗しても、小 getPod が成功すれば success=true になること")
         #expect(result.notReady.isEmpty, "全コンポーネントが Ready なので notReady は空")
+    }
+
+    // MARK: - Phase C: default ServiceAccount 待機
+
+    @Test("Phase C: SA が遅れて作成される(404→404→200)→ success=true")
+    func phaseCServiceAccountDelayed() async {
+        // Phase A/B 即成功。default SA は 2 回 404 のあと 200 になる。
+        let client = PathRoutedHealthClient(
+            healthResponses: [.http(statusCode: 200, body: nil)],
+            podResponders: PodFixtures.allReadyResponders(nodeName: nodeName),
+            serviceAccountResponses: [
+                .http(statusCode: 404, body: nil),   // 1回目: まだ未作成
+                .http(statusCode: 404, body: nil),   // 2回目: まだ未作成
+                .http(statusCode: 200, body: nil),   // 3回目: 作成された
+            ]
+        )
+
+        nonisolated(unsafe) var events: [ReadinessProgress] = []
+        let waiter = ControlPlaneReadiness(
+            client: client,
+            nodeName: nodeName,
+            timeout: .seconds(5),
+            pollInterval: .milliseconds(10),
+            logger: logger
+        )
+
+        let result = await waiter.wait { events.append($0) }
+
+        #expect(result.success, "SA が最終的に作成されれば success=true")
+
+        // serviceAccountWaiting が componentReady の後に来ること
+        let firstSAWaitIdx = events.firstIndex {
+            if case .serviceAccountWaiting = $0 { return true } else { return false }
+        }
+        let lastComponentIdx = events.indices.last {
+            if case .componentReady = events[$0] { return true } else { return false }
+        }
+        if let saIdx = firstSAWaitIdx, let compIdx = lastComponentIdx {
+            #expect(compIdx < saIdx, "serviceAccountWaiting は componentReady の後に来ること")
+        } else {
+            Issue.record("serviceAccountWaiting / componentReady イベントが揃わなかった")
+        }
+
+        // defaultServiceAccountReady が最後に発火すること
+        let hasSAReady = events.contains {
+            if case .defaultServiceAccountReady = $0 { return true } else { return false }
+        }
+        #expect(hasSAReady, "defaultServiceAccountReady イベントが発火すること")
+    }
+
+    @Test("Phase C タイムアウト: SA が作成されない → success=false(CP は Ready)")
+    func phaseCServiceAccountTimeout() async {
+        // Phase A/B 即成功だが default SA は永遠に 404。
+        let client = PathRoutedHealthClient(
+            healthResponses: [.http(statusCode: 200, body: nil)],
+            podResponders: PodFixtures.allReadyResponders(nodeName: nodeName),
+            serviceAccountResponses: [.http(statusCode: 404, body: nil)]
+        )
+
+        let waiter = ControlPlaneReadiness(
+            client: client,
+            nodeName: nodeName,
+            timeout: .milliseconds(300),
+            pollInterval: .milliseconds(10),
+            logger: logger
+        )
+
+        let result = await waiter.wait { _ in }
+
+        #expect(!result.success, "SA が作成されなければ success=false")
+        // CP コンポーネント自体は Ready だったので notReady は空のまま
+        #expect(result.notReady.isEmpty, "Phase B は通過しているので CP コンポーネントは全 Ready")
     }
 }
 

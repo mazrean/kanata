@@ -66,6 +66,50 @@ public struct ClusterPaths: Sendable {
     /// kubeconfig user 名 (= "kanata-<name>-admin")
     public var kubeUserName: String     { "kanata-\(name)-admin" }
 
+    // MARK: - per-node 導出ヘルパ (純粋関数)
+
+    /// kind 流のワーカーノード名を返す。
+    ///
+    /// 1番目は `<cluster>-worker`、2番目以降は `<cluster>-worker2`, `<cluster>-worker3`, …
+    ///
+    /// - Parameter workerIndex: 0 始まりのワーカー連番 (0 → `<cluster>-worker`, 1 → `<cluster>-worker2`, …)。
+    /// - Returns: ワーカーノード名文字列。
+    public func workerNodeName(workerIndex: Int) -> String {
+        if workerIndex == 0 {
+            return "\(name)-worker"
+        } else {
+            return "\(name)-worker\(workerIndex + 1)"
+        }
+    }
+
+    /// ノードの gateway IP を返す。
+    ///
+    /// ADR-0023 D-3 の規則: control-plane(host)=`.5`、worker は `.6`, `.7`, …
+    ///   - nodeIndex=0 → `.5` (control-plane/host)
+    ///   - nodeIndex=1 → `.6` (1番目 worker)
+    ///   - nodeIndex=2 → `.7` (2番目 worker)
+    ///
+    /// - Parameters:
+    ///   - subnet: サブネット文字列 ("192.168.<N>.0" 形式)。
+    ///   - nodeIndex: 0 始まりのノード連番 (0=control-plane, 1=worker1, …)。
+    /// - Returns: gateway IP 文字列 ("192.168.<N>.<M>" 形式)。
+    public static func gatewayIP(subnet: String, nodeIndex: Int) -> String {
+        // subnet は "192.168.<N>.0" 形式。末尾の "0" を host octet に置換する。
+        let prefix = subnet.hasSuffix(".0") ? String(subnet.dropLast(1)) : subnet + "."
+        let hostOctet = 5 + nodeIndex
+        return "\(prefix)\(hostOctet)"
+    }
+
+    /// ノードの kubelet ポートを返す。
+    ///
+    /// - Parameters:
+    ///   - base: クラスタの base kubelet ポート (`ClusterDescriptor.kubeletPort`)。
+    ///   - nodeIndex: 0 始まりのノード連番 (0=control-plane, 1=worker1, …)。
+    /// - Returns: そのノードの kubelet ポート番号。
+    public static func kubeletPort(base: Int, nodeIndex: Int) -> Int {
+        return base + nodeIndex
+    }
+
     // MARK: - バリデーション
 
     /// クラスタ名が命名規則を満たすか検証する。

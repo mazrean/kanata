@@ -43,20 +43,27 @@ struct GetClusters: AsyncParsableCommand {
         let portWidth    = max(12, clusters.map { "\($0.kubeletPort)".count }.max() ?? 12)
         let subnetWidth  = max(6, clusters.map(\.subnet).map(\.count).max() ?? 6)
         let contextWidth = max(7, clusters.map(\.contextName).map(\.count).max() ?? 7)
+        let nodesWidth   = max(5, clusters.map { "\($0.nodes.count)".count }.max() ?? 5)
+
+        // 右側にスペースを補って width 文字に揃える。切り詰めない。
+        func col(_ s: String, _ w: Int) -> String {
+            s.count >= w ? s : s + String(repeating: " ", count: w - s.count)
+        }
 
         // ヘッダー
-        let header = String(format: "%-\(nameWidth)s  %-\(statusWidth)s  %-\(portWidth)s  %-\(subnetWidth)s  %-\(contextWidth)s",
-            "NAME", "STATUS", "KUBELET-PORT", "SUBNET", "CONTEXT")
+        let header = col("NAME", nameWidth) + "  " + col("STATUS", statusWidth) + "  " +
+            col("KUBELET-PORT", portWidth) + "  " + col("SUBNET", subnetWidth) + "  " +
+            col("NODES", nodesWidth) + "  " + col("CONTEXT", contextWidth)
         print(header)
 
         // 各行
         for cluster in clusters.sorted(by: { $0.name < $1.name }) {
-            let row = String(format: "%-\(nameWidth)s  %-\(statusWidth)s  %-\(portWidth)s  %-\(subnetWidth)s  %-\(contextWidth)s",
-                cluster.name,
-                cluster.status.rawValue,
-                "\(cluster.kubeletPort)",
-                cluster.subnet,
-                cluster.contextName)
+            let row = col(cluster.name, nameWidth) + "  " +
+                col(cluster.status.rawValue, statusWidth) + "  " +
+                col("\(cluster.kubeletPort)", portWidth) + "  " +
+                col(cluster.subnet, subnetWidth) + "  " +
+                col("\(cluster.nodes.count)", nodesWidth) + "  " +
+                col(cluster.contextName, contextWidth)
             print(row)
         }
     }

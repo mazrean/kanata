@@ -99,6 +99,8 @@ vmnet ネットワーク所有権は `kanata` プロセス内に直接持ち、�
 ### `NodeController`
 
 **役割**: Kubernetes Node オブジェクトの登録・Lease 更新・NodeStatus PUT を担う。
+マルチノード構成では `NodeDescriptor` ごとに N インスタンス起動する (ADR-0023)。
+各インスタンスは自ノードの `nodeName` / `kubeletPort` / `gatewayIP` / role ラベルを保持する。
 
 **主要な型**
 
@@ -118,6 +120,9 @@ NodeStatus の raw JSON PUT は `RawRestClient` 経由で行う
 ### `PodController`
 
 **役割**: apiserver から Pod watch イベントを受け取り、`PodRuntime` への起動・削除指示・Pod status 更新・Kubernetes Event 発行を管理する。
+マルチノード構成では `NodeDescriptor` ごとに N インスタンス起動し、`spec.nodeName` でフィルタリングする。
+各インスタンスは `startPod` 時に自ノードの `NodeNetworkContext`(`gatewayIP`, `gatewayUID`)を
+`PodRuntime` に渡し、pod の default route と gateway 紐付けを設定する (ADR-0023 D-5)。
 
 **主要な型**
 
@@ -159,6 +164,8 @@ apiserver watch と同一のワークキューで処理する。
 ### `KubeletServer`
 
 **役割**: kubelet 互換 HTTPS サーバ。apiserver・`kubectl` からの接続を受け付ける。
+マルチノード構成では `NodeDescriptor` ごとに N インスタンスをそれぞれ別ポートで listen する (ADR-0023)。
+serving 証明書の SAN には全ノードの名前が含まれる (ADR-0023 N-12)。
 
 **主要な型**
 
@@ -183,22 +190,26 @@ apiserver watch と同一のワークキューで処理する。
 ### `GatewayVM`
 
 **役割**: ゲートウェイ VM の管理と、Service/DNS の制御面を提供する。
+マルチノード構成では各ノードが独立した `GatewayVM` インスタンスを持つ (ADR-0023)。
 
 **主要な型**
 
 | 型 | 内容 |
 |---|---|
 | `GatewayControl` | プロトコル: `ensureRunning`, `applyNftRuleset`, `applyDNSZone` |
-| `GatewayVM` | `GatewayControl` 実装 actor。ゲートウェイ擬似 Pod の shim を管理 |
+| `GatewayVM` | `GatewayControl` 実装 actor。ゲートウェイ擬似 Pod の shim を管理。UID・IP・socket はノードごとに独立 |
 | `ServiceInformer` | apiserver から Service watch を行うインフォーマー |
 | `EndpointSliceInformer` | apiserver から EndpointSlice watch を行うインフォーマー |
-| `ServiceProxyController` | Service / EndpointSlice の変化を `ProxyReconciler` / `DnsZoneReconciler` に通知 |
+| `ServiceProxyController` | Service / EndpointSlice の変化を受け、`ProxyReconciler` / `DnsZoneReconciler` で N 個の GatewayVM へ fan-out |
 | `ProxyReconciler` | nft ルールセットを生成し `GatewayControl.applyNftRuleset` で適用 |
 | `DnsZoneReconciler` | hosts ファイル形式の DNS ゾーンを生成し `GatewayControl.applyDNSZone` で適用 |
 | `RawEndpointSlice` | SwiftkubeModel に存在しない EndpointSlice フィールドを生 JSON でパース |
 | `ResourceMetrics` | ゲートウェイ VM のリソース使用量メトリクス |
 
-ゲートウェイ擬似 Pod の UID は `"kanata-gateway"` (固定)、Pod IP は `podSubnet.1`。
+ゲートウェイ擬似 Pod の UID は単ノード時 `"kanata-gateway"`、マルチノード時 `"kanata-gateway-<nodeName>"`。
+Pod IP はノードごとに `podSubnet.5` / `.6` / `.7` … が割り当てられる。
+gateway VM 自身の default route は `podSubnet.1`(vmnet host bridge)を向く。
+通常 pod の default route は自ノードの GatewayVM IP を向き、GatewayVM が internet への masquerade を担う。
 
 **依存**: `KanataCore`, `KanataShimAPI`, `PodRuntime`, `Containerization`, `SwiftkubeModel`, `GRPCCore`, `GRPCNIOTransportHTTP2`, `Logging`
 
@@ -254,8 +265,16 @@ manifest の SHA-256 から安定 UID を生成する。`kanata.io/static-pod-ip
 |---|---|
 | `ClusterManager` | クラスタの作成・削除・列挙 |
 | `ClusterPaths` | クラスタ名から全パスを導出する値型 |
+| `ClusterDescriptor` | クラスタの永続メタデータ。`nodes: [NodeDescriptor]` でマルチノード構成を保持 |
+| `NodeDescriptor` | ノード 1 件の識別情報(`name`, `role`, `kubeletPort`, `gatewayIP`) |
+| `NodeRole` | `.controlPlane` / `.worker` |
+| `ClusterConfigParser` | kind 互換 YAML (`kind: Cluster`, `nodes[].role`) をパース。未知キーは警告して無視 |
+| `ClusterConfig` | パース結果の値型(`hasControlPlane: Bool`, `workerCount: Int`) |
 
-**依存**: `ControlPlane`, `KanataCore`
+`ClusterDescriptor` は後方互換デコードを持ち、`nodes` フィールドが無い旧 JSON は
+ホストノード 1 件の `NodeDescriptor` を自動補完する。
+
+**依存**: `ControlPlane`, `KanataCore`, `Logging`, `Yams`
 
 ---
 

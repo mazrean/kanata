@@ -171,6 +171,34 @@ public struct ControlPlaneHealthClient: Sendable {
         let raw = try JSONDecoder().decode(RawPod.self, from: data)
         return raw.toReadinessInfo()
     }
+
+    // MARK: - ServiceAccount existence
+
+    /// 指定 ServiceAccount の存在を確認する(body はデコードしない)。
+    ///
+    /// GET /api/v1/namespaces/<ns>/serviceaccounts/<name>。
+    /// 200 → true(存在)、404 → false(まだ未作成)。
+    /// それ以外の非2xx は throw(呼び出し側が transient として poll 継続する)。
+    ///
+    /// 用途: `default/default` SA は kube-controller-manager の serviceaccount controller が
+    /// 各 namespace に作成する。これが無いと pod 作成が
+    /// "error looking up service account default/default" で Forbidden になるため、
+    /// クラスタ readiness の最終ゲートとして存在を待つ。
+    public func serviceAccountExists(name: String, namespace: String) async throws -> Bool {
+        let path = "/api/v1/namespaces/\(namespace)/serviceaccounts/\(name)"
+        let response = try await client.get(path: path)
+
+        if response.statusCode == 404 {
+            logger.debug("ControlPlaneHealthClient: \(path) → 404 (not yet)")
+            return false
+        }
+        if (200..<300).contains(response.statusCode) {
+            return true
+        }
+
+        let body = response.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        throw ControlPlaneHealthError.serviceAccountGetFailed(statusCode: response.statusCode, body: body)
+    }
 }
 
 // MARK: - ControlPlaneHealthError
@@ -178,6 +206,7 @@ public struct ControlPlaneHealthClient: Sendable {
 public enum ControlPlaneHealthError: Error, CustomStringConvertible {
     case podListFailed(statusCode: Int, body: String)
     case getPodFailed(statusCode: Int, body: String)
+    case serviceAccountGetFailed(statusCode: Int, body: String)
 
     public var description: String {
         switch self {
@@ -185,6 +214,8 @@ public enum ControlPlaneHealthError: Error, CustomStringConvertible {
             return "pod list returned \(code): \(body)"
         case .getPodFailed(let code, let body):
             return "pod GET returned \(code): \(body)"
+        case .serviceAccountGetFailed(let code, let body):
+            return "serviceaccount GET returned \(code): \(body)"
         }
     }
 }

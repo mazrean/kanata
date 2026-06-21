@@ -49,6 +49,10 @@ public enum ReadinessProgress: Sendable {
     case componentReady(ControlPlaneComponent)
     /// Phase B: 現時点で何個が Ready か。
     case progress(ready: Int, total: Int)
+    /// Phase C: default ServiceAccount を待機中。`attempt` は試行回数(1 起算)。
+    case serviceAccountWaiting(attempt: Int)
+    /// Phase C: default/default ServiceAccount が作成された(pod 作成可能)。
+    case defaultServiceAccountReady
 }
 
 // MARK: - ComponentStatus
@@ -153,7 +157,31 @@ public struct ControlPlaneReadiness: Sendable {
         logger.info("ControlPlaneReadiness: apiserver /readyz ok")
 
         // Phase B: mirror pod 準備確認
-        return await waitForComponents(started: started, onProgress: onProgress)
+        let phaseB = await waitForComponents(started: started, onProgress: onProgress)
+        guard phaseB.success else { return phaseB }
+
+        // Phase C: default ServiceAccount 待機。
+        // kube-controller-manager の serviceaccount controller が default/default SA を
+        // 作成するまで待つ。これが無いと直後の `kubectl run` が
+        // "error looking up service account default/default" で Forbidden になる。
+        // CP コンポーネントが全 Ready でも SA 作成にはラグがあるため、ここで latch する。
+        let phaseCOk = await waitForDefaultServiceAccount(started: started, onProgress: onProgress)
+        let elapsed = ContinuousClock.now - started
+        guard phaseCOk else {
+            logger.warning(
+                "ControlPlaneReadiness: timed out waiting for default ServiceAccount",
+                metadata: ["elapsed": .string("\(elapsed)")]
+            )
+            // CP は Ready だが SA 未作成 → pod 作成不能なので success=false で返す。
+            return ReadinessResult(success: false, components: phaseB.components, elapsed: elapsed)
+        }
+
+        await onProgress(.defaultServiceAccountReady)
+        logger.info(
+            "ControlPlaneReadiness: default ServiceAccount ready",
+            metadata: ["elapsed": .string("\(elapsed)")]
+        )
+        return ReadinessResult(success: true, components: phaseB.components, elapsed: elapsed)
     }
 
     // MARK: - Phase A
@@ -275,5 +303,45 @@ public struct ControlPlaneReadiness: Sendable {
             ]
         )
         return ReadinessResult(success: false, components: finalStatuses, elapsed: elapsed)
+    }
+
+    // MARK: - Phase C
+
+    /// `default` namespace の `default` ServiceAccount が作成されるまでポーリングする。
+    /// 到達したら true、共有タイムアウト超過 / キャンセルで false。
+    /// 404 (未作成) と transient エラーはどちらも「まだ待つ」として継続する。
+    private func waitForDefaultServiceAccount(
+        started: ContinuousClock.Instant,
+        onProgress: @Sendable (ReadinessProgress) async -> Void
+    ) async -> Bool {
+        var attempt = 0
+        while true {
+            guard ContinuousClock.now - started < timeout else { return false }
+            guard !Task.isCancelled else { return false }
+
+            attempt += 1
+            await onProgress(.serviceAccountWaiting(attempt: attempt))
+
+            do {
+                if try await health.serviceAccountExists(name: "default", namespace: "default") {
+                    return true
+                }
+                logger.debug(
+                    "ControlPlaneReadiness: default ServiceAccount not yet",
+                    metadata: ["attempt": .string("\(attempt)")]
+                )
+            } catch {
+                // transient エラー: 警告ログして poll 継続
+                logger.debug(
+                    "ControlPlaneReadiness: serviceAccount check error (keep waiting)",
+                    metadata: ["attempt": .string("\(attempt)"), "error": .string("\(error)")]
+                )
+            }
+
+            let remaining = timeout - (ContinuousClock.now - started)
+            let sleep = remaining < pollInterval ? remaining : pollInterval
+            guard sleep > .zero else { return false }
+            try? await Task.sleep(for: sleep)
+        }
     }
 }

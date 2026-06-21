@@ -31,14 +31,18 @@ func makeNodeControllerForTest(
     nodeClient: any K8sNodeClient,
     leaseClient: any K8sLeaseClient,
     rawRestClient: (any RawRestClient)? = nil,
-    logger: Logger = Logger(label: "test")
+    logger: Logger = Logger(label: "test"),
+    isControlPlane: Bool = false,
+    applyControlPlaneTaint: Bool = false
 ) -> NodeController {
     NodeController(
         config: config,
         nodeClient: nodeClient,
         leaseClient: leaseClient,
         rawRestClient: rawRestClient ?? NoopRawRestClient(),
-        logger: logger
+        logger: logger,
+        isControlPlane: isControlPlane,
+        applyControlPlaneTaint: applyControlPlaneTaint
     )
 }
 

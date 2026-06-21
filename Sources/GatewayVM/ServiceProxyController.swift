@@ -14,6 +14,10 @@ import SwiftkubeModel
 ///   3. 変化のたびに両スナップショットを取得して proxyReconciler / dnsZoneReconciler を呼ぶ
 ///   4. 初回 relist 完了後に初期 reconcile を実行してルールを確立する
 ///
+/// マルチノード fan-out (ADR-0023 D-5):
+///   informer は1セット(クラスタ単位)。生成した nft ルールセットは N 個の gateway へ並行 apply。
+///   DNS zone は CoreDNS が1インスタンスのためクラスタ単位で1回だけ適用(先頭 gateway を使用)。
+///
 /// キャンセル: Task キャンセル伝播で子タスクが終了する。
 public actor ServiceProxyController {
 
@@ -35,7 +39,9 @@ public actor ServiceProxyController {
     /// - Parameters:
     ///   - serviceClient: K8s Service API クライアント
     ///   - endpointSliceClient: K8s EndpointSlice API クライアント
-    ///   - gatewayControl: nft / DNS ゾーン適用先(GatewayVM)
+    ///   - gatewayControls: nft ルールセット適用先(各ノードの GatewayVM)。
+    ///     nft は全 gateway へ並行 fan-out する。DNS zone は先頭要素のみ(CoreDNS は1インスタンス)。
+    ///     後方互換のため単一 gateway を渡す便宜 init も提供する。
     ///   - clusterDNS: クラスタ DNS の ClusterIP (デフォルト: `10.96.0.10`)
     ///   - coreDNSIP: CoreDNS static pod の固定 IP (podSubnet の .4)
     ///   - clusterDomain: DNS ドメイン (デフォルト: `cluster.local`)
@@ -43,7 +49,7 @@ public actor ServiceProxyController {
     public init(
         serviceClient: any K8sServiceClient,
         endpointSliceClient: any K8sEndpointSliceClient,
-        gatewayControl: any GatewayControl,
+        gatewayControls: [any GatewayControl],
         clusterDNS: String = "10.96.0.10",
         coreDNSIP: String,
         clusterDomain: String = "cluster.local",
@@ -69,17 +75,40 @@ public actor ServiceProxyController {
             eventContinuation: epsContinuation
         )
         self.proxyReconciler = ProxyReconciler(
-            gatewayControl: gatewayControl,
+            gatewayControls: gatewayControls,
             clusterDNS: clusterDNS,
             coreDNSIP: coreDNSIP,
             logger: logger
         )
+        // DNS zone は CoreDNS が1インスタンスのため先頭 gateway だけを使う。
+        // gateway が0件の場合は NoopGatewayControl を使う(後方互換)。
         self.dnsZoneReconciler = DnsZoneReconciler(
-            gatewayControl: gatewayControl,
+            gatewayControl: gatewayControls.first ?? NoopGatewayControl(),
             clusterDomain: clusterDomain,
             logger: logger
         )
         self.logger = logger
+    }
+
+    /// 後方互換: 単一 GatewayControl を受け取る便宜イニシャライザ。
+    public init(
+        serviceClient: any K8sServiceClient,
+        endpointSliceClient: any K8sEndpointSliceClient,
+        gatewayControl: any GatewayControl,
+        clusterDNS: String = "10.96.0.10",
+        coreDNSIP: String,
+        clusterDomain: String = "cluster.local",
+        logger: Logger
+    ) {
+        self.init(
+            serviceClient: serviceClient,
+            endpointSliceClient: endpointSliceClient,
+            gatewayControls: [gatewayControl],
+            clusterDNS: clusterDNS,
+            coreDNSIP: coreDNSIP,
+            clusterDomain: clusterDomain,
+            logger: logger
+        )
     }
 
     // MARK: - run

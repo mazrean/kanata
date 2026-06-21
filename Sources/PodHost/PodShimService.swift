@@ -35,7 +35,10 @@ import vmnet
 @available(macOS 26.0, *)
 public enum VmnetSource: Sendable {
     /// 呼び出し側所有の vmnet_network_ref と確定済み subnet/gateway を渡す。
-    /// subnet は "x.x.x.0" 形式、gateway は host bridge IP (".1")。
+    /// subnet は "x.x.x.0" 形式。gateway は pod の NATNetworkInterface.ipv4Gateway に使われる:
+    ///   - 通常 pod: 自ノードの gateway VM IP (.5/.6/.7 等, ADR-0023 D-5)。
+    ///   - gateway VM 自身: host bridge IP (.1, ループ防止)。
+    ///   - 空文字: subnetBase.1 へのフォールバック (後方互換 / テスト)。
     case injected(ref: VmnetRefBox, subnet: String, gateway: String)
 }
 
@@ -551,6 +554,10 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         let refBox: VmnetRefBox
         // 実効 subnet (".0" 形式)。呼び出し側指定値。
         let resolvedSubnet: String?
+        // N-10: 呼び出し側が注入した gateway IP。非空なら subnetBase.1 ハードコードを上書きする。
+        // PodRuntimeImpl が nodeContext.gatewayIP を渡すことで pod のデフォルトルートが
+        // 自ノードの gateway VM を向くようになる(ADR-0005 / ADR-0023 D-5)。
+        let injectedGateway: String?
 
         let source: VmnetSource = injectedVmnetSource
         switch source {
@@ -561,6 +568,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             ])
             refBox = injectedRef
             resolvedSubnet = subnet.isEmpty ? nil : subnet
+            injectedGateway = gateway.isEmpty ? nil : gateway
         }
 
         // --- アーティファクト準備 ---
@@ -666,7 +674,10 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         } else {
             subnetBase = ipBase
         }
-        let gatewayIP = "\(subnetBase).1"
+        // N-10: injectedGateway が非空なら注入値(per-node gateway VM IP: .5/.6/.7 等)を使う。
+        // 空の場合のみ subnetBase.1(host bridge)にフォールバックする(後方互換 / テスト)。
+        // ADR-0005 必須設計条件: "Pod VM のデフォルトルートを gateway に向けること"。
+        let gatewayIP = injectedGateway ?? "\(subnetBase).1"
 
         let iface = NATNetworkInterface(
             ipv4Address: try CIDRv4("\(ipStr)/24"),
@@ -726,6 +737,9 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             let criLog: CRILogFile? = logBase.map {
                 CRILogFile(path: "\($0)/\(spec.id).log")
             }
+            // コンテナ起動時点で空ログファイルを作っておく(CRI 準拠)。
+            // これがないと無出力コンテナで kubectl logs が 404 になる。
+            criLog?.ensureCreated()
             try await pod.addContainer(spec.id, rootfs: asset.rootfsMount) { config in
                 config.process.arguments = spec.command
                 config.process.environmentVariables = spec.env

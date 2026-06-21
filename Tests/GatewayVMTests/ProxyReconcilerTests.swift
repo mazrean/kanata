@@ -111,7 +111,7 @@ struct ProxyReconcilerTests {
     func testSingleEndpoint() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -153,7 +153,7 @@ struct ProxyReconcilerTests {
     func testMultipleEndpoints() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -195,7 +195,7 @@ struct ProxyReconcilerTests {
     func testNotReadyEndpointExcluded() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -236,7 +236,7 @@ struct ProxyReconcilerTests {
     func testNoReadyEndpoints() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -270,7 +270,7 @@ struct ProxyReconcilerTests {
     func testNonClusterIPExcluded() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -303,7 +303,7 @@ struct ProxyReconcilerTests {
     func testHeadlessExcluded() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -334,7 +334,7 @@ struct ProxyReconcilerTests {
     func testMultiPort() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -375,7 +375,7 @@ struct ProxyReconcilerTests {
     func testUDPPort() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -407,7 +407,7 @@ struct ProxyReconcilerTests {
     func testNamespaceisolation() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -444,7 +444,7 @@ struct ProxyReconcilerTests {
     func testReconcileCallsApply() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -478,7 +478,7 @@ struct ProxyReconcilerTests {
         let stub = StubGatewayControl()
         stub.shouldThrow = true
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -498,7 +498,7 @@ struct ProxyReconcilerTests {
     func testAtomicRulesetFormat() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -537,7 +537,7 @@ struct ProxyReconcilerTests {
     func testEmptyServicesProducesValidTable() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -566,7 +566,7 @@ struct ProxyReconcilerTests {
     func testIdempotentReconcile() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -606,7 +606,7 @@ struct ProxyReconcilerTests {
     func testIdempotentSkipClearsOnChange() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -653,7 +653,7 @@ struct ProxyReconcilerTests {
     func testClusterDNSFixedDNAT() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             clusterDNS: "10.96.0.10",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
@@ -748,7 +748,7 @@ struct ProxyReconcilerTests {
     func testNullEndpointSliceInMap() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")
         )
@@ -797,7 +797,7 @@ struct ProxyReconcilerTests {
     func testNonClusterDNSUsesEndpointDNAT() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
-            gatewayControl: stub,
+            gatewayControls: [stub],
             clusterDNS: "10.96.0.10",
             coreDNSIP: "192.168.210.4",
             logger: Logger(label: "test.proxy")

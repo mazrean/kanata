@@ -49,6 +49,18 @@ final class CRILogFile: @unchecked Sendable {
     var stdoutWriter: CRIStreamWriter { CRIStreamWriter(file: self, stream: "stdout") }
     var stderrWriter: CRIStreamWriter { CRIStreamWriter(file: self, stream: "stderr") }
 
+    /// コンテナ起動時にログファイルを eager に生成する。
+    /// 既定の書き込みは遅延生成(初回 write まで openOrCreate しない)だが、それだと
+    /// 出力ゼロのコンテナ(例: `sleep 3600`)では log ファイルが永遠に作られず、
+    /// kubelet の /containerLogs が fileExists で 404 を返してしまう。
+    /// CRI ランタイム同様に「コンテナ作成時点でログファイルが空で存在する」ことを
+    /// 保証し、`kubectl logs` が無出力コンテナに対して空 200 を返せるようにする。
+    func ensureCreated() {
+        lock.withLock {
+            if fileHandle == nil { openOrCreate() }
+        }
+    }
+
     // MARK: - Internal (called by CRIStreamWriter)
 
     func writeData(_ data: Data, stream: String) {

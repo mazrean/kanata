@@ -39,6 +39,8 @@ public actor PodController {
     private let podRuntime: any PodRuntime
     private let resolver: Resolver
     private let logger: Logger
+    /// このノードの gateway 文脈。startPod 時に PodRuntime へ渡す(N-7)。
+    private let nodeNetworkContext: NodeNetworkContext
 
     /// probe 実行に使う ExecRunner (PodRuntime が実装)。
     private let execRunner: (any ExecRunner)?
@@ -70,6 +72,7 @@ public actor PodController {
         rawRestClient: any RawRestClient,
         podRuntime: any PodRuntime,
         resolver: Resolver,
+        nodeNetworkContext: NodeNetworkContext,
         execRunner: (any ExecRunner)? = nil,
         restarter: (any ContainerRestarter)? = nil,
         staticPodSource: (any StaticPodEventSource)? = nil,
@@ -82,6 +85,7 @@ public actor PodController {
         self.rawRestClient = rawRestClient
         self.podRuntime = podRuntime
         self.resolver = resolver
+        self.nodeNetworkContext = nodeNetworkContext
         self.execRunner = execRunner
         self.restarter = restarter
         self.staticPodSource = staticPodSource
@@ -359,6 +363,19 @@ public actor PodController {
               let namespace = pod.metadata?.namespace,
               let name = pod.metadata?.name else { return }
 
+        // mirror pod (kubernetes.io/config.mirror アノテーション付き) は apiserver 可視化用の
+        // 影武者であり、実体は static pod ソース経由 (決定論的 UID) で既に起動済み。
+        // apiserver watch で戻ってきた mirror pod を再 startPod すると、static pod 本体と
+        // 同じ固定 IP で二重起動して両者が衝突・死亡する。mirror pod は VM を持たないため
+        // ここで早期 return する (status push は handleReadinessChange が mirror 名宛てに別途行う)。
+        // 注: static pod ソースが emit するイベント側 pod には mirror アノテーションは付かない
+        //     (StaticPodSource.scan は本体に source/hash/static-pod のみ付与し、mirror は別コピー)。
+        if pod.metadata?.annotations?[StaticPodSource.MirrorAnnotation.mirror] != nil {
+            logger.debug("PodController: skipping mirror pod (apiserver-visible shadow of static pod)",
+                         metadata: ["namespace": .string(namespace), "name": .string(name)])
+            return
+        }
+
         // kube-system / kube-public / kube-node-lease の Pod はスキップ。
         // DaemonSet(kindnet 等)が virtual-kubelet Node にスケジュールされる場合があるが、
         // これらは VM で実行できないため無視する。
@@ -561,9 +578,18 @@ public actor PodController {
         Task { try? await self.emitEvent(pod: pod, reason: "Pulled", message: "Images pulled", eventType: "Normal") }
         Task { try? await self.emitEvent(pod: pod, reason: "Created", message: "Pod VM created", eventType: "Normal") }
 
+        // N-7: nodeNetworkContext は init で注入済み。自ノードの gateway IP/UID を渡す。
+        // CP 静的 Pod (kanata.io/static-pod: "true") は vmnet host bridge (.1) を gateway に使う。
+        // これにより ホスト APIServerProxy が apiserver VM に直接 ARP/TCP 接続できる。
+        let isStaticPod = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
+        let nodeContext = isStaticPod
+            ? NodeNetworkContext(gatewayIP: nodeNetworkContext.gatewayIP,
+                                 gatewayUID: nodeNetworkContext.gatewayUID,
+                                 useHostGateway: true)
+            : nodeNetworkContext
         let status: PodRuntimeStatus
         do {
-            status = try await podRuntime.startPod(pod: spec)
+            status = try await podRuntime.startPod(pod: spec, nodeContext: nodeContext)
         } catch {
             logger.error("PodController: startPod failed",
                          metadata: ["namespace": .string(namespace), "name": .string(name),

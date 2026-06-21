@@ -32,6 +32,8 @@ func main() {
 		os.Exit(runTCP(args))
 	case "writefile":
 		os.Exit(runWriteFile(args))
+	case "portforward":
+		os.Exit(runPortForward(args))
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", subcmd)
 		os.Exit(1)
@@ -174,6 +176,50 @@ func runWriteFile(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	return 0
+}
+
+// runPortForward implements:
+//
+//	kanata-probe portforward --host <H> --port <P>
+//
+// Connects to host:port via TCP and bidirectionally pipes stdin↔conn / conn↔stdout.
+// exit 0 on normal close, exit 1 on connect failure.
+func runPortForward(args []string) int {
+	fs := flag.NewFlagSet("portforward", flag.ContinueOnError)
+	hostFlag := fs.String("host", "127.0.0.1", "target host")
+	portFlag := fs.Int("port", 0, "target port")
+
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
+	if *portFlag == 0 {
+		fmt.Fprintln(os.Stderr, "portforward: --port is required")
+		return 1
+	}
+
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(*hostFlag, strconv.Itoa(*portFlag)), 10*time.Second)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "portforward:", err)
+		return 1
+	}
+	defer conn.Close()
+
+	done := make(chan struct{}, 2)
+	go func() {
+		io.Copy(conn, os.Stdin) //nolint:errcheck
+		if tc, ok := conn.(*net.TCPConn); ok {
+			tc.CloseWrite() //nolint:errcheck
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		io.Copy(os.Stdout, conn) //nolint:errcheck
+		done <- struct{}{}
+	}()
+	<-done
 	return 0
 }
 

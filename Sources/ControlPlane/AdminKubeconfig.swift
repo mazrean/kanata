@@ -49,6 +49,7 @@ public enum AdminKubeconfig {
         clusterName: String,
         contextName: String,
         userName: String,
+        serverPort: Int = 6443,
         logger: Logger
     ) throws -> String {
         // 証明書ファイルを base64（改行なし）エンコード
@@ -62,7 +63,8 @@ public enum AdminKubeconfig {
 
         // admin kubeconfig は常に host-side proxy 経由でアクセスする(方針 Z)。
         // apiserver cert の SAN に 127.0.0.1 が既に含まれている(PKIBootstrapper.swift:66)。
-        let server = "https://127.0.0.1:6443"
+        // serverPort は per-cluster の APIServerProxy bind ポート(複数クラスタ共存のため)。
+        let server = "https://127.0.0.1:\(serverPort)"
 
         // cp-bootstrap.sh の gen_kubeconfig と同じ構造の YAML を構築
         let yaml = """

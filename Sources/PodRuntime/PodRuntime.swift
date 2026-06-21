@@ -94,6 +94,35 @@ public enum PodRuntimeError: Error, CustomStringConvertible {
     }
 }
 
+// MARK: - NodeNetworkContext
+
+/// startPod に渡すノードネットワーク文脈。
+///
+/// PodController-i が自ノードの NodeDescriptor から生成して渡す。
+/// PodSpec 自体には混入させない(K8s オブジェクト対応のデータ型にインフラ文脈を持ち込まない)。
+public struct NodeNetworkContext: Sendable {
+    /// このノードの gateway VM の IP (例: "192.168.200.5", "192.168.200.6", ...)。
+    /// pod VM の NATNetworkInterface.ipv4Gateway に設定される(ゲスト Linux の default route になる)。
+    /// gateway VM 自身の起動には使わない — gateway VM は owner.actualGateway (.1) を使う。
+    public let gatewayIP: String
+
+    /// gateway VM の shim socket に使われる UID (例: "kanata-gateway-host", "kanata-gateway-worker1")。
+    /// PodRuntimeImpl.gatewaySocketPath(uid:) の引数として使う。
+    public let gatewayUID: String
+
+    /// true のとき、pod は gateway VM IP の代わりに vmnet host bridge (.1) を NATNetworkInterface.ipv4Gateway に使う。
+    /// CP 静的 Pod (apiserver/etcd/coredns 等) に使用。
+    /// これにより vmnet DHCP がその pod の MAC→IP を正しく登録し、
+    /// ホスト側から ARP/TCP でアクセスできるようになる(APIServerProxy 等)。
+    public let useHostGateway: Bool
+
+    public init(gatewayIP: String, gatewayUID: String, useHostGateway: Bool = false) {
+        self.gatewayIP = gatewayIP
+        self.gatewayUID = gatewayUID
+        self.useHostGateway = useHostGateway
+    }
+}
+
 // MARK: - PodRuntime protocol
 
 /// Pod の VM ライフサイクルを管理するプロトコル。
@@ -112,7 +141,11 @@ public protocol PodRuntime: Sendable {
     /// `pod.podIP` が空文字の場合はランタイム内部で IP を割り当てる。
     /// `pod.podIP` が非空の場合はその IP を使う(PodController が Resolver 呼び出し前に
     /// IP を確保して `PodSpec.withPodIP(_:)` で注入した場合)。
-    func startPod(pod: PodSpec) async throws -> PodRuntimeStatus
+    ///
+    /// `nodeContext` に自ノードの gateway IP / gateway UID を渡す(N-4)。
+    /// gateway VM 自身の起動(uid がゲートウェイ UID と一致する場合)は PodRuntimeImpl 内で
+    /// nodeContext.gatewayIP を使わず owner.actualGateway (.1) を使う。
+    func startPod(pod: PodSpec, nodeContext: NodeNetworkContext) async throws -> PodRuntimeStatus
 
     /// Pod を停止する。`gracePeriod` 経過後に強制終了する。
     func stopPod(uid: String, gracePeriod: Duration) async throws

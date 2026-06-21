@@ -68,7 +68,8 @@ public struct SubnetExhaustedError: Error, CustomStringConvertible {
 // MARK: - KubeletPortAllocator
 
 /// kubelet HTTPS ポートを 10250〜10349 の範囲から割り当てる。
-/// ClusterRegistry に依存せず、使用済み集合を受け取って純粋に最小空き値を決定する。
+/// クラスタは `nodeCount` 個の連続ポート帯 `[base, base+nodeCount)` を占有する。
+/// ClusterRegistry に依存せず、使用済み集合を受け取って純粋に最小空き帯を決定する。
 public struct KubeletPortAllocator: Sendable {
 
     /// 指定ポートが OS レベルで使用可能か確認する。
@@ -121,6 +122,59 @@ public struct KubeletPortAllocator: Sendable {
         }
         throw PortExhaustedError(
             description: "all kubelet ports in 10250–10349 are in use (100 clusters maximum); OS 上で使用中のポートも除外した結果、空きポートが見つかりませんでした"
+        )
+    }
+
+    /// クラスタが占有する `nodeCount` 個の連続ポート帯 `[base, base+nodeCount)` の base を割り当てる。
+    ///
+    /// 既存クラスタが占有するポート帯と重ならない最小 base を 10250 から走査して返す。
+    /// 各クラスタは base を `ClusterDescriptor.kubeletPort` として永続化し、
+    /// ノード i のポートは `base + i`(control-plane=base, worker1=base+1, …) で導出する。
+    ///
+    /// - Parameters:
+    ///   - usedPorts: 登録済みクラスタの kubeletPort (= base) 値の集合。
+    ///     帯の幅は `usedNodeCounts[base]` で引く。指定がない base は count=1 とみなす(後方互換)。
+    ///   - usedNodeCounts: base → そのクラスタの nodeCount の辞書。省略時は全クラスタ 1 扱い。
+    ///   - count: 新たに確保したい連続ポート数(= クラスタの nodeCount)。デフォルト 1。
+    ///   - isAvailable: ポートが OS 上で使用可能か判定するクロージャ。テスト時に差し替え可能。
+    /// - Returns: 割り当て帯の base ポート番号。
+    /// - Throws: `PortExhaustedError` — 10250〜10349 の範囲で `count` 個の連続空き帯が見つからない場合。
+    public static func allocateBand(
+        usedPorts: Set<Int>,
+        usedNodeCounts: [Int: Int] = [:],
+        count: Int = 1,
+        isAvailable: (Int) -> Bool = { isPortAvailable($0) }
+    ) throws -> Int {
+        var candidate = 10250
+        while candidate + count - 1 <= 10349 {
+            // candidate..candidate+count-1 の帯が既存クラスタ帯と重ならないか確認する。
+            // 既存クラスタは [base, base+nodeCount) を占有する。
+            let bandEnd = candidate + count  // exclusive
+
+            // 既存クラスタの帯と重なるかチェック
+            var conflicts = false
+            for existingBase in usedPorts {
+                let existingCount = usedNodeCounts[existingBase] ?? 1
+                let existingEnd = existingBase + existingCount  // exclusive
+                // 区間 [candidate, bandEnd) と [existingBase, existingEnd) が重なる条件
+                if candidate < existingEnd && bandEnd > existingBase {
+                    conflicts = true
+                    // 重なる場合は既存帯の末尾まで飛ばす
+                    candidate = existingEnd
+                    break
+                }
+            }
+            if conflicts { continue }
+
+            // OS probe: 帯内の全ポートが空きか確認
+            let allAvailable = (candidate..<bandEnd).allSatisfy { isAvailable($0) }
+            if allAvailable {
+                return candidate
+            }
+            candidate += 1
+        }
+        throw PortExhaustedError(
+            description: "cannot find \(count) consecutive free kubelet ports in 10250–10349; 既存クラスタのポート帯と OS 占有を除外した結果、空き帯が見つかりませんでした"
         )
     }
 }

@@ -162,6 +162,7 @@ private func makeController(
         rawRestClient: rc,
         podRuntime: rt,
         resolver: resolver,
+        nodeNetworkContext: NodeNetworkContext(gatewayIP: "192.168.64.5", gatewayUID: "kanata-gateway-test"),
         logger: Logger(label: "test")
     )
 }
@@ -648,6 +649,232 @@ struct PodControllerTests {
     }
 }
 
+// MARK: - ADR-0023 N-14: マルチノード per-node 分離テスト
+
+@Suite("PodController: per-node インスタンス分離 (ADR-0023 N-14)")
+struct PodControllerMultiNodeTests {
+
+    // makeController の nodeName / nodeNetworkContext が異なるインスタンスを 2 つ作り、
+    // 各インスタンスが自ノードの Pod だけを処理することを確認する。
+
+    @Test("2 インスタンスが異なる nodeName を持ち、自ノードの Pod だけを処理する")
+    func testTwoInstancesHandleDistinctNodePods() async throws {
+        // worker1 の Pod
+        let pod1 = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(
+                name: "pod-w1", namespace: "default",
+                resourceVersion: "1", uid: "uid-w1"
+            ),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(image: "nginx", name: "nginx")],
+                nodeName: "dev-worker"
+            )
+        )
+        // worker2 の Pod
+        let pod2 = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(
+                name: "pod-w2", namespace: "default",
+                resourceVersion: "1", uid: "uid-w2"
+            ),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(image: "nginx", name: "nginx")],
+                nodeName: "dev-worker2"
+            )
+        )
+
+        // worker1 用 controller
+        let podClient1 = FakePodClient()
+        podClient1.injectPod(pod1)
+        let runtime1 = FakePodRuntime()
+        let controller1 = makeController(
+            nodeName: "dev-worker",
+            podClient: podClient1,
+            eventClient: FakeEventClient(),
+            podRuntime: runtime1
+        )
+
+        // worker2 用 controller (別 podClient・別 runtime)
+        let podClient2 = FakePodClient()
+        podClient2.injectPod(pod2)
+        let runtime2 = FakePodRuntime()
+        let controller2 = makeController(
+            nodeName: "dev-worker2",
+            podClient: podClient2,
+            eventClient: FakeEventClient(),
+            podRuntime: runtime2
+        )
+
+        let t1 = Task { try await controller1.start() }
+        let t2 = Task { try await controller2.start() }
+
+        // 各 controller が自ノードの Pod を起動するまで待つ(最大 30 秒)
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if runtime1.startedPods.contains("uid-w1") &&
+               runtime2.startedPods.contains("uid-w2") { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        t1.cancel()
+        t2.cancel()
+        _ = try? await t1.value
+        _ = try? await t2.value
+
+        // controller1 は uid-w1 を起動し、uid-w2 は起動しない
+        #expect(runtime1.startedPods.contains("uid-w1"),
+                "controller1(dev-worker)が自ノードの pod を起動すること")
+        #expect(!runtime1.startedPods.contains("uid-w2"),
+                "controller1(dev-worker)が他ノードの pod を起動しないこと")
+
+        // controller2 は uid-w2 を起動し、uid-w1 は起動しない
+        #expect(runtime2.startedPods.contains("uid-w2"),
+                "controller2(dev-worker2)が自ノードの pod を起動すること")
+        #expect(!runtime2.startedPods.contains("uid-w1"),
+                "controller2(dev-worker2)が他ノードの pod を起動しないこと")
+    }
+
+    @Test("2 インスタンスが異なる NodeNetworkContext を持つ")
+    func testTwoInstancesHaveDistinctNodeNetworkContexts() async throws {
+        // ADR-0023 D-5: 各 PodController は自ノードの gatewayIP/gatewayUID を持つ。
+        // startPod に渡される nodeContext が正しいことを ContextCapturingRuntime で確認する。
+        // FakePodRuntime は final class なので継承できない。
+        // ContextCapturingRuntime は PodRuntime プロトコルを直接実装する独立 actor。
+
+        let context1 = NodeNetworkContext(gatewayIP: "192.168.200.5", gatewayUID: "kanata-gateway-host")
+        let context2 = NodeNetworkContext(gatewayIP: "192.168.200.6", gatewayUID: "kanata-gateway-worker")
+
+        let pod1 = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(name: "p1", namespace: "default", resourceVersion: "1", uid: "uid-ctx1"),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(image: "nginx", name: "nginx")],
+                nodeName: "host"
+            )
+        )
+        let pod2 = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(name: "p2", namespace: "default", resourceVersion: "1", uid: "uid-ctx2"),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(image: "nginx", name: "nginx")],
+                nodeName: "dev-worker"
+            )
+        )
+
+        let runtime1 = ContextCapturingRuntime()
+        let podClient1 = FakePodClient()
+        podClient1.injectPod(pod1)
+        let config1 = KanataConfig(nodeName: "host", kubeconfigPath: "/dev/null")
+        let ctrl1 = PodController(
+            config: config1,
+            podClient: podClient1,
+            eventClient: FakeEventClient(),
+            rawRestClient: NoopRawRestClient(),
+            podRuntime: runtime1,
+            resolver: Resolver(
+                configMapClient: FakeConfigMapClient(),
+                secretClient: FakeSecretClient(),
+                runDir: "/tmp/kanata-test-\(UUID().uuidString)",
+                nodeName: "host",
+                logger: Logger(label: "test.resolver1")
+            ),
+            nodeNetworkContext: context1,
+            logger: Logger(label: "test.ctrl1")
+        )
+
+        let runtime2 = ContextCapturingRuntime()
+        let podClient2 = FakePodClient()
+        podClient2.injectPod(pod2)
+        let config2 = KanataConfig(nodeName: "dev-worker", kubeconfigPath: "/dev/null")
+        let ctrl2 = PodController(
+            config: config2,
+            podClient: podClient2,
+            eventClient: FakeEventClient(),
+            rawRestClient: NoopRawRestClient(),
+            podRuntime: runtime2,
+            resolver: Resolver(
+                configMapClient: FakeConfigMapClient(),
+                secretClient: FakeSecretClient(),
+                runDir: "/tmp/kanata-test-\(UUID().uuidString)",
+                nodeName: "dev-worker",
+                logger: Logger(label: "test.resolver2")
+            ),
+            nodeNetworkContext: context2,
+            logger: Logger(label: "test.ctrl2")
+        )
+
+        let t1 = Task { try await ctrl1.start() }
+        let t2 = Task { try await ctrl2.start() }
+
+        // 両 Pod が startPod されるまで待つ
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            let ctx1Set = await runtime1.capturedContexts["uid-ctx1"] != nil
+            let ctx2Set = await runtime2.capturedContexts["uid-ctx2"] != nil
+            if ctx1Set && ctx2Set { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        t1.cancel()
+        t2.cancel()
+        _ = try? await t1.value
+        _ = try? await t2.value
+
+        // ctrl1 の startPod に context1 が渡されること
+        let ctx1 = try #require(await runtime1.capturedContexts["uid-ctx1"],
+                                "ctrl1(host) の startPod が呼ばれていない")
+        #expect(ctx1.gatewayIP == "192.168.200.5", "ctrl1 の gatewayIP が context1 と一致すること")
+        #expect(ctx1.gatewayUID == "kanata-gateway-host", "ctrl1 の gatewayUID が context1 と一致すること")
+
+        // ctrl2 の startPod に context2 が渡されること
+        let ctx2 = try #require(await runtime2.capturedContexts["uid-ctx2"],
+                                "ctrl2(dev-worker) の startPod が呼ばれていない")
+        #expect(ctx2.gatewayIP == "192.168.200.6", "ctrl2 の gatewayIP が context2 と一致すること")
+        #expect(ctx2.gatewayUID == "kanata-gateway-worker", "ctrl2 の gatewayUID が context2 と一致すること")
+    }
+}
+
+// MARK: - ContextCapturingRuntime (ADR-0023 N-14: nodeContext 検証用)
+
+/// startPod に渡された NodeNetworkContext を pod UID ごとに記録する PodRuntime 実装。
+/// FakePodRuntime は final class で継承不可のため、PodRuntime プロトコルを直接実装する。
+actor ContextCapturingRuntime: PodRuntime {
+    private(set) var capturedContexts: [String: NodeNetworkContext] = [:]
+    private var statuses: [String: PodRuntimeStatus] = [:]
+
+    func startPod(pod: PodSpec, nodeContext: NodeNetworkContext) async throws -> PodRuntimeStatus {
+        capturedContexts[pod.uid] = nodeContext
+        let status = PodRuntimeStatus(
+            podUID: pod.uid,
+            phase: "Running",
+            podIP: "10.100.0.2",
+            containerStatuses: pod.containers.map {
+                ContainerRuntimeStatus(
+                    name: $0.name,
+                    ready: true,
+                    image: $0.image,
+                    imageID: "\($0.image)@sha256:fakehash",
+                    containerID: "kanata://\(pod.uid)/\($0.name)",
+                    startedAt: Date()
+                )
+            },
+            startTime: Date()
+        )
+        statuses[pod.uid] = status
+        return status
+    }
+
+    func stopPod(uid: String, gracePeriod: Duration) async throws {
+        statuses.removeValue(forKey: uid)
+    }
+
+    func getPodStatus(uid: String) async throws -> PodRuntimeStatus? {
+        statuses[uid]
+    }
+
+    func recoverPods() async throws -> [PodRuntimeStatus] { [] }
+    func allocatePodIP(uid: String) async throws -> String { "10.100.0.2" }
+    func releasePodIP(ip: String) async {}
+    func reservePodIP(_ ip: String) async {}
+    func setExitCallback(_ callback: @escaping @Sendable (String) async -> Void) async {}
+    func stopAllPods(gracePeriodSeconds: UInt32) async {}
+}
+
 // MARK: - PodLogIndex 適合テスト
 
 @Suite("PodController+PodLogIndex")
@@ -951,5 +1178,145 @@ struct PodStatusPutLabelsTests {
         let labels = metadata["labels"] as? [String: String]
         #expect(labels == nil || labels!.isEmpty,
                 "labels なし Pod で metadata.labels が出力されるべきではない")
+    }
+}
+
+// MARK: - ADR-0023 N-14: per-node PodController 分離テスト
+
+/// PodController の per-node 化検証。
+/// ADR-0023 D-4: 各ノードに独立した PodController インスタンスが存在し、
+/// nodeName と NodeNetworkContext が各インスタンス固有であることを確認する。
+@Suite("PodController: per-node インスタンス分離 (ADR-0023 N-14)")
+struct PodControllerPerNodeTests {
+
+    @Test("2 インスタンスが異なる nodeName を持つ: Pod 起動が各ノードの nodeName でフィルタされる")
+    func testTwoControllersHaveDifferentNodeNames() async throws {
+        // それぞれのノードに対して独立した PodController を作成する。
+        // PodController は listPods/watchPods を config.nodeName でフィルタするため、
+        // nodeName が異なれば別クライアントと別ランタイムで独立して動作する。
+        let podClient0 = FakePodClient()
+        let podClient1 = FakePodClient()
+        let runtime0 = FakePodRuntime()
+        let runtime1 = FakePodRuntime()
+
+        // nodeName を変えて 2 つのコントローラを作成
+        let controller0 = makeController(
+            nodeName: "kanata-worker",
+            podClient: podClient0,
+            eventClient: FakeEventClient(),
+            podRuntime: runtime0
+        )
+        let controller1 = makeController(
+            nodeName: "kanata-worker2",
+            podClient: podClient1,
+            eventClient: FakeEventClient(),
+            podRuntime: runtime1
+        )
+
+        // 各コントローラに自ノード宛の Pod を投入する
+        let pod0 = makePod(uid: "uid-worker", name: "pod-worker", nodeName: "kanata-worker")
+        let pod1 = makePod(uid: "uid-worker2", name: "pod-worker2", nodeName: "kanata-worker2")
+        podClient0.injectPod(pod0)
+        podClient1.injectPod(pod1)
+
+        // controller0 の start で pod0 の startPod が呼ばれ、controller1 のランタイムには影響しない
+        let t0 = Task { try await controller0.start() }
+        let deadline0 = ContinuousClock().now + .seconds(10)
+        while ContinuousClock().now < deadline0 {
+            if runtime0.startedPods.contains("uid-worker") { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        t0.cancel()
+
+        // runtime0 に pod0 が起動され、runtime1 には影響しないこと
+        #expect(runtime0.startedPods.contains("uid-worker"), "controller0 のランタイムに pod0 が起動されること")
+        #expect(!runtime1.startedPods.contains("uid-worker"), "controller1 のランタイムに pod0 が混入しないこと")
+    }
+
+    @Test("2 インスタンスが異なる NodeNetworkContext を持てる")
+    func testTwoControllersHaveDifferentNodeNetworkContexts() async throws {
+        // ADR-0023 N-0/D-5: 各ノードの gateway IP/UID は異なる。
+        // PodController は init 時に受け取った nodeNetworkContext を保持し、
+        // startPod 時に PodRuntime へ渡す。
+        // ここでは 2 つの PodController が異なる nodeNetworkContext で初期化できることを確認する。
+        let runtime0 = FakePodRuntime()
+        let runtime1 = FakePodRuntime()
+        let podClient0 = FakePodClient()
+        let podClient1 = FakePodClient()
+
+        // worker ノード: gateway=kanata-gateway-kanata-worker, IP=.5
+        // worker2 ノード: gateway=kanata-gateway-kanata-worker2, IP=.6
+        let config0 = KanataConfig(nodeName: "kanata-worker", kubeconfigPath: "/dev/null")
+        let config1 = KanataConfig(nodeName: "kanata-worker2", kubeconfigPath: "/dev/null")
+        let resolver0 = Resolver(
+            configMapClient: FakeConfigMapClient(),
+            secretClient: FakeSecretClient(),
+            runDir: "/tmp/kanata-test-\(UUID().uuidString)",
+            nodeName: "kanata-worker",
+            logger: Logger(label: "test.resolver.worker")
+        )
+        let resolver1 = Resolver(
+            configMapClient: FakeConfigMapClient(),
+            secretClient: FakeSecretClient(),
+            runDir: "/tmp/kanata-test-\(UUID().uuidString)",
+            nodeName: "kanata-worker2",
+            logger: Logger(label: "test.resolver.worker2")
+        )
+
+        // 異なる NodeNetworkContext を持つ 2 つのコントローラを作成できること
+        let controller0 = PodController(
+            config: config0,
+            podClient: podClient0,
+            eventClient: FakeEventClient(),
+            rawRestClient: NoopRawRestClient(),
+            podRuntime: runtime0,
+            resolver: resolver0,
+            nodeNetworkContext: NodeNetworkContext(
+                gatewayIP: "192.168.200.5",
+                gatewayUID: "kanata-gateway-kanata-worker"
+            ),
+            logger: Logger(label: "test.pc.worker")
+        )
+        let controller1 = PodController(
+            config: config1,
+            podClient: podClient1,
+            eventClient: FakeEventClient(),
+            rawRestClient: NoopRawRestClient(),
+            podRuntime: runtime1,
+            resolver: resolver1,
+            nodeNetworkContext: NodeNetworkContext(
+                gatewayIP: "192.168.200.6",
+                gatewayUID: "kanata-gateway-kanata-worker2"
+            ),
+            logger: Logger(label: "test.pc.worker2")
+        )
+
+        // 両コントローラが作成できること(型チェック)
+        let _: PodController = controller0
+        let _: PodController = controller1
+
+        // Pod を各ノード宛に投入して start → 各ランタイムに届くことを確認
+        let pod0 = makePod(uid: "uid-w", name: "pod-w", nodeName: "kanata-worker")
+        let pod1 = makePod(uid: "uid-w2", name: "pod-w2", nodeName: "kanata-worker2")
+        podClient0.injectPod(pod0)
+        podClient1.injectPod(pod1)
+
+        let t0 = Task { try await controller0.start() }
+        let t1 = Task { try await controller1.start() }
+        let deadline = ContinuousClock().now + .seconds(10)
+        while ContinuousClock().now < deadline {
+            let s0 = runtime0.startedPods.contains("uid-w")
+            let s1 = runtime1.startedPods.contains("uid-w2")
+            if s0 && s1 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        t0.cancel()
+        t1.cancel()
+
+        #expect(runtime0.startedPods.contains("uid-w"),  "controller0 のランタイムに pod-w が起動されること")
+        #expect(runtime1.startedPods.contains("uid-w2"), "controller1 のランタイムに pod-w2 が起動されること")
+        // クロス混入がないこと
+        #expect(!runtime0.startedPods.contains("uid-w2"), "controller0 のランタイムに pod-w2 が混入しないこと")
+        #expect(!runtime1.startedPods.contains("uid-w"),  "controller1 のランタイムに pod-w が混入しないこと")
     }
 }

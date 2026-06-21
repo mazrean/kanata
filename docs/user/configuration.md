@@ -158,6 +158,91 @@ kanata \
 
 ---
 
+---
+
+## マルチノード構成 (ADR-0023)
+
+`kanata create cluster` に `--config <yaml>` を渡すことで、1クラスタ内に複数の仮想ノードを宣言できる。
+kind 互換の YAML フォーマットを使用する。設計上は 1プロセス・1 vmnet 予約のまま N 論理ノードを収容する。
+
+> **Note**: マルチノード機能(per-node GatewayVM・ノード跨ぎ通信・ClusterIP/egress)は実装進行中。
+> 現時点で確定・実装済みの部分は `--config` による ClusterDescriptor 永続化とノード命名規則のみ。
+> ClusterIP、DNS 解決、pod egress の実機検証は N-17 統合完了後に行う。
+
+### クラスタ設定ファイル (kind 互換)
+
+```yaml
+# cluster.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane   # 暗黙ホスト CP (省略可)
+  - role: worker
+  - role: worker
+```
+
+受理するフィールド (v1):
+
+| フィールド | 説明 |
+|---|---|
+| `kind` | `Cluster` のみ受理 |
+| `apiVersion` | `kind.x-k8s.io/v1alpha4`(緩く許容) |
+| `nodes[].role` | `control-plane` または `worker` |
+
+未知フィールド(`nodes[].labels`, `networking.*` 等)は警告を出して無視する。
+kind の設定ファイルをそのまま渡せることを意図している。
+
+### クラスタ作成
+
+```bash
+kanata create cluster dev --config cluster.yaml
+
+# 設計上の期待出力 (実装完成後)
+kubectl --context kanata-dev get nodes
+# NAME            STATUS   ROLES           AGE
+# <host>          Ready    control-plane   1m
+# dev-worker      Ready    <none>          1m
+# dev-worker2     Ready    <none>          1m
+
+# 現時点で確認できること: get clusters でノード数が表示される
+kanata get clusters
+# NAME   NODES   ...
+# dev    3       ...
+```
+
+### ノード命名規則
+
+| ノード | 名前 |
+|---|---|
+| control-plane | `--node-name` フラグ(デフォルト: ホスト名) |
+| worker 1 件目 | `<cluster>-worker` |
+| worker 2 件目以降 | `<cluster>-worker2`, `<cluster>-worker3`, … |
+
+### ポート・IP の割当 (設計値)
+
+| リソース | 割当 |
+|---|---|
+| kubelet ポート (control-plane) | `KubeletPortAllocator` が割り当てた base ポート |
+| kubelet ポート (worker i) | base + i |
+| GatewayVM IP (control-plane) | `podSubnet.5` |
+| GatewayVM IP (worker i) | `podSubnet.(5+i)` |
+
+### 後方互換
+
+`--config` を省略した場合は従来どおり 1 ノード(ホスト CP のみ)で起動する。
+既存の `kanata create cluster <name>` コマンドは引数変更なしで使用できる。
+
+### 制約事項
+
+- 全仮想ノードは同一物理ホスト・同一ホスト IP で動作する(ノード障害の物理分離は再現しない)。
+- ノード数に比例して GatewayVM(microVM)が増えるため、メモリ消費が増加する。
+- `role: control-plane` は高々 1 件まで(HA CP は将来対応)。
+- GatewayVM が停止すると当該ノードの pod ネットワークが機能しない(開発用途の割り切り)。
+
+詳細: [../adr/0023-virtual-multi-node.md](../adr/0023-virtual-multi-node.md)
+
+---
+
 ## 関連ドキュメント
 
 - [運用ガイド](operations.md) — launchd 運用・ログ・デーモン再起動

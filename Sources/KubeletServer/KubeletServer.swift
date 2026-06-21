@@ -23,17 +23,23 @@ public struct KubeletServerConfig: Sendable {
     public let certIP: String?
     /// 証明書の有効日数
     public let certValidDays: Int
+    /// 自己署名証明書の SAN に追加する DNS 名のリスト。
+    /// マルチノード時に全ノード名を SAN に含めることで、apiserver が各 kubelet ポートへ
+    /// TLS 接続する際の証明書検証をパスできるようにする(ADR-0023 N-9/N-12)。
+    public let additionalDNSNames: [String]
 
     public init(
         host: String = "0.0.0.0",
         port: Int = 10250,
         certIP: String? = nil,
-        certValidDays: Int = 3650
+        certValidDays: Int = 3650,
+        additionalDNSNames: [String] = []
     ) {
         self.host = host
         self.port = port
         self.certIP = certIP
         self.certValidDays = certValidDays
+        self.additionalDNSNames = additionalDNSNames
     }
 }
 
@@ -134,8 +140,19 @@ public actor KubeletServer {
             tlsConfig.sslContextCallback = holder.sslContextCallback
         } else {
             // デフォルト(自己署名): --csr-mode off で回帰防止。
-            let (cert, key) = try generateSelfSignedCert(ip: ip, validDays: config.certValidDays)
-            logger.info("KubeletServer TLS cert generated (self-signed)", metadata: ["ip": .string(ip)])
+            // additionalDNSNames が指定されている場合は SAN に追加する(N-9/N-12: マルチノード対応)。
+            let (cert, key) = try generateSelfSignedCert(
+                ip: ip,
+                additionalDNSNames: config.additionalDNSNames,
+                validDays: config.certValidDays
+            )
+            logger.info(
+                "KubeletServer TLS cert generated (self-signed)",
+                metadata: [
+                    "ip": .string(ip),
+                    "additionalDNSNames": .string(config.additionalDNSNames.joined(separator: ",")),
+                ]
+            )
             tlsConfig = TLSConfiguration.makeServerConfiguration(
                 certificateChain: [.certificate(cert)],
                 privateKey: .privateKey(key)
@@ -898,8 +915,14 @@ private func runExecBridge(
 // MARK: - Self-signed certificate generation
 
 /// openssl コマンドで自己署名証明書を生成して返す。
+///
+/// - Parameters:
+///   - ip: 証明書の SAN に含める主 IP アドレス。
+///   - additionalDNSNames: 追加する DNS SAN エントリ(マルチノード時の全ノード名など)。
+///   - validDays: 証明書の有効日数。
 func generateSelfSignedCert(
     ip: String,
+    additionalDNSNames: [String] = [],
     validDays: Int = 3650
 ) throws -> (cert: NIOSSLCertificate, key: NIOSSLPrivateKey) {
     // UUID を使ってユニークな一時ファイル名を生成する。
@@ -916,6 +939,13 @@ func generateSelfSignedCert(
         try? FileManager.default.removeItem(atPath: certPath)
     }
 
+    // SAN エントリを構築する。追加 DNS 名は先頭 DNS: を付与して連結する。
+    var sanParts = ["IP:\(ip)", "IP:127.0.0.1"]
+    for dns in additionalDNSNames where !dns.isEmpty {
+        sanParts.append("DNS:\(dns)")
+    }
+    let san = sanParts.joined(separator: ",")
+
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
     proc.arguments = [
@@ -923,7 +953,7 @@ func generateSelfSignedCert(
         "-keyout", keyPath, "-out", certPath,
         "-days", "\(validDays)", "-nodes",
         "-subj", "/CN=kanata-kubelet",
-        "-addext", "subjectAltName=IP:\(ip),IP:127.0.0.1",
+        "-addext", "subjectAltName=\(san)",
     ]
     proc.standardOutput = FileHandle.nullDevice
     proc.standardError = FileHandle.nullDevice

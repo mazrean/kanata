@@ -306,6 +306,7 @@ struct RunNode: AsyncParsableCommand {
                     clusterName: effectiveKubeClusterName,
                     contextName: effectiveContextName,
                     userName: effectiveKubeUserName,
+                    serverPort: desc.apiserverProxyPort,
                     logger: logger
                 )
                 logger.info(
@@ -475,22 +476,19 @@ struct RunNode: AsyncParsableCommand {
         // controlPlane=on (self-host) のときのみ意味を持つが、off でも無害なので常に起動する。
         // bind 失敗は APIServerProxy.run() 内で warning のみ出して継続する(致命にしない)。
         if isSelfHostMode {
-            let proxySubnetParts = podSubnet.components(separatedBy: ".")
-            let proxySubnetPrefix = proxySubnetParts.count == 4
-                ? "\(proxySubnetParts[0]).\(proxySubnetParts[1]).\(proxySubnetParts[2])"
-                : "192.168.200"
-            let proxyApiserverIP = cpApiserverIP.isEmpty ? "\(proxySubnetPrefix).2" : cpApiserverIP
+            let capturedPodRuntime = podRuntime
             let proxy = APIServerProxy(
-                apiserverIP: proxyApiserverIP,
+                execRunner: podRuntime,
+                findApiserverPodUID: {
+                    await capturedPodRuntime.findPodUID(containerName: "kube-apiserver")
+                },
+                listenPort: Int32(desc.apiserverProxyPort),
                 logger: Logger(label: "kanata.apiproxy")
             )
             Task {
                 await proxy.run()
             }
-            logger.info(
-                "kanata: APIServerProxy started",
-                metadata: ["apiserverIP": .string(proxyApiserverIP)]
-            )
+            logger.info("kanata: APIServerProxy started (exec-based tunnel)")
         }
 
         // M16 CP 埋め込み: podSubnet 確定後(netd 整合済み)、StaticPodSource 初期化前に
@@ -556,63 +554,7 @@ struct RunNode: AsyncParsableCommand {
             logger.info("kanata: controlPlane=off かつ static-pod-path 未指定 — static pod 無効")
         }
 
-        let kanataConfig = KanataConfig(
-            nodeName: nodeName,
-            kubeconfigPath: effectiveKubeconfigPath,
-            kubeletPort: kubeletPort,
-            staticPodPath: effectiveStaticPodPath
-        )
-
-        let nodeController = NodeController(
-            config: kanataConfig,
-            nodeClient: kubeClient,
-            leaseClient: kubeClient,
-            rawRestClient: rawRestClient,
-            logger: logger
-        )
-
-        // podRuntime は上流 (read-back 検証ブロック) で既に構築済み。
-        let resolver = Resolver(
-            configMapClient: kubeClient,
-            secretClient: kubeClient,
-            runDir: runDir,
-            nodeName: nodeName,
-            logger: Logger(label: "kanata.resolver")
-        )
-
-        // effectiveStaticPodPath が確定している場合のみ StaticPodSource を初期化する。
-        // nil の場合は static pod 機能を無効にする(回帰防止)。
-        // effectiveStaticPodPath は上記の CP materialize ブロックで決定される:
-        //   - --static-pod-path 明示指定 → そのパス
-        //   - controlPlane=on           → cpManifestDir (materialize 先)
-        //   - controlPlane=off かつ未指定 → nil
-        let staticPodSource: (any StaticPodEventSource)?
-        if let spPath = kanataConfig.staticPodPath {
-            logger.info("kanata: static pod path set", metadata: ["path": .string(spPath)])
-            staticPodSource = StaticPodSource(
-                manifestDir: spPath,
-                nodeName: nodeName,
-                mirrorClient: kubeClient,
-                logger: Logger(label: "kanata.staticpodsource")
-            )
-        } else {
-            staticPodSource = nil
-            logger.info("kanata: static pod path not set — static pod feature disabled")
-        }
-
-        let podController = PodController(
-            config: kanataConfig,
-            podClient: kubeClient,
-            eventClient: kubeClient,
-            rawRestClient: rawRestClient,
-            podRuntime: podRuntime,
-            resolver: resolver,
-            execRunner: podRuntime,
-            restarter: podRuntime,
-            staticPodSource: staticPodSource,
-            mirrorPodClient: kubeClient,
-            logger: Logger(label: "kanata.podcontroller")
-        )
+        // MARK: - 共有サービス: auth レビュアー (全ノード共通)
 
         // F2/F5: auth-mode による認証・認可レビュアーの生成。
         //   none    → reviewer/accessReviewer ともに nil(全無認証、回帰防止)
@@ -644,56 +586,59 @@ struct RunNode: AsyncParsableCommand {
             logger.info("kanata: auth-mode=none, authentication disabled")
         }
 
-        // F3/F4: csr-mode on のとき CSRManager.bootstrap() で最初の cert を取得し、
-        // ServingCertHolder を生成して KubeletServer に渡す。
-        // off(デフォルト)は servingCertHolder = nil → 自己署名経路を維持(回帰防止)。
-        let servingCertHolder: ServingCertHolder?
-        let csrManager: CSRManager?
+        // MARK: - 共有サービス: GwImageDir 解決前に全ノード名リストを確定 (N-9 SAN 用)
+
+        // SAN に含める全ノード名リスト。csrMode=on / 自己署名いずれでも使う。
+        // desc.nodes が確定するのは ClusterDescriptor ロード後なので、ここで計算する。
+        let allNodeNames: [String] = desc.nodes.map { $0.name }
+
+        // MARK: - 共有サービス: CSR は per-node で生成 (N-9)
+
+        // F3/F4: csr-mode on のとき CSRManager を各ノード分生成し bootstrap する。
+        // off(デフォルト)は全ノード servingCertHolder = nil → 自己署名経路(回帰防止)。
+        //
+        // per-node 分離の理由: 各 KubeletServer は別ポートで listen するため、
+        // サーバ証明書の SAN には少なくとも自ノード名が含まれる必要がある。
+        // 複数ノードを同一 cert で兼ねる場合は additionalDNSNames に他ノード名を列挙する。
+        //
+        // bootstrap は全ノード直列(承認待ちは最大 60s × ノード数)。
+        // 将来は並列化も可能だが v1 では単純化のため直列とする。
+        struct PerNodeCSR {
+            let holder: ServingCertHolder
+            let manager: CSRManager
+        }
+        var perNodeCSRMap: [String: PerNodeCSR] = [:]  // nodeName → CSR
+
         if csrMode == "on" {
-            logger.info("kanata: csr-mode=on, bootstrapping CSR...")
-            // 一時的な自己署名 cert で holder を初期化し bootstrap 後に CSR cert に差し替える
+            logger.info("kanata: csr-mode=on, bootstrapping CSR per-node...")
             let ip = primaryIPv4Address() ?? "127.0.0.1"
-            let holder = try CSRManager.makeHolder(ip: ip)
-            let mgr = CSRManager(
-                nodeName: nodeName,
-                rawRestClient: rawRestClient,
-                holder: holder,
-                runDir: runDir,
-                logger: Logger(label: "kanata.csrmanager")
-            )
-            // bootstrap は同期(承認待ち最大 60s)。失敗したら kanata 起動を fail させる。
-            try await mgr.bootstrap()
-            logger.info("kanata: csr-mode=on, CSR bootstrap complete")
-            servingCertHolder = holder
-            csrManager = mgr
+            // 他ノード名も SAN に含める(N-12 と同方針: 全ノード名を SAN に列挙)
+            let additionalDNSNames = allNodeNames
+
+            for nodeDesc in desc.nodes {
+                let nodeTag = nodeDesc.name
+                logger.info("kanata: CSR bootstrap for node",
+                            metadata: ["node": .string(nodeTag)])
+                let holder = try CSRManager.makeHolder(ip: ip, additionalDNSNames: additionalDNSNames)
+                let mgr = CSRManager(
+                    nodeName: nodeDesc.name,
+                    rawRestClient: rawRestClient,
+                    holder: holder,
+                    runDir: runDir,
+                    additionalDNSNames: additionalDNSNames,
+                    logger: Logger(label: "kanata.csrmanager.\(nodeTag)")
+                )
+                try await mgr.bootstrap()
+                logger.info("kanata: CSR bootstrap complete",
+                            metadata: ["node": .string(nodeTag)])
+                perNodeCSRMap[nodeDesc.name] = PerNodeCSR(holder: holder, manager: mgr)
+            }
         } else {
-            servingCertHolder = nil
-            csrManager = nil
             logger.info("kanata: csr-mode=off, self-signed TLS")
         }
 
-        let serverConfig = KubeletServerConfig(port: kubeletPort)
-        let kubeletServer = KubeletServer(
-            config: serverConfig,
-            logger: logger,
-            podLogIndex: podController,
-            logsBaseDir: runDir,
-            execRunner: podRuntime,
-            portForwardIndex: podRuntime,
-            metricsProvider: podRuntime,
-            tokenReviewer: tokenReviewer,
-            accessReviewer: accessReviewer,
-            nodeName: nodeName,
-            servingCertHolder: servingCertHolder,
-            // M11 mTLS: kubeconfig の cluster CA(PEM バイト列)を KubeletServer に DI する。
-            // KubeletServer.start() 内で NIOSSLCertificate にパースして optionalVerification を設定。
-            // nil の場合は client cert 検証を行わない(回帰防止)。
-            clusterCAPEMBytes: clusterCAPEMBytes
-        )
+        // MARK: - 共有サービス: GwImageDir 解決 (全ノード共通)
 
-        // ゲートウェイ VM を起動する。NAT カーネルが存在する場合のみ起動し、
-        // 存在しない場合は警告を出してスキップする (ClusterIP/DNS は未対応になるが
-        // Pod の起動自体は継続できる)。
         // gw-image OCI Layout を解決する。plist が --gw-image-dir で絶対値を渡していればそれを使い、
         // 空(直接起動など)の場合は brew/dev レイアウトから自動検出する。見つからなくても gateway は
         // レジストリ pull にフォールバックできるため fail-fast しない。
@@ -702,69 +647,280 @@ struct RunNode: AsyncParsableCommand {
             kanataBinaryPath: resolvedKanataBin,
             baseDir: FileManager.default.currentDirectoryPath
         )) ?? ""
-        let gatewayVM = GatewayVM(
-            natKernelPath: natKernelPath,
-            podSubnet: podSubnet,
-            podRuntime: podRuntime,
-            runDir: runDir,
-            coreDNSConfigDir: coreDNSConfigDir,
-            imagesDir: "\(artifactsDir)/images",
-            gwImageDir: resolvedGwImageDir,
-            logger: Logger(label: "kanata.gateway")
-        )
-        // ゲートウェイ VM + 制御ループはバックグラウンドで起動する。
-        // Node 登録/Ready をブロックしないこと(gateway boot は image pull + VM boot で時間がかかる)。
-        // Task クロージャが mutating self をキャプチャできないため、使う値をローカルにコピーする。
-        let capturedPodSubnet = podSubnet
-        let capturedCoreDNSIP = coreDNSIP
-        Task {
-            do {
-                try await gatewayVM.ensureRunning()
-                logger.info("kanata: gateway VM ready")
-            } catch {
-                logger.error("kanata: gateway VM boot failed — ClusterIP routing unavailable",
-                             metadata: ["error": .string("\(error)")])
-                return  // gateway 不在なら制御ループは起動しない
+
+        // MARK: - per-node スタック構築 (ADR-0023 D-4)
+        //
+        // desc.nodes 配列をループして、各ノードに対応する
+        // NodeController / PodController / KubeletServer / GatewayVM を生成する。
+        // 現状 desc.nodes が1件(ホストノードのみ)のとき、既存の挙動と完全に同一になるように構成する。
+
+        /// 1ノード分のコンポーネント群をまとめた型。
+        struct PerNodeStack {
+            let nodeDescriptor: NodeDescriptor
+            let nodeController: NodeController
+            let podController: PodController
+            let kubeletServer: KubeletServer
+            let gatewayVM: GatewayVM
+            let staticPodSource: (any StaticPodEventSource)?
+        }
+
+        var perNodeStacks: [PerNodeStack] = []
+
+        // 全ノードの gateway IP を pod 払い出しより前に同期予約する(IP 衝突防止)。
+        // allocateIP が 6...254 をスキャンする前に allocatedIPs へ登録しておくことで、
+        // GatewayVM.ensureRunning() の遅延 Task と static pod の動的 IP 払い出しのレースを回避する。
+        for nodeDesc in desc.nodes {
+            await podRuntime.reserveGatewayIP(nodeDesc.gatewayIP)
+        }
+
+        // control-plane taint は worker が存在する場合のみ付与する(kind 準拠)。
+        // single-node(CP のみ)クラスタでは taint を外し、通常 pod が CP ノードへ
+        // スケジュールできるようにする(e2e T6 単ノード egress 回帰の根本対策)。
+        let hasWorker = desc.nodes.contains { $0.role == .worker }
+
+        for nodeDesc in desc.nodes {
+            let nodeTag = nodeDesc.name  // ログ識別子
+
+            // ノード固有の KanataConfig を生成する。
+            // staticPodPath はホストノード(control-plane)のみに持たせる。
+            // worker ノードは static pod を持たない(ADR-0023 D-1)。
+            let nodeStaticPodPath: String? = nodeDesc.role == .controlPlane ? effectiveStaticPodPath : nil
+            let nodeKanataConfig = KanataConfig(
+                nodeName: nodeDesc.name,
+                kubeconfigPath: effectiveKubeconfigPath,
+                // N-8: NodeController の daemonEndpoints.kubeletEndpoint.Port 広告に使う。
+                // KubeletServer の実際の bind は KubeletServerConfig.port(下記)が担うため、
+                // KanataConfig.kubeletPort は広告専用の値として per-node ポートを渡す(N-9 対応済み)。
+                kubeletPort: nodeDesc.kubeletPort,
+                staticPodPath: nodeStaticPodPath
+            )
+
+            let nc = NodeController(
+                config: nodeKanataConfig,
+                nodeClient: kubeClient,
+                leaseClient: kubeClient,
+                rawRestClient: rawRestClient,
+                // NodeController 内部で config.nodeName を Logger のメタデータに付与する(N-8)。
+                logger: Logger(label: "kanata.nodecontroller"),
+                isControlPlane: nodeDesc.role == .controlPlane,
+                applyControlPlaneTaint: nodeDesc.role == .controlPlane && hasWorker
+            )
+
+            // podRuntime は上流 (read-back 検証ブロック) で既に構築済み(共有)。
+            let resolver = Resolver(
+                configMapClient: kubeClient,
+                secretClient: kubeClient,
+                runDir: runDir,
+                nodeName: nodeDesc.name,
+                logger: Logger(label: "kanata.resolver.\(nodeTag)")
+            )
+
+            // static pod source はホストノード(control-plane)のみ生成する。
+            // effectiveStaticPodPath は上記の CP materialize ブロックで決定される。
+            let nodeSps: (any StaticPodEventSource)?
+            if let spPath = nodeKanataConfig.staticPodPath {
+                logger.info("kanata: static pod path set",
+                            metadata: ["node": .string(nodeTag), "path": .string(spPath)])
+                nodeSps = StaticPodSource(
+                    manifestDir: spPath,
+                    nodeName: nodeDesc.name,
+                    mirrorClient: kubeClient,
+                    logger: Logger(label: "kanata.staticpodsource.\(nodeTag)")
+                )
+            } else {
+                nodeSps = nil
+                logger.info("kanata: static pod path not set — static pod feature disabled",
+                            metadata: ["node": .string(nodeTag)])
             }
+
+            // N-7 + N-5: gatewayUID を1回算出し、PodController(nodeContext)と GatewayVM(nodeUID)
+            // の両方に同じ値を渡す(単一ソース契約)。
+            let gatewayUID = "kanata-gateway-\(nodeDesc.name)"
+            let pcNodeContext = NodeNetworkContext(
+                gatewayIP: nodeDesc.gatewayIP,
+                gatewayUID: gatewayUID
+            )
+            let pc = PodController(
+                config: nodeKanataConfig,
+                podClient: kubeClient,
+                eventClient: kubeClient,
+                rawRestClient: rawRestClient,
+                podRuntime: podRuntime,
+                resolver: resolver,
+                nodeNetworkContext: pcNodeContext,
+                execRunner: podRuntime,
+                restarter: podRuntime,
+                staticPodSource: nodeSps,
+                mirrorPodClient: kubeClient,
+                logger: Logger(label: "kanata.podcontroller.\(nodeTag)")
+            )
+
+            // N-9: ノードごとに別ポートで KubeletServer を listen させる。
+            // KubeletServer は KubeletServerConfig.port を bind するため、
+            // nodeDesc.kubeletPort を渡すだけで N インスタンスが別ポートで listen できる。
+            // serving cert は per-node CSR holder を使う(csr-mode=on 時)。
+            // csr-mode=off 時は自己署名を生成し、SAN に全ノード名を含める(N-12 と同方針)。
+            let nodeServingCertHolder: ServingCertHolder?
+            if csrMode == "on" {
+                nodeServingCertHolder = perNodeCSRMap[nodeDesc.name]?.holder
+            } else {
+                // 自己署名: additionalDNSNames に全ノード名を渡して SAN を統一する。
+                // KubeletServer.start() 内の generateSelfSignedCert がこれを使う。
+                // ただし KubeletServer は certHolder=nil のとき内部で generateSelfSignedCert を
+                // 呼ぶため、ここでは holder を渡さない(nil = 自己署名経路、回帰防止)。
+                nodeServingCertHolder = nil
+            }
+            let nodeKubeletServerConfig = KubeletServerConfig(
+                port: nodeDesc.kubeletPort,
+                additionalDNSNames: allNodeNames
+            )
+            let ks = KubeletServer(
+                config: nodeKubeletServerConfig,
+                logger: Logger(label: "kanata.kubeletserver.\(nodeTag)"),
+                podLogIndex: pc,
+                logsBaseDir: runDir,
+                execRunner: podRuntime,
+                portForwardIndex: podRuntime,
+                metricsProvider: podRuntime,
+                tokenReviewer: tokenReviewer,
+                accessReviewer: accessReviewer,
+                nodeName: nodeDesc.name,
+                servingCertHolder: nodeServingCertHolder,
+                // M11 mTLS: kubeconfig の cluster CA(PEM バイト列)を KubeletServer に DI する。
+                clusterCAPEMBytes: clusterCAPEMBytes
+            )
+
+            // N-5: GatewayVM に per-node の gatewayUID と gatewayIP を渡す。
+            // gatewayUID は上で算出した単一ソース値を使い、PodController と一致させる。
+            let gvm = GatewayVM(
+                natKernelPath: natKernelPath,
+                podSubnet: podSubnet,
+                nodeUID: gatewayUID,
+                gatewayIP: nodeDesc.gatewayIP,
+                podRuntime: podRuntime,
+                runDir: runDir,
+                coreDNSConfigDir: coreDNSConfigDir,
+                imagesDir: "\(artifactsDir)/images",
+                gwImageDir: resolvedGwImageDir,
+                logger: Logger(label: "kanata.gateway.\(nodeTag)")
+            )
+
+            perNodeStacks.append(
+                PerNodeStack(
+                    nodeDescriptor: nodeDesc,
+                    nodeController: nc,
+                    podController: pc,
+                    kubeletServer: ks,
+                    gatewayVM: gvm,
+                    staticPodSource: nodeSps
+                )
+            )
+
+            logger.info("kanata: per-node stack built",
+                        metadata: [
+                            "node": .string(nodeDesc.name),
+                            "role": .string(nodeDesc.role.rawValue),
+                            "kubeletPort": .string("\(nodeDesc.kubeletPort)"),
+                            "gatewayIP": .string(nodeDesc.gatewayIP),
+                        ])
+        }
+
+        // MARK: - ゲートウェイ VM + ServiceProxyController をバックグラウンドで起動
+        //
+        // N-6: 単一 ServiceProxyController に全ノードの GatewayVM を渡し fan-out する(ADR-0023 §150)。
+        // - gateway boot は各ノード独立バックグラウンド Task。Node 登録/Ready をブロックしない。
+        // - ServiceProxyController は boot 完了を待たずに起動し、informer watch を開始する。
+        //   各 reconcile サイクルで ready でない gateway へ apply は自然にエラー吸収される。
+        // - clusterDNS は ClusterDescriptor から取得(N-1 で確定した共有値)。
+        let capturedCoreDNSIP = coreDNSIP
+        let capturedClusterDNS = desc.clusterDNS
+        let allGatewayVMs: [GatewayVM] = perNodeStacks.map { $0.gatewayVM }
+        let capturedLogger = logger
+
+        // 各ノードの GatewayVM を独立バックグラウンド Task で boot する。
+        for stack in perNodeStacks {
+            let capturedGatewayVM = stack.gatewayVM
+            let capturedNodeTag = stack.nodeDescriptor.name
+            Task {
+                do {
+                    try await capturedGatewayVM.ensureRunning()
+                    capturedLogger.info("kanata: gateway VM ready",
+                                        metadata: ["node": .string(capturedNodeTag)])
+                } catch {
+                    capturedLogger.error(
+                        "kanata: gateway VM boot failed — ClusterIP routing unavailable",
+                        metadata: [
+                            "node": .string(capturedNodeTag),
+                            "error": .string("\(error)"),
+                        ]
+                    )
+                }
+            }
+        }
+
+        // N-6: 単一 ServiceProxyController が全 gateway に nft を fan-out する。
+        // 1セットの informer で watch し、N 個の gateway に適用することで watch 負荷を抑える。
+        Task {
             let serviceProxyController = ServiceProxyController(
                 serviceClient: kubeClient,
                 endpointSliceClient: RawEndpointSliceClient(rawRestClient: rawRestClient),
-                gatewayControl: gatewayVM,
-                clusterDNS: "10.96.0.10",
+                gatewayControls: allGatewayVMs,
+                clusterDNS: capturedClusterDNS,
                 coreDNSIP: capturedCoreDNSIP,
                 logger: Logger(label: "kanata.proxy")
             )
-            logger.info("kanata: ServiceProxyController started")
+            capturedLogger.info("kanata: ServiceProxyController started",
+                                metadata: ["nodes": .stringConvertible(allGatewayVMs.count)])
             await serviceProxyController.run()
         }
 
-        // NodeController / PodController / KubeletServer / CSRManager を即座に並行起動
-        // (gateway boot を待たない)
-        let capturedCsrManager = csrManager
-        let capturedStaticPodSource = staticPodSource
+        // MARK: - per-node + 共有: TaskGroup で全コンポーネントを並行起動
+
+        // NodeController / PodController / KubeletServer / CSRManager / StaticPodSource を
+        // 全ノード分まとめて並行起動する。gateway boot は上のバックグラウンド Task に委ねる。
+        let capturedPerNodeCSRMap = perNodeCSRMap
         try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                try await nodeController.start()
-            }
-            group.addTask {
-                try await podController.start()
-            }
-            group.addTask {
-                try await kubeletServer.start()
-            }
-            if let mgr = capturedCsrManager {
+            // per-node スタックを全て起動する
+            for stack in perNodeStacks {
+                let capturedNodeController = stack.nodeController
+                let capturedPodController = stack.podController
+                let capturedKubeletServer = stack.kubeletServer
+                let capturedSps = stack.staticPodSource
+
                 group.addTask {
-                    await mgr.run()
+                    // N-8 対応済み: NodeController は config.kubeletPort(= nodeDesc.kubeletPort)を
+                    // daemonEndpoints 広告に使い、Logger に node=<name> を付与して起動する。
+                    try await capturedNodeController.start()
+                }
+                group.addTask {
+                    // N-7 対応済み: PodController は init 時に注入された nodeNetworkContext を
+                    // startPod へ渡す。Logger label も "kanata.podcontroller.<node>" で分離済み。
+                    try await capturedPodController.start()
+                }
+                group.addTask {
+                    // N-9: KubeletServer は KubeletServerConfig.port で listen する。
+                    // per-node で nodeDesc.kubeletPort が設定済みのため、別ポート listen が実現される。
+                    try await capturedKubeletServer.start()
+                }
+
+                // static pod ソースの FSEvents 監視ループ(ホストノードのみ有効)。
+                // PodController 内の runStaticPodLoop がイベントを消費するが、
+                // ソース側の run() もここで起動して manifest ディレクトリの watch を開始する。
+                if let source = capturedSps, let sps = source as? StaticPodSource {
+                    group.addTask {
+                        await sps.run()
+                    }
                 }
             }
-            // static pod ソースの FSEvents 監視ループ。
-            // PodController 内の runStaticPodLoop がイベントを消費するが、
-            // ソース側の run() もここで起動して manifest ディレクトリの watch を開始する。
-            if let source = capturedStaticPodSource, let sps = source as? StaticPodSource {
+
+            // N-9: CSRManager は per-node で renewal ループを起動する。
+            for (_, nodeCSR) in capturedPerNodeCSRMap {
+                let capturedMgr = nodeCSR.manager
                 group.addTask {
-                    await sps.run()
+                    await capturedMgr.run()
                 }
             }
+
             // SIGTERM / SIGINT graceful shutdown:
             //   launchd bootout が SIGTERM を送る。受信時に管理下の全 pod VM を停止してから
             //   メインループをキャンセルする。これにより pod-shim が vmnet を解放した後に
@@ -812,7 +968,10 @@ struct RunNode: AsyncParsableCommand {
         await podRuntime.stopAllPods(gracePeriodSeconds: 30)
         logger.info("kanata: all pod VMs stopped")
 
-        await nodeController.shutdown()
+        // 全ノードのコントローラを shutdown する
+        for stack in perNodeStacks {
+            await stack.nodeController.shutdown()
+        }
         logger.info("kanata stopped")
     }
 }

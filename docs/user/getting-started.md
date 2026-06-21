@@ -77,7 +77,7 @@ kanata を起動したホストのノード名（デフォルトはホスト名�
 
 ## 4. サンプル Pod を起動
 
-kanata ノードには toleration が必要。以下のマニフェストを適用する。
+通常の Pod をそのまま適用できる。kind と同様、特別な nodeSelector / toleration は不要(M24 以降、worker ノードと単一ノードクラスタには NoSchedule taint を付けない)。
 
 ```yaml
 apiVersion: v1
@@ -85,12 +85,6 @@ kind: Pod
 metadata:
   name: hello-kanata
 spec:
-  nodeSelector:
-    type: virtual-kubelet
-  tolerations:
-    - key: virtual-kubelet.io/provider
-      operator: Exists
-      effect: NoSchedule
   containers:
     - name: hello
       image: alpine:3.20

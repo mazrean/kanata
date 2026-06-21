@@ -1,42 +1,38 @@
-// APIServerProxy — host 側 TCP proxy
+// APIServerProxy — exec-based TCP tunnel for host → kube-apiserver
 //
-// 役割:
-//   127.0.0.1:6443 で listen し、接続ごとに <apiserverIP>:6443 へ raw TCP 双方向中継する。
-//   TLS は終端しない passthrough。kanata 終了時に Task キャンセルで自動停止。
+// 背景:
+//   vmnet SHARED モードでは host 側 vmenet0 インターフェースに IP が割り当てられず、
+//   host から VM サブネット宛ての POSIX TCP connect が EHOSTUNREACH になる。
+//   exec 経由で VM 内の kanata-probe portforward を起動することで、
+//   ホスト→VM の直接 IP 通信を回避してトンネルを確立する。
 //
-// 実装方針:
-//   NIO 依存を増やさず Darwin POSIX socket + DispatchSource で実装する。
-//   bidirectional copy は DispatchQueue + DispatchSourceRead で駆動し、
-//   書き込みブロック時は EAGAIN をループで吸収する(データ量が小さいため十分)。
+// 動作:
+//   127.0.0.1:6443 で listen し、接続ごとに kube-apiserver VM 内で
+//   `kanata-probe portforward --host 127.0.0.1 --port 6443` を exec して
+//   client TCP ↔ exec stdin/stdout の双方向中継を行う。
 //
-// エラー方針:
-//   - 6443 bind 失敗 → warning ログのみで継続(致命にしない)
-//   - 個々の接続エラー → debug ログのみで継続
-//   - apiserverIP への connect 失敗 → 最大 retryCount 回リトライして諦める
+// リトライ:
+//   - apiserver pod が未起動の場合は pod UID 検索を繰り返す
+//   - portforward が exit 1 (ECONNREFUSED) の場合は再試行する
+//   - 成功判定: exec stdout に 1 バイト以上届いた = upstream に接続できた証拠
 
 import Darwin
 import Foundation
+import KanataCore
 import Logging
-import Synchronization
 
-/// host → apiserver の TCP proxy。`127.0.0.1:6443` で listen し接続ごとに `apiserverIP:6443` へ中継する。
-///
-/// 使い方:
-/// ```swift
-/// let proxy = APIServerProxy(apiserverIP: "192.168.100.2", logger: logger)
-/// Task { await proxy.run() }  // キャンセルで停止
-/// ```
+/// host → apiserver の exec-based TCP proxy。
+/// `127.0.0.1:6443` で listen し、接続ごとに kube-apiserver VM 内の
+/// `kanata-probe portforward` を exec して双方向中継する。
 public final class APIServerProxy: Sendable {
-    private let apiserverIP: String
+    private let execRunner: any ExecRunner
+    private let findApiserverPodUID: @Sendable () async -> String?
     private let listenPort: Int32
-    private let apiserverPort: Int32
     private let retryCount: Int
     private let retryDelaySeconds: Double
     private let logger: Logger
 
     /// 全 relay I/O を高 QoS の専用レーンで走らせるためのプロセス共有ターゲットキュー。
-    /// concurrent なので複数接続を並列処理でき、各接続の serial queue のターゲットに設定することで
-    /// グローバル default プールの輻輳から隔離される。
     private static let relayTargetQueue = DispatchQueue(
         label: "io.kanata.proxy.relay.pool",
         qos: .userInitiated,
@@ -44,16 +40,16 @@ public final class APIServerProxy: Sendable {
     )
 
     public init(
-        apiserverIP: String,
+        execRunner: any ExecRunner,
+        findApiserverPodUID: @escaping @Sendable () async -> String?,
         listenPort: Int32 = 6443,
-        apiserverPort: Int32 = 6443,
-        retryCount: Int = 30,
+        retryCount: Int = 60,
         retryDelaySeconds: Double = 2.0,
         logger: Logger
     ) {
-        self.apiserverIP = apiserverIP
+        self.execRunner = execRunner
+        self.findApiserverPodUID = findApiserverPodUID
         self.listenPort = listenPort
-        self.apiserverPort = apiserverPort
         self.retryCount = retryCount
         self.retryDelaySeconds = retryDelaySeconds
         self.logger = logger
@@ -65,12 +61,9 @@ public final class APIServerProxy: Sendable {
         guard let serverFD = makeListenSocket() else { return }
         defer { Darwin.close(serverFD) }
 
-        logger.info(
-            "APIServerProxy: listening on 127.0.0.1:\(listenPort) → \(apiserverIP):\(apiserverPort)"
-        )
+        logger.info("APIServerProxy: listening on 127.0.0.1:\(listenPort) (exec-based tunnel)")
 
         while !Task.isCancelled {
-            // accept(2) をノンブロッキングで試みる。EAGAIN なら少し待ってリトライ。
             let clientFD = Darwin.accept(serverFD, nil, nil)
             if clientFD < 0 {
                 if errno == EAGAIN || errno == EWOULDBLOCK {
@@ -83,17 +76,16 @@ public final class APIServerProxy: Sendable {
                 continue
             }
 
-            // 新接続ごとに detached Task で中継する。kanata 終了時は Task group キャンセルで回収される。
-            let apiserverIP = self.apiserverIP
-            let apiserverPort = self.apiserverPort
+            let execRunner = self.execRunner
+            let findApiserverPodUID = self.findApiserverPodUID
             let retryCount = self.retryCount
             let retryDelaySeconds = self.retryDelaySeconds
             let relayLogger = self.logger
             Task.detached {
                 await Self.handleConnection(
                     clientFD: clientFD,
-                    apiserverIP: apiserverIP,
-                    apiserverPort: apiserverPort,
+                    execRunner: execRunner,
+                    findApiserverPodUID: findApiserverPodUID,
                     retryCount: retryCount,
                     retryDelaySeconds: retryDelaySeconds,
                     logger: relayLogger
@@ -105,7 +97,6 @@ public final class APIServerProxy: Sendable {
     // MARK: - Private
 
     /// `127.0.0.1:listenPort` で listen するソケットを作成する。
-    /// bind 失敗時は warning を出して nil を返す。
     private func makeListenSocket() -> Int32? {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -116,11 +107,9 @@ public final class APIServerProxy: Sendable {
             return nil
         }
 
-        // SO_REUSEADDR: kanata 再起動時の TIME_WAIT 残留を回避する
         var yes: Int32 = 1
         Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
 
-        // ノンブロッキング設定
         let flags = Darwin.fcntl(fd, F_GETFL)
         _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
 
@@ -155,243 +144,167 @@ public final class APIServerProxy: Sendable {
         return fd
     }
 
-    /// nonblocking connect の完了を poll(2) で最大 `connectTimeoutSeconds` 秒待つ。
-    /// 成功なら true、タイムアウト/エラーなら false を返す。
-    /// relay は O_NONBLOCK 前提(DispatchSource ベース)なので fd はノンブロッキングのまま渡す。
-    private static let connectTimeoutSeconds: Double = 2.0
-
-    /// `apiserverIP:apiserverPort` への接続ソケットを作成する。
-    /// upstream socket を O_NONBLOCK に設定し、connect → EINPROGRESS なら poll で短タイムアウト待機する。
-    /// 成功した fd はノンブロッキングのまま返す(relay は DispatchSource ベースで O_NONBLOCK 前提)。
-    /// 失敗時は `retryCount` 回リトライし、それでも失敗なら nil を返す。
-    private static func connectToApiserver(
-        apiserverIP: String,
-        apiserverPort: Int32,
-        retryCount: Int,
-        retryDelaySeconds: Double,
-        logger: Logger
-    ) async -> Int32? {
-        for attempt in 1...max(1, retryCount) {
-            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-            guard fd >= 0 else {
-                logger.debug("APIServerProxy: upstream socket() failed")
-                return nil
-            }
-
-            // O_NONBLOCK 設定 — connect がブロックしないようにする
-            let flags = Darwin.fcntl(fd, F_GETFL)
-            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-
-            var addr = sockaddr_in()
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = in_port_t(apiserverPort).bigEndian
-            addr.sin_addr.s_addr = inet_addr(apiserverIP)
-
-            let connectResult = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-
-            let connected: Bool
-            if connectResult == 0 {
-                // 即時接続成功(ローカルループバック等)
-                connected = true
-            } else if errno == EINPROGRESS {
-                // 非同期接続中 — poll で書込可能になるまで最大 connectTimeoutSeconds 待つ
-                var pfd = pollfd()
-                pfd.fd = fd
-                pfd.events = Int16(POLLOUT)
-                let timeoutMs = Int32(connectTimeoutSeconds * 1000)
-                let pollRet = Darwin.poll(&pfd, 1, timeoutMs)
-                if pollRet > 0 {
-                    // SO_ERROR で実際の接続結果を確認する
-                    var soError: Int32 = 0
-                    var soLen = socklen_t(MemoryLayout<Int32>.size)
-                    Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen)
-                    connected = (soError == 0)
-                    if !connected {
-                        logger.debug(
-                            "APIServerProxy: upstream connect SO_ERROR",
-                            metadata: ["errno": .string("\(soError)")]
-                        )
-                    }
-                } else {
-                    // タイムアウト(pollRet==0)またはエラー(pollRet<0)
-                    connected = false
-                    logger.debug(
-                        "APIServerProxy: upstream connect timeout(\(connectTimeoutSeconds)s)",
-                        metadata: ["attempt": .string("\(attempt)")]
-                    )
-                }
-            } else {
-                // ECONNREFUSED/EHOSTDOWN 等、即時エラー
-                connected = false
-                logger.debug(
-                    "APIServerProxy: upstream connect failed immediately",
-                    metadata: ["errno": .string("\(errno)")]
-                )
-            }
-
-            if connected {
-                // relay は O_NONBLOCK 前提なのでそのまま渡す
-                return fd
-            }
-            Darwin.close(fd)
-
-            if attempt < retryCount {
-                logger.debug(
-                    "APIServerProxy: upstream connect failed, retry \(attempt)/\(retryCount)"
-                )
-                try? await Task.sleep(for: .seconds(retryDelaySeconds))
-            } else {
-                logger.warning(
-                    "APIServerProxy: upstream connect 失敗 — 接続を閉じます",
-                    metadata: ["apiserverIP": .string(apiserverIP), "attempts": .string("\(retryCount)")]
-                )
-            }
-        }
-        return nil
-    }
-
-    /// `clientFD` ↔ `apiserverFD` の raw TCP 双方向中継。
-    /// どちらかが EOF/エラーになったら両側を閉じる。
+    /// clientFD ↔ exec(kanata-probe portforward) の双方向中継を確立する。
+    /// portforward が即時 exit 1 (ECONNREFUSED) なら retryCount 回リトライする。
     private static func handleConnection(
         clientFD: Int32,
-        apiserverIP: String,
-        apiserverPort: Int32,
+        execRunner: any ExecRunner,
+        findApiserverPodUID: @Sendable () async -> String?,
         retryCount: Int,
         retryDelaySeconds: Double,
         logger: Logger
     ) async {
-        guard let upstreamFD = await connectToApiserver(
-            apiserverIP: apiserverIP,
-            apiserverPort: apiserverPort,
-            retryCount: retryCount,
-            retryDelaySeconds: retryDelaySeconds,
-            logger: logger
-        ) else {
-            Darwin.close(clientFD)
-            return
+        defer { Darwin.close(clientFD) }
+
+        let flags = Darwin.fcntl(clientFD, F_GETFL)
+        _ = Darwin.fcntl(clientFD, F_SETFL, flags | O_NONBLOCK)
+
+        for attempt in 1...max(1, retryCount) {
+            if Task.isCancelled { return }
+
+            guard let podUID = await findApiserverPodUID() else {
+                logger.debug(
+                    "APIServerProxy: apiserver pod not found",
+                    metadata: ["attempt": .string("\(attempt)/\(retryCount)")]
+                )
+                try? await Task.sleep(for: .seconds(retryDelaySeconds))
+                continue
+            }
+
+            let session: any ExecSession
+            do {
+                guard let s = try await execRunner.startExec(
+                    podUID: podUID,
+                    params: ExecParams(
+                        containerName: "kube-apiserver",
+                        command: [
+                            "/run/kanata/bin/kanata-probe",
+                            "portforward",
+                            "--host", "127.0.0.1",
+                            "--port", "6443",
+                        ],
+                        tty: false,
+                        stdin: true,
+                        stdout: true,
+                        stderr: false
+                    )
+                ) else {
+                    logger.debug(
+                        "APIServerProxy: startExec returned nil",
+                        metadata: ["attempt": .string("\(attempt)/\(retryCount)")]
+                    )
+                    try? await Task.sleep(for: .seconds(retryDelaySeconds))
+                    continue
+                }
+                session = s
+            } catch {
+                logger.debug(
+                    "APIServerProxy: startExec failed",
+                    metadata: [
+                        "attempt": .string("\(attempt)/\(retryCount)"),
+                        "error": .string("\(error)"),
+                    ]
+                )
+                try? await Task.sleep(for: .seconds(retryDelaySeconds))
+                continue
+            }
+
+            // relay: portforward が upstream に接続できた(stdout が届いた)なら true
+            let connected = await relayViaExec(clientFD: clientFD, session: session)
+            if connected {
+                return
+            }
+
+            logger.debug(
+                "APIServerProxy: portforward failed (ECONNREFUSED?)",
+                metadata: ["attempt": .string("\(attempt)/\(retryCount)")]
+            )
+            try? await Task.sleep(for: .seconds(retryDelaySeconds))
         }
 
-        // DispatchSource ベースの bidirectional relay
-        await relay(fd1: clientFD, fd2: upstreamFD, logger: logger)
+        logger.warning(
+            "APIServerProxy: upstream connect 失敗 — 接続を閉じます",
+            metadata: ["attempts": .string("\(retryCount)")]
+        )
     }
 
-    /// fd1 ↔ fd2 を双方向に中継し、どちらか一方が EOF/エラーになったら終了する。
-    private static func relay(fd1: Int32, fd2: Int32, logger: Logger) async {
-        // 両 fd をノンブロッキングに設定(DispatchSource ベースの relay は O_NONBLOCK 前提)
-        for fd in [fd1, fd2] {
-            let flags = Darwin.fcntl(fd, F_GETFL)
-            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+    /// clientFD ↔ exec session の双方向中継。
+    /// exec stdout に 1 バイト以上受信した (upstream に接続できた) 場合は true を返す。
+    /// 各タスクは Bool を返す: exec stdout タスクは received 結果、client stdin タスクは常に false。
+    private static func relayViaExec(
+        clientFD: Int32,
+        session: any ExecSession
+    ) async -> Bool {
+        let (clientStream, cont) = AsyncStream<Data>.makeStream()
+
+        // clientFD → AsyncStream ブリッジ (DispatchSource ベース・ノンブロッキング)
+        let src = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: relayTargetQueue)
+        src.setEventHandler {
+            var buf = [UInt8](repeating: 0, count: 65536)
+            let n = Darwin.read(clientFD, &buf, 65536)
+            if n > 0 {
+                cont.yield(Data(buf[..<n]))
+            } else if n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                cont.finish()
+            }
+        }
+        src.activate()
+
+        // withTaskGroup(of: Bool.self): exec stdout タスクが received を返す。
+        // 先に完了したタスクの結果を gotData に収め、他方をキャンセルして終了する。
+        let gotData = await withTaskGroup(of: Bool.self) { group in
+            // client → exec stdin (データ受信の判定には無関係 → 常に false を返す)
+            group.addTask {
+                for await data in clientStream {
+                    await session.send(.stdin(data))
+                }
+                await session.send(.stdinClose)
+                return false
+            }
+
+            // exec stdout → client (upstream から 1 バイトでも届いたら true を返す)
+            group.addTask {
+                var received = false
+                for await event in session.serverEvents {
+                    switch event {
+                    case .stdout(let data):
+                        received = true
+                        var offset = 0
+                        while offset < data.count {
+                            let written = data.withUnsafeBytes { ptr in
+                                Darwin.write(
+                                    clientFD,
+                                    ptr.baseAddress!.advanced(by: offset),
+                                    ptr.count - offset
+                                )
+                            }
+                            if written > 0 {
+                                offset += written
+                            } else if written < 0
+                                && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                                continue
+                            } else {
+                                return received
+                            }
+                        }
+                    case .stderr:
+                        break
+                    case .exitCode:
+                        return received
+                    }
+                }
+                return received
+            }
+
+            // どちらか一方が終了したら他方もキャンセルして中継を閉じる
+            let result = (await group.next()) ?? false
+            await session.cancel()
+            cont.finish()
+            src.cancel()
+            group.cancelAll()
+            return result
         }
 
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            // per-connection serial queue を高 QoS の専用 concurrent ターゲットキューにぶら下げる。
-            // グローバル default プール(VM I/O 等)と競合せず、接続内の双方向順序は serial で維持する。
-            let queue = DispatchQueue(
-                label: "io.kanata.proxy.relay.conn",
-                qos: .userInitiated,
-                target: Self.relayTargetQueue
-            )
-            let finished = Mutex(false)
-
-            // src1/src2 を teardown から参照できるよう Optional で保持する
-            var src1: DispatchSourceRead?
-            var src2: DispatchSourceRead?
-
-            // teardown: ちょうど一度だけ呼ばれることを finished mutex で保証する。
-            // 1. DispatchSource を両方 cancel して read handler の追加起動を防ぐ。
-            // 2. 両 fd を shutdown + close して CLOSE_WAIT を解消する。
-            // 3. continuation を resume する(これが唯一の resume 箇所)。
-            //
-            // cancel handler には teardown を登録しない。
-            // teardown が src.cancel() を呼び、cancel handler が再び teardown を呼ぶ
-            // 再入は finished mutex で遮断されるが、cancel handler を空にしておくことで
-            // DispatchSource の lifetime を teardown が完全に制御できる。
-            func teardown() {
-                let alreadyDone = finished.withLock { val -> Bool in
-                    if val { return true }
-                    val = true
-                    return false
-                }
-                if alreadyDone { return }
-                // DispatchSource をキャンセルして以降の read handler 起動を止める
-                src1?.cancel()
-                src2?.cancel()
-                // 両 fd を shutdown してピア側に EOF を通知し、続けて close する
-                Darwin.shutdown(fd1, SHUT_RDWR)
-                Darwin.shutdown(fd2, SHUT_RDWR)
-                Darwin.close(fd1)
-                Darwin.close(fd2)
-                // continuation を resume — これが唯一の resume 箇所
-                cont.resume()
-            }
-
-            // bufSize を 64 KiB に拡大し、大きめレスポンス(listPods 等)の read/write/queue-hop 回数を削減する
-            let bufSize = 65536
-
-            // fd1 → fd2 方向: fd1 が readable になったら fd2 へ書く
-            let s1 = DispatchSource.makeReadSource(fileDescriptor: fd1, queue: queue)
-            s1.setEventHandler {
-                var buf = [UInt8](repeating: 0, count: bufSize)
-                let n = buf.withUnsafeMutableBytes { Darwin.read(fd1, $0.baseAddress!, bufSize) }
-                if n <= 0 {
-                    // EOF またはエラー → teardown
-                    teardown()
-                    return
-                }
-                var offset = 0
-                while offset < n {
-                    let nw = buf.withUnsafeBytes {
-                        Darwin.write(fd2, $0.baseAddress!.advanced(by: offset), n - offset)
-                    }
-                    if nw > 0 {
-                        offset += nw
-                    } else if nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                        continue
-                    } else {
-                        teardown()
-                        return
-                    }
-                }
-            }
-            // cancel handler は teardown を呼ばない
-            // (teardown が src.cancel() を呼ぶので二重起動を防ぐ)
-
-            // fd2 → fd1 方向: fd2 が readable になったら fd1 へ書く
-            let s2 = DispatchSource.makeReadSource(fileDescriptor: fd2, queue: queue)
-            s2.setEventHandler {
-                var buf = [UInt8](repeating: 0, count: bufSize)
-                let n = buf.withUnsafeMutableBytes { Darwin.read(fd2, $0.baseAddress!, bufSize) }
-                if n <= 0 {
-                    teardown()
-                    return
-                }
-                var offset = 0
-                while offset < n {
-                    let nw = buf.withUnsafeBytes {
-                        Darwin.write(fd1, $0.baseAddress!.advanced(by: offset), n - offset)
-                    }
-                    if nw > 0 {
-                        offset += nw
-                    } else if nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                        continue
-                    } else {
-                        teardown()
-                        return
-                    }
-                }
-            }
-
-            // activate より前に src1/src2 を両方設定する。
-            // activate 直後から read handler が queue に積まれる可能性があり、
-            // その時点で teardown() が src?.cancel() を呼べるよう non-nil でなければならない。
-            src1 = s1
-            src2 = s2
-            s1.activate()
-            s2.activate()
-        }
+        return gotData
     }
 }
