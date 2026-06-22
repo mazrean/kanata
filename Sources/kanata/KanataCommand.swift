@@ -535,6 +535,7 @@ struct RunNode: AsyncParsableCommand {
                         pkiDir: cpPkiDir,
                         k8sVersion: cpK8sVersion,
                         etcdVersion: cpEtcdVersion,
+                        etcdDataDir: paths.etcdDataDir,
                         coreDNSIP: coreDNSIP,
                         coreDNSConfigDir: coreDNSConfigDir,
                         coreDNSVersion: cpCoreDNSVersion
