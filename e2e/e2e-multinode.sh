@@ -12,6 +12,8 @@
 #         Existing M12-M23 e2e green (backward compat gate)
 #   T6: Egress regression check — pod internet egress must work on both single-node and multi-node
 #         (verifies ADR-0023's change of default route to gateway VM IP has not broken egress)
+#   T7: External DNS resolution — pod can resolve an external hostname (e.g. example.com)
+#         (guards F-external-dns: CoreDNS forward directive + HostDNSResolver upstream injection)
 #   Tn: Cleanup (EXIT trap)
 #
 # Prerequisites:
@@ -30,6 +32,7 @@
 #   CP_BOOT_TIMEOUT       seconds for create cluster --timeout (default: 300)
 #   POD_READY_TIMEOUT     seconds to wait for pod Running (default: 120)
 #   KANATA_E2E_HARDWARE   set to 1 to run; unset/0 skips with exit 0
+#   EXT_DNS_NAME          external hostname to resolve in T7 (default: example.com)
 #
 # Usage example:
 #   make build && \
@@ -557,6 +560,96 @@ if $EGRESS_OK; then
     pass "T6: egress regression check PASS — internet egress works on both single-node and multi-node"
 else
     fail "T6: egress regression detected — default route (via gateway VM) cannot reach the internet"
+fi
+
+# ---------------------------------------------------------------------------
+# T7: External DNS resolution from Pod (F-external-dns gate)
+#
+# Guards the F-external-dns feature: CoreDNS now has a `forward` block that
+# sends external queries to host-discovered upstreams (+ 1.1.1.1/8.8.8.8
+# fallbacks). Verifies that a Pod can resolve a real internet hostname.
+#
+# Strategy:
+#   - Use `nslookup <name>` (available in busybox:1.36) and judge by its
+#     EXIT CODE: busybox nslookup returns non-zero on NXDOMAIN / resolution
+#     failure. Do NOT grep stdout for "Address" alone — busybox ALWAYS prints
+#     the server line ("Address 1: 10.96.0.10 kube-dns...") even when
+#     resolution FAILS, so a blanket grep is a false-positive trap that would
+#     report PASS even with F-external-dns completely broken.
+#   - Belt-and-suspenders: also require an answer record by isolating the
+#     section after "^Name:" and grepping THAT for "Address" (the server line
+#     precedes "Name:" and is therefore excluded from the answer slice).
+#   - Tested on both multi-node worker pods (worker-test-1 / worker-test-2,
+#     already Running from T2) and a fresh pod in the single-node compat
+#     cluster (dns-test, mirrors the egress-test pattern from T6).
+#   - Failures are collected before the final pass/fail, matching T6 style.
+# ---------------------------------------------------------------------------
+log "T7: external DNS resolution from Pod (F-external-dns gate)"
+
+EXT_DNS_NAME="${EXT_DNS_NAME:-example.com}"
+DNS_RESOLVE_OK=true
+
+# Resolve $name inside a pod, asserting a genuine answer (not the server line).
+# Primary gate: busybox nslookup exit code (non-zero on NXDOMAIN / failure).
+# Secondary gate: the answer section after "^Name:" must contain "Address",
+# which excludes the always-printed server "Address 1: ..." line.
+# Returns 0 only when both gates pass.
+resolve_ext_dns() {
+    local ctx="$1" ns="$2" pod="$3" name="$4"
+    local out rc
+    out="$(kubectl --context "$ctx" exec -n "$ns" "$pod" -- \
+        nslookup "$name" 2>/dev/null)" && rc=0 || rc=$?
+    [ "$rc" -eq 0 ] || return 1
+    echo "$out" | grep -A1 '^Name:' | grep -q 'Address'
+}
+
+# ---- Multi-node side (reuse worker-test-1 / worker-test-2 from T2) ----
+log "  [multi-node] resolving $EXT_DNS_NAME from each worker in $CTX"
+for i in "${!WORKER_NAMES[@]}"; do
+    POD_NAME="worker-test-$((i+1))"
+    WORKER="${WORKER_NAMES[$i]}"
+    if resolve_ext_dns "$CTX" "default" "$POD_NAME" "$EXT_DNS_NAME"; then
+        pass "  ext-DNS OK (multi-node): $POD_NAME (worker=$WORKER) → $EXT_DNS_NAME"
+    else
+        log "  FAIL: ext-DNS failed (multi-node): $POD_NAME (worker=$WORKER) → $EXT_DNS_NAME"
+        DNS_RESOLVE_OK=false
+    fi
+done
+
+# ---- Single-node side (new pod in compat-e2e; egress-test from T6 was deleted) ----
+log "  [single-node] resolving $EXT_DNS_NAME from $COMPAT_CTX"
+DNS_POD_MANIFEST="/tmp/kanata-e2e-pod-dns-test.yaml"
+cat > "$DNS_POD_MANIFEST" <<DNSEOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dns-test
+  namespace: default
+spec:
+  containers:
+  - name: busybox
+    image: busybox:1.36
+    command: ["sleep", "120"]
+  restartPolicy: Never
+DNSEOF
+
+kubectl --context "$COMPAT_CTX" apply -f "$DNS_POD_MANIFEST"
+wait_pod_running "$COMPAT_CTX" "default" "dns-test" 60
+
+if resolve_ext_dns "$COMPAT_CTX" "default" "dns-test" "$EXT_DNS_NAME"; then
+    pass "  ext-DNS OK (single-node): dns-test → $EXT_DNS_NAME"
+else
+    log "  FAIL: ext-DNS failed (single-node): dns-test → $EXT_DNS_NAME"
+    DNS_RESOLVE_OK=false
+fi
+
+kubectl --context "$COMPAT_CTX" delete pod dns-test --ignore-not-found 2>/dev/null || true
+rm -f "$DNS_POD_MANIFEST"
+
+if $DNS_RESOLVE_OK; then
+    pass "T7: external DNS resolution PASS — Pods can resolve $EXT_DNS_NAME on both single-node and multi-node"
+else
+    fail "T7: external DNS resolution FAILED — CoreDNS forward/upstream not working (F-external-dns)"
 fi
 
 # ---------------------------------------------------------------------------

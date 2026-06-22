@@ -536,7 +536,13 @@ struct RunNode: AsyncParsableCommand {
             do {
                 // Prepare the CoreDNS config dir (Corefile + cluster.hosts) before materialization.
                 // virtiofs mounts the directory snapshot at startPod time, so it must be ready before static pods start.
-                try prepareCoreDNSConfigDir(at: coreDNSConfigDir, logger: logger)
+                try prepareCoreDNSConfigDir(
+                    at: coreDNSConfigDir,
+                    clusterDNS: desc.clusterDNS,
+                    podSubnet: podSubnet,
+                    serviceSubnet: desc.serviceCIDR,
+                    logger: logger
+                )
 
                 _ = try ControlPlaneStaticPods.materialize(
                     into: cpManifestDir,
@@ -1189,34 +1195,32 @@ struct RunNode: AsyncParsableCommand {
 /// virtiofs mounts a directory snapshot at startPod time, so the directory and files
 /// must be in place before the CoreDNS Pod's startPod is called.
 ///
-/// The Corefile content is identical to GatewayVM.prepareCoreDNSConfigDir().
-/// For why forward / fallthrough are omitted, see the GatewayVM comment (ADR-0011).
-private func prepareCoreDNSConfigDir(at configDir: String, logger: Logger) throws {
+/// The Corefile uses a two-block design (ADR-0026, docs/planning/F-external-dns.md):
+/// - Block 1: authoritative for cluster.local + reverse zones (hosts plugin, no fallthrough).
+/// - Block 2: catches all other names (`.`) and forwards to discovered host DNS + public fallback.
+/// External forwarding is now enabled; the old ADR-0011 constraint (gateway egress blocked) no longer holds.
+private func prepareCoreDNSConfigDir(
+    at configDir: String,
+    clusterDNS: String,
+    podSubnet: String,
+    serviceSubnet: String,
+    logger: Logger
+) throws {
     let fm = FileManager.default
     try fm.createDirectory(atPath: configDir, withIntermediateDirectories: true)
 
     let corefilePath = "\(configDir)/Corefile"
     let hostsPath = "\(configDir)/cluster.hosts"
 
-    // Corefile: read cluster.hosts via the hosts plugin (cluster DNS only).
-    // forward / fallthrough are intentionally omitted:
-    //   - The gateway VM's default route is .1 (itself), so 8.8.8.8 etc. are unreachable.
-    //   - Keeping forward causes non-cluster names (curl/musl search-domain repeat queries) to be
-    //     forwarded and time out, causing curl to give up resolution (root cause of T3 failures).
-    //   - Omitting fallthrough means names not in hosts immediately return NXDOMAIN.
-    //     musl's search-domain iteration cycles faster and can reach the FQDN (which is in hosts).
-    // External name resolution is planned as part of the M8 egress work (ADR-0011).
-    let corefile = """
-    . {
-        hosts /etc/coredns/cluster.hosts {
-            ttl 30
-            reload 5s
-        }
-        cache 30
-        errors
-        log . {class error}
-    }
-    """
+    // Discover host DNS resolvers, filter for safety (no loopback/link-local/cluster IPs),
+    // and append public fallback 1.1.1.1/8.8.8.8. See docs/planning/F-external-dns.md §1.
+    let upstreams = resolveUpstreamDNS(
+        clusterDNS: clusterDNS,
+        podSubnet: podSubnet,
+        serviceSubnet: serviceSubnet,
+        logger: logger
+    )
+    let corefile = buildCoreDNSCorefile(upstreams: upstreams)
     try corefile.write(toFile: corefilePath, atomically: true, encoding: .utf8)
 
     // Empty hosts file (initial state with no ClusterIP entries yet)

@@ -68,21 +68,39 @@ overridable via the `KanataCommand` flag `--cp-dns-config-dir` (default: `<runDi
 | Before static pod startup | `KanataCommand.run()` (immediately after materialize) | Calls **`prepareCoreDNSConfigDir(at: coreDNSConfigDir)`** to write the Corefile and an empty `cluster.hosts` |
 | DNS zone update | `DnsZoneReconciler.applyDNSZone()` | Atomically rewrites `<coreDNSConfigDir>/cluster.hosts` (no change) |
 
-Corefile content is identical to what `GatewayVM.prepareCoreDNSConfigDir()` currently generates
-(hosts plugin + reload 5s + cache + errors + log).
-The `forward` directive continues to be omitted (per ADR-0011 findings).
+Corefile uses two server blocks (ADR-0026): `cluster.local` is answered authoritatively
+from `cluster.hosts`, and the root zone forwards to discovered host resolvers + public
+fallback. The `forward` directive omitted in ADR-0011 is now restored because VM IP
+egress works (e2e T6, vmnet SHARED NAT, masquerade).
 
 ```
-. {
+cluster.local in-addr.arpa ip6.arpa {
     hosts /etc/coredns/cluster.hosts {
         ttl 30
         reload 5s
     }
     cache 30
     errors
+}
+. {
+    forward . <UPSTREAM...> {
+        max_concurrent 1000
+        policy sequential
+    }
+    cache 30
+    errors
     log . {class error}
 }
 ```
+
+`<UPSTREAM...>` is the space-joined upstream list produced by `HostDNSResolver` at
+cluster start: discovered host DNS (via `SCDynamicStore`) filtered to remove loopback,
+link-local, cluster IPs, and IPv6, with `1.1.1.1 8.8.8.8` appended as public fallback.
+With `policy sequential`, the public fallback is reached only when the host resolvers are
+unreachable/down (health probe failure); a host resolver that *answers* with
+SERVFAIL/REFUSED/NXDOMAIN is honored and does not fail over — so split-horizon DNS (a VPN
+internal resolver that does not answer external names) is a known limitation. The `loop`
+plugin is omitted — see ADR-0026 for full rationale and the PTR limitation.
 
 ### 2-4. coredns.yaml Overview
 
