@@ -8,22 +8,11 @@ required. You pay for what you run: nothing is kept alive until you create a clu
 
 ## Reading order
 
-Work through the guides in this order the first time:
+Work through the guides in this order the first time, or jump directly to the one you need:
 
-1. **[Getting Started](./getting-started.md)** — install kanata, create your first cluster, and run a sample Pod in minutes.
-2. **[Networking](./networking.md)** — ClusterIP, NodePort, LoadBalancer, Ingress, DNS, and how to reach services from your Mac.
-3. **[Operations](./operations.md)** — view logs, control the cluster service via launchd, and manage image cache.
-4. **[Configuration](./configuration.md)** — ports, subnets, multi-node clusters, and advanced options (most users can skip this at first).
-5. **[Troubleshooting](./troubleshooting.md)** — fixes for common problems when things go wrong.
-6. **[Installation](./installation.md)** — full requirements, Homebrew setup details, and uninstall steps (reference).
-
-## Quick-reference table
-
-| Guide | When to reach for it |
-|---|---|
-| [Getting Started](./getting-started.md) | First time using kanata |
-| [Networking](./networking.md) | Exposing services, DNS questions, port-forward vs NodePort |
-| [Operations](./operations.md) | Logs, cluster lifecycle, image cache, persistence after reboot |
-| [Configuration](./configuration.md) | Multi-node clusters, custom subnets or ports |
-| [Troubleshooting](./troubleshooting.md) | Cluster won't start, Pod failures, DNS issues |
-| [Installation](./installation.md) | Requirements, install/uninstall reference |
+1. **[Getting Started](./getting-started.md)** — install kanata, create your first cluster, and run a sample Pod in minutes. *Start here.*
+2. **[Networking](./networking.md)** — ClusterIP, NodePort, LoadBalancer, Ingress, DNS, and how to reach services from your Mac. *Reach for this when exposing services, hitting DNS questions, or choosing between port-forward and NodePort.*
+3. **[Operations](./operations.md)** — view logs, control the cluster service via launchd, and manage image cache. *Reach for this when you need logs, cluster lifecycle control, image cache management, or persistence after reboot.*
+4. **[Configuration](./configuration.md)** — ports, subnets, multi-node clusters, and advanced options. *Reach for this when setting up multi-node clusters, custom subnets, or non-default ports. Most users can skip this at first.*
+5. **[Troubleshooting](./troubleshooting.md)** — fixes for common problems when things go wrong. *Reach for this when the cluster won't start, Pods fail, or DNS isn't working.*
+6. **[Installation](./installation.md)** — full requirements, Homebrew setup details, and uninstall steps. *Reach for this for requirements, install/uninstall reference.*

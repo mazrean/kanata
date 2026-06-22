@@ -56,9 +56,9 @@ kanata get clusters
 Example output:
 
 ```
-NAME        STATUS    KUBELET-PORT  SUBNET           CONTEXT
-dev         running   10250         192.168.100.0    kanata-dev
-staging     running   10251         192.168.101.0    kanata-staging
+NAME        STATUS    KUBELET-PORT  SUBNET           NODES  CONTEXT
+dev         running   10250         192.168.100.0    1      kanata-dev
+staging     running   10251         192.168.101.0    1      kanata-staging
 ```
 
 Use `--json` to get machine-readable output.

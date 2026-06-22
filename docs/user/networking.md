@@ -199,20 +199,39 @@ ClusterIP at `10.96.0.10`.
 - `<service>.<namespace>.svc.cluster.local` — full form
 - `<service>.<namespace>` — short form (via `ndots:5` search domain expansion)
 - `<service>` — if the calling Pod is in the same namespace
+- External hostnames (e.g. `api.example.com`) — forwarded to the Mac's DNS resolvers; see
+  [External hostname resolution](#external-hostname-resolution) below for details and known
+  limitations.
 
-### What does NOT resolve — external hostnames
+### External hostname resolution
 
-CoreDNS has no upstream forwarder. **Pods cannot resolve external hostnames** (e.g.
-`api.example.com`) at runtime. If your workload resolves external domain names at runtime, this
-will break.
+Pods can resolve external hostnames through CoreDNS. At cluster startup kanata reads the Mac's
+active DNS resolvers (via SCDynamicStore) and configures CoreDNS to forward non-cluster queries
+to them, with `1.1.1.1` and `8.8.8.8` as sequential fallbacks.
 
-What is **not** affected:
+```bash
+# Works from inside a Pod
+curl https://api.example.com
+```
+
+**Known limitation**: in split-horizon VPN environments where the host resolver returns
+`REFUSED` for public names, CoreDNS does not fall back to the public resolvers and external
+hostname resolution will fail. Workarounds: disconnect the VPN, or pass the target address as
+an IP literal, environment variable, or ConfigMap entry instead of a hostname.
+
+**Dynamic DNS changes are not detected.** If the Mac's resolvers change after the cluster is
+started (e.g. you connect or disconnect a VPN), CoreDNS continues using the resolvers captured
+at startup. Recreate the cluster to pick up new resolver settings.
+
+**Reverse DNS (PTR)** lookups for external addresses return `NXDOMAIN`.
+
+What is **not** affected by the limitations above:
 
 - **Image pulls** — kanata fetches container images using the Mac's own network, not from
   inside the Pod VM. Public registries (Docker Hub, ghcr.io, etc.) are reachable without any
   extra configuration.
-- **External IP connectivity** — Pods can reach external IP addresses directly over NAT if you
-  know the IP. Only hostname resolution is absent.
+- **External IP connectivity** — Pods can reach external IP addresses directly over NAT
+  regardless of DNS resolver state.
 
 ---
 
@@ -221,7 +240,7 @@ What is **not** affected:
 | Area | Behavior |
 |---|---|
 | Pod IP reachability | Pod IPs are local to the Mac and not reachable from other physical hosts. Reach workloads via `kubectl port-forward` or a NodePort/LoadBalancer Service with `extraPortMappings`. |
-| External egress | Pods can reach external IP addresses via NAT, but cannot resolve external hostnames at runtime (see [Cluster DNS](#cluster-dns) above). Image pulls are unaffected. |
+| External egress | Pods can reach external hosts by hostname (CoreDNS forwards to the Mac's DNS resolvers, with `1.1.1.1`/`8.8.8.8` fallback) and by IP (NAT). Split-horizon VPN DNS that returns `REFUSED` for public names may block external resolution. Image pulls are unaffected. |
 | NetworkPolicy | NetworkPolicy objects are accepted but **not enforced** — no traffic is filtered regardless of policy rules. **Do not rely on NetworkPolicy for security testing.** |
 | headless Service (`clusterIP: None`) | Not supported. |
 | ExternalName Service | Not supported. |

@@ -5,6 +5,7 @@ The fastest path to launching a Kubernetes cluster on macOS (Apple Silicon) and 
 ## Prerequisites
 
 - macOS 26 (Tahoe) or later, Apple Silicon (arm64)
+- `kubectl` (install via `brew install kubectl` if you don't have it)
 
 See [Installation](./installation.md) for full requirements and what gets installed.
 
@@ -26,7 +27,7 @@ kanata create cluster dev
 This one command handles everything: it generates the PKI and admin kubeconfig, appends a
 `kanata-dev` context to `~/.kube/config` without touching your existing contexts or
 `current-context`, then starts the cluster and waits until the control plane is ready.
-When the command exits successfully, the cluster is up.
+When the command exits successfully, the cluster is up. The first run typically takes 1–2 minutes.
 
 Pass `--no-wait` if you prefer to return immediately and poll status yourself.
 
@@ -95,6 +96,9 @@ browser without any extra cluster config:
 kubectl --context kanata-dev port-forward pod/hello-kanata 8080:80
 ```
 
+> **Note:** `port-forward` runs in the foreground and keeps the connection open until you press
+> Ctrl-C. Run it in a separate terminal tab, or append `&` to background it.
+
 Then visit `http://localhost:8080` — you should see the nginx welcome page.
 
 For host-accessible NodePort, LoadBalancer, and Ingress setups, see the
@@ -106,7 +110,7 @@ You can paste an existing kind cluster config directly into `kanata create clust
 
 > - **`volumes[].hostPath` in a Pod spec is not supported** — use a PVC with the built-in `standard` StorageClass instead.
 > - **`extraPortMappings` is read only at `kanata create cluster` time** — declare host port mappings before creating the cluster (see [Networking](./networking.md)).
-> - **Pods cannot resolve external hostnames** (no external DNS upstream) — they can reach external IPs via NAT, and image pulls use the Mac's network (see [Networking](./networking.md)).
+> - **Pods resolve external hostnames via CoreDNS**, which forwards to the Mac's DNS resolvers (`1.1.1.1`/`8.8.8.8` fallback). Known limit: a split-horizon VPN whose DNS returns `REFUSED` for public names can block external resolution (see [Networking](./networking.md)).
 
 ## Next steps
 

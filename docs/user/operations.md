@@ -17,13 +17,15 @@ tail -f /tmp/kanata-dev.log
 |---|---|
 | `/tmp/kanata-<name>.log` | kanata log for cluster `<name>` |
 
-The log level is fixed at `debug`. All kanata output goes to this file.
+The log level is `debug` in development builds and `info` in release (Homebrew) builds. All kanata output goes to this file.
 
 ---
 
 ## Managing the background service
 
 kanata runs each cluster as a macOS background service managed by launchd. `kanata create cluster` registers and starts the service automatically — you do not need to run `launchctl bootstrap` yourself after creating a cluster. The commands below let you stop, start, or re-register the service manually.
+
+`gui/$(id -u)` refers to the GUI domain of the current login user — this is why these commands do not require `sudo`.
 
 **There are no `kanata start` / `kanata stop` subcommands.** `launchctl` is the supported way to control a running cluster because launchd manages the full service lifecycle: it restarts the cluster automatically on reboot (`RunAtLoad: true`) and handles crash recovery without extra tooling.
 
@@ -101,6 +103,12 @@ PVC-backed volumes are also persistent. The data directories under `~/.kanata/cl
 **What is lost on restart**: the running Pod VMs themselves are stopped and must be recreated by the respective controllers. Once the cluster is back up, Deployments and StatefulSets reschedule their Pods automatically. Pods that were created directly (`kubectl run`, bare Pod objects) must be recreated manually.
 
 **On hard resets**: if you delete and recreate the cluster with `kanata delete cluster` followed by `kanata create cluster`, the state directory (including `storage/`) is removed and all data is lost permanently.
+
+---
+
+## Resource footprint
+
+A single-node cluster at idle uses roughly **0.5–0.7 GB of RAM** (varies with uptime and workload). The control plane runs as 5 microVMs; each additional worker node adds one gateway microVM (~20 MB); each running Pod adds one more microVM. The control-plane microVMs run continuously and use a few percent of CPU at idle for normal Kubernetes housekeeping; gateway and idle-Pod microVMs sit near 0% until they handle traffic.
 
 ---
 

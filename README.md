@@ -12,9 +12,9 @@ Nothing runs until you create a cluster. `brew install` starts no service or dae
 
 kanata is a single native binary built on Apple's Containerization framework, which ships as part of macOS — no Docker Desktop, no container daemon.
 
-Pods are on-demand microVMs. Each Pod runs in its own lightweight Linux microVM that is created when the Pod starts and freed when it stops. Your footprint tracks the workloads you actually run — you don't pre-size a fixed VM and pay for it whether it's full or empty.
+Pods are on-demand microVMs (lightweight Linux virtual machines). Each Pod runs in its own microVM that is created when the Pod starts and freed when it stops. Your footprint tracks the workloads you actually run — you don't pre-size a fixed VM and pay for it whether it's full or empty.
 
-**Honest nuance:** a *running* cluster is not free — it keeps a few control-plane microVMs plus one gateway microVM per node. But kanata reserves no fixed VM up front: unlike kind, minikube, and colima, which hold a whole VM allocation whether busy or idle, its footprint tracks what you actually run — and drops to zero once no cluster exists.
+**Honest nuance:** a *running* cluster is not free — it keeps five control-plane microVMs (kube-apiserver, etcd, scheduler, controller-manager, CoreDNS) plus one lightweight gateway microVM (~20 MB) per node. A single-node cluster at idle uses roughly 0.5–0.7 GB of RAM (varies with uptime and workload); each running Pod adds its own microVM on top of that. But kanata reserves no fixed VM up front: unlike kind, minikube, and colima, which hold a whole VM allocation whether busy or idle, its footprint tracks what you actually run — and drops to zero once no cluster exists.
 
 ### How kanata compares
 
@@ -28,7 +28,7 @@ Pods are on-demand microVMs. Each Pod runs in its own lightweight Linux microVM 
 | Multi-node (kind-compatible config) | Yes | Yes | Via k3d | No |
 | macOS-native virtualization | Yes (Apple Containerization) | No | No | Partial |
 | Persistence across restart | Yes (etcd + PVC) | No | Yes | Yes |
-| External DNS from Pods | No | Yes | Yes | Yes |
+| External DNS from Pods | Yes | Yes | Yes | Yes |
 
 ---
 
@@ -77,10 +77,11 @@ spec:
 EOF
 
 # Wait until it is Running
-kubectl --context kanata-dev wait pod/hello --for=condition=Ready --timeout=60s
+kubectl --context kanata-dev wait pod/hello --for=condition=Ready --timeout=120s
 
 # Check logs, then open in your browser via port-forward
 kubectl --context kanata-dev logs hello
+# port-forward runs in the foreground; open a new terminal or append & to background it
 kubectl --context kanata-dev port-forward pod/hello 8080:80
 # → http://localhost:8080
 ```
@@ -92,9 +93,9 @@ For a full walkthrough — including multi-node clusters, NodePort access, and m
 ## What works today
 
 - **Single-node and multi-node clusters** — create with a kind-compatible YAML (`--config cluster.yaml`).
-- **Pod execution** — multi-container, initContainers, env, ConfigMap, Secret, emptyDir, downwardAPI, projected volumes, and postStart/preStop lifecycle hooks.
+- **Pod execution** — multi-container, initContainers, env, ConfigMap, Secret, emptyDir, downwardAPI, projected volumes, postStart/preStop lifecycle hooks, and liveness/readiness/startup probes (exec, httpGet, tcpSocket).
 - **Persistent storage via PVC** — the built-in `standard` StorageClass provisions PVCs automatically; StatefulSet `volumeClaimTemplates` work out of the box. No extra setup required.
-- **`kubectl logs` / `exec` / `attach` / `port-forward`** — all work via `kubectl`.
+- **`kubectl logs` / `exec` / `attach` / `port-forward`** — all work via `kubectl`. Note: `attach -i` (interactive stdin) is accepted but stdin input is silently ignored.
 - **ClusterIP, NodePort, and LoadBalancer Services** — a VIP is automatically assigned for LoadBalancer. For browser-friendly host ports, use `extraPortMappings` in your cluster config. See the [Networking guide](./docs/user/networking.md).
 - **Ingress** — kanata does not bundle an Ingress controller, but standard controllers (e.g. Traefik) deploy and work. See the [Networking guide](./docs/user/networking.md).
 - **Cluster DNS** — `<svc>.<ns>.svc.cluster.local` and short forms resolve via CoreDNS.
@@ -117,7 +118,7 @@ kanata includes a built-in `standard` StorageClass. PVCs are provisioned automat
 
 **Networking:**
 - Pod IPs are local to the Mac and not reachable from other machines. Reach workloads from the host via `kubectl port-forward`, or a NodePort/LoadBalancer Service with `extraPortMappings`.
-- No external DNS from Pods: CoreDNS has no upstream forwarder, so Pods cannot resolve external hostnames (e.g. `api.example.com`). Pods can still reach external *IP addresses* via NAT. Image pulls are unaffected — kanata pulls images using the Mac's own network.
+- External hostname resolution works: CoreDNS forwards external queries to the Mac's active DNS resolvers, with `1.1.1.1`/`8.8.8.8` as fallback. Known limitation: on a split-horizon VPN whose DNS answers `REFUSED` for public names, external resolution can fail. Pods can also reach external IP addresses directly via NAT. Image pulls are unaffected (kanata pulls images using the Mac's own network).
 - NetworkPolicy objects are accepted but NOT enforced — no traffic is filtered.
 - Not supported: headless Services (`clusterIP: None`), ExternalName Services, sessionAffinity, topology-aware routing.
 
@@ -126,7 +127,7 @@ kanata includes a built-in `standard` StorageClass. PVCs are provisioned automat
 - `volumes[].hostPath` in a user Pod spec is not supported (Pod goes to `Failed`). Use a PVC instead.
 
 **Unsupported Pod fields** — specifying any of these sends the Pod to `Failed` with a Warning Event:
-`hostNetwork`, `hostPID`, `hostIPC`, `privileged`, `capabilities.add`, `seccompProfile`, `seLinuxOptions`.
+`hostNetwork`, `hostPID`, `hostIPC`, `privileged`, `capabilities.add`, `seccompProfile` (container- and Pod-level), `seLinuxOptions` (container- and Pod-level).
 
 ---
 

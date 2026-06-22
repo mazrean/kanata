@@ -64,8 +64,9 @@ Accepted fields:
 | `nodes[].extraPortMappings[].containerPort` | NodePort value inside the cluster to expose (required) |
 | `nodes[].extraPortMappings[].hostPort` | Port on the Mac host (required) |
 | `nodes[].extraPortMappings[].protocol` | `TCP` or `UDP` |
+| `nodes[].extraPortMappings[].listenAddress` | Host interface to bind; defaults to `127.0.0.1` |
 
-Unknown fields (for example `nodes[].labels`, `networking.*`, or any other kind-specific keys) are logged as warnings and ignored. This means you can paste an existing kind config directly and it will work.
+Fields present in kind configs but not used by kanata (for example `nodes[].labels`, `kubeadmConfigPatches`, `extraMounts`, and `networking.*`) are recognised as known kind-compatible keys and silently ignored — no warning is emitted. Truly unknown keys (e.g. a typo) are logged as warnings and ignored. This means you can paste an existing kind config directly and it will work.
 
 ### Node naming
 

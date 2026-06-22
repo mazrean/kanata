@@ -123,8 +123,8 @@ The following fields are not supported. Specifying them causes the Pod to enter 
 - `hostPID: true` / `hostIPC: true`
 - `privileged: true`
 - `capabilities.add`
-- `seccompProfile`
-- `seLinuxOptions`
+- `seccompProfile` (Pod-level and container-level)
+- `seLinuxOptions` (Pod-level and container-level)
 - `hostPath` volumes in user Pod specs
 
 To find out which field is causing the failure:
@@ -136,7 +136,7 @@ kubectl --context kanata-dev get events --field-selector involvedObject.name=<po
 
 Remove or replace the unsupported field and redeploy.
 
-**Note on NetworkPolicy**: NetworkPolicy objects can be created but are **silently ignored** — they have no effect. Network traffic is not filtered between Pods.
+**Note on NetworkPolicy**: NetworkPolicy objects can be created but are **accepted but not enforced — no traffic is filtered** between Pods.
 
 **Note on PersistentVolumeClaims**: kanata includes a built-in `standard` StorageClass (provisioner `kanata.io/host-path`). PVCs that reference the `standard` StorageClass (or use no StorageClass, since `standard` is the annotated default) are provisioned automatically. No CSI driver installation is needed. If a PVC stays `Pending`, check that its `storageClassName` is either `standard` or empty, and that the provisioner is running on the control-plane node. Note: `hostPath` volumes in user Pod specs are not supported — use a PVC instead.
 
@@ -168,9 +168,17 @@ Pod IPs are only reachable within the cluster's virtual network. To reach a work
    kubectl --context kanata-dev logs -n kube-system <coredns-pod-name>
    ```
 
-### External names not available
+### External names not resolving (split-horizon DNS)
 
-External domain names (e.g. `google.com`) **never resolve from within Pods**. CoreDNS is intentionally configured without an external forwarder. There is no in-cluster workaround. As a practical alternative, Pods can still reach external hosts by IP address directly — use IP literals in your workload config, or resolve names on the host and pass them in as environment variables or ConfigMaps.
+External domain names (e.g. `google.com`) should resolve from within Pods. CoreDNS forwards external queries to the Mac's DNS resolvers, with `1.1.1.1` and `8.8.8.8` as fallbacks. Under normal conditions, Pods can reach external hosts by hostname without any extra configuration.
+
+If external names are still failing, the most likely cause is a **split-horizon VPN** whose DNS resolver returns `REFUSED` for public names. CoreDNS treats `REFUSED` as a final answer and does not retry against the public fallbacks, so names that your VPN's resolver refuses will not resolve from inside Pods.
+
+**Workarounds**:
+- Disconnect the VPN, or configure it to allow external DNS queries.
+- Pass values as IP literals, environment variables, or ConfigMaps so Pods do not need to resolve hostnames at all.
+
+First confirm CoreDNS is running — if it is not, in-cluster DNS (including external forwarding) will not work regardless of VPN. See the [In-cluster names](#in-cluster-names) steps above.
 
 ---
 
@@ -186,7 +194,7 @@ kanata's kubelet uses only the WebSocket streaming protocol (`v5.channel.k8s.io`
 
 ### Can Pods connect to the external internet?
 
-Outbound TCP connections from Pods go through a NAT gateway and can reach the internet by IP address. However, **external DNS resolution is not available** — CoreDNS does not forward queries for names outside the cluster. Workloads that need to connect to external services by hostname will not be able to resolve those names from within the cluster.
+Outbound connections from Pods go through a NAT gateway. Pods can reach the internet by both IP and hostname — CoreDNS forwards external queries to the Mac's DNS resolvers with a `1.1.1.1`/`8.8.8.8` fallback. Known limit: on a split-horizon VPN whose DNS returns `REFUSED` for public names, external hostname resolution can fail from inside Pods (see [External names not resolving](#external-names-not-resolving-split-horizon-dns)).
 
 ### Is etcd data persisted across restarts?
 
