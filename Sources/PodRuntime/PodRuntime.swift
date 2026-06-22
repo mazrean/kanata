@@ -16,6 +16,17 @@ public struct ContainerRuntimeStatus: Sendable {
     public let lastExitCode: Int32?
     /// Termination time of the previous instance (non-nil only after a restart). Maps to K8s lastState.terminated.finishedAt.
     public let lastFinishedAt: Date?
+    /// Exit code for a terminal (Succeeded/Failed) container. Non-nil when this container has permanently stopped.
+    /// Maps to K8s containerStatus.state.terminated.exitCode.
+    /// Distinct from lastExitCode, which is the *previous* instance's code when the container is restarting.
+    public let terminatedExitCode: Int32?
+    /// Reason for the terminal state (e.g. "Completed", "Error", "OOMKilled").
+    /// Maps to K8s containerStatus.state.terminated.reason.
+    /// Nil means the caller should infer: "Completed" when exitCode==0, "Error" otherwise.
+    public let terminatedReason: String?
+    /// Reason for a waiting state (e.g. "ErrImagePull", "ImagePullBackOff").
+    /// Non-nil causes buildContainerStatusEntry to emit state.waiting instead of state.terminated.
+    public let waitingReason: String?
 
     public init(
         name: String,
@@ -26,7 +37,10 @@ public struct ContainerRuntimeStatus: Sendable {
         containerID: String,
         startedAt: Date? = nil,
         lastExitCode: Int32? = nil,
-        lastFinishedAt: Date? = nil
+        lastFinishedAt: Date? = nil,
+        terminatedExitCode: Int32? = nil,
+        terminatedReason: String? = nil,
+        waitingReason: String? = nil
     ) {
         self.name = name
         self.ready = ready
@@ -37,6 +51,9 @@ public struct ContainerRuntimeStatus: Sendable {
         self.startedAt = startedAt
         self.lastExitCode = lastExitCode
         self.lastFinishedAt = lastFinishedAt
+        self.terminatedExitCode = terminatedExitCode
+        self.terminatedReason = terminatedReason
+        self.waitingReason = waitingReason
     }
 }
 
@@ -211,11 +228,15 @@ public struct ContainerVolumeMount: Sendable {
     public let volumeName: String
     public let mountPath: String
     public let readOnly: Bool
+    /// K8s volumeMounts[].subPath: relative path within the volume to mount at mountPath.
+    /// When non-nil, the virtiofs share source is narrowed to hostPath/subPath (a single file or subdirectory).
+    public let subPath: String?
 
-    public init(volumeName: String, mountPath: String, readOnly: Bool = false) {
+    public init(volumeName: String, mountPath: String, readOnly: Bool = false, subPath: String? = nil) {
         self.volumeName = volumeName
         self.mountPath = mountPath
         self.readOnly = readOnly
+        self.subPath = subPath
     }
 }
 

@@ -788,4 +788,138 @@ struct ResolverTests {
             _ = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
         }
     }
+
+    // MARK: - F-subpath
+
+    @Test("subPath is preserved in ContainerVolumeMount")
+    func testSubPathPreservedInVolumeMount() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let cm = core.v1.ConfigMap(
+            metadata: meta.v1.ObjectMeta(name: "my-cm", namespace: "default"),
+            data: ["app.conf": "hello=world"]
+        )
+        // Container mounts the configMap volume with subPath "app.conf" → only that file at /etc/app.conf
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [
+                core.v1.VolumeMount(
+                    mountPath: "/etc/app.conf",
+                    name: "cfg",
+                    subPath: "app.conf"
+                )
+            ]
+        )
+        let pod = makePod(
+            containers: [container],
+            volumes: [core.v1.Volume(
+                configMap: core.v1.ConfigMapVolumeSource(name: "my-cm"),
+                name: "cfg"
+            )]
+        )
+        let resolver = makeResolver(configMaps: ["my-cm": cm], tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        let mount = spec.containers.first?.volumeMounts.first
+        #expect(mount?.subPath == "app.conf")
+        #expect(mount?.mountPath == "/etc/app.conf")
+        #expect(mount?.volumeName == "cfg")
+    }
+
+    @Test("volumeMount without subPath yields nil subPath")
+    func testNoSubPathYieldsNil() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let cm = core.v1.ConfigMap(
+            metadata: meta.v1.ObjectMeta(name: "my-cm", namespace: "default"),
+            data: ["key": "val"]
+        )
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            volumeMounts: [core.v1.VolumeMount(mountPath: "/data", name: "cfg")]
+        )
+        let pod = makePod(
+            containers: [container],
+            volumes: [core.v1.Volume(
+                configMap: core.v1.ConfigMapVolumeSource(name: "my-cm"),
+                name: "cfg"
+            )]
+        )
+        let resolver = makeResolver(configMaps: ["my-cm": cm], tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        let mount = spec.containers.first?.volumeMounts.first
+        #expect(mount?.subPath == nil)
+    }
+
+    // MARK: - F-mem: VM sizing
+
+    @Test("VM memory uses limits when set — limits 64Mi with no requests yields >= 64Mi + overhead")
+    func testMemorySizingPrefersLimits() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let sixtyFourMi = Quantity(stringLiteral: "64Mi")
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            resources: core.v1.ResourceRequirements(
+                limits: ["memory": sixtyFourMi]
+                // no requests
+            )
+        )
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        // 64 Mi + 128 Mi overhead = 192 Mi; also bounded by 512 MiB floor
+        let expectedMin: Int64 = 512 * 1024 * 1024
+        #expect(spec.memoryBytes >= expectedMin,
+                "expected >= 512 MiB floor, got \(String(spec.memoryBytes))")
+    }
+
+    @Test("VM memory uses limits > requests when both set")
+    func testMemorySizingLimitsOverrideRequests() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        let limits = Quantity(stringLiteral: "2Gi")
+        let requests = Quantity(stringLiteral: "256Mi")
+        let container = core.v1.Container(
+            image: "alpine",
+            name: "c",
+            resources: core.v1.ResourceRequirements(
+                limits: ["memory": limits],
+                requests: ["memory": requests]
+            )
+        )
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        // 2 GiB + 128 MiB overhead = 2176 MiB; must exceed 2 GiB
+        let twoGi: Int64 = 2 * 1024 * 1024 * 1024
+        #expect(spec.memoryBytes > twoGi,
+                "expected > 2 GiB (limits took priority), got \(String(spec.memoryBytes))")
+    }
+
+    @Test("VM memory falls back to 512 MiB floor when no resource fields set (regression)")
+    func testMemorySizingFloor() async throws {
+        let tmpDir = "/tmp/resolver-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+        // Container with no resource requirements
+        let container = core.v1.Container(image: "alpine", name: "c")
+        let pod = makePod(containers: [container])
+        let resolver = makeResolver(tmpDir: tmpDir)
+        let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
+
+        let floor: Int64 = 512 * 1024 * 1024
+        #expect(spec.memoryBytes == floor,
+                "expected exactly 512 MiB floor, got \(String(spec.memoryBytes))")
+    }
 }

@@ -813,6 +813,7 @@ struct RunNode: AsyncParsableCommand {
                 logsBaseDir: runDir,
                 execRunner: podRuntime,
                 portForwardIndex: podRuntime,
+                portForwardRunner: podRuntime,
                 metricsProvider: podRuntime,
                 tokenReviewer: tokenReviewer,
                 accessReviewer: accessReviewer,

@@ -578,7 +578,8 @@ public struct Resolver: Sendable {
                 return ContainerVolumeMount(
                     volumeName: vm.name,
                     mountPath: vm.mountPath,
-                    readOnly: vm.readOnly ?? false
+                    readOnly: vm.readOnly ?? false,
+                    subPath: vm.subPath.flatMap { $0.isEmpty ? nil : $0 }
                 )
             }
 
@@ -606,17 +607,30 @@ public struct Resolver: Sendable {
             containerSpecs.append(spec)
         }
 
-        // Aggregate resource requests
+        // Aggregate resource requests/limits for VM sizing.
+        // Memory: prefer limits over requests (limits defines the hard cap the container expects).
+        // Add 128 MiB overhead for the Linux kernel, vminit, and virtiofs daemons.
+        // Floor at 512 MiB to prevent under-allocation on nodes that set no resource fields.
+        let memoryOverheadBytes: Int64 = 128 * 1024 * 1024
+        let memoryFloorBytes: Int64 = 512 * 1024 * 1024
         var cpus = 1
-        var memoryBytes: Int64 = 512 * 1024 * 1024
+        var containerMemoryBytes: Int64 = 0
         for c in pod.spec?.containers ?? [] {
             if let cpuStr = c.resources?.requests?["cpu"]?.description {
                 cpus = max(cpus, parseCPU(cpuStr))
             }
-            if let memStr = c.resources?.requests?["memory"]?.description {
-                memoryBytes = max(memoryBytes, parseMemory(memStr))
+            // limits["memory"] takes priority; fall back to requests["memory"].
+            let memStr = c.resources?.limits?["memory"]?.description
+                ?? c.resources?.requests?["memory"]?.description
+            if let memStr {
+                containerMemoryBytes = max(containerMemoryBytes, parseMemory(memStr))
             }
         }
+        // Apply overhead and floor. When no memory field is set, containerMemoryBytes is 0 and
+        // the floor keeps the VM at 512 MiB (backward-compatible default).
+        let memoryBytes: Int64 = containerMemoryBytes > 0
+            ? max(memoryFloorBytes, containerMemoryBytes + memoryOverheadBytes)
+            : memoryFloorBytes
 
         // Resolve restartPolicy
         let restartPolicy: RestartPolicy

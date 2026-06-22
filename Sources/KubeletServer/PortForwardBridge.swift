@@ -1,4 +1,5 @@
 import Foundation
+import KanataCore
 import Logging
 import NIOCore
 import NIOFoundationCompat
@@ -12,7 +13,11 @@ import HummingbirdWebSocket
 //
 // One WebSocket binary message = one SPDY frame.
 // Each SPDY stream carries a port number and a streamType (data/error).
-// The data stream is bridged via a direct TCP connection from the host to podIP:port.
+//
+// Two implementations:
+//   runPortForwardBridge          — direct TCP dial to podIP:port (legacy; host→podIP must be routable)
+//   runPortForwardBridgeViaExec   — exec-relay via kanata-probe portforward (no direct IP reachability needed)
+//
 // The error stream is dedicated to error messages (normally empty).
 
 /// State for a single port-forward request ID
@@ -21,7 +26,8 @@ private final class PortForwardStream: @unchecked Sendable {
     let port: UInt16
     let streamType: String  // "data" or "error"
     var peerDataStreamID: UInt32?
-    var tcpChannel: Channel?  // data streams only
+    var tcpChannel: Channel?  // data streams only (TCP path)
+    var execSession: (any ExecSession)?  // data streams only (exec-relay path)
 
     init(streamID: UInt32, port: UInt16, streamType: String) {
         self.streamID = streamID
@@ -38,7 +44,7 @@ private actor PortForwardSession {
     var requestIDToStreams: [String: [PortForwardStream]] = [:]
 }
 
-// MARK: - Main bridge function
+// MARK: - Main bridge function (TCP path — legacy)
 
 /// Handles a SPDY/3.1+portforward.k8s.io WebSocket session.
 ///
@@ -225,6 +231,280 @@ func runPortForwardBridge(
     logger.info("portforward bridge done", metadata: ["podIP": .string(podIP)])
 }
 
+// MARK: - Exec-relay bridge function
+
+/// Handles a SPDY/3.1+portforward.k8s.io WebSocket session via exec relay.
+///
+/// Each WebSocket message = one SPDY frame.
+/// Instead of dialing podIP:port directly (which fails with EHOSTUNREACH because vmnet pod IPs
+/// are not routable from the macOS host), each data stream starts a
+/// `kanata-probe portforward --host 127.0.0.1 --port <port>` exec session inside the pod VM.
+/// The probe connects to the container port via the VM-internal loopback, requiring no direct
+/// IP reachability from the host.
+///
+/// Teardown discipline (fd leak prevention — lesson from APIServerProxy exec tunnel fd leak):
+///   Every exec session acquired in response to a SYN_STREAM must be cancelled on:
+///     - SPDY RST_STREAM for that stream
+///     - SPDY DATA with FIN flag (0x01) for that stream
+///     - WebSocket inbound loop exit (session end) — all remaining sessions cancelled
+///   session.cancel() is always called via Task.detached to guarantee completion even if
+///   the current Task is already cancelled (same pattern as HostPortProxy.teardownSession).
+func runPortForwardBridgeViaExec(
+    podUID: String,
+    containerName: String,
+    execRunner: any ExecRunner,
+    inbound: WebSocketInboundStream,
+    outbound: WebSocketOutboundWriter,
+    logger: Logger
+) async {
+    logger.info(
+        "portforward exec-relay bridge started",
+        metadata: ["podUID": .string(podUID), "container": .string(containerName)]
+    )
+
+    let parser = SPDYFrameParser(logger: logger)
+    let compressor = SPDYHeaderCompressor()
+    let pfSession = PortForwardSession()
+
+    // SYN_REPLY send helper
+    func sendSynReply(streamID: UInt32, headers: [String: String]) async {
+        do {
+            let compressed = try compressor.compress(headers)
+            if compressed.isEmpty {
+                logger.warning("portforward: SYN_REPLY compressed headers is empty",
+                               metadata: ["streamID": .stringConvertible(streamID)])
+            }
+            logger.info("portforward: sending SYN_REPLY",
+                        metadata: ["streamID": .stringConvertible(streamID),
+                                   "compressedHeaderBytes": .stringConvertible(compressed.count)])
+            let frame = SPDYFrameSerializer.synReply(streamID: streamID, compressedHeaders: compressed)
+            do {
+                try await outbound.write(.binary(ByteBuffer(bytes: Array(frame))))
+                logger.info("portforward: SYN_REPLY sent ok",
+                            metadata: ["streamID": .stringConvertible(streamID),
+                                       "totalFrameBytes": .stringConvertible(frame.count)])
+            } catch {
+                logger.warning("portforward: SYN_REPLY write error",
+                               metadata: ["streamID": .stringConvertible(streamID),
+                                          "error": .string("\(error)")])
+            }
+        } catch {
+            logger.warning("portforward: SYN_REPLY encode error",
+                           metadata: ["streamID": .stringConvertible(streamID),
+                                      "error": .string("\(error)")])
+        }
+    }
+
+    // RST_STREAM send helper
+    func sendRstStream(streamID: UInt32, status: UInt32) async {
+        let frame = SPDYFrameSerializer.rstStream(streamID: streamID, status: status)
+        try? await outbound.write(.binary(ByteBuffer(bytes: Array(frame))))
+    }
+
+    // Cancel a single exec session safely.
+    // Run on Task.detached so it completes even if the current Task is cancelled
+    // (mirrors HostPortProxy.teardownSession).
+    func cancelExecSession(_ s: any ExecSession) async {
+        await Task.detached { await s.cancel() }.value
+    }
+
+    do {
+        for try await msg in inbound {
+            logger.debug("portforward: inbound msg",
+                         metadata: ["opcode": .string("\(msg.opcode)"),
+                                    "bytes": .stringConvertible(msg.data.readableBytes)])
+            guard msg.opcode == .binary else { continue }
+            let raw = Data(buffer: msg.data)
+
+            let frames = parser.feedAndParse(raw)
+            for frame in frames {
+
+            switch frame {
+
+            case .synStream(let streamID, let flags, let headers):
+                let streamType = headers[portforwardStreamTypeHeader] ?? ""
+                let portStr    = headers[portforwardPortHeader] ?? "0"
+                let requestID  = headers[portforwardRequestIDHeader] ?? ""
+                guard let port = UInt16(portStr), port > 0 else {
+                    await sendRstStream(streamID: streamID, status: 1)
+                    continue
+                }
+
+                logger.info("portforward: SYN_STREAM received",
+                            metadata: ["streamID": .stringConvertible(streamID),
+                                       "type": .string(streamType),
+                                       "port": .stringConvertible(port),
+                                       "requestID": .string(requestID)])
+
+                let stream = PortForwardStream(streamID: streamID, port: port, streamType: streamType)
+                await pfSession.addStream(stream, requestID: requestID)
+
+                // Send SYN_REPLY immediately
+                await sendSynReply(streamID: streamID, headers: [:])
+
+                if streamType == portforwardStreamTypeData {
+                    // Start exec session: kanata-probe portforward --host 127.0.0.1 --port <port>
+                    // The probe connects via the VM-internal loopback — no direct podIP reachability needed.
+                    logger.info(
+                        "portforward: starting exec relay",
+                        metadata: [
+                            "streamID": .stringConvertible(streamID),
+                            "port": .stringConvertible(port),
+                        ]
+                    )
+                    do {
+                        guard let execSess = try await execRunner.startExec(
+                            podUID: podUID,
+                            params: ExecParams(
+                                containerName: containerName,
+                                command: [
+                                    "/run/kanata/bin/kanata-probe",
+                                    "portforward",
+                                    "--host", "127.0.0.1",
+                                    "--port", "\(port)",
+                                ],
+                                tty: false,
+                                stdin: true,
+                                stdout: true,
+                                stderr: false
+                            )
+                        ) else {
+                            logger.warning(
+                                "portforward: startExec returned nil",
+                                metadata: ["streamID": .stringConvertible(streamID), "port": .stringConvertible(port)]
+                            )
+                            let errMsg = "exec session not available".data(using: .utf8) ?? Data()
+                            if let errStreamID = await pfSession.errorStreamID(requestID: requestID) {
+                                let errFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0, payload: errMsg)
+                                try? await outbound.write(.binary(ByteBuffer(bytes: Array(errFrame))))
+                                let finFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0x01, payload: Data())
+                                try? await outbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
+                            }
+                            await sendRstStream(streamID: streamID, status: 1)
+                            continue
+                        }
+
+                        await pfSession.setExecSession(streamID: streamID, execSession: execSess)
+
+                        // Drive exec stdout → SPDY DATA frames in a background Task.
+                        // This Task runs concurrently with the inbound WebSocket loop.
+                        // Captures outbound and streamID by value; does not hold pfSession reference
+                        // to avoid actor reentrancy issues in the hot path.
+                        let capturedStreamID = streamID
+                        let capturedOutbound = outbound
+                        let capturedSession = execSess
+                        let capturedLogger = logger
+                        Task {
+                            for await event in capturedSession.serverEvents {
+                                switch event {
+                                case .stdout(let data):
+                                    let dataFrame = SPDYFrameSerializer.dataFrame(
+                                        streamID: capturedStreamID, flags: 0, payload: data
+                                    )
+                                    try? await capturedOutbound.write(.binary(ByteBuffer(bytes: Array(dataFrame))))
+                                case .stderr:
+                                    break  // stderr disabled in ExecParams; ignore
+                                case .exitCode:
+                                    // Probe exited — send FIN to the SPDY data stream
+                                    let finFrame = SPDYFrameSerializer.dataFrame(
+                                        streamID: capturedStreamID, flags: 0x01, payload: Data()
+                                    )
+                                    try? await capturedOutbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
+                                    capturedLogger.debug(
+                                        "portforward: exec relay exited",
+                                        metadata: ["streamID": .stringConvertible(capturedStreamID)]
+                                    )
+                                    return
+                                }
+                            }
+                            // Stream closed without exit code (e.g. session cancelled)
+                            let finFrame = SPDYFrameSerializer.dataFrame(
+                                streamID: capturedStreamID, flags: 0x01, payload: Data()
+                            )
+                            try? await capturedOutbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
+                        }
+                    } catch {
+                        logger.warning(
+                            "portforward: startExec failed",
+                            metadata: [
+                                "streamID": .stringConvertible(streamID),
+                                "port": .stringConvertible(port),
+                                "error": .string("\(error)"),
+                            ]
+                        )
+                        let errData = "\(error)".data(using: .utf8) ?? Data()
+                        if let errStreamID = await pfSession.errorStreamID(requestID: requestID) {
+                            let errFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0, payload: errData)
+                            try? await outbound.write(.binary(ByteBuffer(bytes: Array(errFrame))))
+                            let finFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0x01, payload: Data())
+                            try? await outbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
+                        }
+                        await sendRstStream(streamID: streamID, status: 1)
+                    }
+                }
+                // error streams do not establish an exec session
+
+                let _ = flags  // FIN on SYN_STREAM is rare; ignore it
+
+            case .data(let streamID, let flags, let payload):
+                // Forward payload to exec stdin
+                if !payload.isEmpty {
+                    if let execSess = await pfSession.execSession(streamID: streamID) {
+                        await execSess.send(.stdin(payload))
+                    }
+                }
+                // FIN flag → close exec session (teardown discipline: must cancel on FIN)
+                if flags & 0x01 != 0 {
+                    if let execSess = await pfSession.execSession(streamID: streamID) {
+                        await cancelExecSession(execSess)
+                        await pfSession.removeStream(streamID: streamID)
+                    }
+                }
+
+            case .rstStream(let streamID, _):
+                // Peer aborted this stream — cancel exec session immediately (fd leak prevention)
+                if let execSess = await pfSession.execSession(streamID: streamID) {
+                    await cancelExecSession(execSess)
+                }
+                await pfSession.removeStream(streamID: streamID)
+
+            case .ping(let id):
+                // Respond to PING (server replies with an even ID)
+                var pingReply = Data(count: 12)
+                pingReply[0] = 0x80
+                pingReply[1] = 0x03
+                pingReply[2] = 0x00
+                pingReply[3] = 0x06
+                pingReply[4] = 0x00
+                pingReply[5] = 0x00
+                pingReply[6] = 0x00
+                pingReply[7] = 0x04
+                pingReply[8]  = UInt8((id >> 24) & 0xFF)
+                pingReply[9]  = UInt8((id >> 16) & 0xFF)
+                pingReply[10] = UInt8((id >>  8) & 0xFF)
+                pingReply[11] = UInt8( id        & 0xFF)
+                try? await outbound.write(.binary(ByteBuffer(bytes: Array(pingReply))))
+
+            case .settings, .goAway, .synReply, .windowUpdate, .unknown:
+                break  // ignore
+            }
+            }  // end for frame in frames
+        }
+    } catch {
+        logger.warning("portforward: inbound error", metadata: ["error": .string("\(error)")])
+    }
+
+    // Session ended → cancel all remaining exec sessions (fd leak prevention)
+    // Task.detached guarantees completion even if the current Task is cancelled.
+    for execSess in await pfSession.allExecSessions() {
+        await cancelExecSession(execSess)
+    }
+    logger.info(
+        "portforward exec-relay bridge done",
+        metadata: ["podUID": .string(podUID), "container": .string(containerName)]
+    )
+}
+
 // MARK: - PortForwardSession extensions
 
 extension PortForwardSession {
@@ -243,6 +523,14 @@ extension PortForwardSession {
         streams[streamID]?.tcpChannel
     }
 
+    func setExecSession(streamID: UInt32, execSession: any ExecSession) {
+        streams[streamID]?.execSession = execSession
+    }
+
+    func execSession(streamID: UInt32) -> (any ExecSession)? {
+        streams[streamID]?.execSession
+    }
+
     func removeStream(streamID: UInt32) {
         if let stream = streams.removeValue(forKey: streamID) {
             for (key, arr) in requestIDToStreams {
@@ -258,6 +546,10 @@ extension PortForwardSession {
 
     func allChannels() -> [Channel] {
         streams.values.compactMap { $0.tcpChannel }
+    }
+
+    func allExecSessions() -> [any ExecSession] {
+        streams.values.compactMap { $0.execSession }
     }
 }
 

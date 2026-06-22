@@ -53,6 +53,8 @@ public enum ReadinessProgress: Sendable {
     case serviceAccountWaiting(attempt: Int)
     /// Phase C: the default/default ServiceAccount has been created (pod creation is now possible).
     case defaultServiceAccountReady
+    /// Phase D: the kube-dns Service in kube-system was created (or already existed).
+    case kubeDNSServiceReady
 }
 
 // MARK: - ComponentStatus
@@ -94,6 +96,9 @@ public struct ControlPlaneReadiness: Sendable {
     /// Client used for the apiserver health probe and pod list requests.
     private let health: ControlPlaneHealthClient
 
+    /// Raw REST client used directly for Phase D (kube-dns Service creation).
+    private let rawClient: any RawRestClient
+
     /// Node name used when searching for mirror pods (mirror pod name = `<component>-<nodeName>`).
     private let nodeName: String
 
@@ -103,6 +108,10 @@ public struct ControlPlaneReadiness: Sendable {
     /// Polling interval. Default is 3 seconds.
     public let pollInterval: Duration
 
+    /// ClusterIP of the cluster DNS Service (default: "10.96.0.10").
+    /// Phase D creates a kube-dns Service with this ClusterIP if it does not already exist.
+    private let clusterDNS: String
+
     private let logger: Logger
 
     // MARK: - Initialization
@@ -110,21 +119,27 @@ public struct ControlPlaneReadiness: Sendable {
     /// - Parameters:
     ///   - client: Client capable of GETing `/readyz` and `/api/v1/namespaces/kube-system/pods`.
     ///   - nodeName: Node name of the VM running the control plane. Used to resolve mirror pod names.
+    ///   - clusterDNS: ClusterIP of the cluster DNS Service (default: `"10.96.0.10"`).
+    ///     Phase D creates a `kube-dns` Service in `kube-system` with this ClusterIP so that
+    ///     `ProxyReconciler` can emit the DNS DNAT rule on the next reconcile.
     ///   - timeout: Combined timeout for all phases (default: 300 seconds).
     ///   - pollInterval: Polling interval (default: 3 seconds).
     ///   - logger: Logger.
     public init(
         client: any RawRestClient,
         nodeName: String,
+        clusterDNS: String = "10.96.0.10",
         timeout: Duration = .seconds(300),
         pollInterval: Duration = .seconds(3),
         logger: Logger = Logger(label: "kanata.cp-readiness")
     ) {
+        self.rawClient = client
         self.health = ControlPlaneHealthClient(
             client: client,
             logger: logger
         )
         self.nodeName = nodeName
+        self.clusterDNS = clusterDNS
         self.timeout = timeout
         self.pollInterval = pollInterval
         self.logger = logger
@@ -182,7 +197,20 @@ public struct ControlPlaneReadiness: Sendable {
             "ControlPlaneReadiness: default ServiceAccount ready",
             metadata: ["elapsed": .string("\(elapsed)")]
         )
-        return ReadinessResult(success: true, components: phaseB.components, elapsed: elapsed)
+
+        // Phase D: create the kube-dns Service in kube-system (idempotent: 409 is ignored).
+        // This unblocks ProxyReconciler's clusterDNS special-case DNAT branch, which only
+        // fires when a Service with clusterIP == clusterDNS is present in the watch cache.
+        // Without this Service object, no DNAT rule for 10.96.0.10:53 is ever written to nftables
+        // and in-cluster DNS resolution via the default resolver path silently times out.
+        await createKubeDNSServiceIfAbsent()
+        let elapsedD = ContinuousClock.now - started
+        await onProgress(.kubeDNSServiceReady)
+        logger.info(
+            "ControlPlaneReadiness: kube-dns Service ensured",
+            metadata: ["elapsed": .string("\(elapsedD)")]
+        )
+        return ReadinessResult(success: true, components: phaseB.components, elapsed: elapsedD)
     }
 
     // MARK: - Phase A
@@ -343,6 +371,75 @@ public struct ControlPlaneReadiness: Sendable {
             let sleep = remaining < pollInterval ? remaining : pollInterval
             guard sleep > .zero else { return false }
             try? await Task.sleep(for: sleep)
+        }
+    }
+
+    // MARK: - Phase D
+
+    /// Creates the `kube-dns` Service in `kube-system` if it does not already exist.
+    ///
+    /// The Service has `clusterIP = clusterDNS` (default: `"10.96.0.10"`) with ports
+    /// 53/UDP (`dns`), 53/TCP (`dns-tcp`), and 9153/TCP (`metrics`). No selector is set
+    /// because `ProxyReconciler` special-cases the clusterDNS ClusterIP and hardcodes
+    /// the DNAT destination to `coreDNSIP:53` (the CoreDNS static pod), bypassing
+    /// the normal EndpointSlice-based DNAT path.
+    ///
+    /// Idempotency: a 409 Conflict response (Service already exists) is treated as success.
+    /// Any other non-201 response is logged as a warning but does not block startup — the
+    /// Service proxy will just have no DNS DNAT rule until a subsequent reconcile succeeds.
+    private func createKubeDNSServiceIfAbsent() async {
+        let body: [String: Any] = [
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": [
+                "name": "kube-dns",
+                "namespace": "kube-system",
+            ],
+            "spec": [
+                "clusterIP": clusterDNS,
+                "ports": [
+                    ["name": "dns",     "port": 53,   "protocol": "UDP"],
+                    ["name": "dns-tcp", "port": 53,   "protocol": "TCP"],
+                    ["name": "metrics", "port": 9153, "protocol": "TCP"],
+                ],
+                "type": "ClusterIP",
+            ],
+        ]
+
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
+            logger.error("ControlPlaneReadiness: failed to serialize kube-dns Service body")
+            return
+        }
+
+        do {
+            let response = try await rawClient.post(
+                path: "/api/v1/namespaces/kube-system/services",
+                body: bodyData,
+                headers: [("Content-Type", "application/json")]
+            )
+            switch response.statusCode {
+            case 201:
+                logger.info("ControlPlaneReadiness: kube-dns Service created",
+                            metadata: ["clusterIP": .string(clusterDNS)])
+            case 409:
+                // Already exists — idempotent; nothing to do.
+                logger.debug("ControlPlaneReadiness: kube-dns Service already exists (409 — skipping)",
+                             metadata: ["clusterIP": .string(clusterDNS)])
+            default:
+                let bodyStr = response.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                logger.warning(
+                    "ControlPlaneReadiness: unexpected response creating kube-dns Service",
+                    metadata: [
+                        "statusCode": .stringConvertible(response.statusCode),
+                        "body": .string(String(bodyStr.prefix(300))),
+                    ]
+                )
+            }
+        } catch {
+            logger.warning(
+                "ControlPlaneReadiness: error creating kube-dns Service (non-fatal)",
+                metadata: ["error": .string("\(error)")]
+            )
         }
     }
 }

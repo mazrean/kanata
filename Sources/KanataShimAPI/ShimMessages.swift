@@ -12,6 +12,9 @@ public struct ShimV1_VolumeMount: Sendable {
     public var name: String = ""
     public var mountPath: String = ""
     public var readOnly: Bool = false
+    /// K8s volumeMounts[].subPath: relative path within the volume.
+    /// Empty string means no subPath (use the full volume directory as the virtiofs share source).
+    public var subPath: String = ""
     public var unknownFields = SwiftProtobuf.UnknownStorage()
     public init() {}
 }
@@ -21,7 +24,7 @@ extension ShimV1_VolumeMount: SwiftProtobuf.Message, SwiftProtobuf._MessageImple
 {
     public static let protoMessageName: String = "kanata.shim.v1.VolumeMount"
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}name\0\0\u{02}mount_path\0\0\u{03}read_only\0"
+        bytecode: "\0\u{01}name\0\0\u{02}mount_path\0\0\u{03}read_only\0\0\u{04}sub_path\0"
     )
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -30,6 +33,7 @@ extension ShimV1_VolumeMount: SwiftProtobuf.Message, SwiftProtobuf._MessageImple
             case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
             case 2: try { try decoder.decodeSingularStringField(value: &self.mountPath) }()
             case 3: try { try decoder.decodeSingularBoolField(value: &self.readOnly) }()
+            case 4: try { try decoder.decodeSingularStringField(value: &self.subPath) }()
             default: break
             }
         }
@@ -39,6 +43,7 @@ extension ShimV1_VolumeMount: SwiftProtobuf.Message, SwiftProtobuf._MessageImple
         if !self.name.isEmpty { try visitor.visitSingularStringField(value: self.name, fieldNumber: 1) }
         if !self.mountPath.isEmpty { try visitor.visitSingularStringField(value: self.mountPath, fieldNumber: 2) }
         if self.readOnly { try visitor.visitSingularBoolField(value: self.readOnly, fieldNumber: 3) }
+        if !self.subPath.isEmpty { try visitor.visitSingularStringField(value: self.subPath, fieldNumber: 4) }
         try unknownFields.traverse(visitor: &visitor)
     }
 
@@ -46,6 +51,7 @@ extension ShimV1_VolumeMount: SwiftProtobuf.Message, SwiftProtobuf._MessageImple
         if lhs.name != rhs.name { return false }
         if lhs.mountPath != rhs.mountPath { return false }
         if lhs.readOnly != rhs.readOnly { return false }
+        if lhs.subPath != rhs.subPath { return false }
         if lhs.unknownFields != rhs.unknownFields { return false }
         return true
     }

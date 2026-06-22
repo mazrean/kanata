@@ -12,6 +12,7 @@
 //   3. Serve Status / StopPod / Statistics / Exec RPCs
 
 import Containerization
+import ContainerizationError
 import ContainerizationExtras
 import ContainerizationOCI
 import Darwin
@@ -636,7 +637,11 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     image = cached
                 } else {
                     logger.info("image not in local store, pulling", metadata: ["ref": .string(imageRef)])
-                    image = try await store.pull(reference: imageRef, platform: armPlatform)
+                    do {
+                        image = try await store.pull(reference: imageRef, platform: armPlatform)
+                    } catch where isImagePullFailure(error) {
+                        throw ImagePullError(image: imageRef, cause: error)
+                    }
                 }
                 let rootfsPath = rootfsDir.appendingPathComponent("shim-rootfs-\(safeUID)-\(spec.id).img")
                 try? FileManager.default.removeItem(at: rootfsPath)
@@ -713,11 +718,18 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         )
 
         // --- Boot LinuxPod ---
+        // VM memory: take the maximum memoryBytes across all containers (already includes kernel
+        // overhead and floor; set by Resolver.swift).  Fall back to 512 MiB when all containers
+        // report 0 (e.g. backward-compat callers that do not set the field).
+        let allContainerSpecs = request.initContainers + request.containers
+        let requestedMemory = allContainerSpecs.map(\.memoryBytes).max() ?? 0
+        let vmMemoryInBytes: UInt64 = requestedMemory > 0 ? UInt64(requestedMemory) : 512 * 1024 * 1024
+
         let vmName = "kanata-\(safeUID)"
         let vmm = VZVirtualMachineManager(kernel: kernel, initialFilesystem: initfsMount)
         let pod = try LinuxPod(vmName, vmm: vmm, logger: logger) { config in
             config.cpus = 1
-            config.memoryInBytes = 512 * 1024 * 1024
+            config.memoryInBytes = vmMemoryInBytes
             config.hostname = vmName
             config.interfaces = [iface]
         }
@@ -933,6 +945,12 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 
     // Generate a list of Mount.share entries from VolumeMount specs.
     // effectiveRO: output of computeEffectiveRO. hostPath → effective ro at the device level.
+    //
+    // subPath: when vm.subPath is non-empty, the virtiofs share source is narrowed to
+    //   hostPath/subPath rather than the whole volume directory.
+    // This lets a configMap key (or a sub-directory) appear at exactly the container's mountPath.
+    // Note: Containerization's Mount.share accepts a file path as source (virtiofs can share a
+    // single file); no staging directory workaround is needed on macOS 26 / Containerization 0.33+.
     private func buildVolumeMounts(
         containerSpec: ShimV1_ContainerSpec,
         volumes: [ShimV1_VolumeSpec],
@@ -944,10 +962,16 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 logger.warning("volume not found or hostPath empty", metadata: ["volume": .string(vm.name)])
                 return nil
             }
+            // Narrow the share source to a specific file/subdir when subPath is set.
+            let shareSource = vm.subPath.isEmpty
+                ? volSpec.hostPath
+                : "\(volSpec.hostPath)/\(vm.subPath)"
             // Use the cross-container effective value for device-level ro.
+            // For subPath mounts the effectiveRO key is still the base hostPath (volume-level),
+            // because the ro decision is made at volume granularity in computeEffectiveRO.
             let deviceRO = effectiveRO[volSpec.hostPath] ?? (vm.readOnly || volSpec.readOnly)
             return Mount.share(
-                source: volSpec.hostPath,
+                source: shareSource,
                 destination: vm.mountPath,
                 options: deviceRO ? ["ro"] : []
             )
@@ -1082,6 +1106,30 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 struct ShimError: Error, CustomStringConvertible {
     let description: String
     init(_ desc: String) { self.description = desc }
+}
+
+/// Thrown by `bootVM` when `store.pull` fails for a container image.
+/// Carries the image reference so the caller can surface it as ErrImagePull.
+public struct ImagePullError: Error, CustomStringConvertible {
+    public let image: String
+    public let cause: any Error
+    public var description: String { "image pull failed: \(image): \(cause)" }
+}
+
+/// Returns true when the given error signals a container-image pull failure
+/// (`RegistryClient.Error.invalidStatus` with a 4xx HTTP code, or
+/// `ContainerizationError(.notFound, …)`).
+///
+/// Extracted as a free function so it can be unit-tested without network I/O.
+public func isImagePullFailure(_ error: any Error) -> Bool {
+    if let e = error as? RegistryClient.Error,
+       case .invalidStatus(_, let status, _) = e {
+        return status.code >= 400 && status.code < 500
+    }
+    if let e = error as? ContainerizationError, e.code == .notFound {
+        return true
+    }
+    return false
 }
 
 // MARK: - DataAccumulator / ClosureWriter (exec output buffers)

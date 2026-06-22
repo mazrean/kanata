@@ -384,6 +384,7 @@ struct CreateCluster: AsyncParsableCommand {
                 adminKubeconfigPath: paths.adminKubeconfigPath,
                 nodeName: nodeName,
                 clusterName: name,
+                clusterDNS: descriptor.clusterDNS,
                 timeoutSeconds: timeout,
                 nodeLabel: paths.nodeLabel,
                 userID: getuid(),
@@ -434,6 +435,7 @@ private func waitForControlPlane(
     adminKubeconfigPath: String,
     nodeName: String,
     clusterName: String,
+    clusterDNS: String,
     timeoutSeconds: Int,
     nodeLabel: String,
     userID: uid_t,
@@ -465,6 +467,7 @@ private func waitForControlPlane(
     let waiter = ControlPlaneReadiness(
         client: rawClient,
         nodeName: nodeName,
+        clusterDNS: clusterDNS,
         timeout: .seconds(timeoutSeconds),
         logger: Logger(label: "kanata.cp-readiness")
     )
@@ -499,6 +502,8 @@ private func waitForControlPlane(
                     }
                 case .defaultServiceAccountReady:
                     print("  ✓ default ServiceAccount ready")
+                case .kubeDNSServiceReady:
+                    print("  ✓ kube-dns Service ready")
                 }
             }
             return (r, nil)

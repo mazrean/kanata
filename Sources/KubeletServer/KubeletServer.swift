@@ -67,6 +67,11 @@ public actor KubeletServer {
     /// Resolves (ns, podName) → podIP for port-forward. If nil, /portForward returns 503.
     private let portForwardIndex: (any PortForwardIndex)?
 
+    /// Resolves (ns, podName) → (uid, containerName) for exec-relay port-forward.
+    /// When non-nil, port-forward uses the in-VM exec tunnel (kanata-probe portforward)
+    /// instead of a direct host→podIP TCP dial. Takes precedence over portForwardIndex.
+    private let portForwardRunner: (any PortForwardRunner)?
+
     /// Collects node and container metrics. If nil, /metrics/resource returns 503.
     private let metricsProvider: (any MetricsProvider)?
 
@@ -98,6 +103,7 @@ public actor KubeletServer {
         logsBaseDir: String? = nil,
         execRunner: (any ExecRunner)? = nil,
         portForwardIndex: (any PortForwardIndex)? = nil,
+        portForwardRunner: (any PortForwardRunner)? = nil,
         metricsProvider: (any MetricsProvider)? = nil,
         tokenReviewer: (any TokenReviewer)? = nil,
         accessReviewer: (any AccessReviewer)? = nil,
@@ -111,6 +117,7 @@ public actor KubeletServer {
         self.logsBaseDir = logsBaseDir
         self.execRunner = execRunner
         self.portForwardIndex = portForwardIndex
+        self.portForwardRunner = portForwardRunner
         self.metricsProvider = metricsProvider
         self.tokenReviewer = tokenReviewer
         self.accessReviewer = accessReviewer
@@ -654,7 +661,14 @@ public actor KubeletServer {
         // M5: /portForward/{namespace}/{pod} — SPDY/3.1+portforward.k8s.io over WebSocket
         // kubectl may omit /{containerPort} from the path.
         // Both /portForward/{ns}/{pod} and /portForward/{ns}/{pod}/{port} forms are expected.
+        //
+        // Routing priority:
+        //   portForwardRunner (non-nil) → exec-relay via kanata-probe portforward (no direct IP reachability needed)
+        //   portForwardIndex  (non-nil) → direct TCP dial to podIP:port (legacy; host→podIP must be routable)
+        //   both nil                    → 503
         let portForwardIdx = self.portForwardIndex
+        let portForwardRnr = self.portForwardRunner
+        let pfExecRunner   = self.execRunner
 
         // shouldUpgradePF: subprotocol check only (M5 original form). Authorization is handled at the start of onUpgradePF.
         func shouldUpgradePF(request: Request, context: some RequestContext) -> RouterShouldUpgrade {
@@ -704,8 +718,29 @@ public actor KubeletServer {
                 return
             }
 
+            // Prefer exec-relay path when portForwardRunner is configured (vmnet pod IPs not directly reachable).
+            if let runner = portForwardRnr, let execRnr = pfExecRunner {
+                guard let target = await runner.podExecTarget(namespace: ns, name: podName) else {
+                    context.logger.warning(
+                        "portforward: pod not found",
+                        metadata: ["ns": .string(ns), "pod": .string(podName)]
+                    )
+                    return
+                }
+                await runPortForwardBridgeViaExec(
+                    podUID: target.uid,
+                    containerName: target.containerName,
+                    execRunner: execRnr,
+                    inbound: inbound,
+                    outbound: outbound,
+                    logger: context.logger
+                )
+                return
+            }
+
+            // Fallback: direct TCP dial (legacy path; requires host→podIP routing).
             guard let pfIndex = portForwardIdx else {
-                context.logger.warning("portforward: no PortForwardIndex configured")
+                context.logger.warning("portforward: no PortForwardRunner or PortForwardIndex configured")
                 return
             }
             guard let podIP = await pfIndex.podIP(namespace: ns, name: podName) else {

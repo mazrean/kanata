@@ -316,6 +316,10 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 uid: pod.uid, pod: pod, assignedIP: ip, socketPath: socketPath,
                 nodeContext: nodeContext, isGatewayPod: isGatewayPod
             )
+        } catch let pullErr as PodHost.ImagePullError {
+            startingPods.remove(pod.uid)
+            releaseIP(ip)
+            throw PodRuntimeError.imagePullFailed(image: pullErr.image, reason: "\(pullErr.cause)")
         } catch {
             startingPods.remove(pod.uid)
             releaseIP(ip)
@@ -697,6 +701,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 m.name = vm.volumeName
                 m.mountPath = vm.mountPath
                 m.readOnly = vm.readOnly
+                m.subPath = vm.subPath ?? ""
                 return m
             }
             return spec
@@ -776,7 +781,9 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
         func toContainerJSON(_ c: ContainerSpec) -> [String: Any] {
             let vmJSON: [[String: Any]] = c.volumeMounts.map { vm in
-                ["volumeName": vm.volumeName, "mountPath": vm.mountPath, "readOnly": vm.readOnly]
+                var entry: [String: Any] = ["volumeName": vm.volumeName, "mountPath": vm.mountPath, "readOnly": vm.readOnly]
+                if let sp = vm.subPath { entry["subPath"] = sp }
+                return entry
             }
             return [
                 "name": c.name,
@@ -859,7 +866,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                     return ContainerVolumeMount(
                         volumeName: vn,
                         mountPath: mp,
-                        readOnly: vm["readOnly"] as? Bool ?? false
+                        readOnly: vm["readOnly"] as? Bool ?? false,
+                        subPath: vm["subPath"] as? String
                     )
                 }
                 return ContainerSpec(
@@ -909,6 +917,9 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     private func makeFinalStatus(
         pod: PodSpec, ip: String, bootTime: Date, phase: String, exitCode: Int32
     ) -> PodRuntimeStatus {
+        // Derive terminated reason from the exit code.
+        // exit 137 = SIGKILL (128+9); the Linux OOM killer sends SIGKILL, so infer OOMKilled.
+        let terminatedReason = exitCode == 137 ? "OOMKilled" : (exitCode == 0 ? "Completed" : "Error")
         func makeTerminated(_ c: ContainerSpec) -> ContainerRuntimeStatus {
             ContainerRuntimeStatus(
                 name: c.name,
@@ -916,7 +927,9 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 image: c.image,
                 imageID: "\(c.image)@sha256:kanata",
                 containerID: "kanata://\(pod.uid)/\(c.name)",
-                startedAt: bootTime
+                startedAt: bootTime,
+                terminatedExitCode: exitCode,
+                terminatedReason: terminatedReason
             )
         }
         return PodRuntimeStatus(
@@ -1233,6 +1246,21 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         }
         entry.serverTask?.cancel()
         stoppingPods.remove(uid)
+
+        // Rotate container log files before re-booting so that logs --previous can read the prior run.
+        // All container file handles are closed after requestStop completes (CRILogFile.closeStream
+        // closes the FileHandle when both streams are closed, which happens on container exit).
+        // Rotate: container.log → container.log.1  (keeping one prior generation, matching CRILogFile.rotate).
+        let logBase = "\(runDir)/pods/\(uid)/logs"
+        let fm = FileManager.default
+        if let entries = try? fm.contentsOfDirectory(atPath: logBase) {
+            for entry in entries where entry.hasSuffix(".log") && !entry.hasSuffix(".log.1") {
+                let current = "\(logBase)/\(entry)"
+                let rotated = "\(current).1"
+                try? fm.removeItem(atPath: rotated)
+                try? fm.moveItem(atPath: current, toPath: rotated)
+            }
+        }
 
         // Clean up old socket/exit files and discard the in-memory exit code.
         try? FileManager.default.removeItem(atPath: socketPath)

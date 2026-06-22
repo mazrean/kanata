@@ -565,9 +565,6 @@ public actor PodController {
         logger.info("PodController: starting pod",
                     metadata: ["namespace": .string(namespace), "name": .string(name)])
 
-        Task { try? await self.emitEvent(pod: pod, reason: "Pulled", message: "Images pulled", eventType: "Normal") }
-        Task { try? await self.emitEvent(pod: pod, reason: "Created", message: "Pod VM created", eventType: "Normal") }
-
         // N-7: nodeNetworkContext is injected at init. Pass this node's gateway IP/UID.
         // CP static Pods (kanata.io/static-pod: "true") use the vmnet host bridge (.1) as the gateway.
         // This allows the host APIServerProxy to connect to the apiserver VM directly via ARP/TCP.
@@ -584,10 +581,20 @@ public actor PodController {
             logger.error("PodController: startPod failed",
                          metadata: ["namespace": .string(namespace), "name": .string(name),
                                     "error": .string("\(error)")])
-            try await failPod(pod: pod, reason: "StartFailed: \(error)")
+            // Emit a Warning event so kubectl describe shows image pull failure context.
+            // "Failed" reason matches what the upstream kubelet emits for ErrImagePull.
+            let images = spec.containers.map(\.image).joined(separator: ", ")
+            Task { try? await self.emitEvent(pod: pod, reason: "Failed",
+                                             message: "Failed to start pod (images: \(images)): \(error)",
+                                             eventType: "Warning") }
+            try await failPod(pod: pod, reason: "StartFailed: \(error)", imagePullFailed: isImagePullError(error))
             return
         }
 
+        // Pulled/Created/Started events emitted only after startPod succeeds.
+        // Emitting before success would falsely imply pull/create completion on error paths.
+        Task { try? await self.emitEvent(pod: pod, reason: "Pulled", message: "Images pulled", eventType: "Normal") }
+        Task { try? await self.emitEvent(pod: pod, reason: "Created", message: "Pod VM created", eventType: "Normal") }
         Task { try? await self.emitEvent(pod: pod, reason: "Started", message: "Pod VM started", eventType: "Normal") }
         try await updatePodStatus(pod: pod, runtimeStatus: status)
 
@@ -756,14 +763,28 @@ public actor PodController {
         // As a virtual kubelet, we DELETE the Pod ourselves after stopPod completes,
         // which causes kube-apiserver to remove the Pod object.
         // (A PUT of phase: Succeeded alone does not cause kube-apiserver to auto-delete the Pod)
-        do {
-            try await podClient.deletePod(namespace: namespace, name: name)
-            logger.info("PodController: pod deleted from apiserver",
+        //
+        // EXCEPTION — Job-owned Pods: do NOT delete the pod object here.
+        // Since k8s 1.26, the Job controller tracks completion via the finalizer
+        // `batch.kubernetes.io/job-tracking`. It observes the Succeeded phase,
+        // increments .status.succeeded, then removes the finalizer, after which GC deletes the pod.
+        // Deleting before the Job controller reconciles causes the finalizer to never be removed,
+        // .status.succeeded to never increment, and the Job to spawn pods infinitely (F-Job).
+        // CronJob→Job→Pod also has kind==Job in ownerReferences, so this guard covers CronJobs too.
+        let isJobPod = pod.metadata?.ownerReferences?.contains { $0.kind == "Job" } ?? false
+        if isJobPod {
+            logger.info("PodController: skipping deletePod for Job-owned pod (Job controller handles GC)",
                         metadata: ["namespace": .string(namespace), "name": .string(name)])
-        } catch {
-            logger.warning("PodController: pod delete from apiserver failed",
-                           metadata: ["namespace": .string(namespace), "name": .string(name),
-                                      "error": .string("\(error)")])
+        } else {
+            do {
+                try await podClient.deletePod(namespace: namespace, name: name)
+                logger.info("PodController: pod deleted from apiserver",
+                            metadata: ["namespace": .string(namespace), "name": .string(name)])
+            } catch {
+                logger.warning("PodController: pod delete from apiserver failed",
+                               metadata: ["namespace": .string(namespace), "name": .string(name),
+                                          "error": .string("\(error)")])
+            }
         }
     }
 
@@ -807,15 +828,44 @@ public actor PodController {
         }
     }
 
-    private func failPod(pod: core.v1.Pod, reason: String) async throws {
+    /// Marks a Pod as Failed and PUTs the status.
+    /// - imagePullFailed: when true, containerStatuses carry state.waiting.reason="ErrImagePull"
+    ///   so that `kubectl describe pod` shows the image pull failure reason.
+    private func failPod(pod: core.v1.Pod, reason: String, imagePullFailed: Bool = false) async throws {
+        let uid = pod.metadata?.uid ?? ""
+        let containers = pod.spec?.containers ?? []
+        let initContainers = pod.spec?.initContainers ?? []
+        let waitingReason = imagePullFailed ? "ErrImagePull" : nil
+
+        func makeFailedStatus(_ c: core.v1.Container) -> ContainerRuntimeStatus {
+            ContainerRuntimeStatus(
+                name: c.name,
+                ready: false,
+                image: c.image ?? "",
+                imageID: "",
+                containerID: "",
+                waitingReason: waitingReason
+            )
+        }
+
         let failed = PodRuntimeStatus(
-            podUID: pod.metadata?.uid ?? "",
+            podUID: uid,
             phase: "Failed",
             podIP: nil,
-            containerStatuses: [],
+            containerStatuses: containers.map(makeFailedStatus),
+            initContainerStatuses: initContainers.map(makeFailedStatus),
             startTime: Date()
         )
         try await updatePodStatus(pod: pod, runtimeStatus: failed)
+    }
+
+    /// Returns true if the error represents an image pull failure.
+    private func isImagePullError(_ error: Error) -> Bool {
+        if case PodRuntimeError.imagePullFailed = error { return true }
+        // Also match string representation for errors wrapped further up
+        let desc = "\(error)"
+        return desc.contains("imagePullFailed") || desc.contains("ErrImagePull")
+            || desc.contains("image pull") || desc.contains("pull image")
     }
 
     private func buildPodStatusBody(pod: core.v1.Pod, runtimeStatus: PodRuntimeStatus, resourceVersion: String) throws -> Data {
@@ -830,7 +880,13 @@ public actor PodController {
             // so keep state.running and only set ready to false (same as K8s).
             // This is especially important because once terminated is PUT,
             // the apiserver rejects transitions back to non-terminated (HTTP 422).
-            if runtimeStatus.phase == "Running", let startedAt = cs.startedAt {
+            if let waitingReason = cs.waitingReason {
+                // Explicit waiting state (e.g. ErrImagePull from a failed image pull).
+                stateDict["waiting"] = [
+                    "reason": waitingReason,
+                    "message": "container image pull failed",
+                ] as [String: Any]
+            } else if runtimeStatus.phase == "Running", let startedAt = cs.startedAt {
                 stateDict["running"] = ["startedAt": iso8601String(startedAt)] as [String: Any]
             } else if cs.lastExitCode != nil, cs.startedAt == nil {
                 // Between restarts (not yet started + previous exit info present) = waiting in CrashLoopBackOff
@@ -839,9 +895,14 @@ public actor PodController {
                     "message": "back-off restarting failed container",
                 ] as [String: Any]
             } else {
+                // Terminal state: use the actual exit code and reason carried by ContainerRuntimeStatus.
+                // terminatedReason is set by makeFinalStatus ("Completed" / "Error"); nil falls back to inference.
+                // The shim side can override terminatedReason with "OOMKilled" in a future pass.
+                let exitCode = cs.terminatedExitCode ?? 0
+                let reason = cs.terminatedReason ?? (exitCode == 0 ? "Completed" : "Error")
                 stateDict["terminated"] = [
-                    "exitCode": 0,
-                    "reason": "Completed",
+                    "exitCode": Int(exitCode),
+                    "reason": reason,
                 ] as [String: Any]
             }
             var entry: [String: Any] = [
@@ -853,7 +914,8 @@ public actor PodController {
                 "containerID": cs.containerID,
                 "state": stateDict,
             ]
-            // lastState.terminated: attach previous instance's exit info only after a restart
+            // lastState.terminated: attach previous instance's exit info only after a restart.
+            // terminatedReason is passed through as-is so "OOMKilled" from the shim side is preserved.
             if let exitCode = cs.lastExitCode {
                 var lastTerminated: [String: Any] = ["exitCode": Int(exitCode), "reason": "Error"]
                 if let finishedAt = cs.lastFinishedAt {
@@ -883,8 +945,11 @@ public actor PodController {
         }
 
         // conditions
-        // When readiness probes are configured, evaluate using containerReadiness.
-        // When no probe is configured (containerReadiness[uid] == nil), evaluate by phase alone.
+        // Ready = Running AND all containers report ready.
+        // When readiness probes are configured, evaluate using containerReadiness (probe-driven).
+        // When no probe is configured (containerReadiness[uid] == nil), fall back to cs.ready
+        // (reported by PodRuntime — false during CrashLoopBackOff, true when actually running).
+        // This fixes F-ready: CrashLoopBackOff pods (phase=Running, cs.ready=false) now show Ready=False.
         let uid = runtimeStatus.podUID
         let isRunning = runtimeStatus.phase == "Running"
         let containersReady: Bool
@@ -892,7 +957,8 @@ public actor PodController {
             // All containers with readiness probes configured are ready and Running
             containersReady = isRunning && readiness.values.allSatisfy { $0 }
         } else {
-            containersReady = isRunning
+            // No readiness probes: use cs.ready from PodRuntime (false during CrashLoopBackOff).
+            containersReady = isRunning && runtimeStatus.containerStatuses.allSatisfy { $0.ready }
         }
         statusDict["conditions"] = [
             ["type": "Ready", "status": containersReady ? "True" : "False",

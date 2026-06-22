@@ -389,6 +389,7 @@ let package = Package(
             name: "PodHostTests",
             dependencies: [
                 "PodHost",
+                .product(name: "ContainerizationOCI", package: "containerization"),
             ],
             path: "Tests/PodHostTests"
         ),

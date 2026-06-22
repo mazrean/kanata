@@ -715,6 +715,75 @@ struct ProxyReconcilerTests {
         #expect(!ruleset.contains("numgen"))
     }
 
+    // MARK: DNS DNAT — presence/absence of kube-dns Service
+
+    @Test("buildNftRuleset: no kube-dns Service → no DNS DNAT rule (reproduces F-DNS root cause)")
+    func testNoDNSServiceMeansNoDNATRule() async throws {
+        // Root cause of F-DNS: the kube-dns Service object is never created at startup,
+        // so the ProxyReconciler snapshot contains no Service with clusterIP == clusterDNS,
+        // and the DNAT branch (ProxyReconciler.swift:194) never fires.
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            clusterDNS: "10.96.0.10",
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        // Empty services map — simulates cluster state before Phase D creates kube-dns
+        let ruleset = await reconciler.buildNftRuleset(
+            services: [:],
+            endpointSlices: [:]
+        )
+
+        // No DNS DNAT rule must be present (this is the broken state)
+        #expect(!ruleset.contains("ip daddr 10.96.0.10 udp dport 53"))
+        #expect(!ruleset.contains("ip daddr 10.96.0.10 tcp dport 53"))
+        // Table skeleton still present
+        #expect(ruleset.contains("table ip kanata_proxy"))
+    }
+
+    @Test("buildNftRuleset: kube-dns Service present → DNS DNAT rule for both UDP and TCP (fix for F-DNS)")
+    func testKubeDNSServicePresentYieldsDNATRule() async throws {
+        // Verifies that once Phase D creates the kube-dns Service, the DNAT branch fires
+        // for both UDP/53 and TCP/53 pointing at coreDNSIP, with no EndpointSlice required.
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            clusterDNS: "10.96.0.10",
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        // kube-dns Service created by Phase D (selector-less; no EndpointSlice provided)
+        let kubeDNSSvc = makeService(
+            namespace: "kube-system",
+            name: "kube-dns",
+            uid: "svc-uid-kube-dns-phaseD",
+            clusterIP: "10.96.0.10",
+            ports: [
+                (name: "dns",     port: 53,   targetPort: 53,   proto: "UDP", nodePort: nil),
+                (name: "dns-tcp", port: 53,   targetPort: 53,   proto: "TCP", nodePort: nil),
+                (name: "metrics", port: 9153, targetPort: 9153, proto: "TCP", nodePort: nil),
+            ]
+        )
+
+        // No EndpointSlice: the clusterDNS branch uses a fixed DNAT and never reads endpoints
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-kube-dns-phaseD": kubeDNSSvc],
+            endpointSlices: [:]
+        )
+
+        // Fixed DNAT to coreDNSIP:53 must be emitted for both protocols
+        #expect(ruleset.contains("ip daddr 10.96.0.10 udp dport 53 ct state new dnat to 192.168.210.4:53"))
+        #expect(ruleset.contains("ip daddr 10.96.0.10 tcp dport 53 ct state new dnat to 192.168.210.4:53"))
+        // numgen must not be used (fixed DNAT, no endpoint round-robin)
+        #expect(!ruleset.contains("numgen"))
+        // The metrics port (9153/TCP) has clusterIP == clusterDNS so the branch fires and continues,
+        // meaning no separate endpoint DNAT for 9153 is generated either.
+        #expect(!ruleset.contains("dnat to 192.168.210.4:9153"))
+    }
+
     // MARK: RawEndpointSlice JSON decode
 
     @Test("RawEndpointSlice: can decode JSON with endpoints=null (treated as empty array)")
