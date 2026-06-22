@@ -596,6 +596,39 @@ public actor PodController {
         Task { try? await self.emitEvent(pod: pod, reason: "Pulled", message: "Images pulled", eventType: "Normal") }
         Task { try? await self.emitEvent(pod: pod, reason: "Created", message: "Pod VM created", eventType: "Normal") }
         Task { try? await self.emitEvent(pod: pod, reason: "Started", message: "Pod VM started", eventType: "Normal") }
+
+        // postStart hooks: run sequentially, awaited, BEFORE reporting Running (D-block-Running).
+        // kubelet has no timeout; we apply a 120s defensive ceiling (D-timeout) to avoid wedging.
+        //
+        // Note — on postStart failure with restartPolicy != Never, kanata restarts the WHOLE pod VM
+        // via the restarter (ADR-0006 Case A; no per-container kill exists). The failed container's
+        // entrypoint keeps running until the backoff-delayed VM restart — a deliberate architectural
+        // deviation from kubelet's behavior of immediately killing the container on postStart failure.
+        if let runner = execRunner, let usablePodIP = status.podIP {
+            let lc = LifecycleRunner(execRunner: runner, logger: logger)
+            if let fail = await lc.runPostStart(pod: pod, podUID: uid, podIP: usablePodIP) {
+                try? await emitEvent(
+                    pod: pod,
+                    reason: "FailedPostStartHook",
+                    message: "Exec lifecycle hook for container \(fail.container) failed: \(fail.message)",
+                    eventType: "Warning"
+                )
+                let policy = pod.spec?.restartPolicy ?? "Always"
+                if policy == "Never" || restarter == nil {
+                    try await failPod(pod: pod, reason: "PostStartHookError")
+                } else {
+                    await restarter?.restartContainer(podUID: uid, containerName: fail.container)
+                }
+                return
+            }
+        } else if hasAnyPostStart(pod) {
+            logger.warning("PodController: postStart hooks skipped (no execRunner / podIP)",
+                           metadata: ["namespace": .string(namespace), "name": .string(name),
+                                      "uid": .string(uid),
+                                      "hasExecRunner": .stringConvertible(execRunner != nil),
+                                      "hasPodIP": .stringConvertible(status.podIP != nil)])
+        }
+
         try await updatePodStatus(pod: pod, runtimeStatus: status)
 
         // Start probes. Probes are not run if no ExecRunner is available.
@@ -729,6 +762,16 @@ public actor PodController {
         return audiences.isEmpty ? [""] : audiences
     }
 
+    /// Returns true iff any container in the pod has a preStop lifecycle hook configured.
+    private func hasAnyPreStop(_ pod: core.v1.Pod) -> Bool {
+        return pod.spec?.containers.contains { $0.lifecycle?.preStop != nil } ?? false
+    }
+
+    /// Returns true iff any container in the pod has a postStart lifecycle hook configured.
+    private func hasAnyPostStart(_ pod: core.v1.Pod) -> Bool {
+        return pod.spec?.containers.contains { $0.lifecycle?.postStart != nil } ?? false
+    }
+
     private func stopPodGracefully(pod: core.v1.Pod, gracePeriod: Duration) async throws {
         guard let uid = pod.metadata?.uid,
               let namespace = pod.metadata?.namespace,
@@ -745,8 +788,41 @@ public actor PodController {
         try await emitEvent(pod: pod, reason: "Killing",
                             message: "Stopping pod with grace period \(gracePeriod)",
                             eventType: "Normal")
+
+        // preStop hooks: best-effort, bounded by gracePeriod (+2s allowance inside runPreStop).
+        // Failures emit events but NEVER block termination (D-preStop-budget).
+        //
+        // Note — intentionally unimplemented: core.v1.Lifecycle.stopSignal (k8s 1.34) is not
+        // handled; the VM runtime issues its own stop signal independently.
+        //
+        // Note — force-delete and static-pod removal (grace-period=0, which arrives via the
+        // DELETED watch path / reconcileDeletedPod) do NOT run preStop — matching kubelet's
+        // behavior that grace=0 skips preStop hooks.
+        var stopBudget = gracePeriod
+        if hasAnyPreStop(pod) {
+            if let runner = execRunner {
+                let podIP = (try? await podRuntime.getPodStatus(uid: uid))?.podIP ?? ""
+                let lc = LifecycleRunner(execRunner: runner, logger: logger)
+                let (failures, elapsed) = await lc.runPreStop(
+                    pod: pod, podUID: uid, podIP: podIP, budget: gracePeriod)
+                for f in failures {
+                    try? await emitEvent(
+                        pod: pod,
+                        reason: "FailedPreStopHook",
+                        message: "Exec lifecycle hook for container \(f.container) failed: \(f.message)",
+                        eventType: "Warning"
+                    )
+                }
+                stopBudget = max(.seconds(1), gracePeriod - elapsed)
+            } else {
+                logger.warning("PodController: preStop hooks skipped (no execRunner)",
+                               metadata: ["namespace": .string(namespace), "name": .string(name),
+                                          "uid": .string(uid)])
+            }
+        }
+
         do {
-            try await podRuntime.stopPod(uid: uid, gracePeriod: gracePeriod)
+            try await podRuntime.stopPod(uid: uid, gracePeriod: stopBudget)
         } catch PodRuntimeError.podNotFound {
             // Already stopped — ignore
         }
