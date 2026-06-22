@@ -211,6 +211,10 @@ struct RunNode: AsyncParsableCommand {
     @Option(help: "CoreDNS image version for CP (default: 1.12.1).")
     var cpCoreDNSVersion: String = "1.12.1"
 
+    /// Image version for the metrics-server Deployment (deployed as part of the CP bootstrap).
+    @Option(help: "metrics-server image version (default: v0.7.2).")
+    var cpMetricsServerVersion: String = "v0.7.2"
+
     // MARK: - Default-value sentinels — used for cluster-driven overriding detection
 
     // Each flag's default value is stored as a constant. When the user explicitly provides a value
@@ -987,6 +991,7 @@ struct RunNode: AsyncParsableCommand {
             let capturedRawRestClient = rawRestClient
             let capturedPaths = paths
             let capturedLogger = logger
+            let capturedMetricsServerVersion = cpMetricsServerVersion
             Task {
                 // 1. Apply the default "standard" StorageClass once the apiserver is reachable.
                 //    Retry with backoff until the apiserver responds.
@@ -1041,6 +1046,25 @@ struct RunNode: AsyncParsableCommand {
                 } catch {
                     capturedLogger.warning(
                         "kanata: EtcdDescriptiveObjectsApplier failed — continuing without etcd descriptive objects",
+                        metadata: ["error": .string("\(error)")]
+                    )
+                }
+
+                // 4. Deploy metrics-server so that `kubectl top nodes` / `kubectl top pods` work.
+                //    The kubelet /metrics/resource endpoint is already implemented; metrics-server
+                //    scrapes it and registers the metrics.k8s.io/v1beta1 aggregated API.
+                //    Uses --kubelet-insecure-tls (kanata kubelet uses self-signed certs).
+                let msApplier = MetricsServerApplier(
+                    client: capturedKubeClient,
+                    version: capturedMetricsServerVersion,
+                    logger: Logger(label: "kanata.metrics-server")
+                )
+                do {
+                    try await msApplier.apply()
+                    capturedLogger.info("kanata: MetricsServerApplier: metrics-server applied")
+                } catch {
+                    capturedLogger.warning(
+                        "kanata: MetricsServerApplier failed — continuing without metrics-server",
                         metadata: ["error": .string("\(error)")]
                     )
                 }
