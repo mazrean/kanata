@@ -23,25 +23,13 @@ kanata create cluster <name> [flags]
 | `--wait` / `--no-wait` | `--wait` | Wait for the cluster to be Ready before returning. Use `--no-wait` to return immediately after launchd registration. |
 | `--timeout <seconds>` | `300` | Maximum seconds to wait when `--wait` is active. |
 
-### Paths resolved from the Homebrew install
-
-The flags below exist but point to files installed by Homebrew. You do not need to set them under normal circumstances.
-
-| Flag | What it points to |
-|---|---|
-| `--kernel-path` | Linux kernel image for Pod microVMs |
-| `--nat-kernel-path` | Kernel image for the gateway VM |
-| `--artifacts-dir` | OCI image cache and rootfs directory |
-| `--probe-bin-dir` | Health-probe helper binary |
-| `--gw-image-dir` | Gateway VM root image |
-
-Only set these if you are testing a custom kernel build or pointing at an alternate artifact directory.
-
 ---
 
 ## Multi-node clusters
 
 Multi-node support is fully implemented. Cross-node Pod-to-Pod traffic, ClusterIP, DNS, and egress all work out of the box.
+
+**Limitations:** All nodes run on the same Mac — no physical failure-domain isolation. Each extra node adds a microVM, so memory grows with node count. Only a single control-plane node is supported; high-availability control plane is not available.
 
 Pass `--config` with a kind-compatible YAML file to declare multiple nodes:
 
@@ -100,41 +88,7 @@ kubectl --context kanata-dev get nodes
 
 ### Host access via extraPortMappings
 
-`extraPortMappings` is read **only at `kanata create cluster` time**. To add or change a mapping on
-an existing cluster you must delete and recreate it.
-
-Because a Service's NodePort is normally auto-assigned, **pin a static `nodePort`** in the Service
-spec so you know it in advance — then set `containerPort` in the cluster config to that same value:
-
-```yaml
-# cluster.yaml
-kind: Cluster
-apiVersion: kind.x-k8s.io/v1alpha4
-nodes:
-  - role: control-plane
-    extraPortMappings:
-      - containerPort: 30080   # must equal the Service's nodePort
-        hostPort: 8080         # the port on your Mac
-```
-
-Then `localhost:8080` on your Mac forwards to NodePort `30080` in the cluster.
-
-For ad-hoc access on a running cluster without any `extraPortMappings`, use `kubectl port-forward` instead —
-see the [Networking guide](networking.md#reaching-services-from-your-mac) for the full host-access workflow.
-
-### Honest limitations
-
-- All nodes run on the same physical Mac. Physical failure isolation is not reproduced.
-- Each additional node adds a microVM, so memory consumption grows with node count.
-- Only a single control-plane node is supported. High-availability control plane is not available.
-
----
-
-## Advanced (rarely needed)
-
-kanata manages authentication, certificate signing, bootstrapping, and control-plane version selection automatically. The underlying mechanisms (auth modes, CSR handling, bootstrap tokens, component version pins) are intentionally not exposed as `create cluster` flags — the defaults work for local development without tuning.
-
-If you are building on top of kanata or working on the kanata codebase itself, the developer guide covers these internals in detail.
+`extraPortMappings` is read **only at `kanata create cluster` time** — to add or change a mapping you must delete and recreate the cluster. For the full host-access workflow (port-forward vs. extraPortMappings, pinning a static `nodePort`, `listenAddress` defaults) see the [Networking guide](networking.md#reaching-services-from-your-mac).
 
 ---
 

@@ -6,7 +6,7 @@
 |---|---|
 | OS | macOS 26 (Tahoe) or later |
 | Architecture | Apple Silicon (arm64) required. Intel Macs are not supported |
-| Kubernetes | 1.36 or later |
+| Kubernetes | 1.36 or later (kanata's kubelet uses only the WebSocket streaming protocol `v5.channel.k8s.io`, which became the default in 1.36) |
 
 ## Installing via Homebrew
 
@@ -17,15 +17,11 @@ brew tap mazrean/tap
 brew install mazrean/tap/kanata
 ```
 
-> After `brew install` completes, kanata does not auto-start anything. Create a cluster explicitly in the next step.
+> After `brew install` completes, no service or daemon is started. Create a cluster explicitly with `kanata create cluster`.
 
 ### What gets installed
 
-| Path | Content |
-|---|---|
-| `$(brew --prefix)/bin/kanata` | kanata binary |
-| `$(brew --prefix)/share/kanata/kernel/vmlinux` | Linux kernel for Pod VMs |
-| `$(brew --prefix)/share/kanata/nat-kernel/vmlinux` | NAT kernel for the gateway VM |
+Homebrew installs the `kanata` binary plus the bundled Linux kernel images used by Pod and gateway VMs.
 
 ## Cluster lifecycle
 
@@ -39,18 +35,17 @@ Cluster names may use `[a-z0-9-]` (lowercase alphanumeric and hyphens, up to 63 
 
 Running `kanata create cluster` automatically performs the following steps.
 
-| Step | Location |
+| Step | Outcome |
 |---|---|
-| Allocate subnet and kubelet port | `~/.kanata/clusters/dev/cluster.json` |
-| Generate PKI | `~/.kanata/clusters/dev/pki/` |
-| Generate admin kubeconfig | `~/.kanata/clusters/dev/admin.kubeconfig` |
-| Append context to `~/.kube/config` (non-destructively) | `~/.kube/config` |
-| Register and start launchd service | `io.kanata.kanata.dev` |
+| Allocate a subnet and kubelet port | The cluster gets a unique `/24` subnet and a dedicated port; no conflicts across multiple clusters |
+| Generate the cluster PKI and admin kubeconfig | mTLS certificates and a ready-to-use admin kubeconfig are created |
+| Merge a `kanata-dev` context into `~/.kube/config` | Non-destructive: your existing contexts and `current-context` are untouched |
+| Register and start the cluster as a background launchd service | The cluster starts automatically and survives reboots |
 
 > On first launch, macOS may prompt for system permissions (the vmnet framework).
 > Grant permission under System Settings -> Privacy & Security.
 
-Allow 1-2 minutes for the control plane (kube-apiserver, etcd, CoreDNS) to initialize before using `kubectl`.
+The command waits until the control plane (kube-apiserver, etcd, CoreDNS) is ready before returning.
 
 ### List clusters
 
@@ -92,19 +87,9 @@ To print the admin kubeconfig for a specific cluster to stdout:
 kanata kubeconfig dev
 ```
 
-## Viewing logs
+## Logs and startup state
 
-```bash
-tail -f /tmp/kanata-dev.log
-```
-
-## Checking the startup state
-
-Check whether the launchd service is registered and running.
-
-```bash
-launchctl print gui/$(id -u)/io.kanata.kanata.dev
-```
+See [operations.md](./operations.md) for how to view cluster logs and check service status. If the cluster fails to start, see [troubleshooting.md](./troubleshooting.md).
 
 ## Uninstall
 

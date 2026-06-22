@@ -23,19 +23,21 @@ The log level is fixed at `debug`. All kanata output goes to this file.
 
 ## Managing the background service
 
-kanata runs each cluster as a macOS background service managed by launchd. `kanata create cluster` registers and starts the service automatically — you do not need to run `launchctl bootstrap` yourself after creating a cluster. The commands below let you stop, start, or re-register the service manually. There are no `kanata start` / `kanata stop` subcommands; `launchctl` is the supported way to control a running cluster.
+kanata runs each cluster as a macOS background service managed by launchd. `kanata create cluster` registers and starts the service automatically — you do not need to run `launchctl bootstrap` yourself after creating a cluster. The commands below let you stop, start, or re-register the service manually.
 
-The launchd service identifier is `io.kanata.kanata.<name>`, and the plist lives at:
+**There are no `kanata start` / `kanata stop` subcommands.** `launchctl` is the supported way to control a running cluster because launchd manages the full service lifecycle: it restarts the cluster automatically on reboot (`RunAtLoad: true`) and handles crash recovery without extra tooling.
 
-```
-~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist
+The launchd plist lives at `~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist`. Set a shell variable once per session to avoid repeating the path:
+
+```bash
+# set once per shell session (replace dev with your cluster name)
+KANATA_PLIST=~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
 ```
 
 ### Stop
 
 ```bash
-launchctl bootout gui/$(id -u) \
-  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
+launchctl bootout gui/$(id -u) "$KANATA_PLIST"
 ```
 
 ### Start (re-register after a manual bootout)
@@ -43,17 +45,14 @@ launchctl bootout gui/$(id -u) \
 Manual `bootstrap` is only needed if you have stopped the service with `bootout` and want to start it again without deleting and recreating the cluster.
 
 ```bash
-launchctl bootstrap gui/$(id -u) \
-  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
+launchctl bootstrap gui/$(id -u) "$KANATA_PLIST"
 ```
 
 ### Restart
 
 ```bash
-launchctl bootout gui/$(id -u) \
-  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
-launchctl bootstrap gui/$(id -u) \
-  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
+launchctl bootout gui/$(id -u) "$KANATA_PLIST"
+launchctl bootstrap gui/$(id -u) "$KANATA_PLIST"
 ```
 
 ---
@@ -70,29 +69,17 @@ Look at the `state` field. `running` means the process is alive. A non-zero `las
 
 ## Image cache
 
-The OCI image cache is stored under the cluster's artifacts directory:
+The OCI image cache is stored at:
 
 ```
-~/.kanata/clusters/<name>/artifacts/
-  images/       # OCI image layers and rootfs snapshots
-  kernel/       # Linux kernel used by Pod VMs
-  nat-kernel/   # kernel used by gateway VMs
+~/.kanata/clusters/<name>/artifacts/images/
 ```
 
-To confirm the exact path for a running cluster, inspect the generated plist:
-
-```bash
-grep artifacts-dir ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
-```
-
-The value after `--artifacts-dir` is the path used by the running service.
-
-There is **no automatic image garbage collection**. To free disk space, stop the cluster first, then remove unused entries under `artifacts/images/` manually.
+There is **no automatic image garbage collection**. To free disk space, stop the cluster first, then remove unused entries under `images/` manually.
 
 ```bash
 # stop the cluster before touching the cache
-launchctl bootout gui/$(id -u) \
-  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
+launchctl bootout gui/$(id -u) "$KANATA_PLIST"
 
 # inspect cache size
 du -sh ~/.kanata/clusters/dev/artifacts/images/

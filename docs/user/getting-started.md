@@ -15,7 +15,7 @@ brew tap mazrean/tap
 brew install mazrean/tap/kanata
 ```
 
-After `brew install` completes, kanata does not auto-start anything. Create a cluster in the next step.
+`brew install` starts no background service. A cluster is created in the next step.
 
 ## 2. Create a cluster
 
@@ -23,24 +23,21 @@ After `brew install` completes, kanata does not auto-start anything. Create a cl
 kanata create cluster dev
 ```
 
-This one command handles everything: it generates the PKI and admin kubeconfig automatically, appends a `kanata-dev` context to `~/.kube/config` without touching your existing contexts or `current-context`, then registers and starts the cluster as a background service via launchd.
+This one command handles everything: it generates the PKI and admin kubeconfig, appends a
+`kanata-dev` context to `~/.kube/config` without touching your existing contexts or
+`current-context`, then starts the cluster and waits until the control plane is ready.
+When the command exits successfully, the cluster is up.
 
-By default the command **waits** for the control plane to become ready before returning. When it exits successfully, the cluster is up. If you prefer not to block, pass `--no-wait` and check status manually.
+Pass `--no-wait` if you prefer to return immediately and poll status yourself.
 
 > **First-launch permission prompt:** macOS may display a permission request on first launch
 > (the vmnet networking framework). Approve it when prompted. If you dismissed the prompt
 > without approving, re-enable kanata under **System Settings › Privacy & Security**.
 
-The control plane (kube-apiserver, etcd, CoreDNS) takes roughly 1–2 minutes to initialize. To watch startup progress:
+*Optional — watch startup progress:*
 
 ```bash
 tail -f /tmp/kanata-dev.log
-```
-
-A successful node will appear as `Ready` in the log output. Alternatively, wait declaratively:
-
-```bash
-kubectl --context kanata-dev wait --for=condition=Ready node --all --timeout=180s
 ```
 
 ## 3. Connect with kubectl
@@ -49,12 +46,11 @@ kubectl --context kanata-dev wait --for=condition=Ready node --all --timeout=180
 kubectl --context kanata-dev get nodes
 ```
 
-Wait until the node shows as `Ready` (typically 1–2 minutes). To make this cluster your default context:
+The node should already show `Ready` because `kanata create cluster` waited for it.
 
-```bash
-kubectl config use-context kanata-dev
-kubectl get nodes
-```
+> **Context tip:** run `kubectl config use-context kanata-dev` once to make this cluster your
+> default context, so you can omit `--context kanata-dev` from every command. The examples below
+> keep the explicit flag so they work regardless of your current-context.
 
 ## 4. Run a sample Pod
 
@@ -70,11 +66,12 @@ metadata:
 spec:
   containers:
     - name: hello
-      image: alpine:3.20
-      command: ["sh", "-c", "echo hello from kanata && sleep 3600"]
+      image: nginx:alpine
+      ports:
+        - containerPort: 80
 ```
 
-Apply it and watch until it is `Running`:
+Apply it and watch (`-w` watches for status changes) until it is `Running`:
 
 ```bash
 kubectl --context kanata-dev apply -f hello-kanata.yaml
@@ -85,22 +82,36 @@ Check the logs:
 
 ```bash
 kubectl --context kanata-dev logs hello-kanata
-# hello from kanata
+# /docker-entrypoint.sh: Configuration complete; ready for start up
+# ...
 ```
 
 If the Pod stays `Pending` or becomes `Failed`, see [Troubleshooting](./troubleshooting.md).
 
-**Optional — reach it from your Mac:** `kubectl port-forward` is the quickest way to open a Pod or Service in your browser without any extra cluster config:
+**Reach it from your Mac:** `kubectl port-forward` is the quickest way to open a Pod port in your
+browser without any extra cluster config:
 
 ```bash
 kubectl --context kanata-dev port-forward pod/hello-kanata 8080:80
 ```
 
-Then visit `http://localhost:8080`. For host-accessible NodePort, LoadBalancer, and Ingress setups, see the [Networking guide](./networking.md).
+Then visit `http://localhost:8080` — you should see the nginx welcome page.
+
+For host-accessible NodePort, LoadBalancer, and Ingress setups, see the
+[Networking guide](./networking.md).
+
+## Coming from kind?
+
+You can paste an existing kind cluster config directly into `kanata create cluster dev --config cluster.yaml`. A few differences to keep in mind:
+
+> - **`volumes[].hostPath` in a Pod spec is not supported** — use a PVC with the built-in `standard` StorageClass instead.
+> - **`extraPortMappings` is read only at `kanata create cluster` time** — declare host port mappings before creating the cluster (see [Networking](./networking.md)).
+> - **Pods cannot resolve external hostnames** (no external DNS upstream) — they can reach external IPs via NAT, and image pulls use the Mac's network (see [Networking](./networking.md)).
 
 ## Next steps
 
-- [Installation](./installation.md) — full requirements, cluster management commands, uninstall
-- [Configuration](./configuration.md) — ports, subnets, multi-node clusters, and advanced options
 - [Networking](./networking.md) — ClusterIP, NodePort, LoadBalancer, Ingress, DNS, and constraints
-- [Troubleshooting](./troubleshooting.md) — what to do when a node does not become Ready
+- [Operations](./operations.md) — logs, cluster service control (launchd), image cache, persistence
+- [Configuration](./configuration.md) — ports, subnets, multi-node clusters, and advanced options
+- [Troubleshooting](./troubleshooting.md) — what to do when things go wrong
+- [Installation](./installation.md) — full requirements, cluster management commands, uninstall

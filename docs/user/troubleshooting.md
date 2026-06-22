@@ -19,14 +19,7 @@ tail -50 /tmp/kanata-dev.log
 - **vmnet permission not granted**: On first launch macOS may show a permission prompt for network access. If you dismissed it, open System Settings → Privacy & Security and grant the permission to kanata. No `sudo` is required — kanata runs as a user-domain launchd agent.
 - **Port conflict**: Another process is using the kubelet port. Check the log for `bind: address already in use`. Use `--kubelet-port` on `kanata create cluster` to pick a different port, or stop the conflicting process.
 
-After granting the vmnet permission, restart the service:
-
-```bash
-launchctl bootout gui/$(id -u) \
-  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
-launchctl bootstrap gui/$(id -u) \
-  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
-```
+After granting the vmnet permission, restart the service — see [Operations Guide → Restart](operations.md#restart).
 
 ---
 
@@ -75,14 +68,7 @@ tail -f /tmp/kanata-dev.log
 launchctl print gui/$(id -u)/io.kanata.kanata.dev
 ```
 
-Restart the service if the process has exited:
-
-```bash
-launchctl bootout gui/$(id -u) \
-  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
-launchctl bootstrap gui/$(id -u) \
-  ~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
-```
+If the process has exited, restart the service — see [Operations Guide → Restart](operations.md#restart).
 
 ---
 
@@ -107,6 +93,26 @@ kubectl --context kanata-dev describe pod <pod-name>
 
 ---
 
+## Pod in CrashLoopBackOff
+
+**Symptom**: A Pod keeps restarting and `kubectl get pod` shows `CrashLoopBackOff`.
+
+**What to check**:
+
+```bash
+kubectl --context kanata-dev describe pod <pod-name>
+```
+
+Look at the `Last State` and `Events` sections for exit codes and failure reasons. To read the logs from the previous (crashed) container:
+
+```bash
+kubectl --context kanata-dev logs <pod-name> --previous
+```
+
+Common causes are a missing entrypoint, a configuration error the container exits on, or a failing liveness probe. Fix the Pod spec or container image, then redeploy.
+
+---
+
 ## Pod stuck or becomes Failed
 
 ### Out-of-scope features cause Pod to fail
@@ -119,7 +125,7 @@ The following fields are not supported. Specifying them causes the Pod to enter 
 - `capabilities.add`
 - `seccompProfile`
 - `seLinuxOptions`
-- `hostPath` volumes (outside of static pods)
+- `hostPath` volumes in user Pod specs
 
 To find out which field is causing the failure:
 
@@ -132,32 +138,15 @@ Remove or replace the unsupported field and redeploy.
 
 **Note on NetworkPolicy**: NetworkPolicy objects can be created but are **silently ignored** — they have no effect. Network traffic is not filtered between Pods.
 
-**Note on PersistentVolumeClaims**: kanata includes a built-in `standard` StorageClass (provisioner `kanata.io/host-path`). PVCs that reference the `standard` StorageClass (or use no StorageClass, since `standard` is the annotated default) are provisioned automatically. No CSI driver installation is needed. If a PVC stays `Pending`, check that its `storageClassName` is either `standard` or empty, and that the provisioner is running on the control-plane node. Note: `volumes[].hostPath` in a user Pod spec is still unsupported — use a PVC instead.
+**Note on PersistentVolumeClaims**: kanata includes a built-in `standard` StorageClass (provisioner `kanata.io/host-path`). PVCs that reference the `standard` StorageClass (or use no StorageClass, since `standard` is the annotated default) are provisioned automatically. No CSI driver installation is needed. If a PVC stays `Pending`, check that its `storageClassName` is either `standard` or empty, and that the provisioner is running on the control-plane node. Note: `hostPath` volumes in user Pod specs are not supported — use a PVC instead.
 
 ---
 
 ## Can't reach a Service from the host
 
-Pod IPs are only reachable within the cluster's virtual network. To reach a workload from your Mac:
+Pod IPs are only reachable within the cluster's virtual network. To reach a workload from your Mac, use `kubectl port-forward` or declare an `extraPortMappings` entry at cluster-create time. For a full explanation of both options see [Networking → Reaching services from your Mac](networking.md#reaching-services-from-your-mac).
 
-- Use a `NodePort` or `LoadBalancer` Service, and map the port to your host using `extraPortMappings` in the cluster config. Port mappings must be declared per node in the `nodes[]` list:
-
-  ```yaml
-  # cluster.yaml
-  kind: Cluster
-  apiVersion: kind.x-k8s.io/v1alpha4
-  nodes:
-    - role: control-plane
-      extraPortMappings:
-        - containerPort: 30080   # NodePort value
-          hostPort: 8080         # port on your Mac
-  ```
-
-  Then access the service at `localhost:8080`.
-
-- `LoadBalancer` Services receive a VIP automatically, but that VIP is only reachable within the cluster. From the host, still use `extraPortMappings`.
-
-See [Networking](networking.md) for a full explanation of how to reach services from the host.
+- `LoadBalancer` Services receive a VIP automatically, but that VIP is only reachable within the cluster. From the host, use `kubectl port-forward` or `extraPortMappings`.
 
 ---
 
@@ -193,7 +182,7 @@ No. Apple Silicon (arm64) is required. Intel Macs are not supported.
 
 ### Why does kanata require Kubernetes 1.36 or later?
 
-kanata's kubelet implementation uses the WebSocket protocol (`v5.channel.k8s.io`) for exec, attach, and log streaming. It does not implement the older SPDY/3.1 protocol. Kubernetes 1.36 is the first version where the apiserver uses WebSocket by default for these operations, which is why 1.36+ is required.
+kanata's kubelet uses only the WebSocket streaming protocol (`v5.channel.k8s.io`), which is the default since Kubernetes 1.36. See [Installation](installation.md) for details.
 
 ### Can Pods connect to the external internet?
 
@@ -201,22 +190,7 @@ Outbound TCP connections from Pods go through a NAT gateway and can reach the in
 
 ### Is etcd data persisted across restarts?
 
-Yes. etcd's data directory is backed by a host-path volume at `~/.kanata/clusters/<name>/storage/etcd-data/`. When the kanata service restarts — whether after a host reboot (launchd starts it automatically via `RunAtLoad`) or a manual `launchctl bootstrap` — etcd reads from that directory and restores previous state. Kubernetes objects such as Deployments, Services, and ConfigMaps are recovered automatically.
-
-Note: **deleting a cluster** with `kanata delete cluster` removes the state directory and all data permanently. There is no built-in backup mechanism.
-
-### How is kanata different from kind?
-
-| | kanata | kind |
-|---|---|---|
-| Container runtime | Apple Containerization microVMs (no Docker) | Docker containers |
-| Isolation | VM-level per Pod | process-level (container) |
-| Docker Desktop needed | No | Yes |
-| macOS version | macOS 26 (Tahoe) + Apple Silicon only | any OS / any arch |
-| Persistent etcd | Yes (host-path) | No (by default) |
-| Multinode | Yes (same host) | Yes (same host) |
-
-The main reason to choose kanata: you want real microVM isolation per Pod without installing Docker Desktop, on an Apple Silicon Mac.
+Yes — see [Operations Guide → Pod state after a service restart](operations.md#pod-state-after-a-service-restart) for the full explanation.
 
 ---
 

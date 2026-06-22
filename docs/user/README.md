@@ -1,16 +1,29 @@
 # User Guide
 
-kanata runs a real Kubernetes cluster on macOS (Apple Silicon) — no Docker Desktop required. Each Pod is a lightweight Linux microVM, and `kubectl` works out of the box.
+kanata runs a real Kubernetes cluster on macOS (Apple Silicon) — no always-on VM or Docker Desktop
+required. You pay for what you run: nothing is kept alive until you create a cluster.
 
-New here? Start with [Getting Started](./getting-started.md).
+> **Context convention:** examples across these guides use `kubectl --context kanata-<name>` (e.g.
+> `kanata-dev`). Run `kubectl config use-context kanata-dev` once per shell to omit the flag.
 
-## Guides
+## Reading order
 
-| Guide | Description |
+Work through the guides in this order the first time:
+
+1. **[Getting Started](./getting-started.md)** — install kanata, create your first cluster, and run a sample Pod in minutes.
+2. **[Networking](./networking.md)** — ClusterIP, NodePort, LoadBalancer, Ingress, DNS, and how to reach services from your Mac.
+3. **[Operations](./operations.md)** — view logs, control the cluster service via launchd, and manage image cache.
+4. **[Configuration](./configuration.md)** — ports, subnets, multi-node clusters, and advanced options (most users can skip this at first).
+5. **[Troubleshooting](./troubleshooting.md)** — fixes for common problems when things go wrong.
+6. **[Installation](./installation.md)** — full requirements, Homebrew setup details, and uninstall steps (reference).
+
+## Quick-reference table
+
+| Guide | When to reach for it |
 |---|---|
-| [Getting Started](./getting-started.md) | Install kanata, create your first cluster, and run a sample Pod in minutes |
-| [Installation](./installation.md) | Requirements, Homebrew setup, cluster lifecycle commands, and uninstall |
-| [Configuration](./configuration.md) | Most users need no configuration — this covers the flags that matter when you do |
-| [Networking](./networking.md) | ClusterIP, NodePort, LoadBalancer, Ingress, DNS, and how to reach services from your Mac |
-| [Operations](./operations.md) | View logs, start/stop/restart clusters, and recover after a reboot |
-| [Troubleshooting](./troubleshooting.md) | Fixes for common problems: cluster won't start, Pod failures, DNS issues, and more |
+| [Getting Started](./getting-started.md) | First time using kanata |
+| [Networking](./networking.md) | Exposing services, DNS questions, port-forward vs NodePort |
+| [Operations](./operations.md) | Logs, cluster lifecycle, image cache, persistence after reboot |
+| [Configuration](./configuration.md) | Multi-node clusters, custom subnets or ports |
+| [Troubleshooting](./troubleshooting.md) | Cluster won't start, Pod failures, DNS issues |
+| [Installation](./installation.md) | Requirements, install/uninstall reference |
