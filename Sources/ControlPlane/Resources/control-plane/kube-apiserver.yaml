@@ -31,6 +31,11 @@ spec:
     - --requestheader-extra-headers-prefix=X-Remote-Extra-
     - --requestheader-group-headers=X-Remote-Group
     - --requestheader-username-headers=X-Remote-User
+    # Enable DefaultStorageClass so that PVCs without an explicit storageClassName
+    # are automatically annotated with the default class ("standard").
+    # This is belt-and-suspenders alongside the in-process provisioner's own treatment
+    # of empty storageClassName as eligible for the default class.
+    - --enable-admission-plugins=DefaultStorageClass
     - --secure-port=6443
     - --service-account-issuer=https://kubernetes.default.svc.cluster.local
     - --service-account-key-file=/etc/kubernetes/pki/sa.pub

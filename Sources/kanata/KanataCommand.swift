@@ -10,6 +10,7 @@ import NodeController
 import PodController
 import PodRuntime
 import StaticPodSource
+import StorageController
 import SwiftkubeClient
 import SwiftkubeModel
 
@@ -261,6 +262,12 @@ struct RunNode: AsyncParsableCommand {
 
         // Ensure run-dir exists for all code paths: launchd, manual, and e2e (don't rely on e2e scripts' mkdir).
         try? FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
+
+        // Ensure storage dirs exist idempotently so the etcd hostPath virtiofs share has a real
+        // host directory even for clusters created before M26 (which did not mkdir storage at create time).
+        try? FileManager.default.createDirectory(atPath: paths.storageDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: paths.etcdDataDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: "\(paths.storageDir)/pv", withIntermediateDirectories: true)
 
         bootstrapLogging()
         let logger = Logger(label: "kanata")
@@ -741,6 +748,8 @@ struct RunNode: AsyncParsableCommand {
             let resolver = Resolver(
                 configMapClient: kubeClient,
                 secretClient: kubeClient,
+                pvcClient: kubeClient,
+                pvClient: kubeClient,
                 runDir: runDir,
                 nodeName: nodeDesc.name,
                 logger: Logger(label: "kanata.resolver.\(nodeTag)"),
@@ -964,6 +973,79 @@ struct RunNode: AsyncParsableCommand {
         } else {
             hostPortProxy = nil
             logger.info("kanata: HostPortProxy skipped (no extraPortMappings)")
+        }
+
+        // MARK: - Control-plane-only: StorageClass + PVCProvisioner + etcd descriptive objects
+        //
+        // Gated to control-plane nodes (controlPlane == "on" / isSelfHostMode) only.
+        // StorageClassApplier and EtcdDescriptiveObjectsApplier need the apiserver to be reachable;
+        // they are called from a background Task that retries internally (EtcdDescriptiveObjectsApplier)
+        // or is wrapped in a retry loop (StorageClassApplier) until the apiserver is available.
+        // PVCProvisioner is a long-lived background Task that runs for the cluster lifetime.
+        if isSelfHostMode {
+            let capturedKubeClient = kubeClient
+            let capturedRawRestClient = rawRestClient
+            let capturedPaths = paths
+            let capturedLogger = logger
+            Task {
+                // 1. Apply the default "standard" StorageClass once the apiserver is reachable.
+                //    Retry with backoff until the apiserver responds.
+                var attempt = 0
+                while !Task.isCancelled {
+                    do {
+                        let applier = StorageClassApplier(
+                            client: capturedKubeClient,
+                            logger: Logger(label: "kanata.storageclass")
+                        )
+                        try await applier.apply()
+                        capturedLogger.info("kanata: StorageClassApplier: 'standard' StorageClass applied")
+                        break
+                    } catch {
+                        attempt += 1
+                        let delaySec = min(5 * attempt, 30)
+                        capturedLogger.warning(
+                            "kanata: StorageClassApplier failed, will retry",
+                            metadata: [
+                                "attempt": .stringConvertible(attempt),
+                                "delaySeconds": .stringConvertible(delaySec),
+                                "error": .string("\(error)"),
+                            ]
+                        )
+                        try? await Task.sleep(for: .seconds(delaySec))
+                    }
+                }
+
+                // 2. Start the PVCProvisioner long-lived control loop.
+                let provisioner = PVCProvisioner(
+                    pvcClient: capturedKubeClient,
+                    pvClient: capturedKubeClient,
+                    rawRestClient: capturedRawRestClient,
+                    hostPathResolver: { pvName in capturedPaths.dynamicPVDir(pvName: pvName) },
+                    logger: Logger(label: "kanata.pvc-provisioner")
+                )
+                capturedLogger.info("kanata: PVCProvisioner starting")
+                Task {
+                    await provisioner.run()
+                }
+
+                // 3. Apply etcd descriptive PV/PVC (retries internally until apiserver reachable).
+                do {
+                    let etcdApplier = EtcdDescriptiveObjectsApplier(
+                        pvClient: capturedKubeClient,
+                        pvcClient: capturedKubeClient,
+                        etcdDataDir: capturedPaths.etcdDataDir,
+                        logger: Logger(label: "kanata.etcd-descriptive")
+                    )
+                    try await etcdApplier.apply()
+                    capturedLogger.info("kanata: EtcdDescriptiveObjectsApplier: etcd-data PV/PVC applied")
+                } catch {
+                    capturedLogger.warning(
+                        "kanata: EtcdDescriptiveObjectsApplier failed — continuing without etcd descriptive objects",
+                        metadata: ["error": .string("\(error)")]
+                    )
+                }
+            }
+            logger.info("kanata: storage controllers background task started (CP-only)")
         }
 
         // MARK: - Per-node + shared: launch all components concurrently in a TaskGroup

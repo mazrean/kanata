@@ -238,9 +238,13 @@ struct CreateCluster: AsyncParsableCommand {
         )
         try await registry.add(descriptor)
 
-        // 6. Create directories (stateDir, runDir, pkiDir, staticPodsDir, coreDNSConfigDir)
+        // 6. Create directories (stateDir, runDir, pkiDir, staticPodsDir, coreDNSConfigDir,
+        //    storageDir, etcdDataDir, storage/pv parent)
         let fm = FileManager.default
-        for dir in [paths.stateDir, paths.runDir, paths.pkiDir, paths.staticPodsDir, paths.coreDNSConfigDir] {
+        for dir in [
+            paths.stateDir, paths.runDir, paths.pkiDir, paths.staticPodsDir, paths.coreDNSConfigDir,
+            paths.storageDir, paths.etcdDataDir, "\(paths.storageDir)/pv",
+        ] {
             try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
         }
 

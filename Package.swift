@@ -278,6 +278,7 @@ let package = Package(
                 "StaticPodSource",
                 "ControlPlane",
                 "ClusterManager",
+                "StorageController",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Logging", package: "swift-log"),
             ],

@@ -9,6 +9,7 @@
         kind-up kind-down \
         e2e-m23 e2e-m23-census \
         e2e-multinode \
+        e2e-storage \
         test clean distclean \
         release sign-release generate-version
 
@@ -505,6 +506,29 @@ e2e-m23-census: build spike-m23-census-build
 e2e-multinode: build
 	@echo "==> e2e-multinode: ADR-0023 multi-node acceptance tests (hardware required)"
 	KANATA_E2E_HARDWARE=1 bash e2e/e2e-multinode.sh
+
+# ---------------------------------------------------------------------------
+# e2e-storage — M26: host-path default StorageClass + dynamic PVC + etcd persistence
+#
+# Verification gates:
+#   T0: Prerequisites check + stale cluster cleanup + kubeconfig backup + cluster creation
+#   T1: Default StorageClass "standard" exists and is annotated as default
+#   T2: Dynamic PVC provisioning (storageClassName omitted → defaults to standard) → Bound + hostPath PV
+#   T3: Pod (virtual-kubelet) mounts PVC and writes a file to /data/marker
+#   T4: Data persists across Pod lifecycles (reader Pod on same PVC finds the file)
+#   T5: PVC deletion cascades to PV deletion (reclaimPolicy=Delete)
+#   T6: etcd persistence across run-node restart (launchctl kickstart -k)
+#         ConfigMap survives restart; kube-system/etcd-data PVC remains Bound
+#
+# Optional overrides:
+#   CLUSTER_NAME            test cluster name (default: storage-e2e)
+#   POD_READY_TIMEOUT       seconds for pod Running/Succeeded (default: 180)
+#   PVC_BIND_TIMEOUT        seconds for PVC Bound (default: 60)
+#   NODE_RESTART_TIMEOUT    seconds for apiserver recovery after restart (default: 300)
+# ---------------------------------------------------------------------------
+e2e-storage: build
+	@echo "==> e2e-storage: M26 storage + etcd persistence acceptance tests (hardware required)"
+	KANATA_E2E_HARDWARE=1 bash e2e/e2e-storage.sh
 
 # ---------------------------------------------------------------------------
 # gc-artifacts — purge offline rootfs .img files (intermediate between clean and distclean)
