@@ -1,11 +1,42 @@
 # ADR-0027 — IPv6 Egress from Pods via Gateway VM ip6 Masquerade
 
-- Status: Proposed
+- Status: **Rejected** (2026-06-22) — superseded by hardware verification; ADR-0026's deferral stands.
 - Date: 2026-06-22
 - Deciders: mazrean
 - Related: ADR-0005 (gateway VM networking), ADR-0011 (gateway VM netns), ADR-0023 (virtual multi-node), ADR-0026 (external DNS resolution)
 
-## Context
+## Rejection (2026-06-22) — the core premise is false on macOS
+
+The real-hardware e2e gate (T8, `e2e/e2e-multinode.sh`) **disproved premise #2 below.**
+Across all three Pods (worker-test-1/2 + single-node ipv6-test), CHECK-A (ULA address on
+eth0) and CHECK-B (IPv6 default route) **passed**, but CHECK-C (reach `2606:4700:4700::1111`)
+**failed every time.** The address/route wiring is correct; the final hop cannot egress.
+
+Decisive host-only diagnosis (no cluster required) — source-pinned `ping6` from the host:
+
+| source | result |
+|---|---|
+| GUA (`2400:4050:…`) | `exit 0` — reachable |
+| ULA `fdbb:…` / `fd4f:…` / `fd81:…` / `fd4b:…` (all vmnet-assigned) | **FAIL — not NATed** |
+
+**macOS's vmnet/host NAT66 does NOT translate a ULA (`fc00::/7`) source out to the host
+GUA.** Only a GUA source egresses. The host itself cannot `ping6 -S <ula> <ext>`. Therefore
+no amount of in-guest ULA masquerade can make Pod IPv6 egress work — the missing translation
+is on the host, outside our control. Premise #2 ("ULA→GUA translation is handled by the vmnet
+bridge") was an unverified assumption; the earlier "pre-implementation investigation" only ever
+tested a **GUA** source (`ping6 google.com`), never a ULA source.
+
+**ADR-0026's original deferral of IPv6 egress was correct.**
+
+### Disposition
+- Pod ULA assignment is gated off in `VmnetNetworkOwner.create` (force IPv4-only); the
+  derivation + `ip6 masquerade` machinery (`IPv6Deriver`, `ProxyReconciler` ip6 block,
+  `readBackIPv6`, e2e T8) is **retained** for a future host-side NPTv6/NAT66 ULA→GUA hop.
+- e2e T8 remains as the acceptance gate that would prove a future fix.
+- A working approach would require a host-side NPTv6 (prefix translation) or NAT66 of the
+  vmnet ULA range to the host's GUA — not investigated here.
+
+## Context (original proposal — retained for record)
 
 ADR-0026 (external DNS resolution) explicitly deferred IPv6 egress with the note:
 

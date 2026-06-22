@@ -703,12 +703,22 @@ if [ "$SKIP_IPV6" = "1" ]; then
     T8_SKIP_REASON="SKIP_IPV6=1 set by caller"
 else
     # Auto-detect: does the host itself have IPv6 egress to $EXT_IPV6?
-    # Use ping6 or ping -6 (whichever is available) with a 3-second deadline.
-    if command -v ping6 >/dev/null 2>&1; then
-        PING6_CMD="ping6 -c 1 -W 3"
-    else
-        PING6_CMD="ping -6 -c 1 -W 3"
-    fi
+    # NOTE: the deadline flag differs by OS. On macOS, ping6's -W is a no-arg
+    # flag (see `[-DdfHmnNoqrRtvwW]` in its usage), so `-W 3` would be parsed as
+    # the literal host "3" and fail with "nodename nor servname" — a false skip.
+    # Only Linux iputils ping6/ping -6 take `-W <deadline-seconds>`.
+    case "$(uname -s)" in
+        Darwin)
+            PING6_CMD="ping6 -c 1"
+            ;;
+        *)
+            if command -v ping6 >/dev/null 2>&1; then
+                PING6_CMD="ping6 -c 1 -W 3"
+            else
+                PING6_CMD="ping -6 -c 1 -W 3"
+            fi
+            ;;
+    esac
     if ! $PING6_CMD "$EXT_IPV6" >/dev/null 2>&1; then
         T8_SKIP=true
         T8_SKIP_REASON="host has no reachable IPv6 to $EXT_IPV6 — IPv6 egress not available in this environment"

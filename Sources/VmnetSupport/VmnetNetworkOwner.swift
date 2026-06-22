@@ -135,7 +135,17 @@ public final class VmnetNetworkOwner: @unchecked Sendable {
         }
 
         let (actualSubnet, actualMask, actualGateway) = readBack(networkRef)
-        let (actualIPv6Prefix, actualIPv6Gateway) = readBackIPv6(networkRef, subnet: subnet)
+        // ADR-0027 Rejected (verified on hardware, e2e T8 CHECK-C): macOS's vmnet/host
+        // NAT66 does NOT translate a ULA (fc00::/7) source out to the host GUA, so Pod
+        // IPv6 egress cannot work even though the ULA address + default route are wired
+        // correctly (T8 CHECK-A/B pass). Proof: on the host, `ping6 -S <fd…> <ext>` fails
+        // for every ULA source while a GUA source succeeds. We therefore decline IPv6 and
+        // fall back to IPv4-only. The read-back below is still exercised for diagnostics;
+        // its result is intentionally discarded. Re-enable (drop these two nil bindings and
+        // restore the destructuring) once a host-side NPTv6/NAT66 ULA→GUA hop exists.
+        _ = readBackIPv6(networkRef, subnet: subnet)
+        let actualIPv6Prefix: String? = nil
+        let actualIPv6Gateway: String? = nil
         return VmnetNetworkOwner(
             ref: networkRef,
             actualSubnet: actualSubnet,
