@@ -430,8 +430,14 @@ public actor ProxyReconciler {
     /// `nft -f` processes the file as a single transaction, making the whole operation atomic.
     /// Safe even on first apply when the table does not yet exist.
     /// A complete table including prerouting/postrouting chains is always emitted, even with zero Services.
+    ///
+    /// An independent `table ip6 kanata_proxy6` block is appended for IPv6 egress masquerade (SNAT).
+    /// It is always emitted; it is harmless in environments without IPv6 traffic.
+    /// The IPv4 block is left fully intact.
     private func formatRuleset(preroutingRules: [String]) -> String {
         var lines: [String] = []
+
+        // ── IPv4 table (unchanged) ────────────────────────────────────────────
         // Phase 1: ensure the table exists (prevents a delete error if it is absent)
         lines.append("table ip kanata_proxy")
         // Phase 2: delete existing rules for a clean slate
@@ -449,6 +455,20 @@ public actor ProxyReconciler {
         lines.append("        masquerade")
         lines.append("    }")
         lines.append("}")
+
+        // ── IPv6 table: egress masquerade (SNAT) only ─────────────────────────
+        // Mirrors the atomic replace idiom used for the IPv4 table.
+        // No prerouting chain is emitted — Service DNAT for IPv6 ClusterIP is out of scope.
+        // Safe in environments without IPv6: the chain fires only when IPv6 packets are present.
+        lines.append("table ip6 kanata_proxy6")
+        lines.append("delete table ip6 kanata_proxy6")
+        lines.append("table ip6 kanata_proxy6 {")
+        lines.append("    chain postrouting {")
+        lines.append("        type nat hook postrouting priority 100; policy accept;")
+        lines.append("        masquerade")
+        lines.append("    }")
+        lines.append("}")
+
         return lines.joined(separator: "\n")
     }
 }

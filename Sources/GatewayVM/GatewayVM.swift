@@ -448,11 +448,37 @@ public actor GatewayVM: GatewayControl {
         }
         logger.info("GatewayVM: ip_forward enabled")
 
-        // Disable ICMP redirects.
+        // Disable ICMP redirects (IPv4).
         for iface in ["all", "default", "eth0"] {
             _ = try? await execInGW(
                 socketPath: socketPath,
                 args: ["sysctl", "-w", "net.ipv4.conf.\(iface).send_redirects=0"]
+            )
+        }
+
+        // Enable IPv6 forwarding.
+        // Required for ULA Pod → gateway VM → vmnet NAT66 → host GUA egress path.
+        logger.info("GatewayVM: enabling IPv6 forwarding")
+        let ipv6fResult = try await execInGW(
+            socketPath: socketPath,
+            args: ["sysctl", "-w", "net.ipv6.conf.all.forwarding=1"]
+        )
+        guard ipv6fResult.exitCode == 0 else {
+            throw GatewayVMError.execFailed(
+                command: "sysctl net.ipv6.conf.all.forwarding=1",
+                exitCode: ipv6fResult.exitCode,
+                stderr: ipv6fResult.stderr
+            )
+        }
+        logger.info("GatewayVM: IPv6 forwarding enabled")
+
+        // Suppress ICMPv6 redirects to avoid confusing Pod routing tables.
+        // IPv6 has no send_redirects knob; accept_redirects=0 prevents the gateway
+        // from acting on redirects it receives (defence-in-depth; best-effort).
+        for iface in ["all", "default", "eth0"] {
+            _ = try? await execInGW(
+                socketPath: socketPath,
+                args: ["sysctl", "-w", "net.ipv6.conf.\(iface).accept_redirects=0"]
             )
         }
     }

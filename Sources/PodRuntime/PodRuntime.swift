@@ -123,6 +123,13 @@ public struct NodeNetworkContext: Sendable {
     /// Not used when starting the gateway VM itself — the gateway VM uses owner.actualGateway (.1).
     public let gatewayIP: String
 
+    /// IPv6 address of this node's gateway VM (e.g. "fd00:0:0:d2::5").
+    /// When non-nil, set as the pod VM's VmnetNetwork.Interface ipv6Gateway (becomes the guest Linux
+    /// IPv6 default route). Nil when the vmnet network does not provide an IPv6 prefix — in that
+    /// case IPv4-only behaviour is fully preserved.
+    /// Not used when starting the gateway VM itself — the gateway VM uses owner.actualIPv6Gateway (.::1).
+    public let gatewayIPv6: String?
+
     /// UID used for the gateway VM's shim socket (e.g. "kanata-gateway-host", "kanata-gateway-worker1").
     /// Passed as the argument to PodRuntimeImpl.gatewaySocketPath(uid:).
     public let gatewayUID: String
@@ -133,8 +140,9 @@ public struct NodeNetworkContext: Sendable {
     /// enabling direct ARP/TCP access from the host (APIServerProxy, etc.).
     public let useHostGateway: Bool
 
-    public init(gatewayIP: String, gatewayUID: String, useHostGateway: Bool = false) {
+    public init(gatewayIP: String, gatewayIPv6: String? = nil, gatewayUID: String, useHostGateway: Bool = false) {
         self.gatewayIP = gatewayIP
+        self.gatewayIPv6 = gatewayIPv6
         self.gatewayUID = gatewayUID
         self.useHostGateway = useHostGateway
     }

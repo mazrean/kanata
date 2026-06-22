@@ -97,7 +97,11 @@ func parseScutilDNSOutput(_ output: String) -> [String] {
 /// Filters and orders a raw list of DNS resolver addresses for use as CoreDNS upstreams.
 ///
 /// Rules (applied in order):
-/// 1. Drop IPv6 (VM IPv6 egress is unverified).
+/// 1. Drop IPv6 upstream addresses.  AAAA records are returned by IPv4 upstreams
+///    (DNS query type is transport-independent), so IPv6 upstreams add no value for
+///    external AAAA resolution.  Adding them would require IPv6-specific loop-prevention
+///    filters (loopback ::1, link-local fe80::/10, ULA pod/service subnets) that are
+///    not yet implemented; keeping IPv4-only is the safe minimum.
 /// 2. Drop loopback (127.0.0.0/8).
 /// 3. Drop link-local (169.254.0.0/16).
 /// 4. Drop the cluster DNS IP exactly.

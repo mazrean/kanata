@@ -571,6 +571,7 @@ public actor PodController {
         let isStaticPod = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
         let nodeContext = isStaticPod
             ? NodeNetworkContext(gatewayIP: nodeNetworkContext.gatewayIP,
+                                 gatewayIPv6: nodeNetworkContext.gatewayIPv6,
                                  gatewayUID: nodeNetworkContext.gatewayUID,
                                  useHostGateway: true)
             : nodeNetworkContext

@@ -586,11 +586,31 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let refBox = owner.makeRefBox()
 
         // Gateway IP selection:
-        //   gateway VM itself / useHostGateway=true (CP static pod) → host bridge (.1)
+        //   gateway VM itself / useHostGateway=true (CP static pod) → host bridge (.1 / ::1)
         //   all other pods → node's gateway VM IP
         // When a CP static pod uses the host bridge, vmnet DHCP correctly registers
         // the MAC→IP mapping, allowing direct ARP/TCP access from the host (APIServerProxy, etc.).
         let vmnetGateway = (isGatewayPod || nodeContext.useHostGateway) ? owner.actualGateway : nodeContext.gatewayIP
+
+        // IPv6 gateway selection (parallel to IPv4 logic above):
+        //   gateway VM itself / useHostGateway=true → owner.actualIPv6Gateway (prefix::1, host bridge side)
+        //   all other pods               → nodeContext.gatewayIPv6 (explicit override), or, when unset,
+        //                                   dynamically derived from the node's gateway VM IPv4
+        //                                   (nodeContext.gatewayIP) and owner.actualIPv6Prefix.
+        //
+        // Dynamic derivation is required because owner.actualIPv6Prefix is only known after the
+        // vmnet network is created (lazy), so a NodeNetworkContext built at PodController init time
+        // (KanataCommand/GatewayVM) cannot inject gatewayIPv6 statically. Deriving here keeps the
+        // gateway VM's IPv6 consistent: gateway IPv6 == podIPv6(gateway IPv4, prefix).
+        // When the vmnet network has no IPv6 prefix, every branch yields nil and the nil propagates
+        // to VmnetSource so the pod boots in IPv4-only mode (full backward compatibility).
+        let vmnetIPv6Gateway: String?
+        if isGatewayPod || nodeContext.useHostGateway {
+            vmnetIPv6Gateway = owner.actualIPv6Gateway
+        } else {
+            vmnetIPv6Gateway = nodeContext.gatewayIPv6
+                ?? KanataCore.IPv6Deriver.podIPv6(ipv4: nodeContext.gatewayIP, prefix: owner.actualIPv6Prefix)
+        }
 
         // onPodExited: called when all app containers in the VM have exited (naturally or via crash).
         // Unless the pod is being explicitly stopped (stoppingPods), forwards to exitCallback for reconcile → restart judgment.
@@ -602,7 +622,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             injectedVmnetSource: .injected(
                 ref: refBox,
                 subnet: owner.actualSubnet,
-                gateway: vmnetGateway
+                gateway: vmnetGateway,
+                ipv6Gateway: vmnetIPv6Gateway
             ),
             inProcess: true,
             onPodExited: { code in

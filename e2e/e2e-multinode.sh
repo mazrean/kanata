@@ -14,6 +14,9 @@
 #         (verifies ADR-0023's change of default route to gateway VM IP has not broken egress)
 #   T7: External DNS resolution — pod can resolve an external hostname (e.g. example.com)
 #         (guards F-external-dns: CoreDNS forward directive + HostDNSResolver upstream injection)
+#   T8: IPv6 egress — pod has a ULA IPv6 address + default route, and can reach an external
+#         IPv6 literal (ADR-0027). Skipped automatically when the host has no IPv6, or when
+#         SKIP_IPV6=1. A skip emits an explicit warning and does NOT count as failure.
 #   Tn: Cleanup (EXIT trap)
 #
 # Prerequisites:
@@ -33,6 +36,8 @@
 #   POD_READY_TIMEOUT     seconds to wait for pod Running (default: 120)
 #   KANATA_E2E_HARDWARE   set to 1 to run; unset/0 skips with exit 0
 #   EXT_DNS_NAME          external hostname to resolve in T7 (default: example.com)
+#   EXT_IPV6              external IPv6 literal to ping in T8 (default: 2606:4700:4700::1111)
+#   SKIP_IPV6             set to 1 to skip T8 entirely (useful in IPv6-less CI)
 #
 # Usage example:
 #   make build && \
@@ -650,6 +655,162 @@ if $DNS_RESOLVE_OK; then
     pass "T7: external DNS resolution PASS — Pods can resolve $EXT_DNS_NAME on both single-node and multi-node"
 else
     fail "T7: external DNS resolution FAILED — CoreDNS forward/upstream not working (F-external-dns)"
+fi
+
+# ---------------------------------------------------------------------------
+# T8: IPv6 egress gate (ADR-0027)
+#
+# Guards the IPv6 egress feature: each Pod should receive a ULA IPv6 address
+# (fd::/8 prefix derived from the vmnet-assigned prefix) and a default IPv6
+# route pointing at its node's gateway VM.  The gateway VM masquerades the ULA
+# source to its own ULA before vmnet NAT66 translates it to the host's GUA.
+#
+# Skip conditions (either is sufficient):
+#   1. SKIP_IPV6=1 is set by the caller.
+#   2. The host macOS has no reachable IPv6 (ping6 -c 1 $EXT_IPV6 fails before
+#      entering any Pod).
+# A skip always emits an explicit log line — it is never silent.
+#
+# Verification strategy (three checks, all must pass):
+#   CHECK-A: Pod has at least one ULA IPv6 address on eth0 (fd::/8 prefix).
+#            Use `ip -6 addr show eth0` and grep for "fd". This is the
+#            IPv6Deriver output (ADR-0027 D-1) wired through PodShimService.
+#   CHECK-B: Pod has an IPv6 default route.
+#            Use `ip -6 route show` and grep for "^default". This confirms
+#            vminitd injected the route (ADR-0027 D-2).
+#   CHECK-C: Pod can reach an external IPv6 address.
+#            busybox:1.36 ping supports `-6` only on kernels that report IPv6
+#            to it; fall back to `ping6` if available.  Use the literal address
+#            $EXT_IPV6 (default: 2606:4700:4700::1111, Cloudflare resolver) to
+#            avoid depending on AAAA DNS resolution in this gate.
+#            Judge by exit code only (not grep on output) to avoid false
+#            positives from ping's always-printed header lines.
+#
+# Runs on: worker-test-1 / worker-test-2 (multi-node, reused from T2) and a
+# fresh ipv6-test pod in the single-node compat cluster (mirrors T6/T7 style).
+# ---------------------------------------------------------------------------
+log "T8: IPv6 egress gate (ADR-0027)"
+
+EXT_IPV6="${EXT_IPV6:-2606:4700:4700::1111}"
+SKIP_IPV6="${SKIP_IPV6:-0}"
+
+# Decide whether to skip T8.
+T8_SKIP=false
+T8_SKIP_REASON=""
+
+if [ "$SKIP_IPV6" = "1" ]; then
+    T8_SKIP=true
+    T8_SKIP_REASON="SKIP_IPV6=1 set by caller"
+else
+    # Auto-detect: does the host itself have IPv6 egress to $EXT_IPV6?
+    # Use ping6 or ping -6 (whichever is available) with a 3-second deadline.
+    if command -v ping6 >/dev/null 2>&1; then
+        PING6_CMD="ping6 -c 1 -W 3"
+    else
+        PING6_CMD="ping -6 -c 1 -W 3"
+    fi
+    if ! $PING6_CMD "$EXT_IPV6" >/dev/null 2>&1; then
+        T8_SKIP=true
+        T8_SKIP_REASON="host has no reachable IPv6 to $EXT_IPV6 — IPv6 egress not available in this environment"
+    fi
+fi
+
+if $T8_SKIP; then
+    skip "T8: IPv6 egress skipped — $T8_SKIP_REASON"
+    log "  NOTE: T8 skip does not count as a test failure. Run on a host with IPv6 to validate ADR-0027."
+else
+    IPV6_OK=true
+
+    # Helper: run three checks (A/B/C) inside a pod.
+    # Returns 0 only when all three pass.
+    check_ipv6_egress() {
+        local ctx="$1" ns="$2" pod="$3"
+        local addr_out route_out rc
+
+        # CHECK-A: ULA address on eth0
+        addr_out="$(kubectl --context "$ctx" exec -n "$ns" "$pod" -- \
+            ip -6 addr show eth0 2>/dev/null)" || { log "    CHECK-A: ip -6 addr failed ($pod)"; return 1; }
+        if ! echo "$addr_out" | grep -q 'fd'; then
+            log "    CHECK-A FAIL: no ULA (fd::/8) IPv6 address on eth0 ($pod)"
+            log "    addr output: $addr_out"
+            return 1
+        fi
+        log "    CHECK-A PASS: ULA address present ($pod)"
+
+        # CHECK-B: IPv6 default route
+        route_out="$(kubectl --context "$ctx" exec -n "$ns" "$pod" -- \
+            ip -6 route show 2>/dev/null)" || { log "    CHECK-B: ip -6 route failed ($pod)"; return 1; }
+        if ! echo "$route_out" | grep -q '^default'; then
+            log "    CHECK-B FAIL: no IPv6 default route ($pod)"
+            log "    route output: $route_out"
+            return 1
+        fi
+        log "    CHECK-B PASS: IPv6 default route present ($pod)"
+
+        # CHECK-C: external IPv6 reach
+        # busybox:1.36 provides ping; try -6 flag first, fall back to ping6.
+        if kubectl --context "$ctx" exec -n "$ns" "$pod" -- \
+            sh -c "ping -6 -c 2 -W 5 $EXT_IPV6" >/dev/null 2>&1; then
+            log "    CHECK-C PASS: ping -6 $EXT_IPV6 succeeded ($pod)"
+        elif kubectl --context "$ctx" exec -n "$ns" "$pod" -- \
+            sh -c "ping6 -c 2 -W 5 $EXT_IPV6" >/dev/null 2>&1; then
+            log "    CHECK-C PASS: ping6 $EXT_IPV6 succeeded ($pod)"
+        else
+            log "    CHECK-C FAIL: cannot reach $EXT_IPV6 via IPv6 from $pod"
+            return 1
+        fi
+
+        return 0
+    }
+
+    # ---- Multi-node side (worker-test-1 / worker-test-2, reused from T2) ----
+    log "  [multi-node] IPv6 egress from each worker in $CTX → $EXT_IPV6"
+    for i in "${!WORKER_NAMES[@]}"; do
+        POD_NAME="worker-test-$((i+1))"
+        WORKER="${WORKER_NAMES[$i]}"
+        if check_ipv6_egress "$CTX" "default" "$POD_NAME"; then
+            pass "  IPv6 egress OK (multi-node): $POD_NAME (worker=$WORKER) → $EXT_IPV6"
+        else
+            log "  FAIL: IPv6 egress failed (multi-node): $POD_NAME (worker=$WORKER)"
+            IPV6_OK=false
+        fi
+    done
+
+    # ---- Single-node side (fresh pod in compat-e2e) ----
+    log "  [single-node] IPv6 egress from $COMPAT_CTX → $EXT_IPV6"
+    IPV6_POD_MANIFEST="/tmp/kanata-e2e-pod-ipv6-test.yaml"
+    cat > "$IPV6_POD_MANIFEST" <<IPV6EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ipv6-test
+  namespace: default
+spec:
+  containers:
+  - name: busybox
+    image: busybox:1.36
+    command: ["sleep", "120"]
+  restartPolicy: Never
+IPV6EOF
+
+    kubectl --context "$COMPAT_CTX" apply -f "$IPV6_POD_MANIFEST"
+    wait_pod_running "$COMPAT_CTX" "default" "ipv6-test" 60
+
+    if check_ipv6_egress "$COMPAT_CTX" "default" "ipv6-test"; then
+        pass "  IPv6 egress OK (single-node): ipv6-test → $EXT_IPV6"
+    else
+        log "  FAIL: IPv6 egress failed (single-node): ipv6-test"
+        IPV6_OK=false
+    fi
+
+    kubectl --context "$COMPAT_CTX" delete pod ipv6-test --ignore-not-found 2>/dev/null || true
+    rm -f "$IPV6_POD_MANIFEST"
+
+    if $IPV6_OK; then
+        pass "T8: IPv6 egress PASS — Pods have ULA address + default route and can reach $EXT_IPV6"
+    else
+        fail "T8: IPv6 egress FAILED — check ADR-0027: VmnetNetworkOwner prefix read-back / PodShimService IPv6 injection / gateway VM ip6 masquerade chain"
+    fi
 fi
 
 # ---------------------------------------------------------------------------

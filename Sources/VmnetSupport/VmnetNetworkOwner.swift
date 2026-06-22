@@ -68,15 +68,30 @@ public final class VmnetNetworkOwner: @unchecked Sendable {
     public let actualMask: String
     /// The gateway IP assigned to the host bridge (= actualSubnet .1).
     public let actualGateway: String
+    /// The ULA IPv6 prefix assigned by vmnet NAT66, in "fd00:0:0:XX::/64" form.
+    /// nil when IPv6 prefix could not be obtained (IPv4-only fallback).
+    public let actualIPv6Prefix: String?
+    /// The IPv6 gateway derived from the prefix (prefix network part + "::1").
+    /// nil when `actualIPv6Prefix` is nil.
+    public let actualIPv6Gateway: String?
 
     private let lock = NSLock()
     private var released = false
 
-    private init(ref: vmnet_network_ref, actualSubnet: String, actualMask: String, actualGateway: String) {
+    private init(
+        ref: vmnet_network_ref,
+        actualSubnet: String,
+        actualMask: String,
+        actualGateway: String,
+        actualIPv6Prefix: String?,
+        actualIPv6Gateway: String?
+    ) {
         self.ref = ref
         self.actualSubnet = actualSubnet
         self.actualMask = actualMask
         self.actualGateway = actualGateway
+        self.actualIPv6Prefix = actualIPv6Prefix
+        self.actualIPv6Gateway = actualIPv6Gateway
     }
 
     /// Creates a `VmnetRefBox`. Used to pass the ref along the injection path (PodHost).
@@ -120,8 +135,15 @@ public final class VmnetNetworkOwner: @unchecked Sendable {
         }
 
         let (actualSubnet, actualMask, actualGateway) = readBack(networkRef)
-        return VmnetNetworkOwner(ref: networkRef, actualSubnet: actualSubnet,
-                                 actualMask: actualMask, actualGateway: actualGateway)
+        let (actualIPv6Prefix, actualIPv6Gateway) = readBackIPv6(networkRef, subnet: subnet)
+        return VmnetNetworkOwner(
+            ref: networkRef,
+            actualSubnet: actualSubnet,
+            actualMask: actualMask,
+            actualGateway: actualGateway,
+            actualIPv6Prefix: actualIPv6Prefix,
+            actualIPv6Gateway: actualIPv6Gateway
+        )
     }
 
     /// Reads back the subnet/mask actually assigned by vmnet and determines the
@@ -137,6 +159,79 @@ public final class VmnetNetworkOwner: @unchecked Sendable {
         let gatewayU32 = networkU32 + 1         // gateway (.1)
 
         return (u32ToIPString(networkU32), u32ToIPString(maskU32), u32ToIPString(gatewayU32))
+    }
+
+    /// Reads back the ULA IPv6 prefix that vmnet NAT66 assigned to the owned network.
+    ///
+    /// vmnet SHARED_MODE always auto-assigns a random ULA prefix; this reads it back from
+    /// the *same* networkRef the Pod VMs actually attach to.
+    ///
+    /// Strategy:
+    /// 1. Call `vmnet_network_get_ipv6_prefix` on the owned networkRef. prefix_len > 0 means
+    ///    a valid prefix was assigned. If prefix_len == 0, return (nil, nil) — IPv4-only.
+    /// 2. ULA guard: only `fc00::/7` (rendered with a leading "fc"/"fd" hextet) is masqueraded
+    ///    by NAT66. A non-ULA prefix (e.g. a GUA) would leak a raw global IPv6 to the guest
+    ///    with no return path, so reject it and fall back to IPv4-only.
+    ///
+    /// We never fabricate a prefix the owned ref does not carry: `set_ipv6_prefix` on an
+    /// already-created network is not supported by the API, so any synthesized value would be
+    /// a silent failure (guest gets an address but cannot route). A truthful nil is safer.
+    ///
+    /// Returns: (prefix string "fd…::/64", gateway string "fd…::1") or (nil, nil).
+    public static func readBackIPv6(
+        _ networkRef: vmnet_network_ref,
+        subnet: String
+    ) -> (prefix: String?, gateway: String?) {
+        // Step 1: read back what vmnet assigned automatically to the owned ref.
+        guard let prefix = getIPv6Prefix(networkRef) else {
+            return (nil, nil)
+        }
+        // Step 2: ULA guard — only fc00::/7 (real form "fc"/"fd") is NAT66-masqueraded.
+        guard isULAPrefix(prefix) else {
+            return (nil, nil)
+        }
+        return (prefix, prefixToGateway(prefix))
+    }
+
+    /// Returns true if the prefix string is a ULA (`fc00::/7` — first byte 0xfc or 0xfd).
+    /// inet_ntop renders these with a leading "fc"/"fd" hextet (case-insensitive).
+    private static func isULAPrefix(_ prefix: String) -> Bool {
+        let lower = prefix.lowercased()
+        return lower.hasPrefix("fc") || lower.hasPrefix("fd")
+    }
+
+    /// Reads the IPv6 prefix from a network ref using `vmnet_network_get_ipv6_prefix`.
+    /// Returns nil when prefix_len == 0 (no prefix assigned).
+    private static func getIPv6Prefix(_ networkRef: vmnet_network_ref) -> String? {
+        var rawPrefix = in6_addr()
+        var prefixLen: UInt8 = 0
+        vmnet_network_get_ipv6_prefix(networkRef, &rawPrefix, &prefixLen)
+        guard prefixLen > 0 else { return nil }
+
+        var buf = [UInt8](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &rawPrefix, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+            return nil
+        }
+        let end = buf.firstIndex(of: 0) ?? buf.endIndex
+        let addrStr = String(decoding: buf[..<end], as: UTF8.self)
+        return "\(addrStr)/\(prefixLen)"
+    }
+
+    /// Derives the gateway address from a prefix string ("fd00:0:0:d2::/64" → "fd00:0:0:d2::1").
+    ///
+    /// inet_ntop returns compressed form; a /64 ULA like fd00:0:0:d2:: ends with "::".
+    /// We append "1" to form the ::1 host ID.
+    private static func prefixToGateway(_ prefix: String) -> String? {
+        guard let networkPart = prefix.components(separatedBy: "/").first else { return nil }
+        // inet_ntop compressed form ends with "::" for a /64 with zero host part.
+        if networkPart.hasSuffix("::") {
+            return networkPart + "1"
+        }
+        // Fallback: strip trailing colons and reconstruct with ::1.
+        let stripped = networkPart.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+        let components = stripped.components(separatedBy: ":").filter { !$0.isEmpty }
+        guard !components.isEmpty else { return nil }
+        return components.joined(separator: ":") + "::1"
     }
 
     /// Releases the vmnet_network_ref exactly once via CFRelease (with double-release guard).

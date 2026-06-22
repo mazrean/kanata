@@ -6,7 +6,7 @@
 //
 // CreatePod flow:
 //   1. Obtain the vmnet network (VmnetSource):
-//      - .injected(ref:subnet:gateway:): use the caller-owned vmnet_network_ref directly
+//      - .injected(ref:subnet:gateway:ipv6Gateway:): use the caller-owned vmnet_network_ref directly
 //        (ADR-0022: 1 reservation per cluster; do not CFRelease per-pod)
 //   2. NATNetworkInterface(reference:) → LinuxPod boot
 //   3. Serve Status / StopPod / Statistics / Exec RPCs
@@ -31,16 +31,20 @@ import vmnet
 /// Injection-style selector for how to obtain the vmnet network during CreatePod (M23 Stage A).
 ///
 /// - `.injected`: receives the `vmnet_network_ref` owned by the caller (run-node/PodRuntime)
-///   and creates `NATNetworkInterface(reference:)` directly from that ref.
+///   and creates `VmnetNetwork.Interface(reference:)` directly from that ref.
 ///   Ownership of the ref stays with the caller; CFRelease is not called per-pod. The host releases it in bulk.
 @available(macOS 26.0, *)
 public enum VmnetSource: Sendable {
     /// Passes the caller-owned vmnet_network_ref and a resolved subnet/gateway.
-    /// subnet is in "x.x.x.0" form. gateway is set as the pod's NATNetworkInterface.ipv4Gateway:
+    /// subnet is in "x.x.x.0" form. gateway is set as the pod's VmnetNetwork.Interface.ipv4Gateway:
     ///   - Regular pod: the node's gateway VM IP (.5/.6/.7 etc., ADR-0023 D-5).
     ///   - Gateway VM itself: host bridge IP (.1, to avoid routing loops).
     ///   - Empty string: falls back to subnetBase.1 (backward compatibility / tests).
-    case injected(ref: VmnetRefBox, subnet: String, gateway: String)
+    /// ipv6Gateway is the IPv6 next-hop for the Pod's default route. Nil means IPv4-only (prefix unavailable).
+    ///   - Regular pod: the node's gateway VM IPv6 (e.g. "fd00:0:0:d2::5").
+    ///   - Gateway VM itself / CP static pod (useHostGateway): owner.actualIPv6Gateway (e.g. "fd00:0:0:d2::1").
+    ///   - Nil: vmnet IPv6 prefix not available — ipv6Address/ipv6Gateway are omitted from the iface.
+    case injected(ref: VmnetRefBox, subnet: String, gateway: String, ipv6Gateway: String?)
 }
 
 // MARK: - PodShimService
@@ -578,17 +582,23 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         // PodRuntimeImpl passes nodeContext.gatewayIP so that the pod's default route
         // points to the node's gateway VM (ADR-0005 / ADR-0023 D-5).
         let injectedGateway: String?
+        // IPv6 gateway injected by the caller. Nil when the vmnet network has no IPv6 prefix —
+        // in that case ipv6Address/ipv6Gateway are omitted from the iface and IPv4-only behaviour
+        // is fully preserved.
+        let injectedIPv6Gateway: String?
 
         let source: VmnetSource = injectedVmnetSource
         switch source {
-        case .injected(let injectedRef, let subnet, let gateway):
+        case .injected(let injectedRef, let subnet, let gateway, let ipv6Gw):
             logger.info("vmnet (injected): using host-owned vmnet_network_ref", metadata: [
                 "subnet": .string(subnet),
                 "gateway": .string(gateway),
+                "ipv6_gateway": .string(ipv6Gw ?? "nil"),
             ])
             refBox = injectedRef
             resolvedSubnet = subnet.isEmpty ? nil : subnet
             injectedGateway = gateway.isEmpty ? nil : gateway
+            injectedIPv6Gateway = ipv6Gw
         }
 
         // --- Prepare artifacts ---
@@ -711,10 +721,37 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         // ADR-0005 mandatory design requirement: "point the Pod VM's default route to the gateway."
         let gatewayIP = injectedGateway ?? "\(subnetBase).1"
 
-        let iface = NATNetworkInterface(
+        // IPv6: derive the ULA Pod address and gateway from the injected IPv6 gateway.
+        //
+        // Both ipv6Address and ipv6Gateway must be non-nil to enable IPv6 in the guest
+        // (vminitd's routeAddDefault adds the IPv6 default route only when ipv6Address is set).
+        // When the prefix is unavailable (injectedIPv6Gateway == nil), both are left nil and
+        // the VM boots in IPv4-only mode — full backward compatibility is preserved.
+        //
+        // Prefix reconstruction: the gateway is always prefix::1 or prefix::<n>, so the /64
+        // network prefix is recovered via deriveIPv6Prefix(fromGateway:) and fed to IPv6Deriver.
+        let ipv6Address: CIDRv6?
+        let ipv6Gateway: IPv6Address?
+        if let gw6 = injectedIPv6Gateway,
+           let prefix6 = deriveIPv6Prefix(fromGateway: gw6),
+           let derivedAddr = KanataCore.IPv6Deriver.podIPv6(ipv4: ipStr, prefix: prefix6),
+           let cidr6 = try? CIDRv6("\(derivedAddr)/64"),
+           let gw6Addr = try? IPv6Address(gw6) {
+            ipv6Address = cidr6
+            ipv6Gateway = gw6Addr
+        } else {
+            ipv6Address = nil
+            ipv6Gateway = nil
+        }
+
+        // Use VmnetNetwork.Interface (containerization 0.33.4 API) to support IPv6.
+        // Argument order: reference first, then ipv4Address/ipv4Gateway, then optional ipv6 fields.
+        let iface = VmnetNetwork.Interface(
+            reference: refBox.ref,
             ipv4Address: try CIDRv4("\(ipStr)/24"),
             ipv4Gateway: try IPv4Address(gatewayIP),
-            reference: refBox.ref
+            ipv6Address: ipv6Address,
+            ipv6Gateway: ipv6Gateway
         )
 
         // --- Boot LinuxPod ---
@@ -1102,6 +1139,39 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 }
 
 // MARK: - Helpers
+
+/// Derives a /64 ULA prefix string from an IPv6 gateway address.
+///
+/// The gateway address is always the first address of the /64 prefix (e.g. "fd00:0:0:d2::1").
+/// This function reconstructs the prefix by zeroing the host part of the last 64 bits.
+///
+/// Examples:
+///   "fd00:0:0:d2::1"  → "fd00:0:0:d2::/64"
+///   "fd00:0:0:d2::5"  → "fd00:0:0:d2::/64"
+///
+/// Returns nil when the input cannot be parsed as a valid IPv6 address.
+func deriveIPv6Prefix(fromGateway gateway: String) -> String? {
+    // Expand the address, split on ":", keep the first 4 groups (64 bits = network part for /64).
+    // Normalise by parsing into 8 groups via a simple expansion heuristic.
+    // Strategy: find "::" and expand it; take the first 4 groups; reassemble as "xxxx:xxxx:xxxx:xxxx::/64".
+    var expanded = gateway
+    // Replace "::" with the appropriate number of zero groups.
+    if let rangeOfDouble = gateway.range(of: "::") {
+        let before = String(gateway[gateway.startIndex..<rangeOfDouble.lowerBound])
+        let after  = String(gateway[rangeOfDouble.upperBound...])
+        let beforeGroups = before.isEmpty ? [] : before.components(separatedBy: ":")
+        let afterGroups  = after.isEmpty  ? [] : after.components(separatedBy: ":")
+        let missingCount = 8 - beforeGroups.count - afterGroups.count
+        let zeros = Array(repeating: "0", count: max(missingCount, 0))
+        expanded = (beforeGroups + zeros + afterGroups).joined(separator: ":")
+    }
+    let groups = expanded.components(separatedBy: ":")
+    guard groups.count == 8 else { return nil }
+    // Take the first 4 groups (network /64 portion) and zero the last 4 (host portion).
+    let networkGroups = groups.prefix(4)
+    // Reconstruct as "xxxx:xxxx:xxxx:xxxx::/64".
+    return networkGroups.joined(separator: ":") + "::/64"
+}
 
 struct ShimError: Error, CustomStringConvertible {
     let description: String
