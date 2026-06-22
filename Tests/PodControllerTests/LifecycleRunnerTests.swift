@@ -435,7 +435,7 @@ struct LifecycleRunnerTests {
             exec: core.v1.ExecAction(command: ["run"]),
             httpGet: core.v1.HTTPGetAction(path: "/", port: port, scheme: "HTTP")
         )
-        let hook = LifecycleHook.from(handler, podIP: "10.0.0.1", containerPort: nil)
+        let hook = LifecycleHook.from(handler, podIP: "10.0.0.1", containerPorts: nil)
         guard case .exec(let cmd) = hook else {
             Issue.record("Expected .exec, got \(String(describing: hook))")
             return
@@ -448,7 +448,7 @@ struct LifecycleRunnerTests {
         let handler = core.v1.LifecycleHandler(
             exec: core.v1.ExecAction(command: [])
         )
-        let hook = LifecycleHook.from(handler, podIP: "10.0.0.1", containerPort: nil)
+        let hook = LifecycleHook.from(handler, podIP: "10.0.0.1", containerPorts: nil)
         #expect(hook == nil)
     }
 
@@ -457,7 +457,7 @@ struct LifecycleRunnerTests {
         let handler = core.v1.LifecycleHandler(
             sleep: core.v1.SleepAction(seconds: 5)
         )
-        let hook = LifecycleHook.from(handler, podIP: "10.0.0.1", containerPort: nil)
+        let hook = LifecycleHook.from(handler, podIP: "10.0.0.1", containerPorts: nil)
         guard case .sleep(let seconds) = hook else {
             Issue.record("Expected .sleep, got \(String(describing: hook))")
             return
@@ -471,7 +471,7 @@ struct LifecycleRunnerTests {
         let handler = core.v1.LifecycleHandler(
             httpGet: core.v1.HTTPGetAction(host: "", path: "/", port: port, scheme: "http")
         )
-        let hook = LifecycleHook.from(handler, podIP: "192.168.10.1", containerPort: nil)
+        let hook = LifecycleHook.from(handler, podIP: "192.168.10.1", containerPorts: nil)
         guard case .httpGet(let host, let hookPort, _, _, _) = hook else {
             Issue.record("Expected .httpGet, got \(String(describing: hook))")
             return
@@ -486,7 +486,7 @@ struct LifecycleRunnerTests {
         let handler = core.v1.LifecycleHandler(
             tcpSocket: core.v1.TCPSocketAction(host: "", port: port)
         )
-        let hook = LifecycleHook.from(handler, podIP: "192.168.10.2", containerPort: nil)
+        let hook = LifecycleHook.from(handler, podIP: "192.168.10.2", containerPorts: nil)
         guard case .tcpSocket(let host, let hookPort) = hook else {
             Issue.record("Expected .tcpSocket, got \(String(describing: hook))")
             return

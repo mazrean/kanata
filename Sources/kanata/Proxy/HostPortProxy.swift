@@ -419,10 +419,9 @@ public final class HostPortProxy: Sendable {
 
         // Find the Service whose nodePort matches.
         // Compared against Service.spec.ports[].nodePort.
-        guard let (targetSvc, targetPort) = findServiceByNodePort(
+        guard let (targetSvc, targetSvcPort) = findServiceByNodePort(
             services: services,
-            nodePort: nodePort,
-            logger: logger
+            nodePort: nodePort
         ) else {
             logger.debug(
                 "HostPortProxy: no Service matching nodePort",
@@ -456,6 +455,33 @@ public final class HostPortProxy: Sendable {
                 let svcName = slice.metadata.labels?["kubernetes.io/service-name"]
             else { return false }
             return "\(sliceNS)/\(svcName)" == svcKey
+        }
+
+        // Resolve the concrete container targetPort.
+        //   - A numeric targetPort resolves directly.
+        //   - A NAMED targetPort (e.g. "http") is resolved against the Service's EndpointSlice
+        //     ports[] (matched by Service port name), mirroring ProxyReconciler. This is the only
+        //     correct source when the container port differs from the Service-facing port.
+        let proto = (targetSvcPort.protocol ?? "TCP").lowercased()
+        let targetPort: Int32
+        if let resolved = EndpointPortResolver.resolve(
+            svcPortName: targetSvcPort.name,
+            svcTargetPort: targetSvcPort.targetPort,
+            slices: svcSlices,
+            proto: proto
+        ) {
+            targetPort = resolved
+        } else {
+            // Genuine fallback: a named targetPort that no EndpointSlice port resolves
+            // (e.g. EndpointSlice not yet propagated). Fall back to the Service-facing port.
+            targetPort = targetSvcPort.port
+            logger.debug(
+                "HostPortProxy: named targetPort unresolved — falling back to svcPort",
+                metadata: [
+                    "service": .string(svcKey),
+                    "svcPort": .string("\(targetSvcPort.port)"),
+                ]
+            )
         }
 
         // Collect Ready IPv4 endpoint addresses
@@ -502,12 +528,15 @@ public final class HostPortProxy: Sendable {
         return nil
     }
 
-    /// Finds the Service in the list that matches nodePort and returns (Service, targetPort).
+    /// Finds the Service in the list that matches nodePort and returns (Service, matched ServicePort).
+    ///
+    /// targetPort resolution is intentionally NOT performed here: a named targetPort can only be
+    /// resolved against the Service's EndpointSlice ports[], which the caller fetches. Returning the
+    /// raw ServicePort lets the caller resolve numeric vs. named uniformly via EndpointPortResolver.
     private static func findServiceByNodePort(
         services: [core.v1.Service],
-        nodePort: Int,
-        logger: Logger
-    ) -> (core.v1.Service, Int32)? {
+        nodePort: Int
+    ) -> (core.v1.Service, core.v1.ServicePort)? {
         for svc in services {
             guard
                 let spec = svc.spec,
@@ -519,26 +548,7 @@ public final class HostPortProxy: Sendable {
                     Int(np) == nodePort
                 else { continue }
 
-                // Resolve targetPort:
-                //   - IntOrString is a Codable struct. Extract the integer value via JSON, same as ProxyReconciler.
-                //   - If targetPort is named, JSON decoding fails and we fall back to svcPort.port.
-                let resolvedTarget: Int32
-                if let tv = svcPort.targetPort,
-                   let data = try? JSONEncoder().encode(tv),
-                   let intVal = try? JSONDecoder().decode(Int32.self, from: data) {
-                    resolvedTarget = intVal
-                } else {
-                    // Named targetPort or no targetPort specified: fall back to svcPort.port
-                    resolvedTarget = svcPort.port
-                    if svcPort.targetPort != nil {
-                        logger.debug(
-                            "HostPortProxy: named targetPort — falling back to svcPort",
-                            metadata: ["svcPort": .string("\(svcPort.port)")]
-                        )
-                    }
-                }
-
-                return (svc, resolvedTarget)
+                return (svc, svcPort)
             }
         }
         return nil

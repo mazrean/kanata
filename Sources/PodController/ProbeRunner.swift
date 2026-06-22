@@ -51,7 +51,11 @@ enum ProbeSpec: Sendable {
     case tcpSocket(host: String, port: Int)
 
     /// Converts from a SwiftkubeModel `core.v1.Probe`. podIP is the default host for httpGet/tcpSocket.
-    static func from(_ probe: core.v1.Probe, podIP: String, containerPort: Int?) -> ProbeSpec? {
+    /// containerPorts is the container's declared ports, used to resolve named ports and to
+    /// derive the fallback port (first declared port, else 80). `logger`, when provided, warns
+    /// on an unresolvable named port before falling back.
+    static func from(_ probe: core.v1.Probe, podIP: String,
+                     containerPorts: [core.v1.ContainerPort]?, logger: Logger? = nil) -> ProbeSpec? {
         if let exec = probe.exec {
             let cmd = exec.command ?? []
             guard !cmd.isEmpty else { return nil }
@@ -59,7 +63,7 @@ enum ProbeSpec: Sendable {
         }
         if let http = probe.httpGet {
             let host = (http.host.flatMap { $0.isEmpty ? nil : $0 }) ?? podIP
-            let port: Int = intOrStringToInt(http.port) ?? (containerPort ?? 80)
+            let port = resolvePort(http.port, containerPorts: containerPorts, kind: "httpGet", logger: logger)
             let path = http.path ?? "/"
             let scheme = (http.scheme ?? "HTTP").lowercased()
             let hdrs = (http.httpHeaders ?? []).map { ($0.name, $0.value) }
@@ -67,23 +71,24 @@ enum ProbeSpec: Sendable {
         }
         if let tcp = probe.tcpSocket {
             let host = (tcp.host.flatMap { $0.isEmpty ? nil : $0 }) ?? podIP
-            let port: Int = intOrStringToInt(tcp.port) ?? (containerPort ?? 80)
+            let port = resolvePort(tcp.port, containerPorts: containerPorts, kind: "tcpSocket", logger: logger)
             return .tcpSocket(host: host, port: port)
         }
         return nil
     }
-}
 
-// MARK: - IntOrString helper
-
-/// Converts a SwiftkubeModel IntOrString to Int.
-/// IntOrString holds a private internal value, so it is stringified via JSON encoding.
-private func intOrStringToInt(_ value: IntOrString) -> Int? {
-    guard let data = try? JSONEncoder().encode(value),
-          let str = String(data: data, encoding: .utf8) else { return nil }
-    // int case: "80", string case: "\"http\""
-    let trimmed = str.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-    return Int(trimmed)
+    /// Resolves a probe port via NamedPortResolver, falling back to the first declared
+    /// containerPort (else 80) when a named port cannot be matched. Warns on an unresolved name.
+    private static func resolvePort(_ port: IntOrString, containerPorts: [core.v1.ContainerPort]?,
+                                    kind: String, logger: Logger?) -> Int {
+        if let resolved = NamedPortResolver.resolve(port, containerPorts: containerPorts) {
+            return resolved
+        }
+        let fallback = containerPorts?.first.map { Int($0.containerPort) } ?? 80
+        logger?.warning("probe: unresolved named port, falling back",
+                        metadata: ["kind": .string(kind), "fallbackPort": .stringConvertible(fallback)])
+        return fallback
+    }
 }
 
 // MARK: - ProbeConfig
@@ -432,25 +437,25 @@ actor PodProbeController {
 
         for container in containers {
             let containerName = container.name
-            // containerPort is Int32 (non-optional) — nil only when optional chaining results in nil
-            let containerPort: Int? = container.ports?.first.map { Int($0.containerPort) }
+            // Named ports (httpGet/tcpSocket port: "http") are resolved against container.ports.
+            let containerPorts = container.ports
 
             var startupDef: (ProbeSpec, ProbeConfig)?
             var livenessDef: (ProbeSpec, ProbeConfig)?
             var readinessDef: (ProbeSpec, ProbeConfig)?
 
             if let probe = container.startupProbe,
-               let spec = ProbeSpec.from(probe, podIP: podIP, containerPort: containerPort) {
+               let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
                 startupDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }
             if let probe = container.livenessProbe,
-               let spec = ProbeSpec.from(probe, podIP: podIP, containerPort: containerPort) {
+               let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
                 livenessDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }
             if let probe = container.readinessProbe,
-               let spec = ProbeSpec.from(probe, podIP: podIP, containerPort: containerPort) {
+               let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
                 readinessDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }

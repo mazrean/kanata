@@ -309,39 +309,28 @@ public actor ProxyReconciler {
         slices: [RawEndpointSlice],
         proto: String
     ) -> Int32? {
-        // Search the EndpointSlice ports list for an entry whose name matches.
-        for slice in slices {
-            guard let slicePorts = slice.ports else { continue }
-            for ep in slicePorts {
-                let epProto = (ep.protocol ?? "TCP").lowercased()
-                guard epProto == proto else { continue }
-
-                // Accept when names match, or when both are nil/empty.
-                let nameMatch: Bool
-                if let svcName = svcPortName, let epName = ep.name, !svcName.isEmpty, !epName.isEmpty {
-                    nameMatch = svcName == epName
-                } else {
-                    nameMatch = true
-                }
-
-                if nameMatch, let p = ep.port {
-                    return p
-                }
-            }
+        // Delegate the matching/fallback logic to the shared, logger-free EndpointPortResolver
+        // (same module). It performs identical name-matching (step 1) and numeric fallback (step 2),
+        // returning nil on the unresolved-named-port case (step 3) which we log below.
+        if let resolved = EndpointPortResolver.resolve(
+            svcPortName: svcPortName,
+            svcTargetPort: svcTargetPort,
+            slices: slices,
+            proto: proto
+        ) {
+            return resolved
         }
 
-        // If no port information is found in the EndpointSlice, fall back to Service targetPort.
-        // IntOrString is a Codable struct; extract the integer value via JSON round-trip.
-        if let targetPort = svcTargetPort,
-           let data = try? JSONEncoder().encode(targetPort),
-           let intVal = try? JSONDecoder().decode(Int32.self, from: data) {
-            return intVal
-        }
-
-        // If targetPort is a named string (e.g. "http") and the EndpointSlice has no port info,
-        // the port cannot be resolved and the entry is skipped. A warning is logged as this may
-        // indicate a misconfiguration or an EndpointSlice that has not yet propagated.
-        logger.warning("ProxyReconciler: could not resolve targetPort, skipping",
+        // Reaching here means targetPort is a named string (e.g. "http") AND no matching entry
+        // was found in any EndpointSlice port list. Named targetPorts ARE supported: in normal
+        // operation kube-controller-manager resolves them against the backing pods'
+        // container.ports[].name and publishes the resolved integer in EndpointSlice.ports[].port
+        // (matched by name in step 1 above). So a miss here is not a "named ports are unsupported"
+        // situation — it almost always means the EndpointSlice for this Service has not yet been
+        // reconciled/propagated (transient). The rule is correctly deferred until the slice arrives;
+        // a subsequent reconcile will pick it up. A persistent miss would indicate a genuine
+        // misconfiguration (no container port with that name). A warning is logged for visibility.
+        logger.warning("ProxyReconciler: named targetPort not yet resolved in EndpointSlice, deferring rule",
                        metadata: [
                            "svcPortName": .string(svcPortName ?? "(nil)"),
                            "svcTargetPort": .string(svcTargetPort.map { "\($0)" } ?? "(nil)"),

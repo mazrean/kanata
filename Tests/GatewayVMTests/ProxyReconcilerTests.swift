@@ -1371,4 +1371,117 @@ struct ProxyReconcilerTests {
         // table skeleton must remain
         #expect(ruleset.contains("table ip kanata_proxy"))
     }
+
+    @Test("buildNftRuleset: named targetPort + resolved EndpointSlice ports → DNAT targets resolved port")
+    func testNamedTargetPortResolvedFromSlicePorts() async throws {
+        // The realistic case: kube-controller-manager resolves the named targetPort "http"
+        // against the backing pod's container port and publishes the resolved integer (8080)
+        // in EndpointSlice.ports[].port, keyed by the Service port name "http".
+        // resolveTargetPort must match by name and use the resolved 8080 — NOT the Service
+        // port 80 — as the DNAT target.
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        // Service port: name "http", port 80, targetPort named "http".
+        // makeService only takes integer targetPorts, so construct the ServicePort directly.
+        let svc = core.v1.Service(
+            metadata: meta.v1.ObjectMeta(
+                name: "named-tp-resolved",
+                namespace: "default",
+                uid: "svc-uid-named-res1"
+            ),
+            spec: core.v1.ServiceSpec(
+                clusterIP: "10.96.7.1",
+                ports: [
+                    core.v1.ServicePort(
+                        name: "http",
+                        nodePort: nil,
+                        port: 80,
+                        protocol: "TCP",
+                        targetPort: IntOrString(stringLiteral: "http")   // named targetPort
+                    )
+                ],
+                type: "ClusterIP"
+            )
+        )
+
+        // EndpointSlice with the resolved port published under the same name "http" → 8080.
+        let slice = makeEndpointSlice(
+            name: "named-tp-resolved-slice",
+            uid: "slice-uid-named-res1",
+            serviceName: "named-tp-resolved",
+            addresses: [["10.0.4.1"]],
+            ports: [(name: "http", port: 8080, proto: "TCP")]
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-named-res1": svc],
+            endpointSlices: ["slice-uid-named-res1": slice]
+        )
+
+        // DNAT must target the resolved container port 8080, matched on the Service port 80.
+        #expect(ruleset.contains("ip daddr 10.96.7.1 tcp dport 80 ct state new dnat to 10.0.4.1:8080"),
+                "named targetPort must resolve to the EndpointSlice port (8080), not the Service port (80)")
+        // The Service port 80 must not leak in as the DNAT target.
+        // (":80" is checked with a trailing boundary so it does not match ":8080".)
+        #expect(!ruleset.contains("dnat to 10.0.4.1:80\n") && !ruleset.hasSuffix("dnat to 10.0.4.1:80"),
+                "Service port 80 must not be used as the DNAT target")
+    }
+
+    @Test("buildNftRuleset: unnamed single port (svc name nil + slice name nil) → matches resolved port")
+    func testUnnamedSinglePortMatches() async throws {
+        // Single-port Services may omit the port name. Both Service port name and
+        // EndpointSlice port name are nil; resolveTargetPort must still match (proto-only)
+        // and use the slice's resolved port.
+        let stub = StubGatewayControl()
+        let reconciler = ProxyReconciler(
+            gatewayControls: [stub],
+            coreDNSIP: "192.168.210.4",
+            logger: Logger(label: "test.proxy")
+        )
+
+        // Service: unnamed port 80, integer targetPort intentionally absent in the slice path —
+        // we want the slice's port (8080) to win, proving name-nil matching works.
+        let svc = core.v1.Service(
+            metadata: meta.v1.ObjectMeta(
+                name: "unnamed-port-svc",
+                namespace: "default",
+                uid: "svc-uid-unnamed1"
+            ),
+            spec: core.v1.ServiceSpec(
+                clusterIP: "10.96.8.1",
+                ports: [
+                    core.v1.ServicePort(
+                        name: nil,                                       // unnamed
+                        nodePort: nil,
+                        port: 80,
+                        protocol: "TCP",
+                        targetPort: IntOrString(stringLiteral: "http")   // named → must resolve via slice
+                    )
+                ],
+                type: "ClusterIP"
+            )
+        )
+
+        // EndpointSlice port with name nil and resolved port 8080.
+        let slice = makeEndpointSlice(
+            name: "unnamed-port-slice",
+            uid: "slice-uid-unnamed1",
+            serviceName: "unnamed-port-svc",
+            addresses: [["10.0.5.1"]],
+            ports: [(name: nil, port: 8080, proto: "TCP")]
+        )
+
+        let ruleset = await reconciler.buildNftRuleset(
+            services: ["svc-uid-unnamed1": svc],
+            endpointSlices: ["slice-uid-unnamed1": slice]
+        )
+
+        #expect(ruleset.contains("ip daddr 10.96.8.1 tcp dport 80 ct state new dnat to 10.0.5.1:8080"),
+                "unnamed port must match by protocol and resolve to the slice port (8080)")
+    }
 }

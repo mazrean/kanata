@@ -44,8 +44,11 @@ enum LifecycleHook: Sendable {
     /// Returns nil if no recognized/non-empty handler is present.
     /// Precedence: exec > httpGet > tcpSocket > sleep.
     /// podIP is the default host for httpGet/tcpSocket when host is empty.
-    /// containerPort is the fallback port when not specified in the handler.
-    static func from(_ h: core.v1.LifecycleHandler, podIP: String, containerPort: Int?) -> LifecycleHook? {
+    /// containerPorts is the container's declared ports, used to resolve named ports and to
+    /// derive the fallback port (first declared port, else 80). `logger`, when provided, warns
+    /// on an unresolvable named port before falling back.
+    static func from(_ h: core.v1.LifecycleHandler, podIP: String,
+                     containerPorts: [core.v1.ContainerPort]?, logger: Logger? = nil) -> LifecycleHook? {
         if let exec = h.exec {
             let cmd = exec.command ?? []
             guard !cmd.isEmpty else { return nil }
@@ -53,10 +56,7 @@ enum LifecycleHook: Sendable {
         }
         if let http = h.httpGet {
             let host = (http.host.flatMap { $0.isEmpty ? nil : $0 }) ?? podIP
-            // FIXME: named-port (string) resolution falls back to containerPort/80 and does not
-            // walk container.ports[] to match by name — a pre-existing gap shared with ProbeRunner,
-            // deferred as a separate cross-cutting fix.
-            let port: Int = lifecycleIntOrStringToInt(http.port) ?? (containerPort ?? 80)
+            let port = resolvePort(http.port, containerPorts: containerPorts, kind: "httpGet", logger: logger)
             let path = http.path ?? "/"
             let scheme = (http.scheme ?? "HTTP").lowercased()
             let hdrs = (http.httpHeaders ?? []).map { ($0.name, $0.value) }
@@ -64,7 +64,7 @@ enum LifecycleHook: Sendable {
         }
         if let tcp = h.tcpSocket {
             let host = (tcp.host.flatMap { $0.isEmpty ? nil : $0 }) ?? podIP
-            let port: Int = lifecycleIntOrStringToInt(tcp.port) ?? (containerPort ?? 80)
+            let port = resolvePort(tcp.port, containerPorts: containerPorts, kind: "tcpSocket", logger: logger)
             return .tcpSocket(host: host, port: port)
         }
         if let sleepAction = h.sleep {
@@ -72,19 +72,19 @@ enum LifecycleHook: Sendable {
         }
         return nil
     }
-}
 
-// MARK: - IntOrString helper
-
-/// Converts a SwiftkubeModel IntOrString to Int.
-/// IntOrString holds a private internal value, so it is stringified via JSON encoding.
-/// Replicated from ProbeRunner (private there) to avoid cross-file coupling.
-private func lifecycleIntOrStringToInt(_ value: IntOrString) -> Int? {
-    guard let data = try? JSONEncoder().encode(value),
-          let str = String(data: data, encoding: .utf8) else { return nil }
-    // int case: "80", string case: "\"http\""
-    let trimmed = str.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-    return Int(trimmed)
+    /// Resolves a hook port via NamedPortResolver, falling back to the first declared
+    /// containerPort (else 80) when a named port cannot be matched. Warns on an unresolved name.
+    private static func resolvePort(_ port: IntOrString, containerPorts: [core.v1.ContainerPort]?,
+                                    kind: String, logger: Logger?) -> Int {
+        if let resolved = NamedPortResolver.resolve(port, containerPorts: containerPorts) {
+            return resolved
+        }
+        let fallback = containerPorts?.first.map { Int($0.containerPort) } ?? 80
+        logger?.warning("lifecycle: unresolved named port, falling back",
+                        metadata: ["kind": .string(kind), "fallbackPort": .stringConvertible(fallback)])
+        return fallback
+    }
 }
 
 // MARK: - LifecycleRunner
@@ -112,8 +112,8 @@ struct LifecycleRunner: Sendable {
     {
         for container in pod.spec?.containers ?? [] {
             guard let handler = container.lifecycle?.postStart else { continue }
-            let containerPort: Int? = container.ports?.first.map { Int($0.containerPort) }
-            guard let hook = LifecycleHook.from(handler, podIP: podIP, containerPort: containerPort) else {
+            guard let hook = LifecycleHook.from(handler, podIP: podIP,
+                                                containerPorts: container.ports, logger: logger) else {
                 logger.debug("lifecycle: postStart handler unrecognized or empty, skipping",
                              metadata: ["pod": .string(podUID), "container": .string(container.name)])
                 continue
@@ -157,8 +157,8 @@ struct LifecycleRunner: Sendable {
         var toRun: [ContainerHook] = []
         for container in pod.spec?.containers ?? [] {
             guard let handler = container.lifecycle?.preStop else { continue }
-            let containerPort: Int? = container.ports?.first.map { Int($0.containerPort) }
-            guard let hook = LifecycleHook.from(handler, podIP: podIP, containerPort: containerPort) else {
+            guard let hook = LifecycleHook.from(handler, podIP: podIP,
+                                                containerPorts: container.ports, logger: logger) else {
                 logger.debug("lifecycle: preStop handler unrecognized or empty, skipping",
                              metadata: ["pod": .string(podUID), "container": .string(container.name)])
                 continue
