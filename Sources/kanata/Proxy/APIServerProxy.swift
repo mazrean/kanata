@@ -47,39 +47,37 @@ public final class APIServerProxy: Sendable {
     /// (e.g. informer reconnects), and dropping connections causes RST which breaks clients.
     private static let maxConcurrentConnections = 64
 
-    /// Semaphore-style actor: suspends the accept loop until a slot frees rather than dropping.
+    /// Semaphore-backed gate: suspends the accept loop until a slot frees rather than dropping.
     /// Dropping (RST) is worse than backpressure for kubectl clients, which do not retry RSTs.
     ///
-    /// Release MUST be called from handleConnection's own defer, NOT from a fire-and-forget Task,
-    /// to ensure the slot is freed before the next connection is accepted — even under cancellation.
-    private actor ConnectionGate {
-        private let limit: Int
-        private var active: Int = 0
-        /// Continuations waiting for a free slot (FIFO order via array append/removeFirst).
-        private var waiters: [CheckedContinuation<Void, Never>] = []
+    /// `release()` is synchronous — callers can invoke it directly from a `defer` block without
+    /// wrapping in a fire-and-forget Task, so the slot is freed on every exit path including
+    /// Task cancellation. `acquire()` is async (DispatchSemaphore.wait() offloaded to a
+    /// global queue) so the accept loop suspends cleanly without blocking a thread.
+    private final class ConnectionGate: @unchecked Sendable {
+        private let semaphore: DispatchSemaphore
 
-        init(limit: Int) { self.limit = limit }
-
-        /// Suspends until a slot is available, then acquires it.
-        /// Caller MUST call release() exactly once when the connection is done.
-        func acquire() async {
-            if active < limit {
-                active += 1
-                return
-            }
-            // Gate is full: park until release() wakes us.
-            await withCheckedContinuation { cont in
-                waiters.append(cont)
-            }
-            active += 1
+        init(limit: Int) {
+            self.semaphore = DispatchSemaphore(value: limit)
         }
 
-        /// Releases a slot. If waiters are queued, wakes the oldest one.
-        func release() {
-            active -= 1
-            if !waiters.isEmpty {
-                waiters.removeFirst().resume()
+        /// Suspends until a slot is available, then acquires it.
+        /// Offloads the blocking semaphore wait to a global queue so the Swift concurrency
+        /// thread pool is not stalled.
+        /// Caller MUST call release() exactly once when the connection is done.
+        func acquire() async {
+            let sem = semaphore
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    sem.wait()
+                    cont.resume()
+                }
             }
+        }
+
+        /// Releases a slot synchronously. Safe to call from a `defer` block.
+        func release() {
+            semaphore.signal()
         }
     }
 
@@ -215,10 +213,11 @@ public final class APIServerProxy: Sendable {
         logger: Logger
     ) async {
         // Release the concurrency gate slot on every exit path.
-        // Defers execute LIFO: Darwin.close(clientFD) runs first, then gate.release() Task fires.
-        // gate.release() is an actor call so it must be dispatched via an unstructured Task from
-        // this synchronous defer context; the Task is scheduled immediately and runs on the next hop.
-        defer { Task { await gate.release() } }
+        // Defers execute LIFO: Darwin.close(clientFD) runs first, then gate.release() runs.
+        // gate.release() is synchronous (DispatchSemaphore.signal) so it can be called directly
+        // from a defer block — no fire-and-forget Task needed, and no risk of the slot leaking
+        // under Task cancellation.
+        defer { gate.release() }
         defer { Darwin.close(clientFD) }
 
         let flags = Darwin.fcntl(clientFD, F_GETFL)
@@ -357,9 +356,16 @@ public final class APIServerProxy: Sendable {
         }
 
         // withTaskGroup(of: Bool.self): the exec stdout task returns `received`.
-        // Collect the result of whichever task finishes first, cancel the other, and exit.
-        // withTaskGroup waits for all child tasks before returning (structured concurrency),
-        // so teardownSource/teardownSession below are always reached even under Task cancellation.
+        // Collect the result of whichever task finishes first, then immediately tear down BOTH
+        // the DispatchSource and the exec session BEFORE waiting for the remaining child.
+        //
+        // Ordering is critical (FIX 1 — deadlock prevention):
+        //   teardownSource() → cont.finish() + src.cancel() → clientStream ends → stdin task exits.
+        //   teardownSession() → session.cancel() → serverEvents finishes → stdout task exits.
+        // Calling these INSIDE the group closure (before withTaskGroup returns) breaks the
+        // potential deadlock where the group waits for a child that is blocked on serverEvents,
+        // and serverEvents only terminates after session.cancel() — which was previously called
+        // AFTER the group returned, causing handleConnection to never exit for long-lived watches.
         let gotData = await withTaskGroup(of: Bool.self) { group in
             // client → exec stdin (irrelevant to data-received detection → always returns false)
             group.addTask {
@@ -404,17 +410,17 @@ public final class APIServerProxy: Sendable {
                 return received
             }
 
-            // When either side finishes, cancel the other and close the relay.
+            // When either side finishes, tear down source and session BEFORE cancelling/waiting
+            // for the remaining child. This guarantees the lingering child's async-for loop
+            // terminates (clientStream via cont.finish(), serverEvents via session.cancel()),
+            // so withTaskGroup can collect both children and return promptly.
             // group.next() may return nil on Task cancellation (child exits early due to cancel).
             let result = (await group.next()) ?? false
+            teardownSource()
+            await teardownSession()
             group.cancelAll()
             return result
         }
-
-        // Normal exit, half-closed EOF, cancellation, or exec failure — all paths pass through here.
-        // (withTaskGroup waits for children to complete before returning, so this is always reached.)
-        teardownSource()
-        await teardownSession()
 
         return gotData
     }

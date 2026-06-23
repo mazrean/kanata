@@ -40,13 +40,14 @@ extension PodRuntimeImpl: ExecRunner {
 
         let session = ShimExecSession(
             clientContinuation: clientContinuation,
+            serverContinuation: serverContinuation,
             serverEvents: serverStream,
             logger: log
         )
 
         // Drive the gRPC bidi stream in a separate Task.
         // Finish serverContinuation when the Task completes (exit code received or cancelled).
-        Task {
+        let drivingTask = Task<Void, Never> {
             defer { serverContinuation.finish() }
             do {
                 try await withGRPCClient(
@@ -120,6 +121,7 @@ extension PodRuntimeImpl: ExecRunner {
             }
         }
 
+        session.setDrivingTask(drivingTask)
         return session
     }
 }
@@ -130,25 +132,65 @@ extension PodRuntimeImpl: ExecRunner {
 final class ShimExecSession: ExecSession, @unchecked Sendable {
     let serverEvents: AsyncStream<ExecServerEvent>
     private let clientContinuation: AsyncStream<ExecClientEvent>.Continuation
+    private let serverContinuation: AsyncStream<ExecServerEvent>.Continuation
     private let logger: Logger
+
+    // Lock guards both `cancelled` and `drivingTask` to prevent races between
+    // cancel() and setDrivingTask(_:).
+    private let lock = NSLock()
+    private var cancelled = false
+    private var drivingTask: Task<Void, Never>?
 
     init(
         clientContinuation: AsyncStream<ExecClientEvent>.Continuation,
+        serverContinuation: AsyncStream<ExecServerEvent>.Continuation,
         serverEvents: AsyncStream<ExecServerEvent>,
         logger: Logger
     ) {
         self.clientContinuation = clientContinuation
+        self.serverContinuation = serverContinuation
         self.serverEvents = serverEvents
         self.logger = logger
+    }
+
+    /// Called by `startExec` after creating the driving Task so the session can cancel it on teardown.
+    /// Handles the race where cancel() may have already been called before the Task is assigned.
+    func setDrivingTask(_ task: Task<Void, Never>) {
+        lock.lock()
+        let alreadyCancelled = cancelled
+        if !alreadyCancelled {
+            drivingTask = task
+        }
+        lock.unlock()
+        // If cancel() already ran, cancel the task immediately outside the lock (no await needed).
+        if alreadyCancelled {
+            task.cancel()
+        }
     }
 
     func send(_ event: ExecClientEvent) async {
         clientContinuation.yield(event)
     }
 
+    /// Synchronous critical section: NSLock is unavailable from async contexts, so the
+    /// locked state mutation is isolated here and called from the async `cancel()`.
+    private func markCancelledAndTakeTask() -> Task<Void, Never>? {
+        lock.lock()
+        defer { lock.unlock() }
+        cancelled = true
+        let t = drivingTask
+        drivingTask = nil
+        return t
+    }
+
     func cancel() async {
-        // Finishing clientContinuation terminates the gRPC writer loop,
-        // which closes the stream on the shim side and exits the process.
+        let t = markCancelledAndTakeTask()
+
+        // Half-close the upstream writer loop (shim stdin).
         clientContinuation.finish()
+        // Immediately unblock any consumer awaiting serverEvents — idempotent if already finished.
+        serverContinuation.finish()
+        // Cancel the gRPC streaming Task to release the shim unix-socket connection.
+        t?.cancel()
     }
 }

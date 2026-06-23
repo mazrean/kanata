@@ -65,8 +65,11 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     private var restartingPods: Set<String> = []
     // Set of allocated IP addresses
     private var allocatedIPs: Set<String> = []
-    // Callback to notify PodController when a shim exits
-    private var exitCallback: (@Sendable (String) async -> Void)?
+    // Callbacks to notify PodControllers when a shim exits.
+    // Each node's PodController appends its own callback via setExitCallback(_:).
+    // On exit, all callbacks are fanned out sequentially; non-owning nodes receive
+    // the uid, find no matching pod in their local list, and return harmlessly.
+    private var exitCallbacks: [@Sendable (String) async -> Void] = []
 
     // MARK: - M23 Stage B: in-process pod-host mode
 
@@ -216,8 +219,12 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     // MARK: - setExitCallback
 
+    /// Registers a callback to be invoked when any in-process pod exits.
+    /// Each node's PodController calls this once during start(); all registered
+    /// callbacks are fanned out on every exit event. A callback that receives a uid
+    /// for a pod not on its node will simply find no matching entry and return.
     public func setExitCallback(_ callback: @escaping @Sendable (String) async -> Void) async {
-        exitCallback = callback
+        exitCallbacks.append(callback)
     }
 
     // MARK: - gatewaySocketPath / registerGatewayUID
@@ -691,8 +698,9 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             runningShims[uid] = mutableEntry
             await triggerRestart(uid: uid)
         }
-        // Notify PodController of the state change (re-evaluation of Succeeded/Failed/backoff).
-        await exitCallback?(uid)
+        // Notify all PodControllers of the state change (re-evaluation of Succeeded/Failed/backoff).
+        // Non-owning nodes will not find the uid in their pod list and return harmlessly.
+        for cb in exitCallbacks { await cb(uid) }
     }
 
     // MARK: - Private: gRPC calls
@@ -1305,7 +1313,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
         guard #available(macOS 26.0, *) else {
             restoreRetryEntry(reason: "macOS 26+ required")
-            await exitCallback?(uid)
+            for cb in exitCallbacks { await cb(uid) }
             return
         }
 
@@ -1323,7 +1331,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             )
         } catch {
             restoreRetryEntry(reason: "boot: \(error)")
-            await exitCallback?(uid)
+            for cb in exitCallbacks { await cb(uid) }
             return
         }
 
@@ -1353,7 +1361,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                     metadata: ["uid": .string(uid),
                                "restart_count": .stringConvertible(restartCount),
                                "ip": .string(ip)])
-        await exitCallback?(uid)
+        for cb in exitCallbacks { await cb(uid) }
     }
 }
 

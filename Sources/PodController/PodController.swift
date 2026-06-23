@@ -407,6 +407,19 @@ public actor PodController {
             try await failPod(pod: pod, reason: reason)
             try await emitEvent(pod: pod, reason: "UnsupportedField",
                                 message: reason, eventType: "Warning")
+            // Defense-in-depth: if a ReplicaSet/RC/Deployment-owned pod is rejected by validation
+            // it must be deleted so the RS controller does not accumulate unbounded Failed pods
+            // (each rejected pod is never cleaned up by kanata, causing runaway growth — RS-owned
+            // rejected pod accumulation bug). Job-owned pods are intentionally excluded: the Job
+            // controller tracks completion via a finalizer and must observe the Failed phase itself.
+            let owners = pod.metadata?.ownerReferences ?? []
+            let isRSOwned = owners.contains { ["ReplicaSet", "ReplicationController", "Deployment"].contains($0.kind) }
+            let isJobOwned = owners.contains { $0.kind == "Job" }
+            if isRSOwned && !isJobOwned {
+                logger.info("PodController: deleting RS/RC/Deployment-owned rejected pod to prevent runaway accumulation",
+                            metadata: ["namespace": .string(namespace), "name": .string(name)])
+                try? await podClient.deletePod(namespace: namespace, name: name)
+            }
             return
         }
 

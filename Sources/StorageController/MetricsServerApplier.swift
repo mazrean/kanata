@@ -323,8 +323,7 @@ public actor MetricsServerApplier {
         let secCtx = core.v1.SecurityContext(
             allowPrivilegeEscalation: false,
             readOnlyRootFilesystem: true,
-            runAsNonRoot: true,
-            seccompProfile: core.v1.SeccompProfile(type: "RuntimeDefault")
+            runAsNonRoot: true
         )
         let mounts: [core.v1.VolumeMount] = [
             core.v1.VolumeMount(mountPath: "/tmp", name: "tmp-dir"),
