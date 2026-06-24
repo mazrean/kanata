@@ -407,6 +407,9 @@ public struct ShimV1_ContainerStatus: Sendable {
     public var state: String = ""
     public var exitCode: Int32 = 0
     public var reason: String = ""
+    /// Real OCI image identifier, e.g. "docker.io/library/nginx@sha256:<digest>".
+    /// Empty when the real digest is unknown.
+    public var imageID: String = ""
     public var unknownFields = SwiftProtobuf.UnknownStorage()
     public init() {}
 }
@@ -416,7 +419,7 @@ extension ShimV1_ContainerStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageI
 {
     public static let protoMessageName: String = "kanata.shim.v1.ContainerStatus"
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}id\0\0\u{02}state\0\0\u{03}exit_code\0\0\u{04}reason\0"
+        bytecode: "\0\u{01}id\0\0\u{02}state\0\0\u{03}exit_code\0\0\u{04}reason\0\0\u{05}image_id\0"
     )
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -426,6 +429,7 @@ extension ShimV1_ContainerStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageI
             case 2: try { try decoder.decodeSingularStringField(value: &self.state) }()
             case 3: try { try decoder.decodeSingularInt32Field(value: &self.exitCode) }()
             case 4: try { try decoder.decodeSingularStringField(value: &self.reason) }()
+            case 5: try { try decoder.decodeSingularStringField(value: &self.imageID) }()
             default: break
             }
         }
@@ -436,6 +440,7 @@ extension ShimV1_ContainerStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageI
         if !self.state.isEmpty { try visitor.visitSingularStringField(value: self.state, fieldNumber: 2) }
         if self.exitCode != 0 { try visitor.visitSingularInt32Field(value: self.exitCode, fieldNumber: 3) }
         if !self.reason.isEmpty { try visitor.visitSingularStringField(value: self.reason, fieldNumber: 4) }
+        if !self.imageID.isEmpty { try visitor.visitSingularStringField(value: self.imageID, fieldNumber: 5) }
         try unknownFields.traverse(visitor: &visitor)
     }
 
@@ -444,6 +449,7 @@ extension ShimV1_ContainerStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageI
         if lhs.state != rhs.state { return false }
         if lhs.exitCode != rhs.exitCode { return false }
         if lhs.reason != rhs.reason { return false }
+        if lhs.imageID != rhs.imageID { return false }
         if lhs.unknownFields != rhs.unknownFields { return false }
         return true
     }

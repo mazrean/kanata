@@ -607,9 +607,15 @@ public actor PodController {
 
         // Pulled/Created/Started events emitted only after startPod succeeds.
         // Emitting before success would falsely imply pull/create completion on error paths.
-        Task { try? await self.emitEvent(pod: pod, reason: "Pulled", message: "Images pulled", eventType: "Normal") }
-        Task { try? await self.emitEvent(pod: pod, reason: "Created", message: "Pod VM created", eventType: "Normal") }
-        Task { try? await self.emitEvent(pod: pod, reason: "Started", message: "Pod VM started", eventType: "Normal") }
+        // Emit sequentially (not three concurrent Tasks): concurrent emits race on the
+        // millisecond-precision event name and 409-collide, dropping all but one reason. The event
+        // name now also carries a reason suffix for uniqueness; sequential ordering keeps the
+        // first/lastTimestamps in a sensible Pulled→Created→Started progression.
+        Task { [pod] in
+            try? await self.emitEvent(pod: pod, reason: "Pulled", message: "Images pulled", eventType: "Normal")
+            try? await self.emitEvent(pod: pod, reason: "Created", message: "Pod VM created", eventType: "Normal")
+            try? await self.emitEvent(pod: pod, reason: "Started", message: "Pod VM started", eventType: "Normal")
+        }
 
         // postStart hooks: run sequentially, awaited, BEFORE reporting Running (D-block-Running).
         // kubelet has no timeout; we apply a 120s defensive ceiling (D-timeout) to avoid wedging.
@@ -866,14 +872,30 @@ public actor PodController {
             logger.info("PodController: skipping deletePod for Job-owned pod (Job controller handles GC)",
                         metadata: ["namespace": .string(namespace), "name": .string(name)])
         } else {
-            do {
-                try await podClient.deletePod(namespace: namespace, name: name)
-                logger.info("PodController: pod deleted from apiserver",
-                            metadata: ["namespace": .string(namespace), "name": .string(name)])
-            } catch {
-                logger.warning("PodController: pod delete from apiserver failed",
-                               metadata: ["namespace": .string(namespace), "name": .string(name),
-                                          "error": .string("\(error)")])
+            // Bounded retry on transient delete failures (mirrors the status-PUT retry loop).
+            // If deletePod fails and is not retried, the Pod object lingers, the namespace
+            // controller can't finish, and the namespace is stuck Terminating. deletePod treats a
+            // 404 (already gone) as success internally, so we only retry genuine transient errors.
+            let maxRetries = 5
+            for attempt in 1...maxRetries {
+                do {
+                    try await podClient.deletePod(namespace: namespace, name: name)
+                    logger.info("PodController: pod deleted from apiserver",
+                                metadata: ["namespace": .string(namespace), "name": .string(name)])
+                    break
+                } catch {
+                    if attempt < maxRetries {
+                        logger.warning("PodController: pod delete from apiserver failed, retrying",
+                                       metadata: ["namespace": .string(namespace), "name": .string(name),
+                                                  "attempt": .stringConvertible(attempt),
+                                                  "error": .string("\(error)")])
+                        try? await Task.sleep(nanoseconds: 200_000_000 * UInt64(attempt))
+                        continue
+                    }
+                    logger.warning("PodController: pod delete from apiserver failed after retries",
+                                   metadata: ["namespace": .string(namespace), "name": .string(name),
+                                              "error": .string("\(error)")])
+                }
             }
         }
     }
@@ -990,9 +1012,13 @@ public actor PodController {
                 // The shim side can override terminatedReason with "OOMKilled" in a future pass.
                 let exitCode = cs.terminatedExitCode ?? 0
                 let reason = cs.terminatedReason ?? (exitCode == 0 ? "Completed" : "Error")
+                // finishedAt: required for a non-null terminated time. This code path has no precise
+                // per-container termination timestamp available, so approximate with `now`.
+                // A non-null finishedAt is what matters for kubectl/controllers.
                 stateDict["terminated"] = [
                     "exitCode": Int(exitCode),
                     "reason": reason,
+                    "finishedAt": now,
                 ] as [String: Any]
             }
             var entry: [String: Any] = [
@@ -1030,6 +1056,12 @@ public actor PodController {
             statusDict["podIP"] = podIP
             statusDict["podIPs"] = [["ip": podIP] as [String: Any]]
         }
+        // hostIP/hostIPs: `kubectl describe pod` shows `Node: <name>/<hostIP>`; without these the
+        // IP is blank. NodeNetworkContext carries only the gateway IP, not the node IP, so use the
+        // host's primary IPv4 (same source as NodeController/KanataCommand node status).
+        let hostIP = primaryIPv4Address() ?? "127.0.0.1"
+        statusDict["hostIP"] = hostIP
+        statusDict["hostIPs"] = [["ip": hostIP] as [String: Any]]
         if let startTime = runtimeStatus.startTime {
             statusDict["startTime"] = iso8601String(startTime)
         }
@@ -1074,6 +1106,17 @@ public actor PodController {
         if let annotations = pod.metadata?.annotations, !annotations.isEmpty {
             metadata["annotations"] = annotations as [String: String]
         }
+        // F-Job: preserve finalizers through the status write.
+        // Like labels/annotations above, a /status PUT here overwrites metadata; omitting
+        // finalizers strips them. The Job controller (k8s 1.26+) adds the
+        // `batch.kubernetes.io/job-tracking` finalizer to its pods and counts a pod succeeded by
+        // observing phase=Succeeded WITH that finalizer present, then removes it + increments
+        // .status.succeeded. If kanata strips the finalizer, the controller sees a Succeeded pod
+        // without the finalizer, treats it as already-accounted, never increments succeeded, and
+        // keeps creating pods forever. Pass through whatever the apiserver currently has, as-is.
+        if let finalizers = pod.metadata?.finalizers, !finalizers.isEmpty {
+            metadata["finalizers"] = finalizers as [String]
+        }
 
         let body: [String: Any] = [
             "apiVersion": "v1",
@@ -1092,8 +1135,12 @@ public actor PodController {
         let uid = pod.metadata?.uid ?? ""
         let now = Date()
 
-        // K8s convention: metadata.name = "<involvedObject.name>.<hex millisecond timestamp>"
-        let eventName = "\(podName).\(String(UInt64(now.timeIntervalSince1970 * 1000), radix: 16))"
+        // K8s convention: metadata.name = "<involvedObject.name>.<hex millisecond timestamp>".
+        // Append a lowercased reason suffix so events fired within the same millisecond
+        // (e.g. Pulled/Created/Started after startPod) don't collide on name. Without this,
+        // identical names cause the 2nd/3rd POST to 409 AlreadyExists and be silently dropped
+        // by the `try?` callers, so only one reason ever appears in `kubectl describe`.
+        let eventName = "\(podName).\(String(UInt64(now.timeIntervalSince1970 * 1000), radix: 16)).\(reason.lowercased())"
         let nowStr = iso8601String(now)
 
         // SwiftkubeClient's create requires metadata.name in its internal validation,

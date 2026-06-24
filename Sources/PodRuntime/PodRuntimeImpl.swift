@@ -943,8 +943,26 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
 
     // MARK: - Private: status helpers
 
+    /// Real OCI image identifiers ("<ref>@<digest>") captured by the shim at pull time, keyed by
+    /// container name. Empty when the in-process service is unavailable. Used so terminal/backoff
+    /// status reflects the real digest instead of the synthetic placeholder.
+    private func imageIDs(for entry: ShimEntry) -> [String: String] {
+        if #available(macOS 26.0, *), let svc = entry.inProcessService?.serviceIfAvailable {
+            return svc.imageIDs
+        }
+        return [:]
+    }
+
+    /// Resolves the imageID for a container, preferring the real digest and falling back to the
+    /// synthetic "<image>@sha256:kanata" placeholder (or "" when the image itself is unknown).
+    private func resolveImageID(name: String, image: String, realIDs: [String: String]) -> String {
+        if let real = realIDs[name], !real.isEmpty { return real }
+        return image.isEmpty ? "" : "\(image)@sha256:kanata"
+    }
+
     private func makeFinalStatus(
-        pod: PodSpec, ip: String, bootTime: Date, phase: String, exitCode: Int32
+        pod: PodSpec, ip: String, bootTime: Date, phase: String, exitCode: Int32,
+        realImageIDs: [String: String] = [:]
     ) -> PodRuntimeStatus {
         // Derive terminated reason from the exit code.
         // exit 137 = SIGKILL (128+9); the Linux OOM killer sends SIGKILL, so infer OOMKilled.
@@ -954,7 +972,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 name: c.name,
                 ready: false,
                 image: c.image,
-                imageID: "\(c.image)@sha256:kanata",
+                imageID: resolveImageID(name: c.name, image: c.image, realIDs: realImageIDs),
                 containerID: "kanata://\(pod.uid)/\(c.name)",
                 startedAt: bootTime,
                 terminatedExitCode: exitCode,
@@ -972,7 +990,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     }
 
     private func makeRunningStatus(pod: PodSpec, ip: String, bootTime: Date,
-                                   restartCount: Int32 = 0) -> PodRuntimeStatus {
+                                   restartCount: Int32 = 0,
+                                   realImageIDs: [String: String] = [:]) -> PodRuntimeStatus {
         PodRuntimeStatus(
             podUID: pod.uid,
             phase: "Running",
@@ -983,7 +1002,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                     ready: true,
                     restartCount: restartCount,
                     image: c.image,
-                    imageID: "\(c.image)@sha256:kanata",
+                    imageID: resolveImageID(name: c.name, image: c.image, realIDs: realImageIDs),
                     containerID: "kanata://\(pod.uid)/\(c.name)",
                     startedAt: bootTime
                 )
@@ -994,7 +1013,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                     name: c.name,
                     ready: false,
                     image: c.image,
-                    imageID: "\(c.image)@sha256:kanata",
+                    imageID: resolveImageID(name: c.name, image: c.image, realIDs: realImageIDs),
                     containerID: "kanata://\(pod.uid)/\(c.name)",
                     startedAt: bootTime
                 )
@@ -1008,13 +1027,14 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     /// and lastState.terminated carries the previous instance's exit info.
     private func makeBackoffStatus(entry: ShimEntry) -> PodRuntimeStatus {
         let pod = entry.pod
+        let realImageIDs = imageIDs(for: entry)
         func waitingStatus(_ c: ContainerSpec) -> ContainerRuntimeStatus {
             ContainerRuntimeStatus(
                 name: c.name,
                 ready: false,
                 restartCount: Int32(entry.restartCount),
                 image: c.image,
-                imageID: "\(c.image)@sha256:kanata",
+                imageID: resolveImageID(name: c.name, image: c.image, realIDs: realImageIDs),
                 containerID: "kanata://\(pod.uid)/\(c.name)",
                 startedAt: nil,
                 lastExitCode: entry.lastExitCode,
@@ -1031,7 +1051,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                     name: c.name,
                     ready: false,
                     image: c.image,
-                    imageID: "\(c.image)@sha256:kanata",
+                    imageID: resolveImageID(name: c.name, image: c.image, realIDs: realImageIDs),
                     containerID: "kanata://\(pod.uid)/\(c.name)",
                     startedAt: nil
                 )
@@ -1069,7 +1089,9 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 ready: ready,
                 restartCount: restartCount,
                 image: image,
-                imageID: image.isEmpty ? "" : "\(image)@sha256:kanata",
+                // Prefer the real OCI image identifier reported by the shim (captured at pull time);
+                // fall back to the synthetic placeholder only when the shim did not supply a digest.
+                imageID: !cs.imageID.isEmpty ? cs.imageID : (image.isEmpty ? "" : "\(image)@sha256:kanata"),
                 containerID: "kanata://\(pod.uid)/\(cs.id)",
                 startedAt: ready ? bootTime : nil,
                 lastExitCode: lastExitCode,

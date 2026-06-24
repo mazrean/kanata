@@ -186,11 +186,54 @@ final class ShimExecSession: ExecSession, @unchecked Sendable {
     func cancel() async {
         let t = markCancelledAndTakeTask()
 
-        // Half-close the upstream writer loop (shim stdin).
+        // QA-2026-06-23 #3 (CRITICAL): cancel ordering is the real unlock for the proxy wedge.
+        //
+        // The driving Task runs a gRPC `StreamingClientRequest` whose producing closure writes to a
+        // NIOAsyncWriter (created with finishOnDeinit: false by grpc-swift-nio-transport). That
+        // writer MUST be finished via grpc-swift's normal completion path — i.e. the producing
+        // closure must RETURN — before it deinits, otherwise NIOAsyncWriter's deinit hits
+        // `preconditionFailure("Deinited NIOAsyncWriter without calling finish()")` (SIGTRAP) and the
+        // whole kanata process crashes. The prior reap attempt cancelled the Task immediately, which
+        // abandoned the producing closure mid-`write` and crashed exactly this way.
+        //
+        // Correct sequence:
+        //   1. finish() the client upstream stream. This ends the producing closure's
+        //      `for await event in clientStream` loop, so the closure returns normally and
+        //      grpc-swift calls `stream.finish()` on the writer (graceful). The server side, having
+        //      received stdin EOF, reaps its exec process (kanata-probe portforward self-exits),
+        //      sends the exit code, and closes the response stream — so the driving Task's
+        //      `withGRPCClient` block completes on its own and `serverContinuation.finish()` runs
+        //      via its `defer`.
         clientContinuation.finish()
-        // Immediately unblock any consumer awaiting serverEvents — idempotent if already finished.
+        //   2. Unblock any local consumer of serverEvents immediately (idempotent if the driving
+        //      Task already finished it). This does not touch the gRPC writer.
         serverContinuation.finish()
-        // Cancel the gRPC streaming Task to release the shim unix-socket connection.
-        t?.cancel()
+        //   3. Give the driving Task a SHORT window to finish its producing closure (let the final
+        //      buffered write drain so grpc-swift can call `stream.finish()` on the request writer),
+        //      then cancel it. Cancellation here is SIGTRAP-safe regardless of the server's reap
+        //      latency: by the time we cancel, `clientStream` is already finished, so the producing
+        //      closure has returned (or is one drained write away from returning) and grpc-swift's
+        //      `_processRequest` wraps it in `Result {}` and ALWAYS calls `stream.finish()` — the
+        //      writer is never abandoned un-finished. We therefore do NOT need to block the caller
+        //      for the full server reap window (C1 bounds the server to a few seconds anyway); a
+        //      brief drain keeps the hot teardown path from stalling (M2).
+        if let t {
+            // Brief drain: race graceful completion against a short deadline so we don't hold the
+            // teardown path open while the server runs its full reap grace. Safety does not depend
+            // on the server finishing within this window (see note above).
+            let drainNanos: UInt64 = 250_000_000  // 250ms
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await t.value }
+                group.addTask { try? await Task.sleep(nanoseconds: drainNanos) }
+                _ = await group.next()
+                group.cancelAll()  // cancels only these waiter sub-tasks, not the driving Task t.
+            }
+            // If the driving Task is still running after the drain window, cancel it. Its producing
+            // closure has already returned (clientStream finished above), so this cannot abandon an
+            // un-finished writer; it only interrupts the response-message consumer, which is safe.
+            if !t.isCancelled {
+                t.cancel()
+            }
+        }
     }
 }

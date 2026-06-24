@@ -82,6 +82,9 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     private var assignedIP: String = ""
     // containerStatuses: id → (state, exitCode, reason)
     private var containerStatuses: [String: ContainerStatusEntry] = [:]
+    // containerImageIDs: id → real OCI image identifier ("<ref>@<digest>"), captured at pull time.
+    // Kept separate from containerStatuses so wholesale state rewrites (terminated, etc.) never drop it.
+    private var containerImageIDs: [String: String] = [:]
     // Keep-alive reference for vmnet_network_ref (ownership remains with the calling host).
     private var vmnetRef: VmnetRefBox?
     // Continuation waiting for createPod to complete.
@@ -119,6 +122,13 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     /// Returns the current vmState (used by PodRuntime on the in-process path to determine liveness).
     public var isStopped: Bool {
         lock.withLock { vmState == .stopped }
+    }
+
+    /// Real OCI image identifiers ("<ref>@<digest>") captured at pull time, keyed by container id.
+    /// Used by PodRuntime to populate containerStatus.imageID even on terminal/backoff paths,
+    /// where no live Status RPC response is consulted.
+    public var imageIDs: [String: String] {
+        lock.withLock { containerImageIDs }
     }
 
     // MARK: - CreatePod
@@ -182,8 +192,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 
     /// Core implementation of Status. Shared between the in-process path and the gRPC path.
     public func statusCore() -> ShimV1_StatusResponse {
-        let (state, bt, ip, statuses) = lock.withLock {
-            (vmState.rawValue, bootTime, assignedIP, containerStatuses)
+        let (state, bt, ip, statuses, imageIDs) = lock.withLock {
+            (vmState.rawValue, bootTime, assignedIP, containerStatuses, containerImageIDs)
         }
 
         var resp = ShimV1_StatusResponse()
@@ -197,6 +207,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             cs.state = entry.state
             cs.exitCode = entry.exitCode
             cs.reason = entry.reason
+            cs.imageID = imageIDs[cid] ?? ""
             return cs
         }
         return resp
@@ -355,8 +366,38 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             }
 
             // --- Concurrent tasks ---
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                // Task A: consume the outputBridge stream and write to the gRPC writer
+            //
+            // QA-2026-06-23 #3 (CRITICAL): API proxy wedge fix — server-side reap on client
+            // disconnect, hardened for ALL exec shapes (not just network-driven self-exiters).
+            //
+            // Root cause of the original wedge: network-driven exec processes such as
+            // `kanata-probe portforward` do NOT self-exit on client disconnect. They only exit once
+            // their stdin reaches EOF. Previously `process.closeStdin()` ran only AFTER the task
+            // group joined, which waited on Task C's `process.wait()` — a deadlock, because wait()
+            // never returned. Zombies accumulated, vminitd saturated, all exec tunnels wedged.
+            //
+            // Hardened design (this revision):
+            //   - clientGone: a shared flag set by Task B when the inbound stream ends (explicit
+            //     stdin_close, client disconnect, or iterator error). It signals Task C that the
+            //     client is gone and the guest process should be reaped.
+            //   - Task B: on end, SYNCHRONOUSLY (awaited, structured) delivers stdin EOF via
+            //     `process.closeStdin()` — no detached fire-and-forget Task — then sets clientGone.
+            //     This unblocks network-driven self-exiters immediately.
+            //   - Task C (reapingWait): waits for the process to exit. If the client is gone and the
+            //     process has NOT exited within a short grace period (e.g. `sleep 1000`, `tail -f`,
+            //     an interactive shell, a blocking probe — none of which exit on stdin EOF), it
+            //     SIGKILLs the GUEST exec process and then awaits `process.wait()` AGAIN to collect
+            //     the killed exit status. Crucially the kill targets the guest PID inside the VM,
+            //     NOT the gRPC stream/transport: `wait()` returns naturally, Task C writes the
+            //     exit-code message, and the handler returns NORMALLY. Both the server response
+            //     writer and (consequently) the client request writer are finished gracefully — no
+            //     RST_STREAM, no NIOAsyncWriter deinit precondition (SIGTRAP).
+            //   - Drain (H1): the join logic waits for Task A (output drain) AND Task C (exit code)
+            //     to BOTH complete before cancelling Task B. It never assumes completion order, so
+            //     the exit code and the final stdout chunk are never dropped.
+            let clientGone = ExecCancelFlag()
+            try await withThrowingTaskGroup(of: ExecTaskOutcome.self) { group in
+                // Task A: consume the outputBridge stream and write to the gRPC writer.
                 group.addTask {
                     for await chunk in outputBridge.stream {
                         var msg = ShimV1_ExecServerMessage()
@@ -366,45 +407,92 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                         }
                         try await writer.write(msg)
                     }
+                    return .output
                 }
 
-                // Task B: process stdin_chunk / resize / stdin_close from the client
+                // Task B: process stdin_chunk / resize / stdin_close from the client.
                 // unsafeIter is wrapped with nonisolated(unsafe); only this Task accesses it.
+                //
+                // On end (any reason) it delivers stdin EOF SYNCHRONOUSLY (awaited) so a
+                // network-driven process self-exits, then raises clientGone so Task C reaps a
+                // non-self-exiting process after the grace period.
                 group.addTask {
-                    defer { stdinCont.finish() }
-                    while let msg = try await unsafeIter.next() {
-                        switch msg.payload {
-                        case .stdinChunk(let data):
-                            stdinCont.yield(data)
-                        case .resize(let ev):
-                            let cols = UInt16(clamping: ev.cols)
-                            let rows = UInt16(clamping: ev.rows)
-                            guard cols > 0 && rows > 0 else {
-                                self.logger.debug("exec: resize event skipped (cols=0 or rows=0)", metadata: [
+                    // Lightweight teardown that must run on EVERY exit path including task
+                    // cancellation — finishing the stdin stream and raising the reap flag. These are
+                    // non-awaiting and safe in a defer. (clientGone.raise is idempotent.)
+                    defer {
+                        stdinCont.finish()
+                        clientGone.raise()
+                    }
+                    // Relay loop. A throwing iterator (a dropped TCP client can surface the
+                    // disconnect as an RST that throws from unsafeIter.next()) is a NORMAL client
+                    // teardown, not an RPC failure — swallow it so the join does not abort the exec.
+                    // Either way we fall through to the INLINE synchronous closeStdin below, so the
+                    // reap trigger (stdin EOF) fires even on a throwing disconnect (NIT-2 → MEDIUM)
+                    // and is awaited within structured concurrency (no detached fan-out, H2).
+                    do {
+                        loop: while let msg = try await unsafeIter.next() {
+                            switch msg.payload {
+                            case .stdinChunk(let data):
+                                stdinCont.yield(data)
+                            case .resize(let ev):
+                                let cols = UInt16(clamping: ev.cols)
+                                let rows = UInt16(clamping: ev.rows)
+                                guard cols > 0 && rows > 0 else {
+                                    self.logger.debug("exec: resize event skipped (cols=0 or rows=0)", metadata: [
+                                        "container": .string(setup.containerID),
+                                        "process_id": .string(processID),
+                                        "cols": "\(cols)", "rows": "\(rows)",
+                                    ])
+                                    break
+                                }
+                                self.logger.debug("exec: resize event (ResizeProcess)", metadata: [
                                     "container": .string(setup.containerID),
                                     "process_id": .string(processID),
-                                    "cols": "\(cols)", "rows": "\(rows)",
+                                    "cols": "\(cols)",
+                                    "rows": "\(rows)",
                                 ])
+                                try? await process.resize(to: Terminal.Size(width: cols, height: rows))
+                            case .stdinClose:
+                                // Explicit half-close: stop relaying.
+                                break loop
+                            case .setup, .none:
                                 break
                             }
-                            self.logger.debug("exec: resize event (ResizeProcess)", metadata: [
-                                "container": .string(setup.containerID),
-                                "process_id": .string(processID),
-                                "cols": "\(cols)",
-                                "rows": "\(rows)",
-                            ])
-                            try? await process.resize(to: Terminal.Size(width: cols, height: rows))
-                        case .stdinClose:
-                            return
-                        case .setup, .none:
-                            break
                         }
+                    } catch {
+                        self.logger.debug("exec: stdin relay ended (client disconnect / iterator error)", metadata: [
+                            "container": .string(setup.containerID),
+                            "process_id": .string(processID),
+                            "error": "\(error)",
+                        ])
                     }
+                    // Inline synchronous stdin EOF delivery: makes network-driven processes
+                    // self-exit and lets reapingWait observe clientGone for the rest.
+                    try? await process.closeStdin()
+                    return .stdin
                 }
 
-                // Task C: wait for process exit → close the bridge → send exit_code (WaitProcess)
+                // Task C: wait for the guest process to exit, with a bounded safe-kill reap when the
+                // client is gone. Always writes the exit code so the handler can return normally.
                 group.addTask {
-                    let status = try await process.wait()
+                    // SIGTRAP-/leak-safety: outputBridge MUST be finished on EVERY exit path,
+                    // including the throw path of reapingWait (genuine non-timeout/non-notFound
+                    // VM/transport error). AsyncStream iteration is NOT cancellation-aware, so if the
+                    // bridge is never finished, Task A's `for await chunk in outputBridge.stream`
+                    // hangs forever even after the group cancels children — leaking the handler /
+                    // connection (same class as the #3 wedge). The defer guarantees Task A always
+                    // terminates so the join and handler can unwind. finish() is idempotent, so the
+                    // explicit call below (which preserves the normal-path ordering: drain output
+                    // before writing the exit code) is harmless.
+                    defer { outputBridge.finish() }
+                    let status = try await Self.reapingWait(
+                        process: process,
+                        clientGone: clientGone,
+                        logger: self.logger,
+                        containerID: setup.containerID,
+                        processID: processID
+                    )
                     // wait() also calls waitIoComplete() internally. Close the bridge after I/O completes.
                     outputBridge.finish()
                     self.logger.info("exec: process exited (vminitd WaitProcess OK)", metadata: [
@@ -415,16 +503,166 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     var msg = ShimV1_ExecServerMessage()
                     msg.exitCode = status.exitCode
                     try await writer.write(msg)
+                    return .exit
                 }
 
-                // Wait for both Task A (output drain) and Task C (process wait + exit_code) to finish.
-                // Task B (stdin relay) stops when Task C is cancelled.
-                try await group.waitForAll()
+                // Join (H1): wait until BOTH Task A (output drain) and Task C (exit-code write) have
+                // completed, tracking by outcome tag — never by a fixed pull count or completion
+                // order. Task B (stdin relay) is the only task cancelled early, and only AFTER A+C
+                // are done, so no output chunk or exit code is ever dropped.
+                var outputDone = false
+                var exitDone = false
+                while !(outputDone && exitDone) {
+                    guard let outcome = try await group.next() else { break }
+                    switch outcome {
+                    case .output: outputDone = true
+                    case .exit: exitDone = true
+                    case .stdin: break  // Task B finished on its own; nothing to wait on.
+                    }
+                }
+                // A and C are done. Cancel the (possibly still-blocked) stdin relay and drain it.
+                group.cancelAll()
+                while true {
+                    do {
+                        if try await group.next() == nil { break }
+                    } catch is CancellationError {
+                        // Expected: Task B's iterator interrupted during teardown.
+                        break
+                    }
+                    // Other errors: keep draining so the group fully joins; A/C already succeeded.
+                }
             }
 
+            // Normal teardown. closeStdin() is idempotent (Task B already sent EOF).
+            // Returning normally here lets grpc-swift finish the server response stream cleanly
+            // (no RST_STREAM), which is required for the client-side NIOAsyncWriter to be finished
+            // gracefully rather than tripping its deinit precondition.
             try? await process.closeStdin()
             try? await process.delete()
             return [:]
+        }
+    }
+
+    /// Synthesized exit status for a process reaped by SIGKILL when the real status could not be
+    /// collected (vminitd saturated, or the process already disappeared). 137 = 128 + SIGKILL(9),
+    /// the conventional shell encoding for "terminated by SIGKILL".
+    private static let sigkillExitStatus = ExitStatus(exitCode: 137)
+
+    /// Waits for the guest exec process to exit, applying a bounded safe-kill reap when the client
+    /// has disconnected (`clientGone`).
+    ///
+    /// Contract (SIGTRAP-safety critical): this function ALWAYS RETURNS a status — never throws out
+    /// in a way that bypasses the caller's exit-code write. The caller writes that exit code and
+    /// returns normally, so both gRPC writers finish gracefully (no RST_STREAM, no NIOAsyncWriter
+    /// deinit precondition). The returned status is either the real `process.wait()` result or, on
+    /// the kill path, a synthesized SIGKILL status (137).
+    ///
+    /// Termination proof: every loop iteration either
+    ///   (a) returns a real status (process exited within a slice), or
+    ///   (b) returns a synthesized status, or
+    ///   (c) re-loops ONLY while `clientGone` is false (client still attached — bounded by the
+    ///       client's own lifetime; on disconnect Task B raises clientGone) OR while the bounded
+    ///       grace timer has not expired, OR after a kill while the kill-attempt counter is below
+    ///       its cap. Once the client is gone, the grace timer is monotonic and expires, after which
+    ///       every iteration consumes one kill attempt; the cap then forces a synthesized return.
+    ///   So once `clientGone` is set, the function returns within at most
+    ///   (graceSeconds + killAttemptCap * (kill + waitSlice)) — it cannot spin forever even when
+    ///   vminitd is saturated and both `kill` and `wait` keep failing.
+    ///
+    /// The kill is triggered ONLY when the client is gone. A healthy long-running interactive
+    /// session (client still attached) is never killed for being long-lived; it blocks here in
+    /// slices until the process exits or the client disconnects.
+    private static func reapingWait(
+        process: LinuxProcess,
+        clientGone: ExecCancelFlag,
+        logger: Logger,
+        containerID: String,
+        processID: String
+    ) async throws -> ExitStatus {
+        // Poll slice length while waiting for a natural exit / observing clientGone.
+        let sliceSeconds: Int64 = 1
+        // Grace period after the client is gone before we SIGKILL a non-self-exiting process.
+        let graceSeconds: Int64 = 1
+        // Hard cap on SIGKILL attempts. Once exhausted, return a synthesized status so Task C
+        // completes and the handler unwinds — this is the backstop that prevents the saturated
+        // vminitd "kill fails + wait times out" path from busy-looping forever (CRITICAL-1).
+        let killAttemptCap = 3
+        var killAttempts = 0
+        var graceDeadline: ContinuousClock.Instant? = nil
+
+        func meta() -> Logger.Metadata {
+            ["container": .string(containerID), "process_id": .string(processID)]
+        }
+
+        while true {
+            // --- Phase 1: bounded wait for a natural exit, observing clientGone between slices. ---
+            do {
+                return try await process.wait(timeoutInSeconds: sliceSeconds)
+            } catch let error as ContainerizationError where error.code == .timeout {
+                // Process still running. Fall through to the reap decision below.
+            } catch let error as ContainerizationError where error.code == .notFound {
+                // The process is already gone (it exited and was reaped before/while we waited).
+                // Not a failure — treat as a terminated process. We cannot recover the true exit
+                // code here, so synthesize a clean termination. (CRITICAL-2: .notFound must not
+                // escape as a bogus gRPC failure.)
+                logger.info("exec: process already reaped (notFound during wait) — synthesizing exit", metadata: meta())
+                return Self.sigkillExitStatus
+            }
+            // Non-.timeout / non-.notFound errors propagate (genuine VM/transport failure). The
+            // server-side Result{} wrapper keeps this SIGTRAP-safe; it surfaces as a failed exec.
+
+            // --- Phase 2: reap decision. Only act once the client is gone. ---
+            guard clientGone.isRaised else {
+                // Client still attached: keep waiting indefinitely in slices (bounded by the
+                // client's lifetime). No kill for a healthy long-lived session.
+                continue
+            }
+            if graceDeadline == nil {
+                graceDeadline = ContinuousClock.now.advanced(by: .seconds(graceSeconds))
+                logger.info("exec: client gone — starting reap grace for guest process",
+                            metadata: meta().merging(["grace_seconds": "\(graceSeconds)"]) { _, new in new })
+            }
+            guard let deadline = graceDeadline, ContinuousClock.now >= deadline else {
+                // Grace not yet expired: give the process a moment to self-exit on stdin EOF.
+                continue
+            }
+
+            // --- Phase 3: grace expired. SIGKILL the guest process, bounded by killAttemptCap. ---
+            if killAttempts >= killAttemptCap {
+                logger.error("exec: SIGKILL cap exhausted — synthesizing exit (vminitd likely saturated)",
+                             metadata: meta().merging(["attempts": "\(killAttempts)"]) { _, new in new })
+                return Self.sigkillExitStatus
+            }
+            killAttempts += 1
+            do {
+                try await process.kill(.kill)
+            } catch {
+                // A persistently failing kill is the signal to give up, not to spin. Log and let the
+                // attempt counter drive us toward the synthesized-status backstop.
+                logger.warning("exec: SIGKILL failed",
+                               metadata: meta().merging([
+                                   "attempt": "\(killAttempts)",
+                                   "error": "\(error)",
+                               ]) { _, new in new })
+            }
+            logger.info("exec: SIGKILL guest exec process",
+                        metadata: meta().merging(["attempt": "\(killAttempts)"]) { _, new in new })
+            // Collect the real (killed) status. Common outcomes after a successful kill:
+            //   - returns a killed ExitStatus → done.
+            //   - throws .notFound (process already reaped) → success, synthesize 137.
+            //   - throws .timeout (vminitd slow/saturated) → re-loop; the cap bounds the retries.
+            do {
+                return try await process.wait(timeoutInSeconds: graceSeconds)
+            } catch let e as ContainerizationError where e.code == .notFound {
+                logger.info("exec: process reaped after SIGKILL (notFound) — synthesizing exit", metadata: meta())
+                return Self.sigkillExitStatus
+            } catch let e as ContainerizationError where e.code == .timeout {
+                logger.warning("exec: wait after SIGKILL timed out — will retry within cap", metadata: meta())
+                // Re-loop: phase 1 wait will time out again and we re-enter phase 3, consuming
+                // another bounded kill attempt.
+                continue
+            }
+            // Other errors after kill propagate (genuine failure); still SIGTRAP-safe.
         }
     }
 
@@ -632,6 +870,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             let spec: ShimV1_ContainerSpec
             let rootfsMount: Containerization.Mount
             let isInit: Bool
+            // Real OCI image identifier ("<ref>@<digest>"), empty if the digest was unavailable.
+            let imageID: String
         }
         var assets: [ContainerAsset] = []
         for (isInit, specs) in [(true, request.initContainers), (false, request.containers)] {
@@ -653,6 +893,52 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                         throw ImagePullError(image: imageRef, cause: error)
                     }
                 }
+                // Capture the real OCI image identifier for container status reporting.
+                // K8s imageID convention is "<repository>@<digest>"; strip any digest already
+                // present on the reference to avoid duplication, then append the real content digest.
+                //
+                // The kubelet/CRI convention is to report the *per-platform manifest* digest
+                // (sha256:<64hex>), not the top-level multi-arch index digest. We therefore
+                // resolve the platform-specific descriptor for the running architecture first and
+                // only fall back to the top-level image digest if that lookup fails. Both are real,
+                // content-addressed OCI digests; the platform manifest digest is the more correct
+                // value and matches what crictl/containerd report.
+                var digest = ""
+                do {
+                    digest = try await image.descriptor(for: armPlatform).digest
+                } catch {
+                    // Platform descriptor not resolvable (e.g. single-arch image whose index
+                    // doesn't carry a platform-tagged manifest, or a locally-loaded image like the
+                    // gateway). Fall back to the top-level image descriptor digest.
+                    digest = image.digest
+                    logger.info(
+                        "platform descriptor digest unavailable, falling back to image digest",
+                        metadata: [
+                            "ref": .string(imageRef),
+                            "container": .string(spec.id),
+                            "fallbackDigest": .string(digest),
+                            "error": .string("\(error)"),
+                        ])
+                }
+                let imageID: String
+                if digest.isEmpty {
+                    imageID = ""
+                } else {
+                    let repoRef = imageRef.split(separator: "@", maxSplits: 1).first.map(String.init) ?? imageRef
+                    imageID = "\(repoRef)@\(digest)"
+                }
+                // Log the resolved digest so live runs can confirm imageID is a real OCI digest
+                // (sha256:<64hex>) rather than the synthetic "@sha256:kanata" placeholder.
+                logger.info(
+                    "captured image digest",
+                    metadata: [
+                        "ref": .string(imageRef),
+                        "container": .string(spec.id),
+                        "digest": .string(digest),
+                        "imageID": .string(imageID),
+                    ])
+                lock.withLock { containerImageIDs[spec.id] = imageID }
+
                 let rootfsPath = rootfsDir.appendingPathComponent("shim-rootfs-\(safeUID)-\(spec.id).img")
                 try? FileManager.default.removeItem(at: rootfsPath)
                 let rootfsMount = try await EXT4Unpacker(blockSizeInBytes: 512).unpack(
@@ -691,7 +977,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 assets.append(ContainerAsset(
                     spec: patchedSpec,
                     rootfsMount: rootfsMount,
-                    isInit: isInit
+                    isInit: isInit,
+                    imageID: imageID
                 ))
             }
         }
@@ -1255,6 +1542,25 @@ func withTimeout<T: Sendable>(
 final class UncheckedSendableBox<T>: @unchecked Sendable {
     var value: T
     init(_ value: T) { self.value = value }
+}
+
+// MARK: - Exec teardown helpers
+
+/// Completion tag for the exec handler's concurrent tasks, so the join logic can wait for the
+/// output-drain (Task A) and exit-code (Task C) tasks SPECIFICALLY rather than by completion order.
+enum ExecTaskOutcome: Sendable {
+    case output  // Task A: stdout/stderr drain finished (outputBridge closed).
+    case stdin   // Task B: inbound stdin relay finished (stdin_close or client disconnect).
+    case exit    // Task C: process exited and exit-code message was written.
+}
+
+/// Thread-safe one-shot flag signalling that the exec client has disconnected and the guest process
+/// should be reaped. Set by the stdin-relay task, observed by the wait/reap task.
+final class ExecCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raised = false
+    func raise() { lock.lock(); raised = true; lock.unlock() }
+    var isRaised: Bool { lock.lock(); defer { lock.unlock() }; return raised }
 }
 
 // MARK: - Exec I/O Adapters

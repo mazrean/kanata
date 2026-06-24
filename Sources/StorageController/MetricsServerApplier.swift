@@ -116,6 +116,7 @@ public actor MetricsServerApplier {
         try await applyClusterRole()
         try await applyClusterRoleBinding()
         try await applyAuthDelegatorCRB()
+        try await applyAuthReaderRoleBinding()
         try await applyService()
         try await applyDeployment()
         try await applyAPIService()
@@ -240,6 +241,46 @@ public actor MetricsServerApplier {
             guard case .statusError(let s) = e, s.code == 404 else { throw e }
             try await createOrIgnoreConflict("auth-delegator ClusterRoleBinding") {
                 _ = try await self.client.rbacV1.clusterRoleBindings.create(crb)
+            }
+        }
+    }
+
+    /// RoleBinding `metrics-server-auth-reader` in kube-system.
+    ///
+    /// Binds the metrics-server ServiceAccount to the apiserver-bootstrapped Role
+    /// `extension-apiserver-authentication-reader`, granting `get` on the
+    /// `extension-apiserver-authentication` configmap. Without this, metrics-server panics at
+    /// startup ("cannot get resource configmaps … extension-apiserver-authentication is forbidden"),
+    /// CrashLoops, and its APIService goes Available=False (MissingEndpoints).
+    private func applyAuthReaderRoleBinding() async throws {
+        let rbName = "\(Self.name)-auth-reader"
+        let subject = rbac.v1.Subject(
+            kind: "ServiceAccount",
+            name: Self.name,
+            namespace: Self.namespace
+        )
+        let rb = rbac.v1.RoleBinding(
+            metadata: meta.v1.ObjectMeta(
+                labels: ["k8s-app": Self.name],
+                name: rbName,
+                namespace: Self.namespace
+            ),
+            roleRef: rbac.v1.RoleRef(
+                kind: "Role",
+                apiGroup: "rbac.authorization.k8s.io",
+                name: "extension-apiserver-authentication-reader"
+            ),
+            subjects: [subject]
+        )
+        do {
+            _ = try await client.rbacV1.roleBindings.get(in: .namespace(Self.namespace), name: rbName)
+            logger.debug("MetricsServerApplier: auth-reader RoleBinding already exists")
+        } catch let e as SwiftkubeClientError {
+            guard case .statusError(let s) = e, s.code == 404 else { throw e }
+            try await createOrIgnoreConflict("auth-reader RoleBinding") {
+                _ = try await self.client.rbacV1.roleBindings.create(
+                    inNamespace: .namespace(Self.namespace), rb
+                )
             }
         }
     }

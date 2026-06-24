@@ -71,6 +71,9 @@ message ContainerStatus {
     string state = 2;  // "waiting" | "running" | "terminated"
     int32  exit_code = 3;
     string reason    = 4;
+    // Real OCI image identifier, e.g. "docker.io/library/nginx@sha256:<digest>".
+    // Captured from the pulled Containerization.Image at boot time. Empty when unknown.
+    string image_id  = 5;
 }
 
 message StatusResponse {
