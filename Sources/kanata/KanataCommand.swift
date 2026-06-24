@@ -786,10 +786,13 @@ struct RunNode: AsyncParsableCommand {
 
             // N-7 + N-5: Compute gatewayUID once and pass the same value to both
             // PodController (nodeContext) and GatewayVM (nodeUID) (single-source contract).
+            // serviceCIDR is threaded so PodController can inject the ClusterIP route into CP
+            // static pods whose default gateway is the host bridge (.1) rather than the gateway VM.
             let gatewayUID = "kanata-gateway-\(nodeDesc.name)"
             let pcNodeContext = NodeNetworkContext(
                 gatewayIP: nodeDesc.gatewayIP,
-                gatewayUID: gatewayUID
+                gatewayUID: gatewayUID,
+                serviceCIDR: desc.serviceCIDR
             )
             let pc = PodController(
                 config: nodeKanataConfig,

@@ -586,7 +586,8 @@ public actor PodController {
             ? NodeNetworkContext(gatewayIP: nodeNetworkContext.gatewayIP,
                                  gatewayIPv6: nodeNetworkContext.gatewayIPv6,
                                  gatewayUID: nodeNetworkContext.gatewayUID,
-                                 useHostGateway: true)
+                                 useHostGateway: true,
+                                 serviceCIDR: nodeNetworkContext.serviceCIDR)
             : nodeNetworkContext
         let status: PodRuntimeStatus
         do {
@@ -603,6 +604,63 @@ public actor PodController {
                                              eventType: "Warning") }
             try await failPod(pod: pod, reason: "StartFailed: \(error)", imagePullFailed: isImagePullError(error))
             return
+        }
+
+        // Inject a specific route for the service ClusterIP range into CP static pods.
+        //
+        // CP static pods (useHostGateway=true) have their default route pointing at the vmnet
+        // host bridge (.1). Consequently, packets destined for ClusterIP addresses (e.g. 10.96.0.0/12)
+        // are sent to the host rather than to the gateway VM, which performs ClusterIP→endpoint DNAT.
+        // This causes kube-apiserver to fail to reach the metrics-server ClusterIP, keeping the
+        // v1beta1.metrics.k8s.io APIService Available=False and blocking namespace deletion.
+        //
+        // Fix: after the pod is running and its shim is reachable, inject a `route replace <serviceCIDR>
+        // via <gatewayIP> dev eth0` into the guest. CP static pods run from upstream **distroless**
+        // images, so the container rootfs/netns has neither a shell nor iproute2 (`ip`) — the route
+        // is therefore applied via kanata-probe (the static binary virtiofs-injected into every Pod
+        // VM at /run/kanata/bin/kanata-probe) using its netlink-based `route` subcommand, which exec
+        // runs inside the container netns where eth0 lives. `route replace` is idempotent. Best-effort:
+        // on failure, log a warning only (the route self-heals on the next reconcile).
+        if needsClusterIPRoute(
+            useHostGateway: nodeContext.useHostGateway,
+            isGatewayPod: false,  // gateway pods never have isStaticPod=true
+            serviceCIDR: nodeContext.serviceCIDR
+        ) {
+            // Use the first app container as the exec target. CP static pods each have exactly one
+            // container (kube-apiserver / etcd / coredns); kanata-probe is available in every guest
+            // regardless of the (distroless) container image, since it is injected via virtiofs.
+            if let firstContainer = spec.containers.first {
+                let routeArgs = clusterIPRouteArgs(
+                    serviceCIDR: nodeContext.serviceCIDR,
+                    gatewayIP: nodeContext.gatewayIP
+                )
+                do {
+                    if let result = try await podRuntime.execInPod(
+                        uid: uid,
+                        containerID: firstContainer.name,
+                        args: routeArgs
+                    ) {
+                        if result.exitCode == 0 {
+                            logger.info("PodController: ClusterIP route injected",
+                                        metadata: ["namespace": .string(namespace), "name": .string(name),
+                                                   "serviceCIDR": .string(nodeContext.serviceCIDR),
+                                                   "via": .string(nodeContext.gatewayIP)])
+                        } else {
+                            logger.warning("PodController: ClusterIP route injection failed (non-zero exit)",
+                                           metadata: ["namespace": .string(namespace), "name": .string(name),
+                                                      "exit": .stringConvertible(result.exitCode),
+                                                      "stderr": .string(result.stderr.prefix(200).description)])
+                        }
+                    } else {
+                        logger.warning("PodController: ClusterIP route injection skipped (shim not found)",
+                                       metadata: ["namespace": .string(namespace), "name": .string(name)])
+                    }
+                } catch {
+                    logger.warning("PodController: ClusterIP route injection error (best-effort, continuing)",
+                                   metadata: ["namespace": .string(namespace), "name": .string(name),
+                                              "error": .string("\(error)")])
+                }
+            }
         }
 
         // Pulled/Created/Started events emitted only after startPod succeeds.

@@ -18,7 +18,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: kanata-probe <httpget|tcp|writefile> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: kanata-probe <httpget|tcp|writefile|portforward|route> [flags/args]")
 		os.Exit(1)
 	}
 
@@ -34,6 +34,8 @@ func main() {
 		os.Exit(runWriteFile(args))
 	case "portforward":
 		os.Exit(runPortForward(args))
+	case "route":
+		os.Exit(runRoute(args))
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", subcmd)
 		os.Exit(1)

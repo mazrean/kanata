@@ -140,12 +140,62 @@ public struct NodeNetworkContext: Sendable {
     /// enabling direct ARP/TCP access from the host (APIServerProxy, etc.).
     public let useHostGateway: Bool
 
-    public init(gatewayIP: String, gatewayIPv6: String? = nil, gatewayUID: String, useHostGateway: Bool = false) {
+    /// Kubernetes service CIDR (e.g. "10.96.0.0/12"). Sourced from ClusterDescriptor.serviceCIDR.
+    /// Used to inject a specific route for the ClusterIP range into pods whose default gateway is
+    /// the host bridge (.1) rather than the gateway VM — i.e. CP static pods (useHostGateway=true).
+    /// Empty string means no route injection is performed (backward-compatible default).
+    public let serviceCIDR: String
+
+    public init(
+        gatewayIP: String,
+        gatewayIPv6: String? = nil,
+        gatewayUID: String,
+        useHostGateway: Bool = false,
+        serviceCIDR: String = ""
+    ) {
         self.gatewayIP = gatewayIP
         self.gatewayIPv6 = gatewayIPv6
         self.gatewayUID = gatewayUID
         self.useHostGateway = useHostGateway
+        self.serviceCIDR = serviceCIDR
     }
+}
+
+// MARK: - ClusterIP route helpers
+
+/// In-VM absolute path of the kanata-probe binary, injected into every Pod VM via virtiofs.
+/// Hardcoded to match PodShimService.kanataProbePath (and ProbeRunner.kanataProbePath); those are
+/// `private static let` so they cannot be referenced cross-module — kept in lock-step by this comment.
+let kanataProbePath = "/run/kanata/bin/kanata-probe"
+
+/// Returns the argv for injecting a service-CIDR-specific route into a guest VM via kanata-probe.
+///
+/// CP static pods (apiserver/etcd/coredns) run from upstream **distroless** images, so neither a
+/// shell nor iproute2 (`ip`) exists in the container rootfs/netns. Exec runs inside that netns,
+/// so the route must be applied by kanata-probe — the static binary virtiofs-injected into every
+/// Pod VM at `/run/kanata/bin/kanata-probe` — via its netlink-based `route` subcommand. The
+/// `route replace` form is idempotent across reconciles/reboots (mirrors `ip route replace`).
+///
+/// Pure / testable — no I/O or async. Returned array is passed verbatim to execInPod.
+/// Example: ["/run/kanata/bin/kanata-probe", "route", "replace", "10.96.0.0/12", "via", "192.168.100.5", "dev", "eth0"]
+///
+/// - Parameters:
+///   - serviceCIDR: Kubernetes service CIDR string (e.g. "10.96.0.0/12").
+///   - gatewayIP:   Gateway VM IP that performs ClusterIP DNAT (e.g. "192.168.100.5").
+public func clusterIPRouteArgs(serviceCIDR: String, gatewayIP: String) -> [String] {
+    [kanataProbePath, "route", "replace", serviceCIDR, "via", gatewayIP, "dev", "eth0"]
+}
+
+/// Returns true when this pod needs the service-CIDR route injected into its guest.
+///
+/// Predicate: `useHostGateway == true && !isGatewayPod && !serviceCIDR.isEmpty`.
+/// CP static pods (apiserver/etcd/coredns) have useHostGateway=true so their default
+/// route points at the vmnet host bridge (.1) rather than the gateway VM, which means
+/// ClusterIP packets cannot reach the gateway VM for DNAT unless a specific route is added.
+///
+/// Pure / testable — no I/O or async.
+public func needsClusterIPRoute(useHostGateway: Bool, isGatewayPod: Bool, serviceCIDR: String) -> Bool {
+    useHostGateway && !isGatewayPod && !serviceCIDR.isEmpty
 }
 
 // MARK: - PodRuntime protocol
@@ -206,6 +256,30 @@ public protocol PodRuntime: Sendable {
     /// SIGKILL is not used to prevent vmnet leaks.
     /// Waits until all Pods have stopped or `timeout` seconds have elapsed.
     func stopAllPods(gracePeriodSeconds: UInt32) async
+
+    /// Executes a command inside a running pod's container via the shim Exec RPC.
+    ///
+    /// Mirrors the pattern used by GatewayVM.execViaShim: opens a gRPC streaming Exec call
+    /// over the pod's UDS shim socket and returns the exit code plus captured stdout/stderr.
+    ///
+    /// Best-effort: callers should log a warning on non-zero exit or error rather than failing.
+    /// Returns nil when the pod's shim socket is not found (pod not yet running, or already stopped).
+    func execInPod(uid: String, containerID: String, args: [String]) async throws -> PodExecResult?
+}
+
+// MARK: - PodExecResult
+
+/// Result of a guest exec command (execInPod).
+public struct PodExecResult: Sendable {
+    public let exitCode: Int32
+    public let stdout: String
+    public let stderr: String
+
+    public init(exitCode: Int32, stdout: String, stderr: String) {
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+    }
 }
 
 // MARK: - VolumeSpec

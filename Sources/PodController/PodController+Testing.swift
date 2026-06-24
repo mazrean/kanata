@@ -94,4 +94,9 @@ public final class FakePodRuntime: PodRuntime, @unchecked Sendable {
     public func stopAllPods(gracePeriodSeconds: UInt32) async {
         // no-op in fake
     }
+
+    public func execInPod(uid: String, containerID: String, args: [String]) async throws -> PodExecResult? {
+        // no-op in fake — route injection is not tested at the fake runtime level
+        return nil
+    }
 }

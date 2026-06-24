@@ -2,6 +2,9 @@
 //
 // Bridge between the WebSocket and the shim Exec gRPC bidi stream.
 // KubeletServer calls ExecRunner; this file drives the shim's Exec RPC.
+//
+// Also contains execInPod (PodRuntime protocol) — a best-effort fire-and-collect
+// exec helper used by PodController to inject guest routes after pod boot.
 
 import Foundation
 import GRPCCore
@@ -11,6 +14,81 @@ import KanataCore
 import KanataShimAPI
 import Logging
 import NIOCore
+
+// MARK: - PodRuntime.execInPod conformance
+
+extension PodRuntimeImpl {
+    /// Executes a command inside a running pod's container via the shim Exec RPC.
+    ///
+    /// Same mechanism as GatewayVM.execViaShim: opens a gRPC streaming Exec call over the
+    /// pod's UDS shim socket (socketPath at runDir/<uid>.sock), sends ShimV1_ExecSetup, and
+    /// collects exit code + stdout/stderr from the response stream.
+    ///
+    /// Returns nil when the pod's shim entry (and therefore its socket) is not found.
+    /// Runs on the dedicated loopback ELG so it does not monopolise the singleton ELG.
+    public func execInPod(uid: String, containerID: String, args: [String]) async throws -> PodExecResult? {
+        guard let entry = runningShims[uid] else { return nil }
+        let socketPath = entry.socketPath
+        let elg = loopbackEventLoopGroup()
+
+        return try await withGRPCClient(
+            transport: .http2NIOPosix(
+                target: .unixDomainSocket(path: socketPath),
+                transportSecurity: .plaintext,
+                eventLoopGroup: elg
+            )
+        ) { grpcClient in
+            let client = PodShim.Client(wrapping: grpcClient)
+
+            let setupMsg: ShimV1_ExecClientMessage = {
+                var setup = ShimV1_ExecSetup()
+                setup.containerID = containerID
+                setup.processID = UUID().uuidString
+                setup.command = args
+                setup.env = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+                setup.tty = false
+                var msg = ShimV1_ExecClientMessage()
+                msg.setup = setup
+                return msg
+            }()
+            let closeMsg: ShimV1_ExecClientMessage = {
+                var msg = ShimV1_ExecClientMessage()
+                msg.stdinClose = true
+                return msg
+            }()
+
+            let req = GRPCCore.StreamingClientRequest(of: ShimV1_ExecClientMessage.self) { writer in
+                try await writer.write(setupMsg)
+                try await writer.write(closeMsg)
+            }
+
+            return try await client.exec(request: req) { response in
+                var stdoutData = Data()
+                var stderrData = Data()
+                var exitCode: Int32 = -1
+
+                for try await msg in response.messages {
+                    switch msg.payload {
+                    case .stdoutChunk(let data):
+                        stdoutData.append(data)
+                    case .stderrChunk(let data):
+                        stderrData.append(data)
+                    case .exitCode(let code):
+                        exitCode = code
+                    case .none:
+                        break
+                    }
+                }
+
+                return PodExecResult(
+                    exitCode: exitCode,
+                    stdout: String(data: stdoutData, encoding: .utf8) ?? "",
+                    stderr: String(data: stderrData, encoding: .utf8) ?? ""
+                )
+            }
+        }
+    }
+}
 
 // MARK: - ExecRunner conformance
 

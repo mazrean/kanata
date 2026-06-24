@@ -924,6 +924,7 @@ actor ContextCapturingRuntime: PodRuntime {
     func reservePodIP(_ ip: String) async {}
     func setExitCallback(_ callback: @escaping @Sendable (String) async -> Void) async {}
     func stopAllPods(gracePeriodSeconds: UInt32) async {}
+    func execInPod(uid: String, containerID: String, args: [String]) async throws -> PodExecResult? { nil }
 }
 
 // MARK: - PodLogIndex conformance tests

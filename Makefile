@@ -10,6 +10,7 @@
         e2e-m23 e2e-m23-census \
         e2e-multinode \
         e2e-storage \
+        e2e-metrics \
         test clean distclean \
         release sign-release generate-version
 
@@ -529,6 +530,23 @@ e2e-multinode: build
 e2e-storage: build
 	@echo "==> e2e-storage: M26 storage + etcd persistence acceptance tests (hardware required)"
 	KANATA_E2E_HARDWARE=1 bash e2e/e2e-storage.sh
+
+# ---------------------------------------------------------------------------
+# e2e-metrics — metrics-server + namespace-deletion acceptance test
+#
+# Guards the fix that adds a static route in the kube-apiserver microVM so it
+# can reach Service ClusterIPs, making v1beta1.metrics.k8s.io Available=True.
+# Before the fix `kubectl top` was broken and all namespace deletions got stuck
+# Terminating due to the namespace controller's discovery step failing.
+#
+# Configurable timeouts (defaults in parentheses):
+#   METRICS_API_TIMEOUT     seconds for APIService Available=True (default: 180)
+#   TOP_TIMEOUT             seconds for top nodes/pods data ready (default: 180)
+#   NS_DELETE_TIMEOUT       seconds for namespace to disappear (default: 120)
+# ---------------------------------------------------------------------------
+e2e-metrics: build
+	@echo "==> e2e-metrics: metrics-server + namespace-deletion acceptance tests (hardware required)"
+	KANATA_E2E_HARDWARE=1 bash e2e/e2e-metrics.sh
 
 # ---------------------------------------------------------------------------
 # gc-artifacts — purge offline rootfs .img files (intermediate between clean and distclean)
