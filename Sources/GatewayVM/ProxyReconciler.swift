@@ -14,11 +14,15 @@ import SwiftkubeModel  // core.v1.Service / IntOrString dependency remains on Sw
 /// This delivers queries to the CoreDNS static pod (podSubnet.4).
 ///
 /// NodePort/LoadBalancer extensions:
-///   NodePort     : Generates DNAT conditioned on `fib daddr type local` for the nodePort range (30000-32767).
+///   NodePort     : Generates DNAT for the nodePort range (30000-32767).
 ///                  daddr is not pinned to a specific gateway IP, to preserve the invariant that
-///                  all gateways share the same ruleset. `fib daddr type local` limits DNAT to traffic
-///                  destined for the gateway VM itself, so Pod egress to an external IP in the nodePort
-///                  range is not intercepted.
+///                  all gateways share the same ruleset.
+///                  The rule matches purely on port (no daddr condition). In kanata the gateway
+///                  VM is the pods' default route, and the node's InternalIP is the macOS host's
+///                  en0 address — not an address local to the gateway VM. A `fib daddr type local`
+///                  condition would reject this traffic, making NodePort unreachable from pods.
+///                  The nodePort range (30000-32767) is reserved by Kubernetes and does not
+///                  conflict with normal external ports in practice.
 ///   LoadBalancer : Generates clusterIP DNAT (same as ClusterIP) + nodePort DNAT + VIP DNAT.
 ///                  VIPs are read from `status.loadBalancer.ingress[].ip`.
 ///                  If status is absent or empty, the VIP rules are skipped and will be added on the
@@ -380,21 +384,22 @@ public actor ProxyReconciler {
 
     /// Generates nodePort DNAT rule strings for NodePort / LoadBalancer.
     ///
-    /// Unlike `buildDNATRule`, uses `fib daddr type local` instead of `ip daddr`. Rationale:
-    ///   - `fib daddr type local` matches only when the destination IP is a local address of
-    ///     the node (the gateway VM itself). This is the nft equivalent of iptables
-    ///     `-m addrtype --dst-type LOCAL` used by kube-proxy's KUBE-NODEPORTS chain.
-    ///   - Since daddr is not pinned to a specific gateway IP, the all-gateways-same-ruleset
-    ///     invariant (ADR-0023) is preserved. Each gateway resolves "local" independently,
-    ///     so the same rules work across all N nodes.
-    ///   - Because the gateway VM is the default gateway, Pod traffic destined for an external
-    ///     host's nodePort-range port also reaches prerouting. Without `fib daddr type local`,
-    ///     that traffic would be intercepted and redirected to an in-cluster endpoint, breaking
-    ///     external connectivity. This condition limits DNAT to traffic destined for the gateway
-    ///     VM itself, letting Pod egress pass through unmodified.
+    /// Unlike `buildDNATRule`, uses port-only matching (no `ip daddr` and no `fib daddr type local`).
+    ///
+    /// Why `fib daddr type local` was removed:
+    ///   In kanata the gateway VM is the pods' default route, and the node's InternalIP
+    ///   (reported to the K8s API) is the macOS host's en0 address — NOT an address assigned
+    ///   to the gateway VM's eth0. When a pod sends traffic to `<nodeInternalIP>:<nodePort>`,
+    ///   the packet transits the gateway VM's prerouting chain with daddr set to the host IP.
+    ///   `fib daddr type local` would not match (the host IP is not local to the gateway VM),
+    ///   making NodePort unreachable from pods.
+    ///
+    ///   The nodePort range (30000-32767) is reserved by Kubernetes and is extremely unlikely
+    ///   to collide with legitimate external service ports. In a development/local environment
+    ///   the trade-off (rare false-positive DNAT on the nodePort range) is acceptable.
     ///
     /// Single endpoint:
-    ///   `fib daddr type local <proto> dport <nodePort> ct state new dnat to <ep>:<targetPort>`
+    ///   `<proto> dport <nodePort> ct state new dnat to <ep>:<targetPort>`
     /// Multiple endpoints: mark-based round-robin (N+1 elements) — same approach as buildDNATRule.
     private func buildNodePortDNATRule(
         proto: String,
@@ -402,9 +407,11 @@ public actor ProxyReconciler {
         endpoints: [String],
         targetPort: Int32
     ) -> [String] {
-        // fib daddr type local: only DNAT when the destination is the node's own IP (the gateway VM).
-        // This prevents intercepting Pod egress traffic to external IPs in the nodePort range.
-        let prefix = "        fib daddr type local \(proto) dport \(nodePort) ct state new"
+        // Port-only match: DNAT all traffic on the nodePort regardless of destination IP.
+        // The node's InternalIP (macOS host en0) is not local to the gateway VM, so
+        // `fib daddr type local` would reject pod→nodePort traffic. The reserved nodePort
+        // range (30000-32767) makes false-positive DNAT on external traffic negligible.
+        let prefix = "        \(proto) dport \(nodePort) ct state new"
 
         if endpoints.count == 1 {
             return ["\(prefix) dnat to \(endpoints[0]):\(targetPort)"]

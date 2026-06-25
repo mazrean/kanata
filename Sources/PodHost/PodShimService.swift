@@ -173,12 +173,18 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         } catch {
             lock.withLock {
                 vmState = .stopped
+                // Mark containers that did NOT already reach "terminated" state as terminated
+                // with exit code -1 (unknown). Containers that already terminated (e.g. a failing
+                // init container whose real exit code was recorded at waitContainer time) keep
+                // their original state — this preserves the actual exit code for H1.
                 for key in containerStatuses.keys {
-                    containerStatuses[key] = ContainerStatusEntry(
-                        state: "terminated",
-                        exitCode: -1,
-                        reason: "\(error)"
-                    )
+                    if containerStatuses[key]?.state != "terminated" {
+                        containerStatuses[key] = ContainerStatusEntry(
+                            state: "terminated",
+                            exitCode: -1,
+                            reason: "\(error)"
+                        )
+                    }
                 }
             }
             logger.error("CreatePod failed", metadata: ["error": "\(error)"])
@@ -1089,11 +1095,15 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         let vmMemoryInBytes: UInt64 = requestedMemory > 0 ? UInt64(requestedMemory) : 512 * 1024 * 1024
 
         let vmName = "kanata-\(safeUID)"
+        // VM hostname: use the k8s-resolved hostname from the request (spec.hostname or
+        // metadata.name). StatefulSet pods get their ordinal name (e.g. "web-0") instead
+        // of the internal VM UUID. Fall back to vmName for backward compatibility.
+        let vmHostname = request.hostname.isEmpty ? vmName : request.hostname
         let vmm = VZVirtualMachineManager(kernel: kernel, initialFilesystem: initfsMount)
         let pod = try LinuxPod(vmName, vmm: vmm, logger: logger) { config in
             config.cpus = 1
             config.memoryInBytes = vmMemoryInBytes
-            config.hostname = vmName
+            config.hostname = vmHostname
             config.interfaces = [iface]
         }
 
@@ -1148,6 +1158,14 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 if !spec.workingDir.isEmpty {
                     config.process.workingDirectory = spec.workingDir
                 }
+                // M1 fix: enable the in-container init process (/.cz-init) so that
+                // fork-type daemons (e.g. httpd/Apache) do not cause a spurious
+                // CrashLoopBackOff. Without this, kanata monitors only PID 1 — when
+                // the parent process forks and exits (standard daemon pattern), kanata
+                // thinks the container stopped. The init shim stays alive as PID 1,
+                // reaps orphaned children, forwards signals, and exits only when the
+                // actual workload process terminates.
+                config.useInit = true
                 config.mounts += volumeMounts
                 config.mounts += kanataProbeMounts
                 if let criLog {
@@ -1188,7 +1206,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "exit_code": "\(status.exitCode)",
             ])
             guard status.exitCode == 0 else {
-                throw ShimError("initContainer \(cid) failed with exit code \(status.exitCode)")
+                throw InitContainerFailedError(containerName: cid, exitCode: status.exitCode)
             }
         }
 
@@ -1502,6 +1520,17 @@ func deriveIPv6Prefix(fromGateway gateway: String) -> String? {
 struct ShimError: Error, CustomStringConvertible {
     let description: String
     init(_ desc: String) { self.description = desc }
+}
+
+/// Thrown by `bootVM` when an init container exits with a non-zero code.
+/// Carries the container name and exit code so the caller can propagate the real
+/// exit code to Kubernetes status (H1 fix) and decide on restart (M3 fix).
+public struct InitContainerFailedError: Error, CustomStringConvertible {
+    public let containerName: String
+    public let exitCode: Int32
+    public var description: String {
+        "initContainer \(containerName) failed with exit code \(exitCode)"
+    }
 }
 
 /// Thrown by `bootVM` when `store.pull` fails for a container image.

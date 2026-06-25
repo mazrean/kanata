@@ -234,6 +234,7 @@ public actor NodeController {
     /// `internal` (relaxed from `private`): allows direct taint verification of the create body via @testable import.
     func buildNodeCreateBody() throws -> Data {
         var labels: [String: String] = [
+            "kubernetes.io/hostname": config.nodeName,
             "kubernetes.io/os": "linux",
             "kubernetes.io/arch": "arm64",
             "type": "virtual-kubelet",
@@ -456,7 +457,17 @@ public actor NodeController {
             "resourceVersion": resourceVersion,
         ]
         if var labels = node.metadata?.labels, !labels.isEmpty {
-            // Carry over existing Node labels and fill in the control-plane label if missing.
+            // Carry over existing Node labels and fill in standard labels if missing.
+            // kubernetes.io/hostname is required for scheduling and node identity.
+            if labels["kubernetes.io/hostname"] == nil {
+                labels["kubernetes.io/hostname"] = config.nodeName
+            }
+            if labels["kubernetes.io/os"] == nil {
+                labels["kubernetes.io/os"] = "linux"
+            }
+            if labels["kubernetes.io/arch"] == nil {
+                labels["kubernetes.io/arch"] = "arm64"
+            }
             if isControlPlane {
                 labels["node-role.kubernetes.io/control-plane"] = ""
             }
@@ -464,6 +475,7 @@ public actor NodeController {
         } else {
             // If the Node has no labels, still add kanata's default labels (ADR-0023 D-3).
             var defaultLabels: [String: String] = [
+                "kubernetes.io/hostname": config.nodeName,
                 "kubernetes.io/os": "linux",
                 "kubernetes.io/arch": "arm64",
                 "type": "virtual-kubelet",

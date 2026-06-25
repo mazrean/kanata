@@ -51,9 +51,10 @@ enum EndpointSliceClientError: Error {
 ///
 /// Because SwiftkubeClient's typed watch API fails to decode EndpointSlices,
 /// this implementation fetches raw JSON via RawRestClient and decodes it into a minimal struct.
-/// Instead of watching, it relists on a pollInterval (default 10s) and emits events from cache diffs.
+/// Instead of watching, it relists on a pollInterval (default 3s) and emits events from cache diffs.
 ///
-/// e2e T4 waits 10s after endpoint deletion, so 10s polling is within acceptable bounds.
+/// A 3s interval keeps DNAT rule convergence fast enough that the first ClusterIP request
+/// after Service creation typically succeeds (10s caused first-request timeouts).
 /// Combined with ProxyReconciler's idempotency skip, polls that produce no state change
 /// do not trigger gRPC execs, minimizing apiserver load.
 ///
@@ -72,7 +73,7 @@ actor EndpointSliceInformer {
         endpointSliceClient: any K8sEndpointSliceClient,
         logger: Logger,
         eventContinuation: AsyncStream<EndpointSliceWatchEvent>.Continuation,
-        pollInterval: Duration = .seconds(10)
+        pollInterval: Duration = .seconds(3)
     ) {
         self.endpointSliceClient = endpointSliceClient
         self.logger = logger

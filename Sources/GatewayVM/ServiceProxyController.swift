@@ -215,6 +215,6 @@ public actor ServiceProxyController {
                          "slices": .stringConvertible(slices.count),
                      ])
         await proxyReconciler.reconcile(services: services, endpointSlices: slices)
-        await dnsZoneReconciler.reconcile(services: services)
+        await dnsZoneReconciler.reconcile(services: services, endpointSlices: slices)
     }
 }

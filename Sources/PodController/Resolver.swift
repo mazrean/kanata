@@ -664,6 +664,13 @@ public struct Resolver: Sendable {
             options: dnsOptions
         )
 
+        // Standard k8s: use spec.hostname if set, otherwise metadata.name.
+        // StatefulSet sets spec.hostname to the ordinal pod name (e.g. "web-0").
+        let hostname: String = {
+            if let h = pod.spec?.hostname, !h.isEmpty { return h }
+            return name
+        }()
+
         return PodSpec(
             uid: uid,
             namespace: namespace,
@@ -675,7 +682,8 @@ public struct Resolver: Sendable {
             memoryBytes: memoryBytes,
             restartPolicy: restartPolicy,
             dnsPolicy: dnsPolicy,
-            dnsConfig: dnsConfig
+            dnsConfig: dnsConfig,
+            hostname: hostname
         )
     }
 

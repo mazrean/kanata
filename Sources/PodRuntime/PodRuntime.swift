@@ -16,6 +16,8 @@ public struct ContainerRuntimeStatus: Sendable {
     public let lastExitCode: Int32?
     /// Termination time of the previous instance (non-nil only after a restart). Maps to K8s lastState.terminated.finishedAt.
     public let lastFinishedAt: Date?
+    /// Start time of the previous instance (non-nil only after a restart). Maps to K8s lastState.terminated.startedAt.
+    public let lastStartedAt: Date?
     /// Exit code for a terminal (Succeeded/Failed) container. Non-nil when this container has permanently stopped.
     /// Maps to K8s containerStatus.state.terminated.exitCode.
     /// Distinct from lastExitCode, which is the *previous* instance's code when the container is restarting.
@@ -38,6 +40,7 @@ public struct ContainerRuntimeStatus: Sendable {
         startedAt: Date? = nil,
         lastExitCode: Int32? = nil,
         lastFinishedAt: Date? = nil,
+        lastStartedAt: Date? = nil,
         terminatedExitCode: Int32? = nil,
         terminatedReason: String? = nil,
         waitingReason: String? = nil
@@ -51,6 +54,7 @@ public struct ContainerRuntimeStatus: Sendable {
         self.startedAt = startedAt
         self.lastExitCode = lastExitCode
         self.lastFinishedAt = lastFinishedAt
+        self.lastStartedAt = lastStartedAt
         self.terminatedExitCode = terminatedExitCode
         self.terminatedReason = terminatedReason
         self.waitingReason = waitingReason
@@ -427,6 +431,9 @@ public struct PodSpec: Sendable {
     /// Kernel path override. When nil, PodRuntimeImpl uses its default kernel.
     /// Set only when a specific Pod (e.g. gateway VM) requires a different kernel.
     public let kernelPathOverride: String?
+    /// VM hostname. Standard k8s behaviour: spec.hostname if set, otherwise metadata.name.
+    /// StatefulSet sets spec.hostname to the ordinal pod name (e.g. "web-0").
+    public let hostname: String
 
     public init(
         uid: String,
@@ -441,7 +448,8 @@ public struct PodSpec: Sendable {
         restartPolicy: RestartPolicy = .always,
         dnsPolicy: DNSPolicy = .clusterFirst,
         dnsConfig: PodDNSConfig = .empty,
-        kernelPathOverride: String? = nil
+        kernelPathOverride: String? = nil,
+        hostname: String = ""
     ) {
         self.uid = uid
         self.namespace = namespace
@@ -456,6 +464,7 @@ public struct PodSpec: Sendable {
         self.dnsPolicy = dnsPolicy
         self.dnsConfig = dnsConfig
         self.kernelPathOverride = kernelPathOverride
+        self.hostname = hostname
     }
 
     /// Returns a new PodSpec with the specified podIP injected after the IP has been determined.
@@ -473,7 +482,8 @@ public struct PodSpec: Sendable {
             restartPolicy: restartPolicy,
             dnsPolicy: dnsPolicy,
             dnsConfig: dnsConfig,
-            kernelPathOverride: kernelPathOverride
+            kernelPathOverride: kernelPathOverride,
+            hostname: hostname
         )
     }
 }

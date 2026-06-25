@@ -139,6 +139,9 @@ actor ProbeRunner {
     private let execRunner: any ExecRunner
     private let restarter: (any ContainerRestarter)?
     private let readinessCallback: @Sendable (Bool) async -> Void
+    /// Callback for emitting probe-related K8s events (Unhealthy / Killing).
+    /// Parameters: (probeType: String, reason: String, message: String).
+    private let eventCallback: @Sendable (String, String, String) async -> Void
     private let logger: Logger
 
     /// Whether the startup probe has passed. Liveness/readiness are suppressed until it does.
@@ -154,6 +157,7 @@ actor ProbeRunner {
         execRunner: any ExecRunner,
         restarter: (any ContainerRestarter)?,
         readinessCallback: @escaping @Sendable (Bool) async -> Void,
+        eventCallback: @escaping @Sendable (String, String, String) async -> Void = { _, _, _ in },
         logger: Logger
     ) {
         self.podUID = podUID
@@ -162,6 +166,7 @@ actor ProbeRunner {
         self.execRunner = execRunner
         self.restarter = restarter
         self.readinessCallback = readinessCallback
+        self.eventCallback = eventCallback
         self.logger = logger
         self.startupPassed = true  // If there is no startup probe, treat as already passed
     }
@@ -288,18 +293,33 @@ actor ProbeRunner {
             logger.warning("probe: startup failed (failureThreshold reached), triggering restart",
                            metadata: ["pod": .string(podUID), "container": .string(containerName),
                                       "failureThreshold": .stringConvertible(config.failureThreshold)])
+            // M4: Emit Unhealthy event for startup probe failure
+            await eventCallback("Startup", "Unhealthy",
+                                "Startup probe failed for container \(containerName) after \(config.failureThreshold) consecutive failures")
+            // Emit Killing event before triggering restart
+            await eventCallback("Startup", "Killing",
+                                "Container \(containerName) failed startup probe, will be restarted")
             await restarter?.restartContainer(podUID: podUID, containerName: containerName)
 
         case .liveness:
             logger.warning("probe: liveness failed (failureThreshold reached), triggering restart",
                            metadata: ["pod": .string(podUID), "container": .string(containerName),
                                       "failureThreshold": .stringConvertible(config.failureThreshold)])
+            // M4: Emit Unhealthy event for liveness probe failure
+            await eventCallback("Liveness", "Unhealthy",
+                                "Liveness probe failed for container \(containerName) after \(config.failureThreshold) consecutive failures")
+            // L3: Emit Killing event before triggering restart
+            await eventCallback("Liveness", "Killing",
+                                "Container \(containerName) failed liveness probe, will be restarted")
             await restarter?.restartContainer(podUID: podUID, containerName: containerName)
 
         case .readiness:
             logger.info("probe: readiness not ready",
                         metadata: ["pod": .string(podUID), "container": .string(containerName),
                                    "failureThreshold": .stringConvertible(config.failureThreshold)])
+            // M4: Emit Unhealthy event for readiness probe failure
+            await eventCallback("Readiness", "Unhealthy",
+                                "Readiness probe failed for container \(containerName)")
             await readinessCallback(false)
         }
     }
@@ -425,6 +445,7 @@ actor PodProbeController {
         execRunner: any ExecRunner,
         restarter: (any ContainerRestarter)?,
         readinessCallback: @escaping @Sendable (String, String, Bool) async -> Void,
+        eventCallback: @escaping @Sendable (String, String, String, String) async -> Void = { _, _, _, _ in },
         logger: Logger
     ) {
         stopProbes(podUID: podUID)
@@ -472,6 +493,9 @@ actor PodProbeController {
                 restarter: restarter,
                 readinessCallback: { ready in
                     await readinessCallback(uid, cName, ready)
+                },
+                eventCallback: { probeType, reason, message in
+                    await eventCallback(uid, probeType, reason, message)
                 },
                 logger: logger
             )

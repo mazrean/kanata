@@ -1664,12 +1664,13 @@ struct PodStatusReportingTests {
         #expect(eventTypes.contains("Warning"),
                 "A Warning event must be emitted on startPod failure (got types: \(eventTypes))")
 
-        // The status PUT must set phase=Failed
+        // M7: The status PUT must set phase=Pending (not Failed) for image pull failures.
+        // Real kubelet keeps pods in Pending with ErrImagePull/ImagePullBackOff waiting reasons.
         let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let status = try #require(json["status"] as? [String: Any])
         let phase = try #require(status["phase"] as? String)
-        #expect(phase == "Failed", "phase should be Failed on image pull failure")
+        #expect(phase == "Pending", "phase should be Pending on image pull failure (not Failed)")
     }
 
     @Test("image pull failure → containerStatus has waiting.reason=ErrImagePull")

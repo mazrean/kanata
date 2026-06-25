@@ -54,6 +54,7 @@ message CreatePodRequest {
     string run_dir         = 13;  // <run-dir> — parent directory where the shim writes logs (logs at run_dir/pods/<uid>/logs/)
     // field 14: dns_config (ShimV1_DNSConfig)
     string probe_bin_dir   = 15;  // host-side directory containing the kanata-probe binary (ro-mounted at /run/kanata/bin in the VM)
+    string hostname        = 16;  // VM hostname (spec.hostname or metadata.name); StatefulSet sets this to the ordinal pod name
 }
 
 message CreatePodResponse {

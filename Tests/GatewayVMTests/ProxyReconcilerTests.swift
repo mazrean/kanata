@@ -949,15 +949,16 @@ struct ProxyReconcilerTests {
 
         // clusterIP DNAT: same as the existing ClusterIP logic
         #expect(ruleset.contains("ip daddr 10.96.2.1 tcp dport 80 ct state new dnat to 10.0.0.10:8080"))
-        // nodePort DNAT: conditioned on fib daddr type local (DNAT only for packets addressed to the gateway VM itself)
-        #expect(ruleset.contains("fib daddr type local tcp dport 30080 ct state new dnat to 10.0.0.10:8080"))
+        // nodePort DNAT: port-only match (no daddr condition, no fib daddr type local).
+        // The node's InternalIP is the macOS host en0 address, not local to the gateway VM,
+        // so fib daddr type local would reject pod→nodePort traffic.
+        #expect(ruleset.contains("tcp dport 30080 ct state new dnat to 10.0.0.10:8080"))
         // nodePort rule must not contain ip daddr (do not hard-code gateway IP)
-        // fib daddr type local lets each gateway dynamically resolve its own IP
         let lines = ruleset.components(separatedBy: "\n")
         let nodePortLine = lines.first { $0.contains("dport 30080") }
         if let line = nodePortLine {
             #expect(!line.contains("ip daddr"), "nodePort rule must not contain ip daddr: \(line)")
-            #expect(line.contains("fib daddr type local"), "nodePort rule must contain fib daddr type local: \(line)")
+            #expect(!line.contains("fib daddr type local"), "fib daddr type local must not be used (node InternalIP is not local to the gateway VM): \(line)")
         }
     }
 
@@ -1026,10 +1027,10 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-np3": slice]
         )
 
-        // nodePort mark-based round-robin: N+1 rules (conditioned on fib daddr type local)
-        #expect(ruleset.contains("fib daddr type local tcp dport 30083 ct state new meta mark set numgen inc mod 2"))
-        #expect(ruleset.contains("fib daddr type local tcp dport 30083 ct state new meta mark 0 dnat to 10.0.0.12:8080"))
-        #expect(ruleset.contains("fib daddr type local tcp dport 30083 ct state new meta mark 1 dnat to 10.0.0.13:8080"))
+        // nodePort mark-based round-robin: N+1 rules (port-only match, no fib daddr type local)
+        #expect(ruleset.contains("tcp dport 30083 ct state new meta mark set numgen inc mod 2"))
+        #expect(ruleset.contains("tcp dport 30083 ct state new meta mark 0 dnat to 10.0.0.12:8080"))
+        #expect(ruleset.contains("tcp dport 30083 ct state new meta mark 1 dnat to 10.0.0.13:8080"))
     }
 
     @Test("buildNftRuleset: LoadBalancer Service → all of clusterIP + nodePort + VIP DNAT are generated")
@@ -1064,13 +1065,13 @@ struct ProxyReconcilerTests {
 
         // 1. clusterIP DNAT
         #expect(ruleset.contains("ip daddr 10.96.3.1 tcp dport 80 ct state new dnat to 10.0.0.20:8080"))
-        // 2. nodePort DNAT (conditioned on fib daddr type local)
-        #expect(ruleset.contains("fib daddr type local tcp dport 31080 ct state new dnat to 10.0.0.20:8080"))
+        // 2. nodePort DNAT (port-only match, no fib daddr type local)
+        #expect(ruleset.contains("tcp dport 31080 ct state new dnat to 10.0.0.20:8080"))
         let lines = ruleset.components(separatedBy: "\n")
         let nodePortLine = lines.first { $0.contains("dport 31080") }
         if let line = nodePortLine {
             #expect(!line.contains("ip daddr"), "nodePort rule must not contain ip daddr: \(line)")
-            #expect(line.contains("fib daddr type local"), "nodePort rule must contain fib daddr type local: \(line)")
+            #expect(!line.contains("fib daddr type local"), "fib daddr type local must not be used (node InternalIP is not local to the gateway VM): \(line)")
         }
         // 3. VIP DNAT
         #expect(ruleset.contains("ip daddr 192.168.210.200 tcp dport 80 ct state new dnat to 10.0.0.20:8080"))
@@ -1109,8 +1110,8 @@ struct ProxyReconcilerTests {
 
         // clusterIP DNAT is generated
         #expect(ruleset.contains("ip daddr 10.96.3.2 tcp dport 80 ct state new dnat to 10.0.0.21:8080"))
-        // nodePort DNAT is generated (conditioned on fib daddr type local)
-        #expect(ruleset.contains("fib daddr type local tcp dport 31082 ct state new dnat to 10.0.0.21:8080"))
+        // nodePort DNAT is generated (port-only match, no fib daddr type local)
+        #expect(ruleset.contains("tcp dport 31082 ct state new dnat to 10.0.0.21:8080"))
         // VIP DNAT is not generated (status not set → skipped; another contributor writes it back later)
         // Verified by confirming no IP in the LoadBalancerVIP pool (192.168.210.200-250) appears
         let hasVIPDNAT = ruleset.components(separatedBy: "\n").contains { line in
@@ -1154,15 +1155,13 @@ struct ProxyReconcilerTests {
         #expect(ruleset.contains("ip daddr 192.168.210.202 tcp dport 80 ct state new dnat to 10.0.0.22:8080"))
     }
 
-    // MARK: fib daddr type local regression tests
+    // MARK: nodePort port-only match tests (fib daddr type local removed)
 
-    @Test("buildNftRuleset: NodePort nodePort rule contains fib daddr type local (prevents hijacking of Pod external connections)")
-    func testNodePortFibDaddrTypeLocal() async throws {
-        // Regression test for the bug found during M24 review:
-        // when a Pod connects to a nodePort-range port on an external IP,
-        // the gateway VM (acting as the default GW) hits prerouting and the
-        // endpoint hijacks the connection.
-        // This test detects the regression when fib daddr type local is removed.
+    @Test("buildNftRuleset: NodePort nodePort rule uses port-only match (no fib daddr type local)")
+    func testNodePortNoFibDaddrTypeLocal() async throws {
+        // The node's InternalIP is the macOS host's en0 address, which is NOT an address
+        // local to the gateway VM. `fib daddr type local` would reject pod→nodePort traffic.
+        // Verify that nodePort rules use port-only matching so pods can reach NodePort services.
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControls: [stub],
@@ -1190,20 +1189,21 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-fib1": slice]
         )
 
-        // nodePort rule must contain fib daddr type local
+        // nodePort rule must exist with port-only match
         let lines = ruleset.components(separatedBy: "\n")
         let nodePortLine = lines.first { $0.contains("dport 30999") }
         #expect(nodePortLine != nil, "nodePort rule must exist")
         if let line = nodePortLine {
-            #expect(line.contains("fib daddr type local"), "fib daddr type local is required to prevent hijacking of external connections: \(line)")
+            #expect(!line.contains("fib daddr type local"), "fib daddr type local must not be used (node InternalIP is not local to the gateway VM): \(line)")
             #expect(!line.contains("ip daddr"), "must not be fixed to a specific IP (same rule applies across all gateways): \(line)")
+            #expect(line.contains("ct state new"), "ct state new must be present: \(line)")
         }
         // clusterIP DNAT has no fib condition (unchanged)
         #expect(ruleset.contains("ip daddr 10.96.4.1 tcp dport 80 ct state new dnat to 10.0.1.1:8080"))
     }
 
-    @Test("buildNftRuleset: LoadBalancer nodePort rule also contains fib daddr type local")
-    func testLoadBalancerNodePortFibDaddrTypeLocal() async throws {
+    @Test("buildNftRuleset: LoadBalancer nodePort rule also uses port-only match (no fib daddr type local)")
+    func testLoadBalancerNodePortNoFibDaddrTypeLocal() async throws {
         let stub = StubGatewayControl()
         let reconciler = ProxyReconciler(
             gatewayControls: [stub],
@@ -1232,11 +1232,11 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-fib2": slice]
         )
 
-        // nodePort rule must contain fib daddr type local
+        // nodePort rule must use port-only match (no fib daddr type local)
         let lines = ruleset.components(separatedBy: "\n")
         let nodePortLine = lines.first { $0.contains("dport 31999") }
         if let line = nodePortLine {
-            #expect(line.contains("fib daddr type local"), "LoadBalancer nodePort rule also requires fib daddr type local: \(line)")
+            #expect(!line.contains("fib daddr type local"), "fib daddr type local must not be used for LoadBalancer nodePort either: \(line)")
         }
         // clusterIP DNAT and VIP DNAT have ip daddr specified (unchanged)
         #expect(ruleset.contains("ip daddr 10.96.4.2 tcp dport 80 ct state new dnat to 10.0.1.2:8080"))
@@ -1299,16 +1299,22 @@ struct ProxyReconcilerTests {
 
         // NodePort clusterIP-side mark rules: conditioned on ip daddr
         #expect(ruleset.contains("ip daddr 10.96.5.2 tcp dport 80 ct state new meta mark set numgen inc mod 2"))
-        // NodePort nodePort-side mark rules: conditioned on fib daddr type local
-        #expect(ruleset.contains("fib daddr type local tcp dport 30500 ct state new meta mark set numgen inc mod 2"))
-        #expect(ruleset.contains("fib daddr type local tcp dport 30500 ct state new meta mark 0 dnat to 10.0.2.3:9090"))
-        #expect(ruleset.contains("fib daddr type local tcp dport 30500 ct state new meta mark 1 dnat to 10.0.2.4:9090"))
+        // NodePort nodePort-side mark rules: port-only match (no fib daddr type local)
+        #expect(ruleset.contains("tcp dport 30500 ct state new meta mark set numgen inc mod 2"))
+        #expect(ruleset.contains("tcp dport 30500 ct state new meta mark 0 dnat to 10.0.2.3:9090"))
+        #expect(ruleset.contains("tcp dport 30500 ct state new meta mark 1 dnat to 10.0.2.4:9090"))
 
         // Each rule is properly isolated by daddr/dport, and mark values are independent:
-        // fib must not appear in clusterIP rules
+        // nodePort rules must not contain ip daddr or fib daddr type local
+        let nodePortMarkLine = ruleset.components(separatedBy: "\n").first { $0.contains("dport 30500") && $0.contains("mark 0 dnat") }
+        if let line = nodePortMarkLine {
+            #expect(!line.contains("ip daddr"), "ip daddr must not appear in nodePort rule: \(line)")
+            #expect(!line.contains("fib daddr type local"), "fib daddr type local must not appear in nodePort rule: \(line)")
+        }
+        // clusterIP rules must contain ip daddr (unchanged)
         let clusterMarkLine = ruleset.components(separatedBy: "\n").first { $0.contains("10.96.5.1") && $0.contains("mark 0 dnat") }
         if let line = clusterMarkLine {
-            #expect(!line.contains("fib daddr type local"), "fib must not appear in clusterIP rule: \(line)")
+            #expect(line.contains("ip daddr"), "ip daddr must appear in clusterIP rule: \(line)")
         }
     }
 

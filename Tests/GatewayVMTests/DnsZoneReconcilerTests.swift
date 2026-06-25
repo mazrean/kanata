@@ -54,8 +54,8 @@ struct DnsZoneReconcilerTests {
         #expect(zone.contains("10.96.1.1 my-svc.default.svc.cluster.local"))
     }
 
-    @Test("buildZoneData: headless (clusterIP=None) is excluded")
-    func testHeadlessExcluded() async throws {
+    @Test("buildZoneData: headless (clusterIP=None) without endpoints → no records")
+    func testHeadlessNoEndpoints() async throws {
         let stub = StubGatewayControl()
         let reconciler = DnsZoneReconciler(
             gatewayControl: stub,
@@ -67,6 +67,101 @@ struct DnsZoneReconcilerTests {
         let zone = await reconciler.buildZoneData(services: ["uid-2": svc])
 
         #expect(zone.isEmpty)
+    }
+
+    @Test("buildZoneData: headless (clusterIP=None) with ready endpoints → A records for each pod IP")
+    func testHeadlessWithEndpoints() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = DnsZoneReconciler(
+            gatewayControl: stub,
+            clusterDomain: "cluster.local",
+            logger: Logger(label: "test.dns")
+        )
+
+        let svc = makeSvc(name: "headless-svc", uid: "uid-h1", clusterIP: "None")
+        let slice = RawEndpointSlice(
+            metadata: RawEndpointSliceMeta(
+                namespace: "default",
+                uid: "eps-1",
+                labels: ["kubernetes.io/service-name": "headless-svc"]
+            ),
+            addressType: "IPv4",
+            endpoints: [
+                RawEndpoint(addresses: ["192.168.64.5"], conditions: RawEndpointConditions(ready: true)),
+                RawEndpoint(addresses: ["192.168.64.6"], conditions: RawEndpointConditions(ready: true)),
+            ]
+        )
+        let zone = await reconciler.buildZoneData(
+            services: ["uid-h1": svc],
+            endpointSlices: ["eps-1": slice]
+        )
+
+        #expect(zone.contains("192.168.64.5 headless-svc.default.svc.cluster.local"))
+        #expect(zone.contains("192.168.64.6 headless-svc.default.svc.cluster.local"))
+        let lines = zone.components(separatedBy: "\n").filter { !$0.isEmpty }
+        #expect(lines.count == 2)
+    }
+
+    @Test("buildZoneData: headless service excludes not-ready endpoints")
+    func testHeadlessExcludesNotReady() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = DnsZoneReconciler(
+            gatewayControl: stub,
+            clusterDomain: "cluster.local",
+            logger: Logger(label: "test.dns")
+        )
+
+        let svc = makeSvc(name: "headless-svc", uid: "uid-h2", clusterIP: "None")
+        let slice = RawEndpointSlice(
+            metadata: RawEndpointSliceMeta(
+                namespace: "default",
+                uid: "eps-2",
+                labels: ["kubernetes.io/service-name": "headless-svc"]
+            ),
+            addressType: "IPv4",
+            endpoints: [
+                RawEndpoint(addresses: ["192.168.64.5"], conditions: RawEndpointConditions(ready: true)),
+                RawEndpoint(addresses: ["192.168.64.7"], conditions: RawEndpointConditions(ready: false)),
+            ]
+        )
+        let zone = await reconciler.buildZoneData(
+            services: ["uid-h2": svc],
+            endpointSlices: ["eps-2": slice]
+        )
+
+        #expect(zone.contains("192.168.64.5 headless-svc.default.svc.cluster.local"))
+        #expect(!zone.contains("192.168.64.7"))
+        let lines = zone.components(separatedBy: "\n").filter { !$0.isEmpty }
+        #expect(lines.count == 1)
+    }
+
+    @Test("buildZoneData: headless service with nil ready condition defaults to ready")
+    func testHeadlessNilReadyDefaultsTrue() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = DnsZoneReconciler(
+            gatewayControl: stub,
+            clusterDomain: "cluster.local",
+            logger: Logger(label: "test.dns")
+        )
+
+        let svc = makeSvc(name: "headless-svc", uid: "uid-h3", clusterIP: "None")
+        let slice = RawEndpointSlice(
+            metadata: RawEndpointSliceMeta(
+                namespace: "default",
+                uid: "eps-3",
+                labels: ["kubernetes.io/service-name": "headless-svc"]
+            ),
+            addressType: "IPv4",
+            endpoints: [
+                RawEndpoint(addresses: ["192.168.64.8"], conditions: nil),
+            ]
+        )
+        let zone = await reconciler.buildZoneData(
+            services: ["uid-h3": svc],
+            endpointSlices: ["eps-3": slice]
+        )
+
+        #expect(zone.contains("192.168.64.8 headless-svc.default.svc.cluster.local"))
     }
 
     @Test("buildZoneData: Service with empty string clusterIP is excluded")

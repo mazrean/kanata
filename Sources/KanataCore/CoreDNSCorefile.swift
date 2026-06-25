@@ -39,6 +39,7 @@ public func buildCoreDNSCorefile(upstreams: [String]) -> String {
         hosts /etc/coredns/cluster.hosts {
             ttl 30
             reload 5s
+            fallthrough
         }
         cache 30
         errors

@@ -411,6 +411,12 @@ struct BuildCoreDNSCorefileTests {
         #expect(corefile.contains("hosts /etc/coredns/cluster.hosts"))
     }
 
+    @Test("hosts block contains fallthrough")
+    func hostsFallthrough() {
+        let corefile = buildCoreDNSCorefile(upstreams: ["1.1.1.1", "8.8.8.8"])
+        #expect(corefile.contains("fallthrough"))
+    }
+
     @Test("single upstream works")
     func singleUpstream() {
         let corefile = buildCoreDNSCorefile(upstreams: ["1.1.1.1"])
