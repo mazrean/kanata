@@ -90,6 +90,11 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     // Continuation waiting for createPod to complete.
     private var createPodContinuation: CheckedContinuation<ShimV1_CreatePodResponse, Error>?
 
+    /// Safety net against vminitd saturation: caps concurrent exec sessions per pod.
+    /// 30 is intentionally high — normal operation uses 5–10 at most. This gates only
+    /// pathological bursts (e.g. a runaway portforward probe storm).
+    private let execSemaphore = DispatchSemaphore(value: 30)
+
     private struct ContainerStatusEntry {
         var state: String
         var exitCode: Int32
@@ -272,16 +277,44 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         request: GRPCCore.StreamingServerRequest<ShimV1_ExecClientMessage>,
         context: GRPCCore.ServerContext
     ) async throws -> GRPCCore.StreamingServerResponse<ShimV1_ExecServerMessage> {
+        // --- Concurrent exec limit (safety net against vminitd saturation) ---
+        // Offload the blocking semaphore wait to the global queue so we do NOT block a Swift
+        // concurrency thread. Pattern mirrors ConnectionGate in APIServerProxy.swift.
+        let acquired = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async { [execSemaphore] in
+                let result = execSemaphore.wait(timeout: .now() + .seconds(10))
+                cont.resume(returning: result == .success)
+            }
+        }
+        guard acquired else {
+            logger.warning("exec: concurrent exec limit reached (30) — rejecting new session", metadata: [
+                "pod_uid": .string(podUID),
+            ])
+            return GRPCCore.StreamingServerResponse(of: ShimV1_ExecServerMessage.self) { _ in
+                throw GRPCCore.RPCError(
+                    code: .resourceExhausted,
+                    message: "exec: too many concurrent exec sessions (limit 30)"
+                )
+            }
+        }
+        // NOTE: Do NOT place `defer { execSemaphore.signal() }` here.
+        // exec() returns a StreamingServerResponse WRAPPER — the defer would fire when exec()
+        // returns the wrapper, not when the closure inside finishes executing. The semaphore
+        // signal must live INSIDE the closure body (see below) so it fires when the streaming
+        // handler actually completes and the slot is truly freed.
+
         // --- Pre-read the setup message ---
         var msgIter = request.messages.makeAsyncIterator()
         guard let firstMsg = try await msgIter.next(),
               case .setup(let setup) = firstMsg.payload
         else {
+            execSemaphore.signal()
             throw GRPCCore.RPCError(code: .invalidArgument, message: "first message must be ExecSetup")
         }
 
         let pod = lock.withLock { vmPod }
         guard let pod else {
+            execSemaphore.signal()
             throw GRPCCore.RPCError(code: .failedPrecondition, message: "VM not running")
         }
 
@@ -304,7 +337,13 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         // Wrapped with nonisolated(unsafe) to bypass the Sendable boundary check.
         nonisolated(unsafe) var unsafeIter = msgIter
 
-        return GRPCCore.StreamingServerResponse(of: ShimV1_ExecServerMessage.self) { [weak self] writer in
+        // Capture execSemaphore separately from self so signal() fires even if self is deallocated.
+        let semaphore = execSemaphore
+        return GRPCCore.StreamingServerResponse(of: ShimV1_ExecServerMessage.self) { [weak self, semaphore] writer in
+            // Release the exec slot when the closure body finishes — on ALL exit paths including
+            // throw. This is the correct scope: the semaphore gates the streaming handler's
+            // lifetime, not the exec() call that returns the wrapper.
+            defer { semaphore.signal() }
             guard let self else {
                 return [:]
             }
