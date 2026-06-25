@@ -1487,9 +1487,12 @@ final class InProcessServiceBox: @unchecked Sendable {
 extension PodRuntimeImpl: MetricsProvider {
     /// Issues Statistics RPCs to all shims concurrently and aggregates node + container metrics.
     /// Excludes gateway UIDs and stopped shims.
-    public func collectMetrics() async -> NodeMetricsSnapshot {
+    /// When `forNode` is non-empty, only pods whose `nodeContext.nodeName` matches are included,
+    /// preventing duplicate pod points across multi-node clusters that share one PodRuntimeImpl.
+    public func collectMetrics(forNode: String) async -> NodeMetricsSnapshot {
         let entries = runningShims.values.filter { entry in
             !gatewayUIDs.contains(entry.uid) && entry.isAlive
+            && (forNode.isEmpty || entry.nodeContext.nodeName == forNode)
         }
         let timestamp = Date()
 

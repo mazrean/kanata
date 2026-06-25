@@ -146,18 +146,27 @@ public struct NodeNetworkContext: Sendable {
     /// Empty string means no route injection is performed (backward-compatible default).
     public let serviceCIDR: String
 
+    /// Name of the Kubernetes Node this pod belongs to.
+    /// Used by PodRuntimeImpl.collectMetrics(forNode:) to return only the pods
+    /// scheduled on the requesting node's KubeletServer, preventing duplicate metrics
+    /// when multiple nodes scrape the same shared PodRuntimeImpl.
+    /// Empty string is the backward-compatible default (metrics unfiltered).
+    public let nodeName: String
+
     public init(
         gatewayIP: String,
         gatewayIPv6: String? = nil,
         gatewayUID: String,
         useHostGateway: Bool = false,
-        serviceCIDR: String = ""
+        serviceCIDR: String = "",
+        nodeName: String = ""
     ) {
         self.gatewayIP = gatewayIP
         self.gatewayIPv6 = gatewayIPv6
         self.gatewayUID = gatewayUID
         self.useHostGateway = useHostGateway
         self.serviceCIDR = serviceCIDR
+        self.nodeName = nodeName
     }
 }
 

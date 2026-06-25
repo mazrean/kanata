@@ -792,7 +792,8 @@ struct RunNode: AsyncParsableCommand {
             let pcNodeContext = NodeNetworkContext(
                 gatewayIP: nodeDesc.gatewayIP,
                 gatewayUID: gatewayUID,
-                serviceCIDR: desc.serviceCIDR
+                serviceCIDR: desc.serviceCIDR,
+                nodeName: nodeDesc.name
             )
             let pc = PodController(
                 config: nodeKanataConfig,

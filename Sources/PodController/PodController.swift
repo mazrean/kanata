@@ -621,7 +621,8 @@ public actor PodController {
                                  gatewayIPv6: nodeNetworkContext.gatewayIPv6,
                                  gatewayUID: nodeNetworkContext.gatewayUID,
                                  useHostGateway: true,
-                                 serviceCIDR: nodeNetworkContext.serviceCIDR)
+                                 serviceCIDR: nodeNetworkContext.serviceCIDR,
+                                 nodeName: nodeNetworkContext.nodeName)
             : nodeNetworkContext
         let status: PodRuntimeStatus
         do {

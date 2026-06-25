@@ -649,7 +649,7 @@ public actor KubeletServer {
                     body: .init(byteBuffer: .init(string: "metrics provider not available\n"))
                 )
             }
-            let snapshot = await provider.collectMetrics()
+            let snapshot = await provider.collectMetrics(forNode: capturedNodeName)
             let body = ResourceMetrics.render(snapshot: snapshot)
             return Response(
                 status: .ok,

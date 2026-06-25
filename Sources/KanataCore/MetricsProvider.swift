@@ -72,5 +72,10 @@ public struct NodeMetricsSnapshot: Sendable {
 /// Placed in KanataCore to avoid a circular dependency between PodRuntime and KubeletServer.
 public protocol MetricsProvider: Sendable {
     /// Collects and returns a current snapshot of node and container metrics.
-    func collectMetrics() async -> NodeMetricsSnapshot
+    ///
+    /// - Parameter forNode: When non-empty, only containers whose pod is scheduled on this node
+    ///   are included. This prevents duplicate pod points when multiple KubeletServers (one per
+    ///   node) share a single PodRuntimeImpl instance. Empty string disables filtering
+    ///   (backward-compatible default for single-node setups).
+    func collectMetrics(forNode: String) async -> NodeMetricsSnapshot
 }
