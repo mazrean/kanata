@@ -279,6 +279,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         // Set the in-progress flag so that getPodStatus returns "Pending",
         // preventing a double-start of the same Pod.
         startingPods.insert(pod.uid)
+        defer { startingPods.remove(pod.uid) }
 
         // Use pod.podIP if it was pre-allocated; otherwise allocate a new one.
         // When PodController calls allocatePodIP first to pass the podIP to Resolver,
@@ -311,7 +312,6 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         ])
 
         guard #available(macOS 26.0, *) else {
-            startingPods.remove(pod.uid)
             releaseIP(ip)
             throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "in-process mode requires macOS 26+")
         }
@@ -324,11 +324,9 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 nodeContext: nodeContext, isGatewayPod: isGatewayPod
             )
         } catch let pullErr as PodHost.ImagePullError {
-            startingPods.remove(pod.uid)
             releaseIP(ip)
             throw PodRuntimeError.imagePullFailed(image: pullErr.image, reason: "\(pullErr.cause)")
         } catch {
-            startingPods.remove(pod.uid)
             releaseIP(ip)
             throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "in-process boot: \(error)")
         }
@@ -348,7 +346,6 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             nodeContext: nodeContext
         )
         runningShims[pod.uid] = entry
-        startingPods.remove(pod.uid)
 
         logger.info("PodRuntime: pod running (in-process)", metadata: [
             "uid": .string(pod.uid),
@@ -1317,6 +1314,10 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         try? FileManager.default.removeItem(atPath: socketPath)
         try? FileManager.default.removeItem(atPath: "\(socketPath).exit")
         inProcessExitCodes.removeValue(forKey: uid)
+        // Mark as starting before removing from runningShims so that getPodStatus
+        // returns "Pending" during the gap between removeValue and the new entry insertion.
+        // Without this, getPodStatus returns nil and PodController may attempt a double-start.
+        startingPods.insert(uid)
         runningShims.removeValue(forKey: uid)
 
         func restoreRetryEntry(reason: String) {
@@ -1334,6 +1335,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         }
 
         guard #available(macOS 26.0, *) else {
+            startingPods.remove(uid)
             restoreRetryEntry(reason: "macOS 26+ required")
             for cb in exitCallbacks { await cb(uid) }
             return
@@ -1352,6 +1354,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 nodeContext: nodeContext, isGatewayPod: isGatewayPod
             )
         } catch {
+            startingPods.remove(uid)
             restoreRetryEntry(reason: "boot: \(error)")
             for cb in exitCallbacks { await cb(uid) }
             return
@@ -1378,6 +1381,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             nodeContext: nodeContext
         )
         runningShims[uid] = newEntry
+        startingPods.remove(uid)
 
         logger.info("PodRuntime: in-process VM restarted successfully",
                     metadata: ["uid": .string(uid),

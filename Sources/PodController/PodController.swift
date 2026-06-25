@@ -54,6 +54,10 @@ public actor PodController {
     /// Running TokenManagers and their associated Tasks. uid → (manager, task)
     private var tokenManagerTasks: [String: Task<Void, Never>] = [:]
 
+    /// UIDs with a background startPod or stopPod in progress.
+    /// Prevents the reconcile loop from launching duplicate operations.
+    private var pendingOps: Set<String> = []
+
     /// Readiness state per container. uid → containerName → isReady
     /// nil when no probe is configured (no condition = considered Ready).
     private var containerReadiness: [String: [String: Bool]] = [:]
@@ -395,8 +399,19 @@ public actor PodController {
                              metadata: ["namespace": .string(namespace), "name": .string(name)])
                 return
             }
+            guard !pendingOps.contains(uid) else { return }
+            pendingOps.insert(uid)
             let gracePeriod = Duration.seconds(Int(pod.spec?.terminationGracePeriodSeconds ?? 30))
-            try await stopPodGracefully(pod: pod, gracePeriod: gracePeriod)
+            Task { [self] in
+                defer { self.pendingOps.remove(uid) }
+                do {
+                    try await self.stopPodGracefully(pod: pod, gracePeriod: gracePeriod)
+                } catch {
+                    self.logger.warning("PodController: background stopPodGracefully failed",
+                                       metadata: ["namespace": .string(namespace), "name": .string(name),
+                                                  "uid": .string(uid), "error": .string("\(error)")])
+                }
+            }
             return
         }
 
@@ -453,18 +468,37 @@ public actor PodController {
             }
         }
 
-        // Start the Pod
-        try await startPod(pod)
+        // Start the Pod in a background Task so the reconcile loop can continue.
+        guard !pendingOps.contains(uid) else { return }
+        pendingOps.insert(uid)
+        Task { [self] in
+            defer { self.pendingOps.remove(uid) }
+            do {
+                try await self.startPod(pod)
+            } catch {
+                self.logger.warning("PodController: background startPod failed",
+                                   metadata: ["namespace": .string(namespace), "name": .string(name),
+                                              "uid": .string(uid), "error": .string("\(error)")])
+            }
+        }
     }
 
     /// Handles Pod deletion events.
     private func reconcileDeletedPod(_ pod: core.v1.Pod) async throws {
         guard let uid = pod.metadata?.uid else { return }
+        guard !pendingOps.contains(uid) else { return }
+        pendingOps.insert(uid)
         let gracePeriod = Duration.seconds(Int(pod.spec?.terminationGracePeriodSeconds ?? 30))
-        do {
-            try await podRuntime.stopPod(uid: uid, gracePeriod: gracePeriod)
-        } catch PodRuntimeError.podNotFound {
-            // Already stopped — ignore
+        Task { [self] in
+            defer { self.pendingOps.remove(uid) }
+            do {
+                try await self.podRuntime.stopPod(uid: uid, gracePeriod: gracePeriod)
+            } catch PodRuntimeError.podNotFound {
+                // Already stopped — ignore
+            } catch {
+                self.logger.warning("PodController: background reconcileDeletedPod failed",
+                                   metadata: ["uid": .string(uid), "error": .string("\(error)")])
+            }
         }
     }
 
