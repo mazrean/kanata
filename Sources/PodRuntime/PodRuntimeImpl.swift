@@ -1535,6 +1535,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                     metadata: ["uid": .string(uid),
                                "restart_count": .stringConvertible(restartCount),
                                "ip": .string(ip)])
+        restartingPods.remove(uid)
         for cb in exitCallbacks { await cb(uid) }
     }
 }

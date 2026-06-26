@@ -507,6 +507,7 @@ public actor PodController {
                                 message: "Exec lifecycle hook for container \(fail.container) failed: \(fail.message)",
                                 eventType: "Warning"
                             )
+                            try? await updatePodStatus(pod: pod, runtimeStatus: status)
                             let policy = pod.spec?.restartPolicy ?? "Always"
                             if policy == "Never" || restarter == nil {
                                 try await failPod(pod: pod, reason: "PostStartHookError")
