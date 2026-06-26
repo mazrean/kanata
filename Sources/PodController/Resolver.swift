@@ -130,9 +130,12 @@ public struct Resolver: Sendable {
     private let secretClient: any K8sSecretClient
     private let pvcClient: any K8sPersistentVolumeClaimClient
     private let pvClient: any K8sPersistentVolumeClient
-    private let runDir: String
+    public let runDir: String
     private let nodeName: String
     private let logger: Logger
+
+    /// Exposes the underlying ConfigMap client for callers that need direct access (e.g. PodController sync loop).
+    public var cmClient: any K8sConfigMapClient { configMapClient }
     /// ClusterIP of the kubernetes master Service (used to inject KUBERNETES_SERVICE_HOST).
     /// Default is the first host address of serviceCIDR "10.96.0.0/12".
     private let kubernetesServiceHost: String
@@ -707,7 +710,7 @@ public struct Resolver: Sendable {
                     try value.write(toFile: dest, atomically: true, encoding: .utf8)
                 } else if let b64 = binaryData[item.key],
                           let decoded = Data(base64Encoded: b64) {
-                    try decoded.write(to: URL(fileURLWithPath: dest))
+                    try decoded.write(to: URL(fileURLWithPath: dest), options: .atomic)
                 }
                 try setFilePermissions(path: dest, mode: item.mode ?? 0o644, readOnly: true)
             }
@@ -720,7 +723,7 @@ public struct Resolver: Sendable {
             for (key, b64) in binaryData {
                 let dest = "\(dir)/\(key)"
                 if let decoded = Data(base64Encoded: b64) {
-                    try decoded.write(to: URL(fileURLWithPath: dest))
+                    try decoded.write(to: URL(fileURLWithPath: dest), options: .atomic)
                 }
                 try setFilePermissions(path: dest, mode: 0o644, readOnly: true)
             }

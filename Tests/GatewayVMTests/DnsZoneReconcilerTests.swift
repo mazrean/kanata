@@ -313,6 +313,77 @@ struct DnsZoneReconcilerTests {
         #expect(lines[2].contains("zoo.default"))
     }
 
+    @Test("buildZoneData: headless service with hostname endpoints → per-pod DNS entries emitted")
+    func testHeadlessWithHostnameEndpoints() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = DnsZoneReconciler(
+            gatewayControl: stub,
+            clusterDomain: "cluster.local",
+            logger: Logger(label: "test.dns")
+        )
+
+        let svc = makeSvc(name: "web", uid: "uid-sts1", clusterIP: "None")
+        let slice = RawEndpointSlice(
+            metadata: RawEndpointSliceMeta(
+                namespace: "default",
+                uid: "eps-sts1",
+                labels: ["kubernetes.io/service-name": "web"]
+            ),
+            addressType: "IPv4",
+            endpoints: [
+                RawEndpoint(addresses: ["192.168.64.10"], conditions: RawEndpointConditions(ready: true), hostname: "web-0"),
+                RawEndpoint(addresses: ["192.168.64.11"], conditions: RawEndpointConditions(ready: true), hostname: "web-1"),
+            ]
+        )
+        let zone = await reconciler.buildZoneData(
+            services: ["uid-sts1": svc],
+            endpointSlices: ["eps-sts1": slice]
+        )
+
+        // Service-level entries must be present.
+        #expect(zone.contains("192.168.64.10 web.default.svc.cluster.local"))
+        #expect(zone.contains("192.168.64.11 web.default.svc.cluster.local"))
+
+        // Per-pod hostname entries must also be present.
+        #expect(zone.contains("192.168.64.10 web-0.web.default.svc.cluster.local"))
+        #expect(zone.contains("192.168.64.11 web-1.web.default.svc.cluster.local"))
+
+        // 2 pods × 2 lines each = 4 total lines
+        let lines = zone.components(separatedBy: "\n").filter { !$0.isEmpty }
+        #expect(lines.count == 4)
+    }
+
+    @Test("buildZoneData: headless service with nil hostname → no per-pod entries emitted")
+    func testHeadlessWithNilHostnameNoPerPodEntry() async throws {
+        let stub = StubGatewayControl()
+        let reconciler = DnsZoneReconciler(
+            gatewayControl: stub,
+            clusterDomain: "cluster.local",
+            logger: Logger(label: "test.dns")
+        )
+
+        let svc = makeSvc(name: "headless-svc", uid: "uid-h4", clusterIP: "None")
+        let slice = RawEndpointSlice(
+            metadata: RawEndpointSliceMeta(
+                namespace: "default",
+                uid: "eps-4",
+                labels: ["kubernetes.io/service-name": "headless-svc"]
+            ),
+            addressType: "IPv4",
+            endpoints: [
+                RawEndpoint(addresses: ["192.168.64.20"], conditions: RawEndpointConditions(ready: true), hostname: nil),
+            ]
+        )
+        let zone = await reconciler.buildZoneData(
+            services: ["uid-h4": svc],
+            endpointSlices: ["eps-4": slice]
+        )
+
+        #expect(zone.contains("192.168.64.20 headless-svc.default.svc.cluster.local"))
+        let lines = zone.components(separatedBy: "\n").filter { !$0.isEmpty }
+        #expect(lines.count == 1)
+    }
+
     // MARK: reconcile → applyDNSZone
 
     @Test("reconcile: applyDNSZone is called")

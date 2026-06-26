@@ -82,14 +82,17 @@ public struct RawEndpoint: Sendable, Codable, Equatable {
     /// K8s may return addresses=null. nil is treated as an empty array.
     public let addresses: [String]
     public let conditions: RawEndpointConditions?
+    /// For StatefulSet pods: the pod hostname (e.g. "web-0"). Used to emit per-pod DNS records.
+    public let hostname: String?
 
-    public init(addresses: [String] = [], conditions: RawEndpointConditions? = nil) {
+    public init(addresses: [String] = [], conditions: RawEndpointConditions? = nil, hostname: String? = nil) {
         self.addresses = addresses
         self.conditions = conditions
+        self.hostname = hostname
     }
 
     private enum CodingKeys: String, CodingKey {
-        case addresses, conditions
+        case addresses, conditions, hostname
     }
 
     public init(from decoder: Decoder) throws {
@@ -97,6 +100,7 @@ public struct RawEndpoint: Sendable, Codable, Equatable {
         // null or absent → empty array
         addresses  = try c.decodeIfPresent([String].self, forKey: .addresses) ?? []
         conditions = try c.decodeIfPresent(RawEndpointConditions.self, forKey: .conditions)
+        hostname   = try c.decodeIfPresent(String.self, forKey: .hostname)
     }
 }
 

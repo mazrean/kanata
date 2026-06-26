@@ -108,11 +108,16 @@ public actor DnsZoneReconciler {
 
             if clusterIP == "None" {
                 // Headless service: emit one A record per ready endpoint IP.
+                // For StatefulSet pods, also emit per-pod hostname entries.
                 let key = "\(ns)/\(name)"
-                if let ips = endpointsByService[key] {
-                    // Sort IPs for deterministic output.
-                    for ip in ips.sorted() {
-                        lines.append("\(ip) \(fqdn)")
+                if let endpoints = endpointsByService[key] {
+                    // Sort by IP for deterministic output.
+                    let sorted = endpoints.sorted { $0.ip < $1.ip }
+                    for ep in sorted {
+                        lines.append("\(ep.ip) \(fqdn)")
+                        if let h = ep.hostname, !h.isEmpty {
+                            lines.append("\(ep.ip) \(h).\(name).\(ns).svc.\(clusterDomain)")
+                        }
                     }
                 }
             } else if !clusterIP.isEmpty {
@@ -127,9 +132,9 @@ public actor DnsZoneReconciler {
 
     // MARK: - Private helpers
 
-    /// Builds a map of "namespace/serviceName" → sorted list of ready endpoint IPv4 addresses.
-    private func buildEndpointMap(endpointSlices: [String: RawEndpointSlice]) -> [String: [String]] {
-        var result: [String: [String]] = [:]
+    /// Builds a map of "namespace/serviceName" → list of ready endpoint (ip, hostname) tuples.
+    private func buildEndpointMap(endpointSlices: [String: RawEndpointSlice]) -> [String: [(ip: String, hostname: String?)]] {
+        var result: [String: [(ip: String, hostname: String?)]] = [:]
         for (_, slice) in endpointSlices {
             // Only handle IPv4 addresses.
             guard slice.addressType == "IPv4" else { continue }
@@ -145,7 +150,7 @@ public actor DnsZoneReconciler {
                 let ready = endpoint.conditions?.ready ?? true
                 guard ready else { continue }
                 for addr in endpoint.addresses {
-                    result[key, default: []].append(addr)
+                    result[key, default: []].append((ip: addr, hostname: endpoint.hostname))
                 }
             }
         }

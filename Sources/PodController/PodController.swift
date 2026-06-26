@@ -21,6 +21,17 @@ extension KubernetesClient: K8sEventClient {
     }
 }
 
+// MARK: - ConfigMapVolumeRef
+
+/// Tracks a ConfigMap-backed volume mount for periodic sync.
+struct ConfigMapVolumeRef: Sendable {
+    let namespace: String
+    let configMapName: String
+    let volumeDir: String
+    let items: [core.v1.KeyToPath]?
+    let optional: Bool
+}
+
 // MARK: - PodController
 
 /// Controller that manages Pod watch → reconcile → status/Event PUT.
@@ -68,6 +79,13 @@ public actor PodController {
     /// Last restartCount at which probes were started, per pod UID.
     /// Used to detect container restarts and re-initialize probes (H4-fix).
     private var probeRestartGeneration: [String: Int32] = [:]
+
+    /// Last restartCount at which postStart hooks were run, per pod UID.
+    /// Used to detect container restarts and re-run postStart hooks.
+    private var postStartGeneration: [String: Int32] = [:]
+
+    /// ConfigMap volume references per pod UID. Used for periodic volume sync.
+    private var configMapVolumes: [String: [ConfigMapVolumeRef]] = [:]
 
     /// Reference to the informer. Set after start() is called.
     /// Used by PodLogIndex.podUID to resolve (ns, name) → uid from the informer cache.
@@ -136,6 +154,14 @@ public actor PodController {
             }
             group.addTask { [self] in
                 try await self.runReconcileLoop(events: eventStream)
+            }
+            // ConfigMap volume sync loop — child of the task group so it is automatically
+            // cancelled when any sibling task exits (informer throw, cancellation, etc.).
+            group.addTask { [self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 30_000_000_000) // 30 seconds
+                    await self.syncConfigMapVolumes()
+                }
             }
             // Static pod event loop.
             // Must run completely independently of the informer/apiserver connection state
@@ -456,6 +482,42 @@ public actor PodController {
                 // startPod or restart is in progress — do nothing
                 return
             case "Running":
+                // Re-run postStart hooks after container restart.
+                // Same restart detection as H4-fix for probes: compare totalRestarts
+                // against the generation recorded when postStart last ran.
+                let totalRestarts = status.containerStatuses.reduce(Int32(0)) { $0 + $1.restartCount }
+                if let lastGen = postStartGeneration[uid], lastGen != totalRestarts {
+                    let podHasPostStart = hasAnyPostStart(pod)
+                    if podHasPostStart, let runner = execRunner, let usablePodIP = status.podIP {
+                        logger.info("PodController: re-running postStart hooks after restart",
+                                    metadata: ["namespace": .string(namespace), "name": .string(name),
+                                               "uid": .string(uid),
+                                               "previous_generation": .stringConvertible(lastGen),
+                                               "current_restarts": .stringConvertible(totalRestarts)])
+                        let lc = LifecycleRunner(execRunner: runner, logger: logger)
+                        // Set generation before the suspension point to prevent a concurrent
+                        // reconcile from launching a second runPostStart for the same pod.
+                        // On failure paths below we update to totalRestarts too so the
+                        // restart-triggered reconcile does not re-fire an already-restarting hook.
+                        postStartGeneration[uid] = totalRestarts
+                        if let fail = await lc.runPostStart(pod: pod, podUID: uid, podIP: usablePodIP) {
+                            try? await emitEvent(
+                                pod: pod,
+                                reason: "FailedPostStartHook",
+                                message: "Exec lifecycle hook for container \(fail.container) failed: \(fail.message)",
+                                eventType: "Warning"
+                            )
+                            let policy = pod.spec?.restartPolicy ?? "Always"
+                            if policy == "Never" || restarter == nil {
+                                try await failPod(pod: pod, reason: "PostStartHookError")
+                            } else {
+                                await restarter?.restartContainer(podUID: uid, containerName: fail.container)
+                            }
+                            return
+                        }
+                    }
+                }
+
                 // Running — PUT status to refresh restartCount etc.
                 try await updatePodStatus(pod: pod, runtimeStatus: status)
 
@@ -469,9 +531,8 @@ public actor PodController {
                 // generation recorded when probes were last started. When they differ, the
                 // container has been restarted since probes were initialized — stop and re-create
                 // them. startProbes calls stopProbes first, so this is idempotent.
-                let totalRestarts = status.containerStatuses.reduce(Int32(0)) { $0 + $1.restartCount }
-                let lastGen = probeRestartGeneration[uid]
-                if lastGen == nil || lastGen != totalRestarts {
+                let probeLastGen = probeRestartGeneration[uid]
+                if probeLastGen == nil || probeLastGen != totalRestarts {
                     let podHasProbes = (pod.spec?.containers ?? []).contains { c in
                         c.livenessProbe != nil || c.readinessProbe != nil || c.startupProbe != nil
                     }
@@ -479,7 +540,7 @@ public actor PodController {
                         logger.info("PodController: restarting probes after container restart",
                                     metadata: ["namespace": .string(namespace), "name": .string(name),
                                                "uid": .string(uid),
-                                               "previous_generation": .stringConvertible(lastGen ?? -1),
+                                               "previous_generation": .stringConvertible(probeLastGen ?? -1),
                                                "current_restarts": .stringConvertible(totalRestarts)])
                         probeRestartGeneration[uid] = totalRestarts
                         await startProbes(pod: pod, podUID: uid, podIP: usablePodIP, execRunner: runner)
@@ -530,7 +591,22 @@ public actor PodController {
                 self.logger.warning("PodController: background reconcileDeletedPod failed",
                                    metadata: ["uid": .string(uid), "error": .string("\(error)")])
             }
+            // Clean up all per-pod state that stopPodGracefully would normally remove.
+            // This covers force-delete / DELETED watch events that bypass stopPodGracefully.
+            await self.cleanupPodState(uid: uid)
         }
+    }
+
+    /// Removes all per-pod in-memory state. Called from both stopPodGracefully and
+    /// reconcileDeletedPod so that force-deleted pods do not leak entries.
+    private func cleanupPodState(uid: String) async {
+        await probeController.stopProbes(podUID: uid)
+        containerReadiness.removeValue(forKey: uid)
+        probeRestartGeneration.removeValue(forKey: uid)
+        postStartGeneration.removeValue(forKey: uid)
+        configMapVolumes.removeValue(forKey: uid)
+        tokenManagerTasks[uid]?.cancel()
+        tokenManagerTasks.removeValue(forKey: uid)
     }
 
     // MARK: - Pod lifecycle
@@ -619,6 +695,27 @@ public actor PodController {
         do {
             let resolved = try await resolver.resolve(pod: pod, podIP: podIP, saTokens: saTokens)
             spec = resolved.withPodIP(podIP)
+
+            // Track ConfigMap volumes for periodic sync
+            var cmRefs: [ConfigMapVolumeRef] = []
+            let podVolumesDir = "\(resolver.runDir)/pods/\(uid)/volumes"
+            for vol in pod.spec?.volumes ?? [] {
+                if let cmVol = vol.configMap {
+                    let cmName = cmVol.name ?? ""
+                    if !cmName.isEmpty {
+                        cmRefs.append(ConfigMapVolumeRef(
+                            namespace: namespace,
+                            configMapName: cmName,
+                            volumeDir: "\(podVolumesDir)/\(vol.name)",
+                            items: cmVol.items,
+                            optional: cmVol.optional ?? false
+                        ))
+                    }
+                }
+            }
+            if !cmRefs.isEmpty {
+                configMapVolumes[uid] = cmRefs
+            }
         } catch let err as ResolveError {
             await podRuntime.releasePodIP(ip: podIP)
             tokenManagerTasks[uid]?.cancel()
@@ -755,6 +852,8 @@ public actor PodController {
         // via the restarter (ADR-0006 Case A; no per-container kill exists). The failed container's
         // entrypoint keeps running until the backoff-delayed VM restart — a deliberate architectural
         // deviation from kubelet's behavior of immediately killing the container on postStart failure.
+        let initialRestarts = status.containerStatuses.reduce(Int32(0)) { $0 + $1.restartCount }
+        postStartGeneration[uid] = initialRestarts
         if let runner = execRunner, let usablePodIP = status.podIP {
             let lc = LifecycleRunner(execRunner: runner, logger: logger)
             if let fail = await lc.runPostStart(pod: pod, podUID: uid, podIP: usablePodIP) {
@@ -961,14 +1060,8 @@ public actor PodController {
               let namespace = pod.metadata?.namespace,
               let name = pod.metadata?.name else { return }
 
-        // Stop probes
-        await probeController.stopProbes(podUID: uid)
-        containerReadiness.removeValue(forKey: uid)
-        probeRestartGeneration.removeValue(forKey: uid)
-
-        // Stop the TokenManager
-        tokenManagerTasks[uid]?.cancel()
-        tokenManagerTasks.removeValue(forKey: uid)
+        // Stop probes and clean up all per-pod state
+        await cleanupPodState(uid: uid)
 
         try await emitEvent(pod: pod, reason: "Killing",
                             message: "Stopping pod with grace period \(gracePeriod)",
@@ -1499,6 +1592,76 @@ public actor PodController {
         }
 
         return nil
+    }
+
+    // MARK: - ConfigMap volume sync
+
+    /// Periodically re-materializes ConfigMap volumes for all running pods.
+    /// Re-writing host-side files is automatically reflected in the pod via virtiofs.
+    private func syncConfigMapVolumes() async {
+        for (uid, refs) in configMapVolumes {
+            for ref in refs {
+                do {
+                    let cm = try await resolver.cmClient.getConfigMap(
+                        namespace: ref.namespace, name: ref.configMapName)
+                    try Self.materializeConfigMap(cm, to: ref.volumeDir, items: ref.items)
+                } catch {
+                    if !ref.optional {
+                        logger.warning("PodController: required ConfigMap disappeared during sync",
+                                       metadata: ["uid": .string(uid),
+                                                  "configMap": .string(ref.configMapName),
+                                                  "error": .string("\(error)")])
+                    } else {
+                        logger.debug("PodController: optional ConfigMap sync failed",
+                                     metadata: ["uid": .string(uid),
+                                                "configMap": .string(ref.configMapName),
+                                                "error": .string("\(error)")])
+                    }
+                }
+            }
+        }
+    }
+
+    /// Materializes a ConfigMap to a host-side directory.
+    /// Mirrors Resolver.materializeConfigMap but without the file-permission step
+    /// (files are already created; only content needs updating).
+    static func materializeConfigMap(
+        _ cm: core.v1.ConfigMap,
+        to dir: String,
+        items: [core.v1.KeyToPath]?
+    ) throws {
+        let fm = FileManager.default
+        if let existing = try? fm.contentsOfDirectory(atPath: dir) {
+            for file in existing {
+                try? fm.removeItem(atPath: "\(dir)/\(file)")
+            }
+        }
+        let data = cm.data ?? [:]
+        let binaryData = cm.binaryData ?? [:]
+        if let items, !items.isEmpty {
+            for item in items {
+                let dest = "\(dir)/\(item.path)"
+                let destDir = (dest as NSString).deletingLastPathComponent
+                try FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true)
+                if let value = data[item.key] {
+                    try value.write(toFile: dest, atomically: true, encoding: .utf8)
+                } else if let b64 = binaryData[item.key],
+                          let decoded = Data(base64Encoded: b64) {
+                    try decoded.write(to: URL(fileURLWithPath: dest), options: .atomic)
+                }
+            }
+        } else {
+            for (key, value) in data {
+                let dest = "\(dir)/\(key)"
+                try value.write(toFile: dest, atomically: true, encoding: .utf8)
+            }
+            for (key, b64) in binaryData {
+                let dest = "\(dir)/\(key)"
+                if let decoded = Data(base64Encoded: b64) {
+                    try decoded.write(to: URL(fileURLWithPath: dest), options: .atomic)
+                }
+            }
+        }
     }
 
     // MARK: - Helpers
