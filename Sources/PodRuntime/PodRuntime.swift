@@ -100,6 +100,9 @@ public enum PodRuntimeError: Error, CustomStringConvertible {
     case shimLaunchFailed(uid: String, reason: String)
     case imagePullFailed(image: String, reason: String)
     case ipAllocationFailed(uid: String)
+    /// An init container exited with a non-zero exit code.
+    /// The Pod phase should be set to Failed and no regular containers should be started.
+    case initContainerFailed(uid: String, containerName: String, exitCode: Int32)
 
     public var description: String {
         switch self {
@@ -111,6 +114,8 @@ public enum PodRuntimeError: Error, CustomStringConvertible {
             return "Image pull failed for \(image): \(reason)"
         case .ipAllocationFailed(let uid):
             return "IP allocation failed for \(uid)"
+        case .initContainerFailed(let uid, let containerName, let exitCode):
+            return "Init container '\(containerName)' in pod \(uid) failed with exit code \(exitCode)"
         }
     }
 }
