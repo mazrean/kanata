@@ -1,5 +1,4 @@
 .PHONY: check-toolchain bootstrap fetch-kernel build sign \
-        spike-m23-census-build spike-m23-census-cap \
         build-nat-kernel fetch-nat-kernel-source \
         build-gw-image \
         build-kanata-probe \
@@ -7,7 +6,7 @@
         install-dev create-cluster delete-cluster \
         gc-artifacts \
         kind-up kind-down \
-        e2e-m23 e2e-m23-census \
+        e2e-m23 \
         e2e-multinode \
         e2e-storage \
         e2e-metrics \
@@ -66,8 +65,7 @@ PROBE_TEST_IMAGE_REF  := docker.io/kanata/probe-test:latest
 PROBE_TEST_DOCKERFILE := images/probe-test
 ENTITLEMENTS     := signing/vm.entitlements
 
-# Binaries that need VM entitlements (add to this list as spike targets are added)
-VM_BINARIES      := kanata spike-m23-vmnet-census
+VM_BINARIES      := kanata
 
 # kanata launchd plist
 KANATA_SERVICE   := io.kanata.kanata
@@ -189,38 +187,6 @@ sign:
 			echo "  skip $$path (not found)"; \
 		fi; \
 	done
-
-# ---------------------------------------------------------------------------
-# spike-m23-census: M23 vmnet reservation model measurement spike
-#
-# Switch between 3 measurements via subcommand: cap / one-ref-many / serialization-cost
-# Builds under a separate scratch-path (/tmp/kanata-m23-build) to avoid root-owned .build debris.
-#
-# IMPORTANT: one-ref-many / cap (with large max) consume real VMs and reservations.
-#            If exhausted or SIGKILL'd, vmnet reservations persist until reboot. Start with small values.
-# ---------------------------------------------------------------------------
-M23_SCRATCH      := /tmp/kanata-m23-build
-M23_RELEASE_DIR  := $(M23_SCRATCH)/$(shell uname -m)-apple-macosx/release
-M23_BIN          := $(M23_RELEASE_DIR)/spike-m23-vmnet-census
-
-# spike-m23-census-build: build + sign only (no hardware execution)
-spike-m23-census-build:
-	@echo "==> Building spike-m23-vmnet-census (release, scratch=$(M23_SCRATCH))"
-	swift build --scratch-path $(M23_SCRATCH) --product spike-m23-vmnet-census -c release
-	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(M23_BIN)
-	@echo "==> Signed: $(M23_BIN)"
-	@echo ""
-	@echo "Examples (cap is a lightweight dry-run; one-ref-many starts VMs -- watch for exhaustion):"
-	@echo "  $(M23_BIN) cap --max 3"
-	@echo "  $(M23_BIN) one-ref-many --vms 3 --artifacts-dir $(ARTIFACTS_DIR)"
-	@echo "  $(M23_BIN) serialization-cost --count 3 --probe-budget 40  # budget must exceed vmnet limit of 32"
-
-# spike-m23-census-cap: lightweight cap census only (--max small, no VM startup)
-# Override CAP_MAX (default 3). Runs only the low-exhaustion-risk measurement.
-CAP_MAX ?= 3
-spike-m23-census-cap: spike-m23-census-build
-	@echo "==> Running cap census (--max $(CAP_MAX), no VM startup)"
-	$(M23_BIN) cap --max $(CAP_MAX)
 
 # ---------------------------------------------------------------------------
 # NAT kernel build: linux-6.18.5 + containerization's config-arm64
@@ -466,7 +432,6 @@ delete-cluster:
 #
 # Environment variables:
 #   KANATA_E2E_HARDWARE=1   required (explicit opt-in because VMs and launchd are needed)
-#   CENSUS_BIN              (optional) spike-m23-vmnet-census binary; headroom measured only when set
 #   VMNET_HEADROOM_MIN      (optional) headroom assertion threshold (default 20)
 #   CP_BOOT_TIMEOUT         (optional) timeout in seconds for create cluster (default 300)
 #
@@ -475,12 +440,6 @@ delete-cluster:
 e2e-m23: build
 	@echo "==> e2e-m23: M23 multicluster-vmnet acceptance tests (hardware required)"
 	KANATA_E2E_HARDWARE=1 bash e2e/e2e-m23-multicluster-vmnet.sh
-
-# e2e-m23-census: build the census binary, then run e2e-m23 with quantitative headroom assertions
-# Automatically passes spike-m23-vmnet-census as CENSUS_BIN.
-e2e-m23-census: build spike-m23-census-build
-	@echo "==> e2e-m23-census: running M23 acceptance tests with census"
-	KANATA_E2E_HARDWARE=1 CENSUS_BIN=$(M23_BIN) bash e2e/e2e-m23-multicluster-vmnet.sh
 
 # ---------------------------------------------------------------------------
 # e2e-multinode — ADR-0023 N-15: multi-node acceptance tests

@@ -94,7 +94,7 @@ Docker is required for two one-time build steps:
 | Target | What it does |
 |---|---|
 | `build` | Runs `swift build` (debug) then calls `sign`. Output: `.build/<arch>-apple-macosx/debug/`. |
-| `sign` | Ad-hoc codesigns all VM-capable debug binaries (`kanata`, `spike-m23-vmnet-census`) with `signing/vm.entitlements`. |
+| `sign` | Ad-hoc codesigns `kanata` with `signing/vm.entitlements`. |
 | `sign-release` | Same as `sign` but targets release binaries in `.build/<arch>-apple-macosx/release/`. |
 | `generate-version` | Writes `Sources/kanata/Version.swift` with the version from `KANATA_VERSION`. Used by CI before `swift build`. |
 
@@ -128,13 +128,6 @@ See the [e2e catalog](#e2e-catalog) section below.
 | `e2e-storage` | Runs `e2e/e2e-storage.sh` with `KANATA_E2E_HARDWARE=1`. |
 | `e2e-metrics` | Runs `e2e/e2e-metrics.sh` with `KANATA_E2E_HARDWARE=1`. |
 
-### Spikes
-
-| Target | What it does |
-|---|---|
-| `spike-m23-census-build` | Builds `spike-m23-vmnet-census` (release, scratch path `/tmp/kanata-m23-build`) and signs it. Prints usage examples. |
-| `spike-m23-census-cap` | Builds the census binary and runs the lightweight `cap` subcommand. Default `CAP_MAX=3`. Override: `make spike-m23-census-cap CAP_MAX=5`. |
-
 ### Release
 
 | Target | What it does |
@@ -163,12 +156,7 @@ See [docs/adr/0005-gateway-vm-networking.md](../adr/0005-gateway-vm-networking.m
 
 kanata uses the Apple Virtualization framework (`Virtualization.framework`), which requires the `com.apple.security.virtualization` entitlement. The entitlement declaration lives in `signing/vm.entitlements`.
 
-`make sign` and `make build` apply an ad-hoc signature (`codesign --force --sign -`) to these binaries:
-
-- `kanata` — the main agent binary
-- `spike-m23-vmnet-census` — the vmnet reservation measurement spike
-
-Without the entitlement, `Virtualization.framework` raises a `VZError.notAllowed` at runtime.
+`make sign` and `make build` apply an ad-hoc signature (`codesign --force --sign -`) to `kanata`. Without the entitlement, `Virtualization.framework` raises a `VZError.notAllowed` at runtime.
 
 `make sign-release` applies the same signature to the release build outputs.
 
@@ -241,7 +229,6 @@ Helper scripts:
 | Variable | Default | Description |
 |---|---|---|
 | `KANATA_E2E_HARDWARE` | — | Must be `1` to run |
-| `CENSUS_BIN` | — | Path to `spike-m23-vmnet-census`; headroom measured only when set |
 | `VMNET_HEADROOM_MIN` | 20 | Minimum vmnet reservation headroom |
 | `CP_BOOT_TIMEOUT` | 300 | Seconds to wait for cluster readiness |
 

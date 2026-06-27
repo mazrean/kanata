@@ -7,7 +7,7 @@ excluded:
   - .artifacts
   - Sources/KanataShimAPI/ShimMessages.swift
   - Sources/KanataShimAPI/ShimService.swift
-  - Sources/spikes
+
 
 line_length:
   warning: 200

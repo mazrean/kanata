@@ -341,14 +341,3 @@ Details: [../adr/0014-static-pods-and-self-hosted-control-plane.md](../adr/0014-
 
 ---
 
-## Spikes (`Sources/spikes/`)
-
-Proof-of-concept code kept for reference until the corresponding ADR is accepted (ADR-0007). Newcomers can ignore these; they are not part of the production code path.
-
-| Target | Description |
-|---|---|
-| `spike-two-shim` | Proof of concept for inter-shim communication |
-| `spike-m23-vmnet-census` | vmnet reservation model measurement used to validate the in-process vmnet ownership approach (see [ADR-0022](../adr/0022-vmnet-pod-host-consolidation.md)) |
-| `SpikeSupport` | Shared helper library used by spike executables |
-
-Earlier spikes (spike-s1–s5, spike-xpc-gate) have been deleted after their ADRs were accepted. Results of each spike are recorded in `docs/spikes/`.

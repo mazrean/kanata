@@ -52,8 +52,7 @@ public struct VmnetError: Error, CustomStringConvertible {
 /// Type that creates and owns a vmnet network via `vmnet_network_create` and releases it gracefully.
 ///
 /// 1 instance = 1 `vmnet_network_ref` = 1 vmnet reservation. Sharing the same ref with N
-/// `NATNetworkInterface(reference:)` instances keeps the reservation at 1
-/// (proven by spike-m23-vmnet-census).
+/// `NATNetworkInterface(reference:)` instances keeps the reservation at 1.
 ///
 /// Release by calling `release()` or leave it to deinit. Double-release is guarded by a flag.
 /// When calling from a SIGTERM handler etc., stop VMs first, then call `release()`

@@ -51,7 +51,6 @@ Open a PR against `main`. In the description:
 
 - Summarise what changed and why
 - Reference any related ADR (e.g., `Implements ADR-0024`)
-- Reference any spike report that informed the change (e.g., `See docs/spikes/`)
 - List manual verification steps if the change touches networking, VM lifecycle, or control-plane startup
 
 ---
@@ -85,12 +84,7 @@ Tool versions are pinned in `.mise.toml`. `make bootstrap` runs `mise install` a
 
 ### Code Signing
 
-Only two binaries require VM entitlements (`signing/vm.entitlements`):
-
-- `kanata`
-- `spike-m23-vmnet-census`
-
-These are listed in the `VM_BINARIES` variable in `Makefile`. `make build` calls `make sign` automatically, so you do not need to invoke signing manually.
+Only `kanata` requires VM entitlements (`signing/vm.entitlements`), listed in the `VM_BINARIES` variable in `Makefile`. `make build` calls `make sign` automatically, so you do not need to invoke signing manually.
 
 ### Release CI
 
@@ -138,35 +132,6 @@ File name format: `NNNN-<kebab-case-title>.md`
 2. Update to `Accepted` after implementation, spike verification (if applicable), and review
 3. When a decision is reversed or replaced, update the old ADR to `Superseded by ADR-XXXX` and create a new ADR
 4. Deprecated decisions (abandoned without replacement) use `Status: Deprecated`
-
----
-
-## Spike / Experimental Code Conventions
-
-Spikes are short-lived experiments that inform an ADR decision. This process is governed by ADR-0007 and is relatively rare.
-
-### Code Placement
-
-- Spike executable targets live under `Sources/spikes/<name>/`
-- Utilities shared across spikes go in `Sources/spikes/SpikeSupport/`; each spike target may depend on it
-- `Package.swift` target names follow the format `spike-<identifier>` (e.g., `spike-two-shim`, `spike-m23-vmnet-census`)
-- `SpikeSupport` must not depend on production code (no reverse dependency from production targets into spikes)
-- Spike code is deleted after its governing ADR is Accepted; the deletion PR must reference the ADR number
-
-### Spike Report
-
-Record results in `docs/spikes/NN-<name>.md`. Required sections:
-
-1. **GO / NO-GO verdict** — whether the success condition was met and why
-2. **Measurements** — quantitative data (boot time, RTT, memory, etc.)
-3. **Reproduction steps** — command sequence from `make spike-sN` to result verification
-4. **Open questions** — newly identified unknowns and pointers to the next step
-
-Only record what was actually executed. Label unexecuted items, estimates, or "probably works" conclusions as "unverified."
-
-### Makefile Target
-
-Each spike exposes a dedicated `make` target (e.g., `make spike-m23-census-build`). Exit code 0 signals GO; non-zero signals NO-GO.
 
 ---
 

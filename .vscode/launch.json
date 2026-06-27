@@ -19,46 +19,6 @@
       "target": "kanata",
       "configuration": "release",
       "preLaunchTask": "swift: Build Release kanata"
-    },
-    {
-      "type": "swift",
-      "request": "launch",
-      "args": [],
-      "cwd": "${workspaceFolder:kubeapplet}",
-      "name": "Debug spike-two-shim",
-      "target": "spike-two-shim",
-      "configuration": "debug",
-      "preLaunchTask": "swift: Build Debug spike-two-shim"
-    },
-    {
-      "type": "swift",
-      "request": "launch",
-      "args": [],
-      "cwd": "${workspaceFolder:kubeapplet}",
-      "name": "Release spike-two-shim",
-      "target": "spike-two-shim",
-      "configuration": "release",
-      "preLaunchTask": "swift: Build Release spike-two-shim"
-    },
-    {
-      "type": "swift",
-      "request": "launch",
-      "args": [],
-      "cwd": "${workspaceFolder:kubeapplet}",
-      "name": "Debug spike-m23-vmnet-census",
-      "target": "spike-m23-vmnet-census",
-      "configuration": "debug",
-      "preLaunchTask": "swift: Build Debug spike-m23-vmnet-census"
-    },
-    {
-      "type": "swift",
-      "request": "launch",
-      "args": [],
-      "cwd": "${workspaceFolder:kubeapplet}",
-      "name": "Release spike-m23-vmnet-census",
-      "target": "spike-m23-vmnet-census",
-      "configuration": "release",
-      "preLaunchTask": "swift: Build Release spike-m23-vmnet-census"
     }
   ]
 }

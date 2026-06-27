@@ -10,10 +10,6 @@ let package = Package(
         // Main executables
         .executable(name: "kanata", targets: ["kanata"]),
 
-        // Spike executables (ADR-0007: removed after spike evaluation)
-        .executable(name: "spike-two-shim", targets: ["spike-two-shim"]),
-        .executable(name: "spike-m23-vmnet-census", targets: ["spike-m23-vmnet-census"]),
-
         // Libraries
         .library(name: "KanataCore", targets: ["KanataCore"]),
         .library(name: "VmnetSupport", targets: ["VmnetSupport"]),
@@ -280,41 +276,6 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log"),
             ],
             path: "Sources/kanata"
-        ),
-        // MARK: - Spikes (ADR-0007: delete targets after evaluation)
-
-        .target(
-            name: "SpikeSupport",
-            dependencies: [
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/SpikeSupport"
-        ),
-        .executableTarget(
-            name: "spike-two-shim",
-            dependencies: [
-                "KanataShimAPI",
-                .product(name: "GRPCCore", package: "grpc-swift-2"),
-                .product(name: "GRPCNIOTransportHTTP2", package: "grpc-swift-nio-transport"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-two-shim"
-        ),
-        .executableTarget(
-            name: "spike-m23-vmnet-census",
-            dependencies: [
-                "SpikeSupport",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationExtras", package: "containerization"),
-                .product(name: "ContainerizationOCI", package: "containerization"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Logging", package: "swift-log"),
-            ],
-            path: "Sources/spikes/spike-m23-vmnet-census",
-            linkerSettings: [
-                .linkedFramework("vmnet"),
-            ]
         ),
 
 
