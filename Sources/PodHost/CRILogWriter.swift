@@ -191,15 +191,11 @@ final class CRIStreamWriter: Writer, @unchecked Sendable {
 
 // MARK: - RFC3339Nano formatter
 
-// ISO8601DateFormatter does not conform to Sendable, but is safe here because it is read-only after initial setup.
-nonisolated(unsafe) private let _criDateFormatter: ISO8601DateFormatter = {
-    let f = ISO8601DateFormatter()
-    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return f
-}()
-
 private func rfc3339Nano(_ date: Date) -> String {
     // ISO8601DateFormatter's fractionalSeconds precision is at most 6 digits (microseconds).
     // The CRI spec recommends nanoseconds, but kubelet implementations mix 6–9 digits, so 6 digits is sufficient.
-    _criDateFormatter.string(from: date)
+    // A new formatter is created per call to avoid shared mutable state across threads.
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f.string(from: date)
 }

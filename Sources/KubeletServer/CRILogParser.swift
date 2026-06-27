@@ -36,12 +36,13 @@ public struct CRILogEntry: Sendable {
 /// Utility for parsing CRI format log lines.
 public enum CRILogParser {
 
-    /// Timestamp parser. ISO8601DateFormatter is not Sendable-conformant, but is read-only after initialization.
-    nonisolated(unsafe) private static let isoFormatter: ISO8601DateFormatter = {
+    /// Factory that creates a new ISO8601DateFormatter configured for CRI timestamps.
+    /// Returns a fresh instance each call to avoid shared mutable state across threads.
+    private static func makeCRIFormatter() -> ISO8601DateFormatter {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
-    }()
+    }
 
     /// Parses a single line and returns a `CRILogEntry`. Returns `nil` if the format does not match.
     public static func parseLine(_ line: String) -> CRILogEntry? {
@@ -55,7 +56,7 @@ public enum CRILogParser {
         let flagString = String(parts[2])
         let body = parts.count >= 4 ? String(parts[3]) : ""
 
-        guard let ts = isoFormatter.date(from: tsString) else { return nil }
+        guard let ts = makeCRIFormatter().date(from: tsString) else { return nil }
         guard let stream = CRILogEntry.Stream(rawValue: streamString) else { return nil }
         let partial = flagString == "P"
 
@@ -70,7 +71,7 @@ public enum CRILogParser {
     /// - Returns: Output line (with trailing \n)
     public static func formatEntry(_ entry: CRILogEntry, includeTimestamp: Bool) -> String {
         let prefix = includeTimestamp
-            ? "\(isoFormatter.string(from: entry.timestamp)) "
+            ? "\(makeCRIFormatter().string(from: entry.timestamp)) "
             : ""
         return "\(prefix)\(entry.body)\n"
     }
