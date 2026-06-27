@@ -16,6 +16,10 @@
 
 name: Release
 
+permissions:
+  contents: write
+  packages: read
+
 on:
   push:
     tags:
