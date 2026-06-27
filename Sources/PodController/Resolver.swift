@@ -701,31 +701,53 @@ public struct Resolver: Sendable {
         // binaryData is stored as a base64-encoded string
         let binaryData = cm.binaryData ?? [:]
 
+        // kubelet-style layout: write real data into ..data/, then create per-key symlinks.
+        let dataDir = "\(dir)/..data"
+        try FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+
         if let items, !items.isEmpty {
             for item in items {
-                let dest = "\(dir)/\(item.path)"
-                let destDir = (dest as NSString).deletingLastPathComponent
-                try FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true)
+                // Write actual content into ..data/<key>
+                let dataDest = "\(dataDir)/\(item.key)"
                 if let value = data[item.key] {
-                    try value.write(toFile: dest, atomically: true, encoding: .utf8)
+                    try value.write(toFile: dataDest, atomically: true, encoding: .utf8)
                 } else if let b64 = binaryData[item.key],
                           let decoded = Data(base64Encoded: b64) {
-                    try decoded.write(to: URL(fileURLWithPath: dest), options: .atomic)
+                    try decoded.write(to: URL(fileURLWithPath: dataDest), options: .atomic)
                 }
-                try setFilePermissions(path: dest, mode: item.mode ?? 0o644, readOnly: true)
+                try setFilePermissions(path: dataDest, mode: item.mode ?? 0o644, readOnly: true)
+
+                // Create symlink at item.path → <prefix>..data/<key>
+                // Depth = number of "/" in item.path; each directory component requires one "../" to escape.
+                let linkPath = "\(dir)/\(item.path)"
+                let linkDir = (linkPath as NSString).deletingLastPathComponent
+                try FileManager.default.createDirectory(atPath: linkDir, withIntermediateDirectories: true)
+                let depth = item.path.filter { $0 == "/" }.count
+                let prefix = String(repeating: "../", count: depth)
+                let target = "\(prefix)..data/\(item.key)"
+                try? FileManager.default.removeItem(atPath: linkPath)
+                try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: target)
             }
         } else {
             for (key, value) in data {
-                let dest = "\(dir)/\(key)"
-                try value.write(toFile: dest, atomically: true, encoding: .utf8)
-                try setFilePermissions(path: dest, mode: 0o644, readOnly: true)
+                // Write into ..data/<key>
+                let dataDest = "\(dataDir)/\(key)"
+                try value.write(toFile: dataDest, atomically: true, encoding: .utf8)
+                try setFilePermissions(path: dataDest, mode: 0o644, readOnly: true)
+                // Symlink <dir>/<key> → ..data/<key>
+                let linkPath = "\(dir)/\(key)"
+                try? FileManager.default.removeItem(atPath: linkPath)
+                try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: "..data/\(key)")
             }
             for (key, b64) in binaryData {
-                let dest = "\(dir)/\(key)"
+                let dataDest = "\(dataDir)/\(key)"
                 if let decoded = Data(base64Encoded: b64) {
-                    try decoded.write(to: URL(fileURLWithPath: dest), options: .atomic)
+                    try decoded.write(to: URL(fileURLWithPath: dataDest), options: .atomic)
                 }
-                try setFilePermissions(path: dest, mode: 0o644, readOnly: true)
+                try setFilePermissions(path: dataDest, mode: 0o644, readOnly: true)
+                let linkPath = "\(dir)/\(key)"
+                try? FileManager.default.removeItem(atPath: linkPath)
+                try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: "..data/\(key)")
             }
         }
     }
