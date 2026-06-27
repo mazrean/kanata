@@ -147,6 +147,10 @@ actor ProbeRunner {
     /// Whether the startup probe has passed. Liveness/readiness are suppressed until it does.
     private var startupPassed: Bool
 
+    /// Whether a readiness probe is configured. Used to synthesize readiness=true on startup success
+    /// when no readiness probe exists (otherwise the container would never become Ready).
+    private var hasReadinessProbe: Bool = false
+
     /// Handles of currently running Tasks. Stopped via cancel().
     private var tasks: [Task<Void, Never>] = []
 
@@ -177,6 +181,8 @@ actor ProbeRunner {
         liveness: (spec: ProbeSpec, config: ProbeConfig)? = nil,
         readiness: (spec: ProbeSpec, config: ProbeConfig)? = nil
     ) {
+        self.hasReadinessProbe = (readiness != nil)
+
         if startup != nil {
             startupPassed = false
         }
@@ -242,6 +248,8 @@ actor ProbeRunner {
 
                 if state.successCount >= config.successThreshold {
                     await handleSuccess(type: type, state: &state, config: config)
+                    // Startup probe only needs to succeed once; exit the loop so it stops running.
+                    if type == .startup { return }
                 }
             } else {
                 state.successCount = 0
@@ -272,6 +280,9 @@ actor ProbeRunner {
             logger.info("probe: startup passed",
                         metadata: ["pod": .string(podUID), "container": .string(containerName)])
             startupPassed = true
+            // If no readiness probe is configured, synthesize readiness=true now so the container
+            // becomes Ready after startup succeeds (otherwise it would stay NotReady forever).
+            if !hasReadinessProbe { await readinessCallback(true) }
             // Reset count after startup succeeds (no need to re-check)
             state.successCount = 0
 
@@ -348,7 +359,12 @@ actor ProbeRunner {
 
     // MARK: - exec probe
 
-    private func executeExecProbe(command: [String], timeoutSeconds: Int) async -> Bool {
+    /// Single-shot exec probe attempt.
+    /// Returns:
+    ///   - `.some(true)`  — exit code 0
+    ///   - `.some(false)` — non-zero exit code, or timeout (definitive failure)
+    ///   - `nil`          — stream closed before an exit code arrived (inconclusive; not a definitive failure)
+    private func executeExecProbeOnce(command: [String], timeoutSeconds: Int) async -> Bool? {
         let params = ExecParams(
             containerName: containerName,
             command: command,
@@ -372,26 +388,49 @@ actor ProbeRunner {
             return false
         }
 
-        // Wait for the exit code with a timeout
-        let result = await withTaskGroup(of: Bool.self) { group in
+        // Wait for the exit code with a timeout.
+        // The task group element type is Bool? so the stream-close path can return nil.
+        let result = await withTaskGroup(of: Bool?.self) { group in
             group.addTask {
                 for await event in session.serverEvents {
                     if case .exitCode(let code) = event {
                         return code == 0
                     }
                 }
-                return false
+                // Stream closed without delivering an exit code — inconclusive.
+                return nil
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(timeoutSeconds))
-                return false
+                // Timeout is a definitive failure (false), not inconclusive.
+                return .some(false)
             }
-            let r = await group.next() ?? false
+            // group.next() returns Bool?? here; ?? nil collapses the outer Optional.
+            let r = await group.next() ?? nil
             group.cancelAll()
             await session.cancel()
             return r
         }
         return result
+    }
+
+    /// Exec probe with one retry on inconclusive stream-close.
+    /// Returns true on double-nil (two consecutive stream-closes) to avoid false-negative kills.
+    private func executeExecProbe(command: [String], timeoutSeconds: Int) async -> Bool {
+        if let result = await executeExecProbeOnce(command: command, timeoutSeconds: timeoutSeconds) {
+            return result
+        }
+        // First attempt was inconclusive (stream closed before exit code). Retry once.
+        logger.debug("probe exec: stream closed without exit code, retrying",
+                     metadata: ["pod": .string(podUID), "container": .string(containerName)])
+        if let result = await executeExecProbeOnce(command: command, timeoutSeconds: timeoutSeconds) {
+            return result
+        }
+        // Double-nil: both attempts were inconclusive. Treat as success to avoid a false-negative
+        // restart (a transient exec channel issue should not kill a healthy container).
+        logger.debug("probe exec: double inconclusive, treating as success to avoid false-negative kill",
+                     metadata: ["pod": .string(podUID), "container": .string(containerName)])
+        return true
     }
 
     // MARK: - httpGet / tcpSocket probe command generation (M15: direct kanata-probe execve)
