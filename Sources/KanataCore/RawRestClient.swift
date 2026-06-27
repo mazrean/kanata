@@ -157,10 +157,10 @@ public final class KubernetesRawRestClient: RawRestClient {
 
     private func authorizationHeaderValue() -> String? {
         switch authentication {
-        case .basicAuth(username: let u, password: let p):
-            return HTTPClient.Authorization.basic(username: u, password: p).headerValue
-        case .bearer(token: let t):
-            return HTTPClient.Authorization.bearer(tokens: t).headerValue
+        case .basicAuth(username: let username, password: let password):
+            return HTTPClient.Authorization.basic(username: username, password: password).headerValue
+        case .bearer(token: let token):
+            return HTTPClient.Authorization.bearer(tokens: token).headerValue
         case .tokenFile(source: let src):
             guard let token = src.token() else { return nil }
             return HTTPClient.Authorization.bearer(tokens: token).headerValue

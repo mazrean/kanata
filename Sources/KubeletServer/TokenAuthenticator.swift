@@ -97,8 +97,8 @@ public actor KubeTokenReviewer: TokenReviewer {
 
     // MARK: - Private
 
-    private func sha256Hex(_ s: String) -> String {
-        let data = Data(s.utf8)
+    private func sha256Hex(_ string: String) -> String {
+        let data = Data(string.utf8)
         let digest = SHA256.hash(data: data)
         return digest.map { String(format: "%02x", $0) }.joined()
     }
@@ -111,7 +111,7 @@ public actor KubeTokenReviewer: TokenReviewer {
             "kind": "TokenReview",
             "spec": [
                 "token": token
-            ] as [String: Any],
+            ] as [String: Any]
         ]
 
         let bodyData: Data
@@ -136,7 +136,7 @@ public actor KubeTokenReviewer: TokenReviewer {
                 "TokenReviewer: API returned non-2xx",
                 metadata: [
                     "statusCode": .stringConvertible(response.statusCode),
-                    "body": .string(bodyStr),
+                    "body": .string(bodyStr)
                 ]
             )
             return TokenReviewResult(authenticated: false, username: nil)
@@ -176,7 +176,7 @@ public actor KubeTokenReviewer: TokenReviewer {
             metadata: [
                 "authenticated": .stringConvertible(authenticated),
                 "username": .string(username ?? "(none)"),
-                "groups": .string(groups.joined(separator: ",")),
+                "groups": .string(groups.joined(separator: ","))
             ]
         )
 

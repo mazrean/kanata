@@ -124,7 +124,7 @@ struct ProbeState {
     var successCount: Int = 0
     var failureCount: Int = 0
     /// Most recent success/failure. nil means not yet executed.
-    var lastSuccess: Bool? = nil
+    var lastSuccess: Bool?
 }
 
 // MARK: - ProbeRunner
@@ -192,32 +192,32 @@ actor ProbeRunner {
             startupPassed = false
         }
 
-        if let s = startup {
-            let t: Task<Void, Never> = Task { [weak self] in
+        if let startupProbe = startup {
+            let startupTask: Task<Void, Never> = Task { [weak self] in
                 guard let self else { return }
-                await self.runLoop(type: .startup, spec: s.spec, config: s.config)
+                await self.runLoop(type: .startup, spec: startupProbe.spec, config: startupProbe.config)
             }
-            tasks.append(t)
+            tasks.append(startupTask)
         }
-        if let l = liveness {
-            let t: Task<Void, Never> = Task { [weak self] in
+        if let livenessProbe = liveness {
+            let livenessTask: Task<Void, Never> = Task { [weak self] in
                 guard let self else { return }
-                await self.runLoop(type: .liveness, spec: l.spec, config: l.config)
+                await self.runLoop(type: .liveness, spec: livenessProbe.spec, config: livenessProbe.config)
             }
-            tasks.append(t)
+            tasks.append(livenessTask)
         }
-        if let r = readiness {
-            let t: Task<Void, Never> = Task { [weak self] in
+        if let readinessProbe = readiness {
+            let readinessTask: Task<Void, Never> = Task { [weak self] in
                 guard let self else { return }
-                await self.runLoop(type: .readiness, spec: r.spec, config: r.config)
+                await self.runLoop(type: .readiness, spec: readinessProbe.spec, config: readinessProbe.config)
             }
-            tasks.append(t)
+            tasks.append(readinessTask)
         }
     }
 
     /// Stops all probes.
     func stop() {
-        for t in tasks { t.cancel() }
+        for task in tasks { task.cancel() }
         tasks.removeAll()
     }
 
@@ -251,7 +251,7 @@ actor ProbeRunner {
                     "probe success",
                     metadata: [
                         "pod": .string(podUID), "container": .string(containerName),
-                        "type": .string("\(type)"), "successCount": .stringConvertible(state.successCount),
+                        "type": .string("\(type)"), "successCount": .stringConvertible(state.successCount)
                     ])
 
                 if state.successCount >= config.successThreshold {
@@ -268,7 +268,7 @@ actor ProbeRunner {
                     "probe failure",
                     metadata: [
                         "pod": .string(podUID), "container": .string(containerName),
-                        "type": .string("\(type)"), "failureCount": .stringConvertible(state.failureCount),
+                        "type": .string("\(type)"), "failureCount": .stringConvertible(state.failureCount)
                     ])
 
                 if state.failureCount >= config.failureThreshold {
@@ -318,7 +318,7 @@ actor ProbeRunner {
                 "probe: startup failed (failureThreshold reached), triggering restart",
                 metadata: [
                     "pod": .string(podUID), "container": .string(containerName),
-                    "failureThreshold": .stringConvertible(config.failureThreshold),
+                    "failureThreshold": .stringConvertible(config.failureThreshold)
                 ])
             // M4: Emit Unhealthy event for startup probe failure
             await eventCallback(
@@ -335,7 +335,7 @@ actor ProbeRunner {
                 "probe: liveness failed (failureThreshold reached), triggering restart",
                 metadata: [
                     "pod": .string(podUID), "container": .string(containerName),
-                    "failureThreshold": .stringConvertible(config.failureThreshold),
+                    "failureThreshold": .stringConvertible(config.failureThreshold)
                 ])
             // M4: Emit Unhealthy event for liveness probe failure
             await eventCallback(
@@ -352,7 +352,7 @@ actor ProbeRunner {
                 "probe: readiness not ready",
                 metadata: [
                     "pod": .string(podUID), "container": .string(containerName),
-                    "failureThreshold": .stringConvertible(config.failureThreshold),
+                    "failureThreshold": .stringConvertible(config.failureThreshold)
                 ])
             // M4: Emit Unhealthy event for readiness probe failure
             await eventCallback(
@@ -410,7 +410,7 @@ actor ProbeRunner {
                 "probe exec: startExec error",
                 metadata: [
                     "pod": .string(podUID), "container": .string(containerName),
-                    "error": .string("\(error)"),
+                    "error": .string("\(error)")
                 ])
             return false
         }
@@ -439,10 +439,10 @@ actor ProbeRunner {
                 return .some(false)
             }
             // group.next() returns Bool?? here; ?? nil collapses the outer Optional.
-            let r = await group.next() ?? nil
+            let result = await group.next() ?? nil
             group.cancelAll()
             await session.cancel()
-            return r
+            return result
         }
         return result
     }
@@ -540,20 +540,17 @@ actor PodProbeController {
             var readinessDef: (ProbeSpec, ProbeConfig)?
 
             if let probe = container.startupProbe,
-                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger)
-            {
+                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
                 startupDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }
             if let probe = container.livenessProbe,
-                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger)
-            {
+                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
                 livenessDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }
             if let probe = container.readinessProbe,
-                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger)
-            {
+                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
                 readinessDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }

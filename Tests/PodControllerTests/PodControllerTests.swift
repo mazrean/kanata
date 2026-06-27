@@ -132,11 +132,11 @@ final class FakeConfigMapClient: K8sConfigMapClient, @unchecked Sendable {
 final class FakeSecretClient: K8sSecretClient, @unchecked Sendable {
     var store: [String: core.v1.Secret] = [:]
     func getSecret(namespace: String, name: String) async throws -> core.v1.Secret {
-        guard let s = store[name] else {
+        guard let secret = store[name] else {
             throw SwiftkubeClientError.statusError(
                 meta.v1.Status(code: 404, reason: "NotFound", status: "Failure"))
         }
-        return s
+        return secret
     }
 }
 
@@ -194,7 +194,7 @@ struct NoopRawRestClient: RawRestClient {
 
 final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
     var putCount = 0
-    var lastPodStatusPutBody: Data? = nil
+    var lastPodStatusPutBody: Data?
     var podStatusPutConflictsRemaining = 0
 
     /// Event bodies sent via POST
@@ -358,7 +358,7 @@ struct PodControllerTests {
         )
 
         // Run start() in a separate task and cancel after condition is met
-        let t = Task {
+        let task = Task {
             try await controller.start()
         }
         // Poll until the informer relists and processes the added event (max 10 s: tolerates high load during parallel test execution)
@@ -367,8 +367,8 @@ struct PodControllerTests {
             if runtime.startedPods.contains("pod-uid-1") { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         #expect(runtime.startedPods.contains("pod-uid-1"))
     }
@@ -392,7 +392,7 @@ struct PodControllerTests {
             podRuntime: runtime
         )
 
-        let t = Task {
+        let task = Task {
             try await controller.start()
         }
         // Poll until stopPod is called (max 10 s: tolerates high load during parallel test execution)
@@ -401,8 +401,8 @@ struct PodControllerTests {
             if runtime.stoppedPods.contains("pod-del-uid") { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         #expect(runtime.stoppedPods.contains("pod-del-uid"))
     }
@@ -428,7 +428,7 @@ struct PodControllerTests {
             podRuntime: runtime
         )
 
-        let t = Task {
+        let task = Task {
             try await controller.start()
         }
         // Wait for relist to finish before injecting modified event (max 5 s: tolerates high load during parallel test execution)
@@ -437,8 +437,8 @@ struct PodControllerTests {
         podClient.injectPod(modifiedPod)
         podClient.yieldWatchEvent(.modified(modifiedPod))
         try await Task.sleep(for: .seconds(2))
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         // Already Running, so startPod should not be called
         #expect(!runtime.startedPods.contains("run-uid"))
@@ -462,7 +462,7 @@ struct PodControllerTests {
             podRuntime: runtime
         )
 
-        let t = Task {
+        let task = Task {
             try await controller.start()
         }
         // Poll until status PUT is issued (max 10 s: tolerates high load during parallel test execution)
@@ -471,8 +471,8 @@ struct PodControllerTests {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         // PodRuntime.startPod should have been called and status PUT should have been issued
         if runtime.startedPods.contains("status-uid") {
@@ -500,7 +500,7 @@ struct PodControllerTests {
             podRuntime: runtime
         )
 
-        let t = Task {
+        let task = Task {
             try await controller.start()
         }
         // Poll until 3 PUTs complete (2 x 409 + 1 success) (max 10 s: tolerates high load during parallel test execution)
@@ -509,8 +509,8 @@ struct PodControllerTests {
             if rawClient.putCount >= 3 { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         // PUT should be called 3 times (2 x 409 + 1 success)
         if runtime.startedPods.contains("conflict-uid") {
@@ -549,7 +549,7 @@ struct PodControllerTests {
             podRuntime: runtime
         )
 
-        let t = Task {
+        let task = Task {
             try await controller.start()
         }
         // Poll until Failed status PUT is issued (max 10 s: tolerates high load during parallel test execution)
@@ -558,8 +558,8 @@ struct PodControllerTests {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         // Pod should not be started
         #expect(!runtime.startedPods.contains("bad-uid"))
@@ -682,7 +682,7 @@ struct PodControllerTests {
             podRuntime: runtime
         )
 
-        let t = Task {
+        let task = Task {
             try await controller.start()
         }
         // Poll until both Pods are started (max 10 s: tolerates high load during parallel test execution)
@@ -691,8 +691,8 @@ struct PodControllerTests {
             if runtime.startedPods.contains("pod-a") && runtime.startedPods.contains("pod-b") { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         // Both Pods should be started
         #expect(runtime.startedPods.contains("pod-a"))
@@ -975,7 +975,7 @@ struct PodLogIndexTests {
 
         // Wait until relist completes and cache is populated (max 30 s: tolerates high load from parallel PKI generation)
         let deadline = ContinuousClock().now + .seconds(30)
-        var resolved: String? = nil
+        var resolved: String?
         while ContinuousClock().now < deadline {
             resolved = await controller.podUID(namespace: "default", name: "my-pod")
             if resolved != nil { break }
@@ -1004,7 +1004,7 @@ struct PodLogIndexTests {
 
         // Wait for relist to complete (max 30 s: tolerates high load from parallel PKI generation)
         let deadline = ContinuousClock().now + .seconds(30)
-        var knownUID: String? = nil
+        var knownUID: String?
         while ContinuousClock().now < deadline {
             knownUID = await controller.podUID(namespace: "default", name: "my-pod")
             if knownUID != nil { break }
@@ -1049,7 +1049,7 @@ struct PodLogIndexTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
 
         // Poll until stopPod is called (max 10 s: tolerates high load during parallel test execution)
         let gracePollDeadline = ContinuousClock().now + .seconds(30)
@@ -1057,8 +1057,8 @@ struct PodLogIndexTests {
             if runtime.stoppedPods.contains("grace-uid") { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         // Verify that stopPod was called with gracePeriod=45s
         #expect(runtime.stoppedPods.contains("grace-uid"))
@@ -1087,7 +1087,7 @@ struct PodLogIndexTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
 
         // Poll until stopPod is called (max 10 s: tolerates high load during parallel test execution)
         let gracePollDeadline = ContinuousClock().now + .seconds(30)
@@ -1095,8 +1095,8 @@ struct PodLogIndexTests {
             if runtime.stoppedPods.contains("grace-default-uid") { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         #expect(runtime.stoppedPods.contains("grace-default-uid"))
         let gracePeriod = runtime.stoppedGracePeriods["grace-default-uid"]
@@ -1142,15 +1142,15 @@ struct PodStatusPutLabelsTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         // Poll until status PUT is issued (max 10 s: tolerates high load during parallel test execution)
         let labelsPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < labelsPollDeadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         // Status PUT should have been issued
         let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
@@ -1192,15 +1192,15 @@ struct PodStatusPutLabelsTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         // Poll until status PUT is issued (max 10 s: tolerates high load during parallel test execution)
         let annotationsPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < annotationsPollDeadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -1228,15 +1228,15 @@ struct PodStatusPutLabelsTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         // Poll until status PUT is issued (max 10 s: tolerates high load during parallel test execution)
         let noLabelsPollDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < noLabelsPollDeadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -1437,15 +1437,15 @@ struct PodStatusReportingTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         // Wait until the pod is stopped (stopPod called by reconcile)
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if runtime.stoppedPods.contains("job-pod-uid") { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         // stopPod must have been called
         #expect(
@@ -1478,7 +1478,7 @@ struct PodStatusReportingTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if runtime.stoppedPods.contains("standalone-uid") { break }
@@ -1486,8 +1486,8 @@ struct PodStatusReportingTests {
         }
         // Allow a short window for deletePod to be called after stopPod
         try await Task.sleep(for: .milliseconds(200))
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         #expect(runtime.stoppedPods.contains("standalone-uid"))
         #expect(
@@ -1542,14 +1542,14 @@ struct PodStatusReportingTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -1611,14 +1611,14 @@ struct PodStatusReportingTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -1656,7 +1656,7 @@ struct PodStatusReportingTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         // Wait for reconcile to run (status PUT should be issued for the Failed state)
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
@@ -1665,8 +1665,8 @@ struct PodStatusReportingTests {
         }
         // Allow brief window for event posts to arrive
         try await Task.sleep(for: .milliseconds(200))
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         // "Pulled" event must NOT be posted (startPod failed — images were not pulled)
         let eventBodies = rawClient.postedEventBodies
@@ -1716,14 +1716,14 @@ struct PodStatusReportingTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -1784,14 +1784,14 @@ struct PodStatusReportingTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -1849,14 +1849,14 @@ struct PodStatusReportingTests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -1895,14 +1895,14 @@ struct PodControllerQATests {
             rawRestClient: NoopRawRestClient(),
             podRuntime: runtime
         )
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if podClient.deletedPodNames.contains("vm-stopped-pod") { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         #expect(
             podClient.deletedPodNames.contains("vm-stopped-pod"),
@@ -1945,11 +1945,11 @@ struct PodControllerQATests {
             rawRestClient: NoopRawRestClient(),
             podRuntime: runtime
         )
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         // Give the controller enough time to reconcile.
         try await Task.sleep(for: .seconds(3))
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         #expect(
             !podClient.deletedPodNames.contains("job-term-pod"),
@@ -1990,14 +1990,14 @@ struct PodControllerQATests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -2058,7 +2058,7 @@ struct PodControllerQATests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
 
         // Wait for the initial startPod + first status PUTs (at least one PUT must have occurred,
         // which means postStartGeneration[uid] has been set).
@@ -2097,8 +2097,8 @@ struct PodControllerQATests {
             if rawClient.putCount > prevPutCount { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody, "no status PUT after re-reconcile")
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -2151,14 +2151,14 @@ struct PodControllerQATests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -2199,11 +2199,11 @@ struct PodControllerQATests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         // Give enough time for reconcile to run.
         try await Task.sleep(for: .seconds(3))
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         #expect(
             !runtime.startedPods.contains(uid),
@@ -2268,14 +2268,14 @@ struct PodControllerQATests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -2333,14 +2333,14 @@ struct PodControllerQATests {
             podRuntime: runtime
         )
 
-        let t = Task { try await controller.start() }
+        let task = Task { try await controller.start() }
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        t.cancel()
-        _ = try? await t.value
+        task.cancel()
+        _ = try? await task.value
 
         let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])

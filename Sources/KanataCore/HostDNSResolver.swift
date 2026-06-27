@@ -151,11 +151,9 @@ public func filterUpstreamDNS(
     }
 
     // Append public fallbacks, deduped
-    for fallback in ["1.1.1.1", "8.8.8.8"] {
-        if !seen.contains(fallback) {
-            seen.insert(fallback)
-            result.append(fallback)
-        }
+    for fallback in ["1.1.1.1", "8.8.8.8"] where !seen.contains(fallback) {
+        seen.insert(fallback)
+        result.append(fallback)
     }
 
     return result
@@ -196,7 +194,7 @@ private func addressInSubnet(_ address: String, subnet: String) -> Bool {
     guard addrOctets.count >= octetsToCompare else {
         return false
     }
-    for i in 0..<octetsToCompare where baseOctets[i] != addrOctets[i] {
+    for octetIdx in 0..<octetsToCompare where baseOctets[octetIdx] != addrOctets[octetIdx] {
         return false
     }
     return true

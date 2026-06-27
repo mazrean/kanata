@@ -59,29 +59,29 @@ final class ScriptedRawRestClient: RawRestClient, @unchecked Sendable {
 
     func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
         switch next() {
-        case .response(let r): return r
-        case .failure(let e): throw e
+        case .response(let response): return response
+        case .failure(let error): throw error
         }
     }
 
     func put(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
         switch next() {
-        case .response(let r): return r
-        case .failure(let e): throw e
+        case .response(let response): return response
+        case .failure(let error): throw error
         }
     }
 
     func post(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
         switch next() {
-        case .response(let r): return r
-        case .failure(let e): throw e
+        case .response(let response): return response
+        case .failure(let error): throw error
         }
     }
 
     func patch(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
         switch next() {
-        case .response(let r): return r
-        case .failure(let e): throw e
+        case .response(let response): return response
+        case .failure(let error): throw error
         }
     }
 }
@@ -188,7 +188,7 @@ struct ControlPlaneHealthClientListPodsTests {
     // MARK: Fixtures
 
     /// kube-system pods response containing 2 Running+Ready CP component pods.
-    private static let runningReadyPodsJSON = """
+    private static let runningReadyPodsJSON = Data("""
         {
             "apiVersion": "v1",
             "kind": "PodList",
@@ -232,10 +232,10 @@ struct ControlPlaneHealthClientListPodsTests {
                 }
             ]
         }
-        """.data(using: .utf8)!
+        """.utf8)
 
     /// Response containing a Pending Pod (unscheduled / container not started).
-    private static let pendingPodJSON = """
+    private static let pendingPodJSON = Data("""
         {
             "apiVersion": "v1",
             "kind": "PodList",
@@ -251,19 +251,19 @@ struct ControlPlaneHealthClientListPodsTests {
                 }
             ]
         }
-        """.data(using: .utf8)!
+        """.utf8)
 
     /// Response with no pods (empty items array).
-    private static let emptyPodsJSON = """
+    private static let emptyPodsJSON = Data("""
         {
             "apiVersion": "v1",
             "kind": "PodList",
             "items": []
         }
-        """.data(using: .utf8)!
+        """.utf8)
 
     /// Response where a pod has multiple containers but some are not Ready.
-    private static let partiallyReadyJSON = """
+    private static let partiallyReadyJSON = Data("""
         {
             "apiVersion": "v1",
             "kind": "PodList",
@@ -286,7 +286,7 @@ struct ControlPlaneHealthClientListPodsTests {
                 }
             ]
         }
-        """.data(using: .utf8)!
+        """.utf8)
 
     // MARK: Tests
 
@@ -366,7 +366,7 @@ struct ControlPlaneHealthClientListPodsTests {
     @Test("503 response → throws ControlPlaneHealthError.podListFailed")
     func nonOKStatusThrows() async {
         let client = ScriptedRawRestClient(
-            fixed: RawRestResponse(statusCode: 503, body: "Service Unavailable".data(using: .utf8))
+            fixed: RawRestResponse(statusCode: 503, body: Data("Service Unavailable".utf8))
         )
         let healthClient = ControlPlaneHealthClient(client: client, logger: logger)
 
@@ -432,7 +432,7 @@ struct ControlPlaneHealthClientGetPodTests {
     private let logger = Logger(label: "test.health.getpod")
 
     /// JSON for a single Running+Ready pod.
-    private static let readyPodJSON = """
+    private static let readyPodJSON = Data("""
         {
             "metadata": {"name": "etcd-kanata-test", "namespace": "kube-system"},
             "status": {
@@ -441,17 +441,17 @@ struct ControlPlaneHealthClientGetPodTests {
                 "containerStatuses": [{"ready": true}]
             }
         }
-        """.data(using: .utf8)!
+        """.utf8)
 
     /// JSON for a single Pending pod.
-    private static let pendingPodJSON = """
+    private static let pendingPodJSON = Data("""
         {
             "metadata": {"name": "kube-scheduler-kanata-test", "namespace": "kube-system"},
             "status": {
                 "phase": "Pending"
             }
         }
-        """.data(using: .utf8)!
+        """.utf8)
 
     @Test("2xx + Ready single pod → returns PodReadinessInfo(isReady=true)")
     func twoXXReadyPodReturnsInfo() async throws {
@@ -496,7 +496,7 @@ struct ControlPlaneHealthClientGetPodTests {
     @Test("503 → throws ControlPlaneHealthError.getPodFailed")
     func serverErrorThrows() async {
         let client = ScriptedRawRestClient(
-            fixed: RawRestResponse(statusCode: 503, body: "Service Unavailable".data(using: .utf8))
+            fixed: RawRestResponse(statusCode: 503, body: Data("Service Unavailable".utf8))
         )
         let healthClient = ControlPlaneHealthClient(client: client, logger: logger)
 

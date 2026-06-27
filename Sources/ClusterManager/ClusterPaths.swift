@@ -192,7 +192,9 @@ public struct ClusterPaths: Sendable {
             )
         }
         let pattern = "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
-        let regex = try! NSRegularExpression(pattern: pattern)
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            throw ClusterNameError(description: "internal error: could not compile cluster name validation regex")
+        }
         let range = NSRange(name.startIndex..., in: name)
         guard regex.firstMatch(in: name, range: range) != nil else {
             throw ClusterNameError(

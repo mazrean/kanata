@@ -17,7 +17,7 @@ final class MockRawRestClient: RawRestClient, @unchecked Sendable {
     private let lock = NSLock()
     private(set) var calls: [Call] = []
     var stubbedResponse: RawRestResponse = RawRestResponse(statusCode: 200, body: nil)
-    var stubbedError: Error? = nil
+    var stubbedError: Error?
 
     func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
         try record(Call(method: "GET", path: path, body: nil, headers: headers))
@@ -62,7 +62,7 @@ struct RawRestClientTests {
     @Test("MockRawRestClient records PUT call with body")
     func mockRecordsPut() async throws {
         let client = MockRawRestClient()
-        let body = #"{"status":"ok"}"#.data(using: .utf8)!
+        let body = Data(#"{"status":"ok"}"#.utf8)
         client.stubbedResponse = RawRestResponse(statusCode: 200, body: body)
         let resp = try await client.put(path: "/api/v1/nodes/n1/status", body: body)
         #expect(resp.statusCode == 200)
@@ -74,7 +74,7 @@ struct RawRestClientTests {
     @Test("MockRawRestClient records POST call")
     func mockRecordsPost() async throws {
         let client = MockRawRestClient()
-        let body = #"{"kind":"Lease"}"#.data(using: .utf8)!
+        let body = Data(#"{"kind":"Lease"}"#.utf8)
         _ = try await client.post(path: "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases", body: body)
         #expect(client.calls.count == 1)
         #expect(client.calls[0].method == "POST")
@@ -83,7 +83,7 @@ struct RawRestClientTests {
     @Test("MockRawRestClient records PATCH call")
     func mockRecordsPatch() async throws {
         let client = MockRawRestClient()
-        let body = #"{"metadata":{"labels":{"x":"y"}}}"#.data(using: .utf8)!
+        let body = Data(#"{"metadata":{"labels":{"x":"y"}}}"#.utf8)
         _ = try await client.patch(path: "/api/v1/nodes/n1", body: body)
         #expect(client.calls.count == 1)
         #expect(client.calls[0].method == "PATCH")
@@ -116,15 +116,15 @@ struct RawRestClientTests {
 
     @Test("RawRestResponse exposes statusCode and body")
     func responseFields() {
-        let body = "hello".data(using: .utf8)
-        let r = RawRestResponse(statusCode: 404, body: body)
-        #expect(r.statusCode == 404)
-        #expect(r.body == body)
+        let body = Data("hello".utf8)
+        let response = RawRestResponse(statusCode: 404, body: body)
+        #expect(response.statusCode == 404)
+        #expect(response.body == body)
     }
 
     @Test("RawRestResponse body is nil for empty response")
     func emptyBody() {
-        let r = RawRestResponse(statusCode: 204, body: nil)
-        #expect(r.body == nil)
+        let response = RawRestResponse(statusCode: 204, body: nil)
+        #expect(response.body == nil)
     }
 }

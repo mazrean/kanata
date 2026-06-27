@@ -106,7 +106,7 @@ public struct ClusterConfigParser {
             for (index, node) in nodes.enumerated() {
                 // Warn about unknown node keys
                 let knownNodeKeys: Set<String> = [
-                    "role", "labels", "kubeadmConfigPatches", "extraMounts", "extraPortMappings",
+                    "role", "labels", "kubeadmConfigPatches", "extraMounts", "extraPortMappings"
                 ]
                 for key in node.keys where !knownNodeKeys.contains(key) {
                     logger.warning(
@@ -166,8 +166,8 @@ public enum ClusterConfigError: Error, Equatable {
     public static func == (lhs: ClusterConfigError, rhs: ClusterConfigError) -> Bool {
         switch (lhs, rhs) {
         case (.parseFailure, .parseFailure): return true
-        case (.unexpectedKind(let l), .unexpectedKind(let r)): return l == r
-        case (.missingRole(let l), .missingRole(let r)): return l == r
+        case (.unexpectedKind(let lhs), .unexpectedKind(let rhs)): return lhs == rhs
+        case (.missingRole(let lhs), .missingRole(let rhs)): return lhs == rhs
         case (.unknownRole(let lr, let li), .unknownRole(let rr, let ri)):
             return lr == rr && li == ri
         default: return false

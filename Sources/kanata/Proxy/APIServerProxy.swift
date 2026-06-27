@@ -203,15 +203,14 @@ public final class APIServerProxy: Sendable {
         // Capture BOTH the session and the stream together so cleanup uses the exact session
         // that opened the stream — not currentSession(), which may return a different session
         // after a reconnect (stream IDs restart at 1 on reconnect).
-        var stream: MuxStream? = nil
-        var openedSession: MuxSession? = nil
+        var stream: MuxStream?
+        var openedSession: MuxSession?
         for _ in 1...60 {
             if Task.isCancelled { return }
             if let session = await tunnelManager.currentSession(),
-                let s = await session.openStream()
-            {
+                let openedStream = await session.openStream() {
                 openedSession = session
-                stream = s
+                stream = openedStream
                 break
             }
             try? await Task.sleep(for: .seconds(2))
@@ -261,10 +260,10 @@ public final class APIServerProxy: Sendable {
         let src = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: srcQueue)
         src.setEventHandler {
             var buf = [UInt8](repeating: 0, count: 65536)
-            let n = Darwin.read(clientFD, &buf, 65536)
-            if n > 0 {
-                cont.yield(Data(buf[..<n]))
-            } else if n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            let bytesRead = Darwin.read(clientFD, &buf, 65536)
+            if bytesRead > 0 {
+                cont.yield(Data(buf[..<bytesRead]))
+            } else if bytesRead == 0 || (bytesRead < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 cont.finish()
             }
         }
@@ -302,8 +301,7 @@ public final class APIServerProxy: Sendable {
                         if written > 0 {
                             offset += written
                         } else if written < 0
-                            && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
-                        {
+                            && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                             if errno != EINTR {
                                 usleep(1000)  // 1ms backoff on EAGAIN/EWOULDBLOCK
                             }
@@ -355,12 +353,12 @@ actor TunnelManager {
     /// Returns the current live `MuxSession`, or `nil` if the tunnel is down.
     /// Clears the cached session reference if the session has already died.
     func currentSession() async -> MuxSession? {
-        guard let s = session else { return nil }
-        guard await s.isAlive else {
+        guard let currentSession = session else { return nil }
+        guard await currentSession.isAlive else {
             session = nil
             return nil
         }
-        return s
+        return currentSession
     }
 
     /// Continuously maintains the tunnel connection. Call exactly once at startup.
@@ -381,14 +379,14 @@ actor TunnelManager {
             let execSession: any ExecSession
             do {
                 guard
-                    let s = try await execRunner.startExec(
+                    let execSessionResult = try await execRunner.startExec(
                         podUID: podUID,
                         params: ExecParams(
                             containerName: "kube-apiserver",
                             command: [
                                 "/run/kanata/bin/kanata-probe",
                                 "tcp-proxy",
-                                "--upstream", "127.0.0.1:6443",
+                                "--upstream", "127.0.0.1:6443"
                             ],
                             tty: false,
                             stdin: true,
@@ -402,7 +400,7 @@ actor TunnelManager {
                     backoff = min(backoff * 2, maxBackoff)
                     continue
                 }
-                execSession = s
+                execSession = execSessionResult
             } catch {
                 logger.debug(
                     "TunnelManager: startExec failed — retrying in \(backoff)s",

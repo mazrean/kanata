@@ -424,7 +424,7 @@ struct ClusterDescriptorNodesTests {
         let paths = try ClusterPaths(name: "rt", home: "/tmp")
         let nodes: [NodeDescriptor] = [
             NodeDescriptor(name: "rt-host", role: .controlPlane, kubeletPort: 10250, gatewayIP: "192.168.101.5"),
-            NodeDescriptor(name: "rt-worker", role: .worker, kubeletPort: 10251, gatewayIP: "192.168.101.6"),
+            NodeDescriptor(name: "rt-worker", role: .worker, kubeletPort: 10251, gatewayIP: "192.168.101.6")
         ]
         let original = ClusterDescriptor(
             name: "rt",

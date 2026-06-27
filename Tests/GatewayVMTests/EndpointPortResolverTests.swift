@@ -69,7 +69,7 @@ struct EndpointPortResolverTests {
     func namedTargetPortMatchesByName() {
         let slice = makeSlice(ports: [
             (name: "metrics", port: 9090, proto: "TCP"),
-            (name: "http", port: 8080, proto: "TCP"),
+            (name: "http", port: 8080, proto: "TCP")
         ])
         let resolved = EndpointPortResolver.resolve(
             svcPortName: "http",
@@ -87,7 +87,7 @@ struct EndpointPortResolverTests {
         // earlier unnamed 9999.
         let slice = makeSlice(ports: [
             (name: nil, port: 9999, proto: "TCP"),
-            (name: "http", port: 8080, proto: "TCP"),
+            (name: "http", port: 8080, proto: "TCP")
         ])
         let resolved = EndpointPortResolver.resolve(
             svcPortName: "http",

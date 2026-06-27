@@ -196,16 +196,16 @@ struct CreateCluster: AsyncParsableCommand {
                 extraPortMappings: portMappings(at: 0)
             ))
 
-        // worker nodes (nodePortMappings index i, i=1,2,...)
-        for i in 1...max(1, clusterConfig.workerCount) where i <= clusterConfig.workerCount {
-            let workerName = i == 1 ? "\(name)-worker" : "\(name)-worker\(i)"
+        // worker nodes (nodePortMappings index 1,2,...)
+        for index in 1...max(1, clusterConfig.workerCount) where index <= clusterConfig.workerCount {
+            let workerName = index == 1 ? "\(name)-worker" : "\(name)-worker\(index)"
             nodeDescriptors.append(
                 NodeDescriptor(
                     name: workerName,
                     role: .worker,
-                    kubeletPort: resolvedKubeletPort + i,
-                    gatewayIP: "\(subnetPrefix).\(5 + i)",
-                    extraPortMappings: portMappings(at: i)
+                    kubeletPort: resolvedKubeletPort + index,
+                    gatewayIP: "\(subnetPrefix).\(5 + index)",
+                    extraPortMappings: portMappings(at: index)
                 ))
         }
 
@@ -247,7 +247,7 @@ struct CreateCluster: AsyncParsableCommand {
         let fm = FileManager.default
         for dir in [
             paths.stateDir, paths.runDir, paths.pkiDir, paths.staticPodsDir, paths.coreDNSConfigDir,
-            paths.storageDir, paths.etcdDataDir, "\(paths.storageDir)/pv",
+            paths.storageDir, paths.etcdDataDir, "\(paths.storageDir)/pv"
         ] {
             try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
         }
@@ -492,7 +492,7 @@ private func waitForControlPlane(
 
         // Task 1: ControlPlaneReadiness.wait
         group.addTask {
-            let r = await waiter.wait { progress in
+            let readiness = await waiter.wait { progress in
                 switch progress {
                 case .apiserverWaiting(let attempt):
                     // Only print once every 5 attempts (to avoid excessive output)
@@ -515,7 +515,7 @@ private func waitForControlPlane(
                     print("  ✓ kube-dns Service ready")
                 }
             }
-            return (r, nil)
+            return (readiness, nil)
         }
 
         // Task 2: crash-loop monitoring.
@@ -542,7 +542,7 @@ private func waitForControlPlane(
                             "waitForControlPlane: node job hasFailed",
                             metadata: [
                                 "consecutiveFailures": .string("\(consecutiveFailures)"),
-                                "lastExitCode": .string("\(lastObservedExitCode)"),
+                                "lastExitCode": .string("\(lastObservedExitCode)")
                             ]
                         )
                         if consecutiveFailures >= crashLoopThreshold {
@@ -562,18 +562,18 @@ private func waitForControlPlane(
         }
 
         // When either task returns a result first, cancel the other and exit.
-        var readinessResult: ReadinessResult? = nil
+        var readinessResult: ReadinessResult?
         var crashResult: CrashLoopResult = .notDetected
 
         // Receive the first task to complete
         if let first = await group.next() {
-            if let r = first.0 {
+            if let readinessValue = first.0 {
                 // ControlPlaneReadiness completed first → cancel the monitoring task
-                readinessResult = r
+                readinessResult = readinessValue
                 group.cancelAll()
-            } else if let c = first.1 {
+            } else if let crashValue = first.1 {
                 // Monitoring task returned a result first
-                crashResult = c
+                crashResult = crashValue
                 group.cancelAll()
                 // Wait for ControlPlaneReadiness task cleanup (resource release)
                 _ = await group.next()

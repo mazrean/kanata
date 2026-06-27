@@ -70,14 +70,14 @@ public struct KubeletRequestContext: RequestContext, WebSocketRequestContext {
             storeState = "keyNotFound"
         case .some(.none):
             storeState = "certNil"
-        case .some(.some(let c)):
-            storeState = "certPresent(CN=\(c.subjectCN ?? "(nil)"))"
+        case .some(.some(let cert)):
+            storeState = "certPresent(CN=\(cert.subjectCN ?? "(nil)"))"
         }
         Self.instrLogger.info(
             "KubeletRequestContext: peerCertLookup",
             metadata: [
                 "remoteAddr": .string(remoteAddr),
-                "storeState": .string(storeState),
+                "storeState": .string(storeState)
             ]
         )
         self.peerCertificate = result ?? nil

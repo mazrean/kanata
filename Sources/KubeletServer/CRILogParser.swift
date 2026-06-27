@@ -39,9 +39,9 @@ public enum CRILogParser {
     /// Factory that creates a new ISO8601DateFormatter configured for CRI timestamps.
     /// Returns a fresh instance each call to avoid shared mutable state across threads.
     private static func makeCRIFormatter() -> ISO8601DateFormatter {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
     }
 
     /// Parses a single line and returns a `CRILogEntry`. Returns `nil` if the format does not match.
@@ -120,11 +120,11 @@ public struct ContainerLogsQuery: Sendable {
     public func effectiveSinceDate(relativeTo now: Date = Date()) -> Date? {
         var result: Date? = sinceTime
         if let ss = sinceSeconds {
-            let d = now.addingTimeInterval(-ss)
+            let date = now.addingTimeInterval(-ss)
             if let existing = result {
-                result = max(existing, d)
+                result = max(existing, date)
             } else {
-                result = d
+                result = date
             }
         }
         return result
@@ -150,8 +150,8 @@ public enum ContainerLogsFilter {
     /// Applies the `tailLines` filter to an array of CRI entries and returns the last N entries.
     /// Returns the full array if `tailLines` is nil.
     public static func applyTailLines(_ entries: [CRILogEntry], tailLines: Int?) -> ArraySlice<CRILogEntry> {
-        guard let n = tailLines else { return entries[entries.startIndex...] }
-        let start = max(entries.startIndex, entries.endIndex - n)
+        guard let lineCount = tailLines else { return entries[entries.startIndex...] }
+        let start = max(entries.startIndex, entries.endIndex - lineCount)
         return entries[start...]
     }
 

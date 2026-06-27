@@ -34,12 +34,10 @@ private final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
 
 /// Helper that generates a SubjectAccessReview API response JSON.
 private func sarResponse(allowed: Bool) -> Data {
-    let json: [String: Any] = [
-        "apiVersion": "authorization.k8s.io/v1",
-        "kind": "SubjectAccessReview",
-        "status": ["allowed": allowed],
-    ]
-    return try! JSONSerialization.data(withJSONObject: json)
+    let allowedStr = allowed ? "true" : "false"
+    return Data("""
+        {"apiVersion":"authorization.k8s.io/v1","kind":"SubjectAccessReview","status":{"allowed":\(allowedStr)}}
+        """.utf8)
 }
 
 // MARK: - SubjectAccessReviewerTests

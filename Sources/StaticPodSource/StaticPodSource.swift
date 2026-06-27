@@ -131,7 +131,7 @@ public actor StaticPodSource: StaticPodEventSource {
         let (triggerStream, triggerContinuation) = AsyncStream<Void>.makeStream()
 
         let fd = open(manifestDir, O_EVTONLY)
-        var dispatchSource: DispatchSourceFileSystemObject? = nil
+        var dispatchSource: DispatchSourceFileSystemObject?
         if fd >= 0 {
             let src = DispatchSource.makeFileSystemObjectSource(
                 fileDescriptor: fd,
@@ -253,7 +253,7 @@ public actor StaticPodSource: StaticPodEventSource {
                     metadata: [
                         "uid": .string(uid),
                         "name": .string(pod.metadata?.name ?? ""),
-                        "path": .string(fullPath),
+                        "path": .string(fullPath)
                     ])
                 _continuation.yield(.upserted(pod))
 
@@ -294,7 +294,7 @@ public actor StaticPodSource: StaticPodEventSource {
                     "StaticPodSource: mirror pod delete failed (ignored)",
                     metadata: [
                         "name": .string(existingName),
-                        "error": .string("\(error)"),
+                        "error": .string("\(error)")
                     ])
             }
         }
@@ -321,7 +321,7 @@ public actor StaticPodSource: StaticPodEventSource {
                 "StaticPodSource: mirror pod create failed (best-effort, ignored)",
                 metadata: [
                     "name": .string(mirrorName),
-                    "error": .string("\(error)"),
+                    "error": .string("\(error)")
                 ])
         }
     }
@@ -342,7 +342,7 @@ public actor StaticPodSource: StaticPodEventSource {
                 "StaticPodSource: mirror pod delete failed (best-effort, ignored)",
                 metadata: [
                     "name": .string(mirrorName),
-                    "error": .string("\(error)"),
+                    "error": .string("\(error)")
                 ])
         }
     }

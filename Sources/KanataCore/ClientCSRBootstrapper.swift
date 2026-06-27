@@ -141,7 +141,7 @@ private func generateClientCSR(nodeName: String) throws -> (csrPEM: String, keyP
         "req", "-newkey", "rsa:2048",
         "-keyout", keyPath, "-out", csrPath,
         "-nodes",
-        "-subj", "/O=system:nodes/CN=system:node:\(nodeName)",
+        "-subj", "/O=system:nodes/CN=system:node:\(nodeName)"
         // No SAN: client certs authenticate via CN/O and do not require SANs.
     ]
     proc.standardOutput = FileHandle.nullDevice
@@ -173,8 +173,8 @@ func buildClientCSRBody(csrName: String, csrPEM: String) throws -> Data {
         "spec": [
             "request": csrBase64,
             "signerName": "kubernetes.io/kube-apiserver-client-kubelet",
-            "usages": ["digital signature", "client auth"],
-        ] as [String: Any],
+            "usages": ["digital signature", "client auth"]
+        ] as [String: Any]
     ]
     return try JSONSerialization.data(withJSONObject: body)
 }
@@ -200,7 +200,7 @@ private func submitClientCSR(
             "ClientCSRBootstrapper: client CSR submit failed",
             metadata: [
                 "statusCode": .stringConvertible(response.statusCode),
-                "body": .string(String(bodyStr.prefix(500))),
+                "body": .string(String(bodyStr.prefix(500)))
             ]
         )
         throw ClientCSRBootstrapError.submitFailed(statusCode: response.statusCode, body: bodyStr)
@@ -226,8 +226,7 @@ private func pollForClientCertificate(
         let response = try await rawRestClient.get(path: path)
         if (200..<300).contains(response.statusCode),
             let data = response.body,
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        {
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             // Inspect approval/denial conditions and log them.
             if let status = json["status"] as? [String: Any] {
                 if let conditions = status["conditions"] as? [[String: Any]] {
@@ -240,7 +239,7 @@ private func pollForClientCertificate(
                                 "ClientCSRBootstrapper: client CSR was Denied",
                                 metadata: [
                                     "name": .string(csrName),
-                                    "reason": .string(reason),
+                                    "reason": .string(reason)
                                 ]
                             )
                             throw ClientCSRBootstrapError.approvalTimeout(csrName: csrName)
@@ -252,8 +251,7 @@ private func pollForClientCertificate(
                     // Kubernetes base64-encodes the raw PEM, which contains newlines.
                     // Use .ignoreUnknownCharacters to tolerate them.
                     let certData = Data(base64Encoded: certBase64, options: .ignoreUnknownCharacters),
-                    let certPEM = String(data: certData, encoding: .utf8)
-                {
+                    let certPEM = String(data: certData, encoding: .utf8) {
                     return certPEM
                 }
             }
@@ -263,7 +261,7 @@ private func pollForClientCertificate(
             "ClientCSRBootstrapper: waiting for approval",
             metadata: [
                 "name": .string(csrName),
-                "elapsed": .stringConvertible(elapsed),
+                "elapsed": .stringConvertible(elapsed)
             ]
         )
         try await Task.sleep(for: .seconds(2))
@@ -274,7 +272,7 @@ private func pollForClientCertificate(
         "ClientCSRBootstrapper: approval timed out",
         metadata: [
             "name": .string(csrName),
-            "timeoutSeconds": .stringConvertible(approvalTimeoutSeconds),
+            "timeoutSeconds": .stringConvertible(approvalTimeoutSeconds)
         ]
     )
     throw ClientCSRBootstrapError.approvalTimeout(csrName: csrName)

@@ -240,7 +240,7 @@ final class SPDYFrameParser: @unchecked Sendable {
                     metadata: [
                         "error": .string("\(error)"),
                         "frameLen": .stringConvertible(totalLength),
-                        "firstBytes": .string(frameData.prefix(12).map { String(format: "%02x", $0) }.joined()),
+                        "firstBytes": .string(frameData.prefix(12).map { String(format: "%02x", $0) }.joined())
                     ])
             }
         }
@@ -377,9 +377,9 @@ enum SPDYFrameSerializer {
         var frame = Data(count: 8 + payload.count)
         frame[0] = 0x80
         frame[1] = 0x03  // version 3
-        let t = type.rawValue
-        frame[2] = UInt8((t >> 8) & 0xFF)
-        frame[3] = UInt8(t & 0xFF)
+        let typeValue = type.rawValue
+        frame[2] = UInt8((typeValue >> 8) & 0xFF)
+        frame[3] = UInt8(typeValue & 0xFF)
         frame[4] = flags
         let len = UInt32(payload.count)
         frame[5] = UInt8((len >> 16) & 0xFF)
@@ -463,12 +463,12 @@ final class SPDYHeaderCompressor: @unchecked Sendable {
         // num_headers (4 bytes big endian)
         var count = UInt32(headers.count).bigEndian
         data.append(contentsOf: withUnsafeBytes(of: &count) { Array($0) })
-        for (k, v) in headers {
-            let keyBytes = Array(k.utf8)
+        for (key, value) in headers {
+            let keyBytes = Array(key.utf8)
             var keyLen = UInt32(keyBytes.count).bigEndian
             data.append(contentsOf: withUnsafeBytes(of: &keyLen) { Array($0) })
             data.append(contentsOf: keyBytes)
-            let valBytes = Array(v.utf8)
+            let valBytes = Array(value.utf8)
             var valLen = UInt32(valBytes.count).bigEndian
             data.append(contentsOf: withUnsafeBytes(of: &valLen) { Array($0) })
             data.append(contentsOf: valBytes)
@@ -494,26 +494,26 @@ enum SPDYError: Error, Sendable {
 extension DataProtocol {
     fileprivate func readBEUInt16At(offset: Int) -> UInt16 {
         let start = index(startIndex, offsetBy: offset)
-        let a = UInt16(self[start])
-        let b = UInt16(self[index(start, offsetBy: 1)])
-        return (a << 8) | b
+        let high = UInt16(self[start])
+        let low = UInt16(self[index(start, offsetBy: 1)])
+        return (high << 8) | low
     }
 
     fileprivate func readBEUInt24At(offset: Int) -> UInt32 {
         let start = index(startIndex, offsetBy: offset)
-        let a = UInt32(self[start])
-        let b = UInt32(self[index(start, offsetBy: 1)])
-        let c = UInt32(self[index(start, offsetBy: 2)])
-        return (a << 16) | (b << 8) | c
+        let byte0 = UInt32(self[start])
+        let byte1 = UInt32(self[index(start, offsetBy: 1)])
+        let byte2 = UInt32(self[index(start, offsetBy: 2)])
+        return (byte0 << 16) | (byte1 << 8) | byte2
     }
 
     fileprivate func readBEUInt32At(offset: Int) -> UInt32 {
         let start = index(startIndex, offsetBy: offset)
-        let a = UInt32(self[start])
-        let b = UInt32(self[index(start, offsetBy: 1)])
-        let c = UInt32(self[index(start, offsetBy: 2)])
-        let d = UInt32(self[index(start, offsetBy: 3)])
-        return (a << 24) | (b << 16) | (c << 8) | d
+        let byte0 = UInt32(self[start])
+        let byte1 = UInt32(self[index(start, offsetBy: 1)])
+        let byte2 = UInt32(self[index(start, offsetBy: 2)])
+        let byte3 = UInt32(self[index(start, offsetBy: 3)])
+        return (byte0 << 24) | (byte1 << 16) | (byte2 << 8) | byte3
     }
 
     fileprivate func readBEUInt32() -> UInt32 {
@@ -718,5 +718,5 @@ let spdyHeaderDictionary = Data([
     0x68, 0x61, 0x72, 0x73, 0x65, 0x74, 0x3d, 0x69,
     0x73, 0x6f, 0x2d, 0x38, 0x38, 0x35, 0x39, 0x2d,
     0x31, 0x2c, 0x75, 0x74, 0x66, 0x2d, 0x2c, 0x2a,
-    0x2c, 0x65, 0x6e, 0x71, 0x3d, 0x30, 0x2e,
+    0x2c, 0x65, 0x6e, 0x71, 0x3d, 0x30, 0x2e
 ])

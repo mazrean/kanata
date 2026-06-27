@@ -54,22 +54,22 @@ final class FakeLeaseClient: K8sLeaseClient, @unchecked Sendable {
     }
 
     func createLease(namespace: String, _ lease: coordination.v1.Lease) async throws -> coordination.v1.Lease {
-        let k = key(namespace, lease.metadata?.name ?? "")
+        let leaseKey = key(namespace, lease.metadata?.name ?? "")
         var stored = lease
         stored.metadata?.resourceVersion = "1"
-        leases[k] = stored
+        leases[leaseKey] = stored
         return stored
     }
 
     func updateLease(namespace: String, _ lease: coordination.v1.Lease) async throws -> coordination.v1.Lease {
-        let k = key(namespace, lease.metadata?.name ?? "")
-        guard let existing = leases[k] else {
+        let leaseKey = key(namespace, lease.metadata?.name ?? "")
+        guard let existing = leases[leaseKey] else {
             throw SwiftkubeClientError.statusError(makeStatus(code: 404, reason: "NotFound"))
         }
         var stored = lease
         let rv = Int(existing.metadata?.resourceVersion ?? "1") ?? 1
         stored.metadata?.resourceVersion = "\(rv + 1)"
-        leases[k] = stored
+        leases[leaseKey] = stored
         return stored
     }
 
@@ -93,7 +93,7 @@ final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
     }
 
     /// Records the request body of NodeStatus PUT (for regression tests).
-    var lastNodeStatusPutBody: Data? = nil
+    var lastNodeStatusPutBody: Data?
 
     func put(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
         putCount += 1
@@ -281,18 +281,18 @@ struct NodeControllerTests {
             ("DiskPressure", "False"),
             ("PIDPressure", "False"),
             ("NetworkUnavailable", "False"),
-            ("Ready", "True"),
+            ("Ready", "True")
         ]
 
         for req in required {
             let found = conditions.first { ($0["type"] as? String) == req.type }
             #expect(found != nil, "conditions must contain \(req.type)")
-            if let c = found {
+            if let condition = found {
                 #expect(
-                    (c["status"] as? String) == req.status,
+                    (condition["status"] as? String) == req.status,
                     "\(req.type).status == \(req.status)")
-                #expect(c["reason"] != nil, "\(req.type).reason must be present")
-                #expect(c["message"] != nil, "\(req.type).message must be present")
+                #expect(condition["reason"] != nil, "\(req.type).reason must be present")
+                #expect(condition["message"] != nil, "\(req.type).message must be present")
             }
         }
 
@@ -358,7 +358,7 @@ struct NodeControllerTests {
         node.spec = core.v1.NodeSpec(
             taints: [
                 core.v1.Taint(effect: "NoSchedule", key: "virtual-kubelet.io/provider", value: "kanata"),
-                core.v1.Taint(effect: "NoExecute", key: "node.kubernetes.io/not-ready"),
+                core.v1.Taint(effect: "NoExecute", key: "node.kubernetes.io/not-ready")
             ]
         )
         _ = try await nodeClient.createNode(node)

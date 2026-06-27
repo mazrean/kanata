@@ -132,12 +132,12 @@ struct ClusterRegistryTests {
         defer { try? FileManager.default.removeItem(atPath: root) }
 
         let registry = ClusterRegistry(clustersRoot: root)
-        let a = try makeDescriptor(name: "dev", subnet: "192.168.100.0", kubeletPort: 10250)
-        let b = try makeDescriptor(name: "staging", subnet: "192.168.101.0", kubeletPort: 10251)
-        let c = try makeDescriptor(name: "ci", subnet: "192.168.102.0", kubeletPort: 10252)
-        try await registry.add(a)
-        try await registry.add(b)
-        try await registry.add(c)
+        let devDescriptor = try makeDescriptor(name: "dev", subnet: "192.168.100.0", kubeletPort: 10250)
+        let stagingDescriptor = try makeDescriptor(name: "staging", subnet: "192.168.101.0", kubeletPort: 10251)
+        let ciDescriptor = try makeDescriptor(name: "ci", subnet: "192.168.102.0", kubeletPort: 10252)
+        try await registry.add(devDescriptor)
+        try await registry.add(stagingDescriptor)
+        try await registry.add(ciDescriptor)
 
         let all = try await registry.list()
         let names = Set(all.map(\.name))

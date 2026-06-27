@@ -231,8 +231,8 @@ private struct RawPodList: Decodable {
     private enum CodingKeys: String, CodingKey { case items }
 
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        items = try c.decodeIfPresent([RawPod].self, forKey: .items) ?? []
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        items = try container.decodeIfPresent([RawPod].self, forKey: .items) ?? []
     }
 }
 
@@ -266,10 +266,10 @@ private struct RawPodMeta: Decodable {
     private enum CodingKeys: String, CodingKey { case name, annotations }
 
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        name = try c.decode(String.self, forKey: .name)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
         // annotations can be null or absent
-        annotations = try c.decodeIfPresent([String: String].self, forKey: .annotations)
+        annotations = try container.decodeIfPresent([String: String].self, forKey: .annotations)
     }
 }
 
@@ -284,10 +284,10 @@ private struct RawPodStatus: Decodable {
     }
 
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        phase = try c.decodeIfPresent(String.self, forKey: .phase)
-        conditions = try c.decodeIfPresent([RawPodCondition].self, forKey: .conditions)
-        containerStatuses = try c.decodeIfPresent([RawContainerStatus].self, forKey: .containerStatuses)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        phase = try container.decodeIfPresent(String.self, forKey: .phase)
+        conditions = try container.decodeIfPresent([RawPodCondition].self, forKey: .conditions)
+        containerStatuses = try container.decodeIfPresent([RawContainerStatus].self, forKey: .containerStatuses)
     }
 }
 
@@ -304,7 +304,7 @@ private struct RawContainerStatus: Decodable {
     private enum CodingKeys: String, CodingKey { case ready }
 
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        ready = try c.decodeIfPresent(Bool.self, forKey: .ready)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ready = try container.decodeIfPresent(Bool.self, forKey: .ready)
     }
 }

@@ -64,7 +64,7 @@ public actor ProxyReconciler {
     /// nil on first call — always apply.
     /// Even with N fan-out targets, the generated ruleset is identical across all gateways,
     /// so a single cached value is sufficient.
-    private var lastAppliedRuleset: String? = nil
+    private var lastAppliedRuleset: String?
 
     // MARK: - init
 
@@ -131,13 +131,11 @@ public actor ProxyReconciler {
                     }
                 }
             }
-            for await (errMsg, err) in group {
-                if err != nil {
-                    applyFailed = true
-                    logger.error(
-                        "ProxyReconciler: failed to apply nft ruleset to a gateway",
-                        metadata: ["error": .string(errMsg)])
-                }
+            for await (errMsg, err) in group where err != nil {
+                applyFailed = true
+                logger.error(
+                    "ProxyReconciler: failed to apply nft ruleset to a gateway",
+                    metadata: ["error": .string(errMsg)])
             }
         }
 
@@ -147,7 +145,7 @@ public actor ProxyReconciler {
                 "ProxyReconciler: nft ruleset applied to all gateways",
                 metadata: [
                     "gateways": .stringConvertible(gatewayControls.count),
-                    "rules": .stringConvertible(ruleCount),
+                    "rules": .stringConvertible(ruleCount)
                 ])
         }
     }
@@ -243,7 +241,7 @@ public actor ProxyReconciler {
                         "ProxyReconciler: skipping port with unsupported protocol",
                         metadata: [
                             "proto": .string(protoStr),
-                            "port": .stringConvertible(svcPort.port),
+                            "port": .stringConvertible(svcPort.port)
                         ])
                     continue
                 }
@@ -275,8 +273,7 @@ public actor ProxyReconciler {
                 //    daddr is not pinned to a specific gateway IP to preserve the all-gateways-same-ruleset invariant.
                 //    The nodePort range (30000-32767) never conflicts with clusterIP ports.
                 if svcType == "NodePort" || svcType == "LoadBalancer",
-                    let nodePort = svcPort.nodePort, nodePort > 0
-                {
+                    let nodePort = svcPort.nodePort, nodePort > 0 {
                     let nodePortRules = buildNodePortDNATRule(
                         proto: protoStr,
                         nodePort: nodePort,
@@ -343,7 +340,7 @@ public actor ProxyReconciler {
             metadata: [
                 "svcPortName": .string(svcPortName ?? "(nil)"),
                 "svcTargetPort": .string(svcTargetPort.map { "\($0)" } ?? "(nil)"),
-                "proto": .string(proto),
+                "proto": .string(proto)
             ])
         return nil
     }
@@ -378,11 +375,11 @@ public actor ProxyReconciler {
         // Mark-based round-robin: N+1 rules.
         // 1. mark set: numgen inc sets mark to 0..N-1 (ct state new = new connections only).
         // 2. per-mark dnat: forward to the backend corresponding to the mark value.
-        let n = endpoints.count
+        let endpointCount = endpoints.count
         var rules: [String] = []
-        rules.append("\(prefix) meta mark set numgen inc mod \(n)")
-        for (i, ep) in endpoints.enumerated() {
-            rules.append("\(prefix) meta mark \(i) dnat to \(ep):\(targetPort)")
+        rules.append("\(prefix) meta mark set numgen inc mod \(endpointCount)")
+        for (index, ep) in endpoints.enumerated() {
+            rules.append("\(prefix) meta mark \(index) dnat to \(ep):\(targetPort)")
         }
         return rules
     }
@@ -423,11 +420,11 @@ public actor ProxyReconciler {
         }
 
         // Mark-based round-robin: N+1 rules.
-        let n = endpoints.count
+        let endpointCount = endpoints.count
         var rules: [String] = []
-        rules.append("\(prefix) meta mark set numgen inc mod \(n)")
-        for (i, ep) in endpoints.enumerated() {
-            rules.append("\(prefix) meta mark \(i) dnat to \(ep):\(targetPort)")
+        rules.append("\(prefix) meta mark set numgen inc mod \(endpointCount)")
+        for (index, ep) in endpoints.enumerated() {
+            rules.append("\(prefix) meta mark \(index) dnat to \(ep):\(targetPort)")
         }
         return rules
     }

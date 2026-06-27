@@ -136,7 +136,7 @@ public actor NodeController {
             "Node ensured",
             metadata: [
                 "node": .string(config.nodeName),
-                "resourceVersion": .string(node.metadata?.resourceVersion ?? "?"),
+                "resourceVersion": .string(node.metadata?.resourceVersion ?? "?")
             ])
 
         // NodeStatus raw PUT: use RawRestClient, not SwiftkubeClient, to always merge declaredFeatures.
@@ -173,7 +173,7 @@ public actor NodeController {
                     "NodeController: \(label) failed, retrying (apiserver may not be ready yet)",
                     metadata: [
                         "attempt": .stringConvertible(attempt),
-                        "error": .string("\(error)"),
+                        "error": .string("\(error)")
                     ]
                 )
                 try await Task.sleep(for: retryInterval)
@@ -227,7 +227,7 @@ public actor NodeController {
             "kubernetes.io/hostname": config.nodeName,
             "kubernetes.io/os": "linux",
             "kubernetes.io/arch": "arm64",
-            "type": "virtual-kubelet",
+            "type": "virtual-kubelet"
         ]
         if isControlPlane {
             // control-plane role label. Empty string is the Kubernetes convention.
@@ -246,7 +246,7 @@ public actor NodeController {
         if applyControlPlaneTaint {
             taints.append([
                 "effect": "NoSchedule",
-                "key": "node-role.kubernetes.io/control-plane",
+                "key": "node-role.kubernetes.io/control-plane"
             ])
         }
         let body: [String: Any] = [
@@ -254,11 +254,11 @@ public actor NodeController {
             "kind": "Node",
             "metadata": [
                 "name": config.nodeName,
-                "labels": labels,
+                "labels": labels
             ] as [String: Any],
             "spec": [
                 "taints": taints
-            ] as [String: Any],
+            ] as [String: Any]
         ]
         return try JSONSerialization.data(withJSONObject: body)
     }
@@ -295,7 +295,7 @@ public actor NodeController {
                             "node": .string(config.nodeName),
                             "statusCode": .stringConvertible(resp.statusCode),
                             "attempt": .stringConvertible(attempt),
-                            "body": .string(bodyStr),
+                            "body": .string(bodyStr)
                         ])
                     throw NodeControllerError.nodeStatusPutFailed(statusCode: resp.statusCode)
                 }
@@ -338,17 +338,17 @@ public actor NodeController {
 
         let addresses: [core.v1.NodeAddress] = [
             core.v1.NodeAddress(address: ip, type: "InternalIP"),
-            core.v1.NodeAddress(address: hostname, type: "Hostname"),
+            core.v1.NodeAddress(address: hostname, type: "Hostname")
         ]
         let allocatable: [String: Quantity] = [
             "cpu": Quantity(integerLiteral: allocatableCPUs),
             "memory": Quantity("\(allocatableMemBytes / 1024)Ki") ?? Quantity(integerLiteral: 0),
-            "pods": Quantity(integerLiteral: 110),
+            "pods": Quantity(integerLiteral: 110)
         ]
         let capacity: [String: Quantity] = [
             "cpu": Quantity(integerLiteral: totalCPUs),
             "memory": Quantity("\(totalMemBytes / 1024)Ki") ?? Quantity(integerLiteral: 0),
-            "pods": Quantity(integerLiteral: 110),
+            "pods": Quantity(integerLiteral: 110)
         ]
         let conditions: [core.v1.NodeCondition] = [
             core.v1.NodeCondition(
@@ -390,7 +390,7 @@ public actor NodeController {
                 reason: readyReason,
                 status: readyStatus,
                 type: "Ready"
-            ),
+            )
         ]
         return core.v1.NodeStatus(
             addresses: addresses,
@@ -442,14 +442,14 @@ public actor NodeController {
             [
                 "cpu": "\(allocatableCPUs)",
                 "memory": "\(allocatableMemBytes / 1024)Ki",
-                "pods": "110",
+                "pods": "110"
             ] as [String: String]
 
         // Even PUT to the /status subresource overwrites metadata.labels with the body,
         // so include labels explicitly.
         var metadata: [String: Any] = [
             "name": config.nodeName,
-            "resourceVersion": resourceVersion,
+            "resourceVersion": resourceVersion
         ]
         if var labels = node.metadata?.labels, !labels.isEmpty {
             // Carry over existing Node labels and fill in standard labels if missing.
@@ -473,7 +473,7 @@ public actor NodeController {
                 "kubernetes.io/hostname": config.nodeName,
                 "kubernetes.io/os": "linux",
                 "kubernetes.io/arch": "arm64",
-                "type": "virtual-kubelet",
+                "type": "virtual-kubelet"
             ]
             if isControlPlane {
                 defaultLabels["node-role.kubernetes.io/control-plane"] = ""
@@ -497,7 +497,7 @@ public actor NodeController {
             "apiVersion": "v1",
             "kind": "Node",
             "metadata": metadata,
-            "status": statusDict,
+            "status": statusDict
         ]
         if !spec.isEmpty {
             body["spec"] = spec
@@ -578,12 +578,12 @@ public actor NodeController {
     private func microTimeString(_ date: Date) -> String {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: "UTC")!
-        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second, .nanosecond], from: date)
-        let micros = (c.nanosecond ?? 0) / 1000
+        let components = cal.dateComponents([.year, .month, .day, .hour, .minute, .second, .nanosecond], from: date)
+        let micros = (components.nanosecond ?? 0) / 1000
         return String(
             format: "%04d-%02d-%02dT%02d:%02d:%02d.%06dZ",
-            c.year ?? 0, c.month ?? 0, c.day ?? 0,
-            c.hour ?? 0, c.minute ?? 0, c.second ?? 0,
+            components.year ?? 0, components.month ?? 0, components.day ?? 0,
+            components.hour ?? 0, components.minute ?? 0, components.second ?? 0,
             micros
         )
     }
@@ -592,7 +592,7 @@ public actor NodeController {
     private func buildLeaseBody(resourceVersion: String?, acquireTime: Date, renewTime: Date) throws -> Data {
         var metadata: [String: Any] = [
             "name": config.nodeName,
-            "namespace": leaseNamespace,
+            "namespace": leaseNamespace
         ]
         if let rv = resourceVersion {
             metadata["resourceVersion"] = rv
@@ -605,8 +605,8 @@ public actor NodeController {
                 "acquireTime": microTimeString(acquireTime),
                 "holderIdentity": config.nodeName,
                 "leaseDurationSeconds": Int(leaseDurationSeconds),
-                "renewTime": microTimeString(renewTime),
-            ] as [String: Any],
+                "renewTime": microTimeString(renewTime)
+            ] as [String: Any]
         ]
         return try JSONSerialization.data(withJSONObject: body)
     }

@@ -137,8 +137,8 @@ struct WebSocketCodecTests {
         let result = try #require(WebSocketCodec.decode(frame: frame))
         #expect(result.channel == .resize)
         let decoded = try JSONDecoder().decode(ResizeEvent.self, from: result.payload)
-        #expect(decoded.Width == 80)
-        #expect(decoded.Height == 24)
+        #expect(decoded.width == 80)
+        #expect(decoded.height == 24)
     }
 
     // MARK: channel ID boundary values

@@ -159,7 +159,7 @@ public final class HostPortProxy: Sendable {
             "HostPortProxy: listening",
             metadata: [
                 "address": .string("\(listenAddr):\(hostPort)"),
-                "nodePort": .string("\(nodePort)"),
+                "nodePort": .string("\(nodePort)")
             ]
         )
 
@@ -183,7 +183,7 @@ public final class HostPortProxy: Sendable {
                         "HostPortProxy: accept failed",
                         metadata: [
                             "address": .string("\(listenAddr):\(hostPort)"),
-                            "errno": .string("\(errno)"),
+                            "errno": .string("\(errno)")
                         ]
                     )
                     try? await Task.sleep(for: .milliseconds(100))
@@ -343,7 +343,7 @@ public final class HostPortProxy: Sendable {
         let session: any ExecSession
         do {
             guard
-                let s = try await execRunner.startExec(
+                let execSession = try await execRunner.startExec(
                     podUID: podUID,
                     params: ExecParams(
                         containerName: containerName,
@@ -351,7 +351,7 @@ public final class HostPortProxy: Sendable {
                             "/run/kanata/bin/kanata-probe",
                             "portforward",
                             "--host", "127.0.0.1",
-                            "--port", "\(targetPort)",
+                            "--port", "\(targetPort)"
                         ],
                         tty: false,
                         stdin: true,
@@ -366,14 +366,14 @@ public final class HostPortProxy: Sendable {
                 )
                 return
             }
-            session = s
+            session = execSession
         } catch {
             logger.warning(
                 "HostPortProxy: startExec failed",
                 metadata: [
                     "podUID": .string(podUID),
                     "nodePort": .string("\(nodePort)"),
-                    "error": .string("\(error)"),
+                    "error": .string("\(error)")
                 ]
             )
             return
@@ -485,7 +485,7 @@ public final class HostPortProxy: Sendable {
                 "HostPortProxy: named targetPort unresolved — falling back to svcPort",
                 metadata: [
                     "service": .string(svcKey),
-                    "svcPort": .string("\(targetSvcPort.port)"),
+                    "svcPort": .string("\(targetSvcPort.port)")
                 ]
             )
         }
@@ -517,7 +517,7 @@ public final class HostPortProxy: Sendable {
                         "service": .string(svcKey),
                         "podIP": .string(podIP),
                         "podUID": .string(uid),
-                        "targetPort": .string("\(targetPort)"),
+                        "targetPort": .string("\(targetPort)")
                     ]
                 )
                 return (podUID: uid, podIP: podIP, targetPort: targetPort)
@@ -528,7 +528,7 @@ public final class HostPortProxy: Sendable {
             "HostPortProxy: Ready endpoints exist but pod UID could not be resolved",
             metadata: [
                 "service": .string(svcKey),
-                "addresses": .string(readyAddresses.joined(separator: ",")),
+                "addresses": .string(readyAddresses.joined(separator: ","))
             ]
         )
         return nil
@@ -598,10 +598,10 @@ public final class HostPortProxy: Sendable {
         let src = DispatchSource.makeReadSource(fileDescriptor: clientFD, queue: srcQueue)
         src.setEventHandler {
             var buf = [UInt8](repeating: 0, count: 65536)
-            let n = Darwin.read(clientFD, &buf, 65536)
-            if n > 0 {
-                cont.yield(Data(buf[..<n]))
-            } else if n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            let bytesRead = Darwin.read(clientFD, &buf, 65536)
+            if bytesRead > 0 {
+                cont.yield(Data(buf[..<bytesRead]))
+            } else if bytesRead == 0 || (bytesRead < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 cont.finish()
             }
         }
@@ -627,8 +627,8 @@ public final class HostPortProxy: Sendable {
         // If this Task itself has been cancelled by stop(), `await session.cancel()` inside a
         // cancelled Task may be interrupted, so it is run on a Task.detached to guarantee completion.
         func teardownSession() async {
-            let s = session
-            await Task.detached { await s.cancel() }.value
+            let capturedSession = session
+            await Task.detached { await capturedSession.cancel() }.value
         }
 
         // withTaskGroup(of: Bool.self):
@@ -666,8 +666,7 @@ public final class HostPortProxy: Sendable {
                             if written > 0 {
                                 offset += written
                             } else if written < 0
-                                && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
-                            {
+                                && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                                 continue
                             } else {
                                 return received

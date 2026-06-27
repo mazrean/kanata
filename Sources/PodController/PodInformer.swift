@@ -53,7 +53,7 @@ extension KubernetesClient: K8sPodClient {
             in: .allNamespaces,
             options: [
                 .fieldSelector(.eq(["spec.nodeName": nodeName])),
-                .resourceVersion(resourceVersion),
+                .resourceVersion(resourceVersion)
             ],
             retryStrategy: .never
         )

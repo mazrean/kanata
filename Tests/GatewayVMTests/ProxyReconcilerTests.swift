@@ -42,22 +42,30 @@ final class StubGatewayControl: GatewayControl, @unchecked Sendable {
 
 // MARK: - Test Helpers
 
+private struct ServicePortSpec {
+    let name: String?
+    let port: Int32
+    let targetPort: Int32
+    let proto: String
+    let nodePort: Int32?
+}
+
 private func makeService(
     namespace: String = "default",
     name: String,
     uid: String,
     clusterIP: String,
-    ports: [(name: String?, port: Int32, targetPort: Int32, proto: String, nodePort: Int32?)] = [],
+    ports: [ServicePortSpec] = [],
     type: String = "ClusterIP",
     loadBalancerVIPs: [String] = []
 ) -> core.v1.Service {
-    let svcPorts = ports.map { p in
+    let svcPorts = ports.map { port in
         core.v1.ServicePort(
-            name: p.name,
-            nodePort: p.nodePort,
-            port: p.port,
-            protocol: p.proto,
-            targetPort: IntOrString(integerLiteral: Int(p.targetPort))
+            name: port.name,
+            nodePort: port.nodePort,
+            port: port.port,
+            protocol: port.proto,
+            targetPort: IntOrString(integerLiteral: Int(port.targetPort))
         )
     }
     // Set LoadBalancer VIPs in status
@@ -101,11 +109,11 @@ private func makeEndpointSlice(
             conditions: RawEndpointConditions(ready: ready)
         )
     }
-    let epPorts = ports.map { p in
+    let epPorts = ports.map { port in
         RawEndpointPort(
-            name: p.name,
-            port: p.port,
-            protocol: p.proto
+            name: port.name,
+            port: port.port,
+            protocol: port.proto
         )
     }
     return RawEndpointSlice(
@@ -140,7 +148,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-1",
             clusterIP: "10.96.1.1",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -182,7 +190,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-2",
             clusterIP: "10.96.1.2",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -224,12 +232,12 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-3",
             clusterIP: "10.96.1.3",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         // Only 1 of 2 endpoints is ready
         let endpoints = [
             RawEndpoint(addresses: ["10.0.0.2"], conditions: RawEndpointConditions(ready: true)),
-            RawEndpoint(addresses: ["10.0.0.3"], conditions: RawEndpointConditions(ready: false)),
+            RawEndpoint(addresses: ["10.0.0.3"], conditions: RawEndpointConditions(ready: false))
         ]
         let slice = RawEndpointSlice(
             metadata: RawEndpointSliceMeta(
@@ -265,7 +273,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-4",
             clusterIP: "10.96.1.4",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -300,7 +308,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-5",
             clusterIP: "",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)],
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)],
             type: "ExternalName"
         )
         let slice = makeEndpointSlice(
@@ -333,7 +341,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-6",
             clusterIP: "None",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -365,8 +373,8 @@ struct ProxyReconcilerTests {
             uid: "svc-uid-7",
             clusterIP: "10.96.1.7",
             ports: [
-                (name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil),
-                (name: "metrics", port: 9090, targetPort: 9090, proto: "TCP", nodePort: nil),
+                ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil),
+                ServicePortSpec(name: "metrics", port: 9090, targetPort: 9090, proto: "TCP", nodePort: nil)
             ]
         )
         let slice = makeEndpointSlice(
@@ -376,7 +384,7 @@ struct ProxyReconcilerTests {
             addresses: [["10.0.0.2"]],
             ports: [
                 (name: "http", port: 8080, proto: "TCP"),
-                (name: "metrics", port: 9090, proto: "TCP"),
+                (name: "metrics", port: 9090, proto: "TCP")
             ]
         )
 
@@ -406,7 +414,7 @@ struct ProxyReconcilerTests {
             name: "dns-svc",
             uid: "svc-uid-8",
             clusterIP: "10.96.0.20",
-            ports: [(name: "dns", port: 53, targetPort: 5353, proto: "UDP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "dns", port: 53, targetPort: 5353, proto: "UDP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "dns-slice",
@@ -438,7 +446,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-9",
             clusterIP: "10.96.1.9",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         // EndpointSlice in ns-b — named my-svc but in a different namespace
         let slice = makeEndpointSlice(
@@ -474,7 +482,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-10",
             clusterIP: "10.96.1.10",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -528,7 +536,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-11",
             clusterIP: "10.96.1.11",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -596,7 +604,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-13",
             clusterIP: "10.96.1.13",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -636,7 +644,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-14",
             clusterIP: "10.96.1.14",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice1 = makeEndpointSlice(
             name: "my-svc-slice",
@@ -687,8 +695,8 @@ struct ProxyReconcilerTests {
             uid: "svc-uid-dns",
             clusterIP: "10.96.0.10",
             ports: [
-                (name: "dns", port: 53, targetPort: 53, proto: "UDP", nodePort: nil),
-                (name: "dns-tcp", port: 53, targetPort: 53, proto: "TCP", nodePort: nil),
+                ServicePortSpec(name: "dns", port: 53, targetPort: 53, proto: "UDP", nodePort: nil),
+                ServicePortSpec(name: "dns-tcp", port: 53, targetPort: 53, proto: "TCP", nodePort: nil)
             ]
         )
         // kind-side CoreDNS EndpointSlice (not reachable via vmnet; verify it is not used)
@@ -765,9 +773,9 @@ struct ProxyReconcilerTests {
             uid: "svc-uid-kube-dns-phaseD",
             clusterIP: "10.96.0.10",
             ports: [
-                (name: "dns", port: 53, targetPort: 53, proto: "UDP", nodePort: nil),
-                (name: "dns-tcp", port: 53, targetPort: 53, proto: "TCP", nodePort: nil),
-                (name: "metrics", port: 9153, targetPort: 9153, proto: "TCP", nodePort: nil),
+                ServicePortSpec(name: "dns", port: 53, targetPort: 53, proto: "UDP", nodePort: nil),
+                ServicePortSpec(name: "dns-tcp", port: 53, targetPort: 53, proto: "TCP", nodePort: nil),
+                ServicePortSpec(name: "metrics", port: 9153, targetPort: 9153, proto: "TCP", nodePort: nil)
             ]
         )
 
@@ -791,13 +799,13 @@ struct ProxyReconcilerTests {
 
     @Test("RawEndpointSlice: can decode JSON with endpoints=null (treated as empty array)")
     func testDecodeEndpointsNull() throws {
-        let json = """
+        let json = Data("""
             {
                 "metadata": {"namespace": "default", "uid": "uid-1"},
                 "addressType": "IPv4",
                 "endpoints": null
             }
-            """.data(using: .utf8)!
+            """.utf8)
         let slice = try JSONDecoder().decode(RawEndpointSlice.self, from: json)
         #expect(slice.endpoints.isEmpty)
         #expect(slice.addressType == "IPv4")
@@ -805,19 +813,19 @@ struct ProxyReconcilerTests {
 
     @Test("RawEndpointSlice: can decode JSON with endpoints field omitted (treated as empty array)")
     func testDecodeEndpointsMissing() throws {
-        let json = """
+        let json = Data("""
             {
                 "metadata": {"namespace": "default", "uid": "uid-2"},
                 "addressType": "IPv4"
             }
-            """.data(using: .utf8)!
+            """.utf8)
         let slice = try JSONDecoder().decode(RawEndpointSlice.self, from: json)
         #expect(slice.endpoints.isEmpty)
     }
 
     @Test("RawEndpointSlice: can decode a list containing an endpoint with addresses=null")
     func testDecodeAddressesNull() throws {
-        let json = """
+        let json = Data("""
             {
                 "metadata": {"namespace": "default", "uid": "uid-3"},
                 "addressType": "IPv4",
@@ -826,7 +834,7 @@ struct ProxyReconcilerTests {
                     {"addresses": ["10.0.0.5"], "conditions": {"ready": true}}
                 ]
             }
-            """.data(using: .utf8)!
+            """.utf8)
         let slice = try JSONDecoder().decode(RawEndpointSlice.self, from: json)
         #expect(slice.endpoints.count == 2)
         // null addresses must become an empty array
@@ -847,7 +855,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-null",
             clusterIP: "10.96.1.50",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         // Slice with empty endpoints (reproduces state decoded from null)
         let emptySlice = RawEndpointSlice(
@@ -875,7 +883,7 @@ struct ProxyReconcilerTests {
             services: ["svc-uid-null": svc],
             endpointSlices: [
                 "slice-uid-empty": emptySlice,
-                "slice-uid-normal": normalSlice,
+                "slice-uid-normal": normalSlice
             ]
         )
 
@@ -898,7 +906,7 @@ struct ProxyReconcilerTests {
             name: "my-svc",
             uid: "svc-uid-normal",
             clusterIP: "10.96.1.99",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)]
         )
         let slice = makeEndpointSlice(
             name: "my-svc-slice",
@@ -934,7 +942,7 @@ struct ProxyReconcilerTests {
             name: "np-svc",
             uid: "svc-uid-np1",
             clusterIP: "10.96.2.1",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 30080)],
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 30080)],
             type: "NodePort"
         )
         let slice = makeEndpointSlice(
@@ -981,7 +989,7 @@ struct ProxyReconcilerTests {
             name: "np-svc",
             uid: "svc-uid-np2",
             clusterIP: "10.96.2.2",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)],
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)],
             type: "NodePort"
         )
         let slice = makeEndpointSlice(
@@ -1016,7 +1024,7 @@ struct ProxyReconcilerTests {
             name: "np-svc",
             uid: "svc-uid-np3",
             clusterIP: "10.96.2.3",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 30083)],
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 30083)],
             type: "NodePort"
         )
         let slice = makeEndpointSlice(
@@ -1051,7 +1059,7 @@ struct ProxyReconcilerTests {
             name: "lb-svc",
             uid: "svc-uid-lb1",
             clusterIP: "10.96.3.1",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31080)],
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31080)],
             type: "LoadBalancer",
             loadBalancerVIPs: ["192.168.210.200"]
         )
@@ -1098,7 +1106,7 @@ struct ProxyReconcilerTests {
             name: "lb-svc",
             uid: "svc-uid-lb2",
             clusterIP: "10.96.3.2",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31082)],
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31082)],
             type: "LoadBalancer"
                 // loadBalancerVIPs: [] is the default → no VIP set in status
         )
@@ -1140,7 +1148,7 @@ struct ProxyReconcilerTests {
             name: "lb-svc",
             uid: "svc-uid-lb3",
             clusterIP: "10.96.3.3",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31083)],
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31083)],
             type: "LoadBalancer",
             loadBalancerVIPs: ["192.168.210.201", "192.168.210.202"]
         )
@@ -1180,7 +1188,7 @@ struct ProxyReconcilerTests {
             name: "fib-svc",
             uid: "svc-uid-fib1",
             clusterIP: "10.96.4.1",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 30999)],
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 30999)],
             type: "NodePort"
         )
         let slice = makeEndpointSlice(
@@ -1224,7 +1232,7 @@ struct ProxyReconcilerTests {
             name: "lb-fib-svc",
             uid: "svc-uid-fib2",
             clusterIP: "10.96.4.2",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31999)],
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31999)],
             type: "LoadBalancer",
             loadBalancerVIPs: ["192.168.210.210"]
         )
@@ -1269,7 +1277,7 @@ struct ProxyReconcilerTests {
             name: "cluster-svc",
             uid: "svc-uid-mark1",
             clusterIP: "10.96.5.1",
-            ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)],
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil)],
             type: "ClusterIP"
         )
         let clusterSlice = makeEndpointSlice(
@@ -1285,7 +1293,7 @@ struct ProxyReconcilerTests {
             name: "node-svc",
             uid: "svc-uid-mark2",
             clusterIP: "10.96.5.2",
-            ports: [(name: "http", port: 80, targetPort: 9090, proto: "TCP", nodePort: 30500)],
+            ports: [ServicePortSpec(name: "http", port: 80, targetPort: 9090, proto: "TCP", nodePort: 30500)],
             type: "NodePort"
         )
         let nodeSlice = makeEndpointSlice(

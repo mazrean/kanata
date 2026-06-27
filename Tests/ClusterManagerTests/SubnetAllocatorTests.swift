@@ -37,7 +37,7 @@ struct SubnetAllocatorTests {
     @Test("100–199 all in use → throws SubnetExhaustedError")
     func allocateExhausted() throws {
         var used: Set<String> = []
-        for n in 100...199 { used.insert("192.168.\(n).0") }
+        for nodeIndex in 100...199 { used.insert("192.168.\(nodeIndex).0") }
         #expect(throws: SubnetExhaustedError.self) {
             try SubnetAllocator.allocate(usedSubnets: used)
         }
@@ -110,8 +110,8 @@ struct SubnetAllocatorVmnetProbeTests {
                 usedSubnets: registryUsed,
                 isAvailable: { candidate in
                     // 150–199 treated as probe-failed (leaked)
-                    let n = Int(candidate.split(separator: ".")[2]) ?? 0
-                    return n < 150
+                    let octet = Int(candidate.split(separator: ".")[2]) ?? 0
+                    return octet < 150
                 }
             )
         }
@@ -224,7 +224,7 @@ struct KubeletPortAllocatorOSProbeTests {
         let result = KubeletPortAllocator.isPortAvailable(19999)
         // The port may be occupied in some environments, so no strict assertion is made.
         // Here we only verify that the call does not crash.
-        let _ = result  // OK as long as a Bool is returned without crashing
+        _ = result  // OK as long as a Bool is returned without crashing
     }
 
     @Test("isPortAvailable — a port already bound returns false")

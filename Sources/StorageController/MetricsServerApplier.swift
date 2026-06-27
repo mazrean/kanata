@@ -98,7 +98,7 @@ public actor MetricsServerApplier {
                         "MetricsServerApplier: apiserver not reachable, will retry",
                         metadata: [
                             "attempt": .stringConvertible(failures),
-                            "delaySeconds": .stringConvertible(Int(delay)),
+                            "delaySeconds": .stringConvertible(Int(delay))
                         ]
                     )
                     try? await Task.sleep(for: .seconds(Int(delay)))
@@ -139,8 +139,8 @@ public actor MetricsServerApplier {
         do {
             _ = try await client.serviceAccounts.get(in: .namespace(Self.namespace), name: Self.name)
             logger.debug("MetricsServerApplier: ServiceAccount already exists")
-        } catch let e as SwiftkubeClientError {
-            guard case .statusError(let s) = e, s.code == 404 else { throw e }
+        } catch let clientError as SwiftkubeClientError {
+            guard case .statusError(let statusError) = clientError, statusError.code == 404 else { throw clientError }
             try await createOrIgnoreConflict("ServiceAccount") {
                 _ = try await self.client.serviceAccounts.create(
                     inNamespace: .namespace(Self.namespace), sa
@@ -171,14 +171,14 @@ public actor MetricsServerApplier {
                     apiGroups: [""],
                     resources: ["nodes/stats"],
                     verbs: ["get"]
-                ),
+                )
             ]
         )
         do {
             _ = try await client.rbacV1.clusterRoles.get(name: "system:\(Self.name)")
             logger.debug("MetricsServerApplier: ClusterRole already exists")
-        } catch let e as SwiftkubeClientError {
-            guard case .statusError(let s) = e, s.code == 404 else { throw e }
+        } catch let clientError as SwiftkubeClientError {
+            guard case .statusError(let statusError) = clientError, statusError.code == 404 else { throw clientError }
             try await createOrIgnoreConflict("ClusterRole") {
                 _ = try await self.client.rbacV1.clusterRoles.create(cr)
             }
@@ -207,8 +207,8 @@ public actor MetricsServerApplier {
         do {
             _ = try await client.rbacV1.clusterRoleBindings.get(name: crbName)
             logger.debug("MetricsServerApplier: ClusterRoleBinding already exists")
-        } catch let e as SwiftkubeClientError {
-            guard case .statusError(let s) = e, s.code == 404 else { throw e }
+        } catch let clientError as SwiftkubeClientError {
+            guard case .statusError(let statusError) = clientError, statusError.code == 404 else { throw clientError }
             try await createOrIgnoreConflict("ClusterRoleBinding") {
                 _ = try await self.client.rbacV1.clusterRoleBindings.create(crb)
             }
@@ -237,8 +237,8 @@ public actor MetricsServerApplier {
         do {
             _ = try await client.rbacV1.clusterRoleBindings.get(name: crbName)
             logger.debug("MetricsServerApplier: auth-delegator ClusterRoleBinding already exists")
-        } catch let e as SwiftkubeClientError {
-            guard case .statusError(let s) = e, s.code == 404 else { throw e }
+        } catch let clientError as SwiftkubeClientError {
+            guard case .statusError(let statusError) = clientError, statusError.code == 404 else { throw clientError }
             try await createOrIgnoreConflict("auth-delegator ClusterRoleBinding") {
                 _ = try await self.client.rbacV1.clusterRoleBindings.create(crb)
             }
@@ -275,8 +275,8 @@ public actor MetricsServerApplier {
         do {
             _ = try await client.rbacV1.roleBindings.get(in: .namespace(Self.namespace), name: rbName)
             logger.debug("MetricsServerApplier: auth-reader RoleBinding already exists")
-        } catch let e as SwiftkubeClientError {
-            guard case .statusError(let s) = e, s.code == 404 else { throw e }
+        } catch let clientError as SwiftkubeClientError {
+            guard case .statusError(let statusError) = clientError, statusError.code == 404 else { throw clientError }
             try await createOrIgnoreConflict("auth-reader RoleBinding") {
                 _ = try await self.client.rbacV1.roleBindings.create(
                     inNamespace: .namespace(Self.namespace), rb
@@ -307,8 +307,8 @@ public actor MetricsServerApplier {
         do {
             _ = try await client.services.get(in: .namespace(Self.namespace), name: Self.name)
             logger.debug("MetricsServerApplier: Service already exists")
-        } catch let e as SwiftkubeClientError {
-            guard case .statusError(let s) = e, s.code == 404 else { throw e }
+        } catch let clientError as SwiftkubeClientError {
+            guard case .statusError(let statusError) = clientError, statusError.code == 404 else { throw clientError }
             try await createOrIgnoreConflict("Service") {
                 _ = try await self.client.services.create(inNamespace: .namespace(Self.namespace), svc)
             }
@@ -322,8 +322,8 @@ public actor MetricsServerApplier {
                 in: .namespace(Self.namespace), name: Self.name
             )
             logger.debug("MetricsServerApplier: Deployment already exists")
-        } catch let e as SwiftkubeClientError {
-            guard case .statusError(let s) = e, s.code == 404 else { throw e }
+        } catch let clientError as SwiftkubeClientError {
+            guard case .statusError(let statusError) = clientError, statusError.code == 404 else { throw clientError }
             try await createOrIgnoreConflict("Deployment") {
                 _ = try await self.client.appsV1.deployments.create(
                     inNamespace: .namespace(Self.namespace), deployment
@@ -343,7 +343,7 @@ public actor MetricsServerApplier {
             "--kubelet-preferred-address-types=InternalIP",
             "--kubelet-use-node-status-port",
             "--kubelet-insecure-tls",
-            "--metric-resolution=15s",
+            "--metric-resolution=15s"
         ]
         let port4443: IntOrString = 4443
         let livenessProbe = core.v1.Probe(
@@ -431,8 +431,8 @@ public actor MetricsServerApplier {
         do {
             _ = try await client.apiRegistrationV1.apiServices.get(name: apiServiceName)
             logger.debug("MetricsServerApplier: APIService already exists")
-        } catch let e as SwiftkubeClientError {
-            guard case .statusError(let s) = e, s.code == 404 else { throw e }
+        } catch let clientError as SwiftkubeClientError {
+            guard case .statusError(let statusError) = clientError, statusError.code == 404 else { throw clientError }
             try await createOrIgnoreConflict("APIService") {
                 _ = try await self.client.apiRegistrationV1.apiServices.create(apiSvc)
             }
@@ -446,20 +446,20 @@ public actor MetricsServerApplier {
         do {
             try await body()
             logger.info("MetricsServerApplier: created \(objectKind)")
-        } catch let e as SwiftkubeClientError {
-            if case .statusError(let s) = e, s.code == 409 {
+        } catch let clientError as SwiftkubeClientError {
+            if case .statusError(let statusError) = clientError, statusError.code == 409 {
                 logger.debug("MetricsServerApplier: \(objectKind) 409 conflict — already exists")
                 return
             }
-            throw e
+            throw clientError
         }
     }
 
     /// Returns true for errors that indicate the apiserver is not yet reachable.
     private func isConnectivityError(_ error: Error) -> Bool {
-        if let e = error as? SwiftkubeClientError {
-            if case .statusError(let s) = e {
-                let code = s.code ?? 0
+        if let clientError = error as? SwiftkubeClientError {
+            if case .statusError(let statusError) = clientError {
+                let code = statusError.code ?? 0
                 return code >= 500
             }
             return true

@@ -98,7 +98,7 @@ public struct StorageClassApplier: Sendable {
                 metadata: [
                     "provisioner": "kanata.io/host-path",
                     "reclaimPolicy": "Delete",
-                    "volumeBindingMode": "Immediate",
+                    "volumeBindingMode": "Immediate"
                 ]
             )
         } catch let error as SwiftkubeClientError {

@@ -117,8 +117,8 @@ public actor DnsZoneReconciler {
                     let sorted = endpoints.sorted { $0.ip < $1.ip }
                     for ep in sorted {
                         lines.append("\(ep.ip) \(fqdn)")
-                        if let h = ep.hostname, !h.isEmpty {
-                            lines.append("\(ep.ip) \(h).\(name).\(ns).svc.\(clusterDomain)")
+                        if let host = ep.hostname, !host.isEmpty {
+                            lines.append("\(ep.ip) \(host).\(name).\(ns).svc.\(clusterDomain)")
                         }
                     }
                 }

@@ -32,8 +32,8 @@ public struct SubnetAllocator: Sendable {
         usedSubnets: Set<String>,
         isAvailable: (String) -> Bool = { _ in true }
     ) throws -> String {
-        for n in 100...199 {
-            let candidate = "192.168.\(n).0"
+        for network in 100...199 {
+            let candidate = "192.168.\(network).0"
             if !usedSubnets.contains(candidate) && isAvailable(candidate) {
                 return candidate
             }

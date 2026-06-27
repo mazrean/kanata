@@ -204,7 +204,7 @@ public actor CSRManager {
             "-keyout", keyPath, "-out", csrPath,
             "-nodes",
             "-subj", "/O=system:nodes/CN=system:node:\(nodeName)",
-            "-addext", "subjectAltName=\(san)",
+            "-addext", "subjectAltName=\(san)"
         ]
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -264,8 +264,8 @@ public actor CSRManager {
                 "request": csrBase64,
                 "signerName": signerName,
                 "expirationSeconds": expirationSeconds,
-                "usages": usages,
-            ] as [String: Any],
+                "usages": usages
+            ] as [String: Any]
         ]
 
         return try JSONSerialization.data(withJSONObject: body)
@@ -287,8 +287,7 @@ public actor CSRManager {
                 let certBase64 = status["certificate"] as? String,
                 !certBase64.isEmpty,
                 let certData = Data(base64Encoded: certBase64),
-                let certPEM = String(data: certData, encoding: .utf8)
-            {
+                let certPEM = String(data: certData, encoding: .utf8) {
                 return certPEM
             }
 

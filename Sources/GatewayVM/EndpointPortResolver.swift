@@ -54,8 +54,8 @@ public enum EndpointPortResolver {
                     let epProto = (ep.protocol ?? "TCP").lowercased()
                     guard epProto == proto else { continue }
                     guard let epName = ep.name, !epName.isEmpty, epName == svcName else { continue }
-                    if let p = ep.port {
-                        return p
+                    if let port = ep.port {
+                        return port
                     }
                 }
             }
@@ -77,8 +77,8 @@ public enum EndpointPortResolver {
                     nameMatch = true
                 }
 
-                if nameMatch, let p = ep.port {
-                    return p
+                if nameMatch, let port = ep.port {
+                    return port
                 }
             }
         }
@@ -87,8 +87,7 @@ public enum EndpointPortResolver {
         //    IntOrString is a Codable struct; extract the integer value via JSON round-trip.
         if let targetPort = svcTargetPort,
             let data = try? JSONEncoder().encode(targetPort),
-            let intVal = try? JSONDecoder().decode(Int32.self, from: data)
-        {
+            let intVal = try? JSONDecoder().decode(Int32.self, from: data) {
             return intVal
         }
 

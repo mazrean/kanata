@@ -35,25 +35,25 @@ enum ResourceMetrics {
         // --- container_cpu_usage_seconds_total ---
         lines.append("# HELP container_cpu_usage_seconds_total Cumulative cpu time consumed by the container in core-seconds")
         lines.append("# TYPE container_cpu_usage_seconds_total counter")
-        for c in snapshot.containers {
-            let labels = containerLabels(c)
-            lines.append("container_cpu_usage_seconds_total{\(labels)} \(formatDouble(c.cpuUsageSeconds)) \(tsMs)")
+        for container in snapshot.containers {
+            let labels = containerLabels(container)
+            lines.append("container_cpu_usage_seconds_total{\(labels)} \(formatDouble(container.cpuUsageSeconds)) \(tsMs)")
         }
 
         // --- container_memory_working_set_bytes ---
         lines.append("# HELP container_memory_working_set_bytes Current working set of the container in bytes")
         lines.append("# TYPE container_memory_working_set_bytes gauge")
-        for c in snapshot.containers {
-            let labels = containerLabels(c)
-            lines.append("container_memory_working_set_bytes{\(labels)} \(c.memoryWorkingSetBytes) \(tsMs)")
+        for container in snapshot.containers {
+            let labels = containerLabels(container)
+            lines.append("container_memory_working_set_bytes{\(labels)} \(container.memoryWorkingSetBytes) \(tsMs)")
         }
 
         // --- container_start_time_seconds ---
         lines.append("# HELP container_start_time_seconds Start time of the container since unix epoch in seconds")
         lines.append("# TYPE container_start_time_seconds gauge")
-        for c in snapshot.containers {
-            let labels = containerLabels(c)
-            let startSec = formatDouble(c.startTime.timeIntervalSince1970)
+        for container in snapshot.containers {
+            let labels = containerLabels(container)
+            let startSec = formatDouble(container.startTime.timeIntervalSince1970)
             lines.append("container_start_time_seconds{\(labels)} \(startSec) \(tsMs)")
         }
 
@@ -66,31 +66,31 @@ enum ResourceMetrics {
 
     /// Generates the container label string.
     /// Escapes `"`, `\`, and newlines within label values.
-    private static func containerLabels(_ c: PodContainerMetrics) -> String {
-        let ns = escapeLabel(c.namespace)
-        let pod = escapeLabel(c.podName)
-        let container = escapeLabel(c.containerName)
-        return "namespace=\"\(ns)\",pod=\"\(pod)\",container=\"\(container)\""
+    private static func containerLabels(_ container: PodContainerMetrics) -> String {
+        let ns = escapeLabel(container.namespace)
+        let pod = escapeLabel(container.podName)
+        let containerName = escapeLabel(container.containerName)
+        return "namespace=\"\(ns)\",pod=\"\(pod)\",container=\"\(containerName)\""
     }
 
     /// Prometheus label value escaping: `\` → `\\`, `"` → `\"`, `\n` → `\n`
-    static func escapeLabel(_ s: String) -> String {
-        s
+    static func escapeLabel(_ string: String) -> String {
+        string
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "\n", with: "\\n")
     }
 
     /// Converts a Double to Prometheus text format (up to 9 decimal places).
-    private static func formatDouble(_ v: Double) -> String {
+    private static func formatDouble(_ value: Double) -> String {
         // Integer values use integer notation; decimals use up to 9 digits (trailing zeros removed)
-        if v == v.rounded() && !v.isInfinite {
-            return String(format: "%.1f", v)
+        if value == value.rounded() && !value.isInfinite {
+            return String(format: "%.1f", value)
         }
         // Preserve significant digits while removing trailing zeros
-        var s = String(format: "%.9f", v)
-        while s.hasSuffix("0") { s.removeLast() }
-        if s.hasSuffix(".") { s += "0" }
-        return s
+        var string = String(format: "%.9f", value)
+        while string.hasSuffix("0") { string.removeLast() }
+        if string.hasSuffix(".") { string += "0" }
+        return string
     }
 }

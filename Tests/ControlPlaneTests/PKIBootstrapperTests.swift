@@ -51,7 +51,7 @@ struct PKIBootstrapperFileTests {
         "apiserver-etcd-client.crt", "apiserver-etcd-client.key",
         "controller-manager.crt", "controller-manager.key",
         "scheduler.crt", "scheduler.key",
-        "admin.crt", "admin.key",
+        "admin.crt", "admin.key"
     ]
 
     @Test("ensurePKI: all required files are generated")
@@ -341,13 +341,13 @@ struct PKIBootstrapperCertContentTests {
         if let san = try cert.extensions.subjectAlternativeNames {
             let ipStrings = san.compactMap { name -> String? in
                 guard case .ipAddress(let octet) = name else { return nil }
-                let b = octet.bytes
-                guard b.count == 4 else { return nil }
-                return b.map { String($0) }.joined(separator: ".")
+                let bytes = octet.bytes
+                guard bytes.count == 4 else { return nil }
+                return bytes.map { String($0) }.joined(separator: ".")
             }
             let dnsNames = san.compactMap { name -> String? in
-                guard case .dnsName(let s) = name else { return nil }
-                return s
+                guard case .dnsName(let dnsString) = name else { return nil }
+                return dnsString
             }
 
             #expect(ipStrings.contains(apiserverIP), "apiserver.crt SAN does not contain apiserverIP")
@@ -390,13 +390,13 @@ struct PKIBootstrapperCertContentTests {
         if let san = try cert.extensions.subjectAlternativeNames {
             let ipStrings = san.compactMap { name -> String? in
                 guard case .ipAddress(let octet) = name else { return nil }
-                let b = octet.bytes
-                guard b.count == 4 else { return nil }
-                return b.map { String($0) }.joined(separator: ".")
+                let bytes = octet.bytes
+                guard bytes.count == 4 else { return nil }
+                return bytes.map { String($0) }.joined(separator: ".")
             }
             let dnsNames = san.compactMap { name -> String? in
-                guard case .dnsName(let s) = name else { return nil }
-                return s
+                guard case .dnsName(let dnsString) = name else { return nil }
+                return dnsString
             }
 
             #expect(ipStrings.contains(etcdIP), "etcd/server.crt SAN does not contain etcdIP")

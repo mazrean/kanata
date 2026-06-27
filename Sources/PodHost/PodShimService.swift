@@ -102,12 +102,21 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         var reason: String
     }
 
+    /// Represents a fully-prepared container image + rootfs ready to be registered with LinuxPod.
+    private struct ContainerAsset {
+        let spec: ShimV1_ContainerSpec
+        let rootfsMount: Containerization.Mount
+        let isInit: Bool
+        /// Real OCI image identifier ("<ref>@<digest>"), empty if the digest was unavailable.
+        let imageID: String
+    }
+
     private enum VMState: String {
-        case idle = "idle"
-        case starting = "starting"
-        case running = "running"
-        case stopping = "stopping"
-        case stopped = "stopped"
+        case idle
+        case starting
+        case running
+        case stopping
+        case stopped
     }
 
     /// - Parameters:
@@ -160,7 +169,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "kernel": .string(request.kernelPath),
                 "init_containers": "\(request.initContainers.count)",
                 "containers": "\(request.containers.count)",
-                "volumes": "\(request.volumes.count)",
+                "volumes": "\(request.volumes.count)"
             ])
 
         let allContainerIDs = request.initContainers.map(\.id) + request.containers.map(\.id)
@@ -183,14 +192,12 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 // with exit code -1 (unknown). Containers that already terminated (e.g. a failing
                 // init container whose real exit code was recorded at waitContainer time) keep
                 // their original state — this preserves the actual exit code for H1.
-                for key in containerStatuses.keys {
-                    if containerStatuses[key]?.state != "terminated" {
-                        containerStatuses[key] = ContainerStatusEntry(
-                            state: "terminated",
-                            exitCode: -1,
-                            reason: "\(error)"
-                        )
-                    }
+                for key in containerStatuses.keys where containerStatuses[key]?.state != "terminated" {
+                    containerStatuses[key] = ContainerStatusEntry(
+                        state: "terminated",
+                        exitCode: -1,
+                        reason: "\(error)"
+                    )
                 }
             }
             logger.error("CreatePod failed", metadata: ["error": "\(error)"])
@@ -339,7 +346,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "container": .string(setup.containerID),
                 "process_id": .string(setup.processID),
                 "command": "\(setup.command)",
-                "tty": "\(setup.tty)",
+                "tty": "\(setup.tty)"
             ])
 
         // --- Bridge connecting stdout/stderr to the gRPC stream ---
@@ -377,15 +384,15 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     "tty_rows": "\(setup.ttyRows)",
                     "tty_cols": "\(setup.ttyCols)",
                     "working_dir": .string(setup.workingDir.isEmpty ? "(default)" : setup.workingDir),
-                    "env_count": "\(setup.env.count)",
+                    "env_count": "\(setup.env.count)"
                 ])
             let process = try await pod.execInContainer(
                 setup.containerID,
                 processID: processID
             ) { config in
                 config.arguments = setup.command.isEmpty ? ["sh"] : setup.command
-                if !setup.env.isEmpty { config.environmentVariables = setup.env }
-                if !setup.workingDir.isEmpty { config.workingDirectory = setup.workingDir }
+                config.environmentVariables = setup.env.isEmpty ? config.environmentVariables : setup.env
+                config.workingDirectory = setup.workingDir.isEmpty ? config.workingDirectory : setup.workingDir
                 config.stdin = stdinReader
                 if setup.tty {
                     config.terminal = true
@@ -402,7 +409,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 metadata: [
                     "container": .string(setup.containerID),
                     "process_id": .string(processID),
-                    "tty": "\(setup.tty)",
+                    "tty": "\(setup.tty)"
                 ])
 
             // --- StartProcess ---
@@ -411,23 +418,14 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "exec: process started (vminitd StartProcess OK)",
                 metadata: [
                     "container": .string(setup.containerID),
-                    "process_id": .string(processID),
+                    "process_id": .string(processID)
                 ])
 
             // --- Initial resize (TTY only) ---
-            if setup.tty && (setup.ttyRows > 0 || setup.ttyCols > 0) {
-                let cols = UInt16(clamping: setup.ttyCols)
-                let rows = UInt16(clamping: setup.ttyRows)
-                self.logger.debug(
-                    "exec: initial resize (ResizeProcess)",
-                    metadata: [
-                        "container": .string(setup.containerID),
-                        "process_id": .string(processID),
-                        "cols": "\(cols)",
-                        "rows": "\(rows)",
-                    ])
-                try? await process.resize(to: Terminal.Size(width: cols, height: rows))
-            }
+            await self.applyInitialTTYResize(
+                process: process, setup: setup,
+                containerID: setup.containerID, processID: processID
+            )
 
             // --- Concurrent tasks ---
             //
@@ -495,38 +493,11 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     // reap trigger (stdin EOF) fires even on a throwing disconnect (NIT-2 → MEDIUM)
                     // and is awaited within structured concurrency (no detached fan-out, H2).
                     do {
-                        loop: while let msg = try await unsafeIter.next() {
-                            switch msg.payload {
-                            case .stdinChunk(let data):
-                                stdinCont.yield(data)
-                            case .resize(let ev):
-                                let cols = UInt16(clamping: ev.cols)
-                                let rows = UInt16(clamping: ev.rows)
-                                guard cols > 0 && rows > 0 else {
-                                    self.logger.debug(
-                                        "exec: resize event skipped (cols=0 or rows=0)",
-                                        metadata: [
-                                            "container": .string(setup.containerID),
-                                            "process_id": .string(processID),
-                                            "cols": "\(cols)", "rows": "\(rows)",
-                                        ])
-                                    break
-                                }
-                                self.logger.debug(
-                                    "exec: resize event (ResizeProcess)",
-                                    metadata: [
-                                        "container": .string(setup.containerID),
-                                        "process_id": .string(processID),
-                                        "cols": "\(cols)",
-                                        "rows": "\(rows)",
-                                    ])
-                                try? await process.resize(to: Terminal.Size(width: cols, height: rows))
-                            case .stdinClose:
-                                // Explicit half-close: stop relaying.
-                                break loop
-                            case .setup, .none:
-                                break
-                            }
+                        while let msg = try await unsafeIter.next() {
+                            guard await self.handleExecStdinMessage(
+                                msg, stdinCont: stdinCont, process: process,
+                                containerID: setup.containerID, processID: processID
+                            ) else { break }
                         }
                     } catch {
                         self.logger.debug(
@@ -534,7 +505,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                             metadata: [
                                 "container": .string(setup.containerID),
                                 "process_id": .string(processID),
-                                "error": "\(error)",
+                                "error": "\(error)"
                             ])
                     }
                     // Inline synchronous stdin EOF delivery: makes network-driven processes
@@ -570,7 +541,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                         metadata: [
                             "container": .string(setup.containerID),
                             "process_id": .string(processID),
-                            "exit_code": "\(status.exitCode)",
+                            "exit_code": "\(status.exitCode)"
                         ])
                     var msg = ShimV1_ExecServerMessage()
                     msg.exitCode = status.exitCode
@@ -582,27 +553,15 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 // completed, tracking by outcome tag — never by a fixed pull count or completion
                 // order. Task B (stdin relay) is the only task cancelled early, and only AFTER A+C
                 // are done, so no output chunk or exit code is ever dropped.
-                var outputDone = false
-                var exitDone = false
-                while !(outputDone && exitDone) {
+                var remaining: Set<ExecTaskOutcome> = [.output, .exit]
+                while !remaining.isEmpty {
                     guard let outcome = try await group.next() else { break }
-                    switch outcome {
-                    case .output: outputDone = true
-                    case .exit: exitDone = true
-                    case .stdin: break  // Task B finished on its own; nothing to wait on.
-                    }
+                    remaining.remove(outcome)  // .stdin removal is a no-op (not in the set)
                 }
                 // A and C are done. Cancel the (possibly still-blocked) stdin relay and drain it.
+                // Task B always returns .stdin (never throws), so try? safely drains without masking errors.
                 group.cancelAll()
-                while true {
-                    do {
-                        if try await group.next() == nil { break }
-                    } catch is CancellationError {
-                        // Expected: Task B's iterator interrupted during teardown.
-                        break
-                    }
-                    // Other errors: keep draining so the group fully joins; A/C already succeeded.
-                }
+                while (try? await group.next()) != nil { }
             }
 
             // Normal teardown. closeStdin() is idempotent (Task B already sent EOF).
@@ -660,7 +619,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         // vminitd "kill fails + wait times out" path from busy-looping forever (CRITICAL-1).
         let killAttemptCap = 3
         var killAttempts = 0
-        var graceDeadline: ContinuousClock.Instant? = nil
+        var graceDeadline: ContinuousClock.Instant?
 
         func meta() -> Logger.Metadata {
             ["container": .string(containerID), "process_id": .string(processID)]
@@ -717,7 +676,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     "exec: SIGKILL failed",
                     metadata: meta().merging([
                         "attempt": "\(killAttempts)",
-                        "error": "\(error)",
+                        "error": "\(error)"
                     ]) { _, new in new })
             }
             logger.info(
@@ -729,10 +688,10 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             //   - throws .timeout (vminitd slow/saturated) → re-loop; the cap bounds the retries.
             do {
                 return try await process.wait(timeoutInSeconds: graceSeconds)
-            } catch let e as ContainerizationError where e.code == .notFound {
+            } catch let containerizationError as ContainerizationError where containerizationError.code == .notFound {
                 logger.info("exec: process reaped after SIGKILL (notFound) — synthesizing exit", metadata: meta())
                 return Self.sigkillExitStatus
-            } catch let e as ContainerizationError where e.code == .timeout {
+            } catch let containerizationError as ContainerizationError where containerizationError.code == .timeout {
                 logger.warning("exec: wait after SIGKILL timed out — will retry within cap", metadata: meta())
                 // Re-loop: phase 1 wait will time out again and we re-enter phase 3, consuming
                 // another bounded kill attempt.
@@ -742,7 +701,89 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         }
     }
 
+    // MARK: - Exec helpers
+
+    /// Handles a single client message in the stdin relay loop.
+    /// Returns `true` to continue relaying, `false` to break (stdin_close received).
+    private func handleExecStdinMessage(
+        _ msg: ShimV1_ExecClientMessage,
+        stdinCont: AsyncStream<Data>.Continuation,
+        process: LinuxProcess,
+        containerID: String,
+        processID: String
+    ) async -> Bool {
+        switch msg.payload {
+        case .stdinChunk(let data):
+            stdinCont.yield(data)
+            return true
+        case .resize(let ev):
+            let cols = UInt16(clamping: ev.cols)
+            let rows = UInt16(clamping: ev.rows)
+            guard cols > 0 && rows > 0 else {
+                logger.debug(
+                    "exec: resize event skipped (cols=0 or rows=0)",
+                    metadata: [
+                        "container": .string(containerID),
+                        "process_id": .string(processID),
+                        "cols": "\(cols)", "rows": "\(rows)"
+                    ])
+                return true
+            }
+            logger.debug(
+                "exec: resize event (ResizeProcess)",
+                metadata: [
+                    "container": .string(containerID),
+                    "process_id": .string(processID),
+                    "cols": "\(cols)",
+                    "rows": "\(rows)"
+                ])
+            try? await process.resize(to: Terminal.Size(width: cols, height: rows))
+            return true
+        case .stdinClose:
+            // Explicit half-close: stop relaying.
+            return false
+        case .setup, .none:
+            return true
+        }
+    }
+
+    /// Applies the initial TTY resize if the setup requests it (TTY mode only).
+    private func applyInitialTTYResize(
+        process: LinuxProcess,
+        setup: ShimV1_ExecSetup,
+        containerID: String,
+        processID: String
+    ) async {
+        guard setup.tty && (setup.ttyRows > 0 || setup.ttyCols > 0) else { return }
+        let cols = UInt16(clamping: setup.ttyCols)
+        let rows = UInt16(clamping: setup.ttyRows)
+        logger.debug(
+            "exec: initial resize (ResizeProcess)",
+            metadata: [
+                "container": .string(containerID),
+                "process_id": .string(processID),
+                "cols": "\(cols)",
+                "rows": "\(rows)"
+            ])
+        try? await process.resize(to: Terminal.Size(width: cols, height: rows))
+    }
+
     // MARK: - Internal
+
+    /// Polls container states until all are stopped or the deadline expires.
+    /// Called from `requestStop` during the grace period (Step 2).
+    private func waitForContainersToStop(withinNanoseconds deadlineNS: UInt64) async {
+        let startNS = DispatchTime.now().uptimeNanoseconds
+        while true {
+            let stillRunning = lock.withLock {
+                containerStatuses.values.contains { $0.state == "running" }
+            }
+            if !stillRunning { break }
+            let elapsed = DispatchTime.now().uptimeNanoseconds - startNS
+            if elapsed >= deadlineNS { break }
+            try? await Task.sleep(nanoseconds: min(100_000_000, deadlineNS - elapsed))
+        }
+    }
 
     public func requestStop(gracePeriodSeconds: UInt32) async {
         let (pod, runningIDs) = lock.withLock { () -> (LinuxPod?, [String]) in
@@ -792,16 +833,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "graceful stop: waiting for grace period",
                 metadata: ["grace": "\(gracePeriodSeconds)"])
             let deadlineNS = UInt64(gracePeriodSeconds) * 1_000_000_000
-            let startNS = DispatchTime.now().uptimeNanoseconds
-            while true {
-                let stillRunning = lock.withLock {
-                    containerStatuses.values.contains { $0.state == "running" }
-                }
-                if !stillRunning { break }
-                let elapsed = DispatchTime.now().uptimeNanoseconds - startNS
-                if elapsed >= deadlineNS { break }
-                try? await Task.sleep(nanoseconds: min(100_000_000, deadlineNS - elapsed))
-            }
+            await waitForContainersToStop(withinNanoseconds: deadlineNS)
         }
 
         // Step 3: send SIGKILL to containers still running after the grace period expires
@@ -834,10 +866,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             vmState = .stopped
             vmPod = nil
             vmnetRef = nil
-            for key in containerStatuses.keys {
-                if containerStatuses[key]?.state == "running" {
-                    containerStatuses[key]?.state = "terminated"
-                }
+            for key in containerStatuses.keys where containerStatuses[key]?.state == "running" {
+                containerStatuses[key]?.state = "terminated"
             }
             // Representative exit code: first non-zero value; 0 if all are zero.
             // For single-container Pods, this is exactly that container's exit code.
@@ -864,14 +894,14 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "graceful stop: exit file written",
                 metadata: [
                     "path": .string(exitFilePath), "container_exit_code": "\(code)",
-                    "context": .string(context),
+                    "context": .string(context)
                 ])
         } catch {
             logger.error(
                 "graceful stop: failed to write exit file",
                 metadata: [
                     "path": .string(exitFilePath), "error": "\(error)",
-                    "context": .string(context),
+                    "context": .string(context)
                 ])
         }
     }
@@ -893,6 +923,188 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         let tail = args.isEmpty ? (command.isEmpty ? imageCmd : []) : args
         let argv = head + tail
         return argv.isEmpty ? ["sh"] : argv
+    }
+
+    // MARK: - VM boot helpers
+
+    /// Pulls the OCI image, unpacks rootfs, resolves argv/env, and returns a `ContainerAsset`.
+    /// All image-preparation branches are isolated here to reduce `bootVM`'s cyclomatic complexity.
+    @available(macOS 26.0, *)
+    private func prepareContainerAsset(
+        spec: ShimV1_ContainerSpec,
+        isInit: Bool,
+        store: ImageStore,
+        platform: Platform,
+        safeUID: String,
+        rootfsDir: URL
+    ) async throws -> ContainerAsset {
+        let rawRef = spec.image.isEmpty ? "docker.io/library/alpine:3.21" : spec.image
+        let imageRef = normalizeImageReference(rawRef)
+        logger.info("resolving image", metadata: ["ref": .string(imageRef), "container": .string(spec.id)])
+
+        // Skip network pull if the image is already in the local ImageStore.
+        let image: Containerization.Image
+        if let cached = try? await store.get(reference: imageRef) {
+            logger.info("image found in local store", metadata: ["ref": .string(imageRef)])
+            image = cached
+        } else {
+            logger.info("image not in local store, pulling", metadata: ["ref": .string(imageRef)])
+            do {
+                image = try await store.pull(reference: imageRef, platform: platform)
+            } catch {
+                throw ImagePullError(image: imageRef, cause: error)
+            }
+        }
+
+        // Capture the real OCI image identifier for container status reporting.
+        var digest = ""
+        do {
+            digest = try await image.descriptor(for: platform).digest
+        } catch {
+            digest = image.digest
+            logger.info(
+                "platform descriptor digest unavailable, falling back to image digest",
+                metadata: [
+                    "ref": .string(imageRef),
+                    "container": .string(spec.id),
+                    "fallbackDigest": .string(digest),
+                    "error": .string("\(error)")
+                ])
+        }
+        let repoRef = imageRef.split(separator: "@", maxSplits: 1).first.map(String.init) ?? imageRef
+        let imageID = digest.isEmpty ? "" : "\(repoRef)@\(digest)"
+        logger.info(
+            "captured image digest",
+            metadata: [
+                "ref": .string(imageRef),
+                "container": .string(spec.id),
+                "digest": .string(digest),
+                "imageID": .string(imageID)
+            ])
+        lock.withLock { containerImageIDs[spec.id] = imageID }
+
+        let rootfsPath = rootfsDir.appendingPathComponent("shim-rootfs-\(safeUID)-\(spec.id).img")
+        try? FileManager.default.removeItem(at: rootfsPath)
+        let rootfsMount = try await EXT4Unpacker(blockSizeInBytes: 512).unpack(
+            image, for: platform, at: rootfsPath
+        )
+
+        // k8s command overrides the image ENTRYPOINT; args overrides image CMD.
+        let ociConfig = try await image.config(for: platform)
+        let finalArgs: [String]
+        if !spec.command.isEmpty {
+            finalArgs = Self.resolveArgv(
+                command: spec.command, args: spec.args, imageEntrypoint: [], imageCmd: []
+            )
+        } else {
+            finalArgs = Self.resolveArgv(
+                command: spec.command, args: spec.args,
+                imageEntrypoint: ociConfig.config?.entrypoint ?? [],
+                imageCmd: ociConfig.config?.cmd ?? []
+            )
+        }
+
+        // env precedence: K8s spec env > image ENV > default PATH fallback.
+        let baseEnv = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+        let imageEnv: [String] = ociConfig.config?.env ?? []
+        let effectiveBase: [String] = imageEnv.isEmpty ? baseEnv : imageEnv
+        let cenv: [String]
+        if spec.env.isEmpty {
+            cenv = effectiveBase
+        } else {
+            var envDict: [String: String] = [:]
+            for entry in effectiveBase {
+                if let eq = entry.firstIndex(of: "=") {
+                    envDict[String(entry[entry.startIndex..<eq])] = String(entry[entry.index(after: eq)...])
+                }
+            }
+            for entry in spec.env {
+                if let eq = entry.firstIndex(of: "=") {
+                    envDict[String(entry[entry.startIndex..<eq])] = String(entry[entry.index(after: eq)...])
+                }
+            }
+            cenv = envDict.map { "\($0.key)=\($0.value)" }
+        }
+
+        var patchedSpec = spec
+        patchedSpec.command = finalArgs
+        patchedSpec.args = []
+        patchedSpec.env = cenv
+
+        return ContainerAsset(spec: patchedSpec, rootfsMount: rootfsMount, isInit: isInit, imageID: imageID)
+    }
+
+    /// Derives IPv6 address and gateway for the Pod VM from the injected gateway string.
+    /// Returns `(nil, nil)` when IPv6 is unavailable (IPv4-only mode).
+    private func deriveIPv6Config(
+        injectedIPv6Gateway: String?,
+        ipStr: String
+    ) -> (address: CIDRv6?, gateway: IPv6Address?) {
+        guard let gw6 = injectedIPv6Gateway,
+            let prefix6 = deriveIPv6Prefix(fromGateway: gw6),
+            let derivedAddr = KanataCore.IPv6Deriver.podIPv6(ipv4: ipStr, prefix: prefix6),
+            let cidr6 = try? CIDRv6("\(derivedAddr)/64"),
+            let gw6Addr = try? IPv6Address(gw6)
+        else { return (nil, nil) }
+        return (cidr6, gw6Addr)
+    }
+
+    /// Writes resolv.conf content to a host file and returns the virtiofs mount list.
+    /// Returns an empty array when content or runDir is empty (backward compat / tests).
+    @available(macOS 26.0, *)
+    private func buildResolvConfMount(
+        content: String,
+        runDir: String,
+        podUID: String
+    ) throws -> [Containerization.Mount] {
+        guard !content.isEmpty && !runDir.isEmpty else { return [] }
+        let podRunDir = "\(runDir)/pods/\(podUID)"
+        try FileManager.default.createDirectory(atPath: podRunDir, withIntermediateDirectories: true)
+        let resolvHostPath = "\(podRunDir)/resolv.conf"
+        try content.write(toFile: resolvHostPath, atomically: true, encoding: .utf8)
+        logger.info("resolv.conf host file written", metadata: ["path": .string(resolvHostPath)])
+        return [Mount.share(source: resolvHostPath, destination: "/etc/resolv.conf")]
+    }
+
+    /// Monitors PID-1 exit for a main container and triggers VM shutdown when all containers exit.
+    /// Called from a detached Task; references to self are weak-optional.
+    @available(macOS 26.0, *)
+    private func monitorContainerExit(
+        pod: LinuxPod,
+        containerID: String,
+        allContainerIDs: [String]
+    ) async {
+        do {
+            let status = try await pod.waitContainer(containerID)
+            lock.withLock {
+                containerStatuses[containerID] = ContainerStatusEntry(
+                    state: "terminated",
+                    exitCode: status.exitCode,
+                    reason: status.exitCode == 0 ? "Completed" : "Error"
+                )
+            }
+            logger.info(
+                "container exited",
+                metadata: ["id": .string(containerID), "exit_code": "\(status.exitCode)"])
+        } catch {
+            lock.withLock {
+                containerStatuses[containerID] = ContainerStatusEntry(
+                    state: "terminated",
+                    exitCode: -1,
+                    reason: "\(error)"
+                )
+            }
+            logger.warning(
+                "container wait error",
+                metadata: ["id": .string(containerID), "error": "\(error)"])
+        }
+        let allDone = lock.withLock {
+            allContainerIDs.allSatisfy { containerStatuses[$0]?.state == "terminated" }
+        }
+        if allDone {
+            logger.info("all app containers exited — stopping VM")
+            await requestStop(gracePeriodSeconds: 0)
+        }
     }
 
     // MARK: - VM boot
@@ -922,7 +1134,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 metadata: [
                     "subnet": .string(subnet),
                     "gateway": .string(gateway),
-                    "ipv6_gateway": .string(ipv6Gw ?? "nil"),
+                    "ipv6_gateway": .string(ipv6Gw ?? "nil")
                 ])
             refBox = injectedRef
             resolvedSubnet = subnet.isEmpty ? nil : subnet
@@ -957,138 +1169,15 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         let initfsMount = try await initImage.initBlock(at: initfsPath, for: .linuxArm)
 
         // Pull images and unpack rootfs for all containers (initContainers + containers).
-        struct ContainerAsset {
-            let spec: ShimV1_ContainerSpec
-            let rootfsMount: Containerization.Mount
-            let isInit: Bool
-            // Real OCI image identifier ("<ref>@<digest>"), empty if the digest was unavailable.
-            let imageID: String
-        }
         var assets: [ContainerAsset] = []
         for (isInit, specs) in [(true, request.initContainers), (false, request.containers)] {
             for spec in specs {
-                let rawRef = spec.image.isEmpty ? "docker.io/library/alpine:3.21" : spec.image
-                let imageRef = normalizeImageReference(rawRef)
-                logger.info("resolving image", metadata: ["ref": .string(imageRef), "container": .string(spec.id)])
-                // Skip network pull if the image is already in the local ImageStore.
-                // Images locally imported via store.load() (e.g. the gw container) will hit here.
-                let image: Containerization.Image
-                if let cached = try? await store.get(reference: imageRef) {
-                    logger.info("image found in local store", metadata: ["ref": .string(imageRef)])
-                    image = cached
-                } else {
-                    logger.info("image not in local store, pulling", metadata: ["ref": .string(imageRef)])
-                    do {
-                        image = try await store.pull(reference: imageRef, platform: armPlatform)
-                    } catch {
-                        throw ImagePullError(image: imageRef, cause: error)
-                    }
-                }
-                // Capture the real OCI image identifier for container status reporting.
-                // K8s imageID convention is "<repository>@<digest>"; strip any digest already
-                // present on the reference to avoid duplication, then append the real content digest.
-                //
-                // The kubelet/CRI convention is to report the *per-platform manifest* digest
-                // (sha256:<64hex>), not the top-level multi-arch index digest. We therefore
-                // resolve the platform-specific descriptor for the running architecture first and
-                // only fall back to the top-level image digest if that lookup fails. Both are real,
-                // content-addressed OCI digests; the platform manifest digest is the more correct
-                // value and matches what crictl/containerd report.
-                var digest = ""
-                do {
-                    digest = try await image.descriptor(for: armPlatform).digest
-                } catch {
-                    // Platform descriptor not resolvable (e.g. single-arch image whose index
-                    // doesn't carry a platform-tagged manifest, or a locally-loaded image like the
-                    // gateway). Fall back to the top-level image descriptor digest.
-                    digest = image.digest
-                    logger.info(
-                        "platform descriptor digest unavailable, falling back to image digest",
-                        metadata: [
-                            "ref": .string(imageRef),
-                            "container": .string(spec.id),
-                            "fallbackDigest": .string(digest),
-                            "error": .string("\(error)"),
-                        ])
-                }
-                let imageID: String
-                if digest.isEmpty {
-                    imageID = ""
-                } else {
-                    let repoRef = imageRef.split(separator: "@", maxSplits: 1).first.map(String.init) ?? imageRef
-                    imageID = "\(repoRef)@\(digest)"
-                }
-                // Log the resolved digest so live runs can confirm imageID is a real OCI digest
-                // (sha256:<64hex>) rather than the synthetic "@sha256:kanata" placeholder.
-                logger.info(
-                    "captured image digest",
-                    metadata: [
-                        "ref": .string(imageRef),
-                        "container": .string(spec.id),
-                        "digest": .string(digest),
-                        "imageID": .string(imageID),
-                    ])
-                lock.withLock { containerImageIDs[spec.id] = imageID }
-
-                let rootfsPath = rootfsDir.appendingPathComponent("shim-rootfs-\(safeUID)-\(spec.id).img")
-                try? FileManager.default.removeItem(at: rootfsPath)
-                let rootfsMount = try await EXT4Unpacker(blockSizeInBytes: 512).unpack(
-                    image, for: armPlatform, at: rootfsPath
+                let asset = try await prepareContainerAsset(
+                    spec: spec, isInit: isInit,
+                    store: store, platform: armPlatform,
+                    safeUID: safeUID, rootfsDir: rootfsDir
                 )
-                // k8s command overrides the image ENTRYPOINT; args overrides image CMD.
-                // ociConfig is always fetched so that image ENV is available for env resolution below.
-                let ociConfig = try await image.config(for: armPlatform)
-                let finalArgs: [String]
-                if !spec.command.isEmpty {
-                    // command is set → fully overrides ENTRYPOINT. args are appended if present (image Cmd discarded).
-                    finalArgs = Self.resolveArgv(
-                        command: spec.command, args: spec.args,
-                        imageEntrypoint: [], imageCmd: []
-                    )
-                } else {
-                    // command not set → prepend the image ENTRYPOINT.
-                    // If args are set, replace image Cmd with args; otherwise use image Cmd as-is.
-                    finalArgs = Self.resolveArgv(
-                        command: spec.command, args: spec.args,
-                        imageEntrypoint: ociConfig.config?.entrypoint ?? [],
-                        imageCmd: ociConfig.config?.cmd ?? []
-                    )
-                }
-                // env precedence: K8s spec env > image ENV > default PATH fallback.
-                let baseEnv = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
-                let imageEnv: [String] = ociConfig.config?.env ?? []
-                let effectiveBase: [String] = imageEnv.isEmpty ? baseEnv : imageEnv
-                let cenv: [String]
-                if spec.env.isEmpty {
-                    cenv = effectiveBase
-                } else {
-                    var envDict: [String: String] = [:]
-                    for entry in effectiveBase {
-                        if let eq = entry.firstIndex(of: "=") {
-                            envDict[String(entry[entry.startIndex..<eq])] = String(entry[entry.index(after: eq)...])
-                        }
-                    }
-                    for entry in spec.env {
-                        if let eq = entry.firstIndex(of: "=") {
-                            envDict[String(entry[entry.startIndex..<eq])] = String(entry[entry.index(after: eq)...])
-                        }
-                    }
-                    cenv = envDict.map { "\($0.key)=\($0.value)" }
-                }
-
-                // Use a copy of the spec with finalArgs/env written in.
-                var patchedSpec = spec
-                patchedSpec.command = finalArgs
-                patchedSpec.args = []
-                patchedSpec.env = cenv
-
-                assets.append(
-                    ContainerAsset(
-                        spec: patchedSpec,
-                        rootfsMount: rootfsMount,
-                        isInit: isInit,
-                        imageID: imageID
-                    ))
+                assets.append(asset)
             }
         }
 
@@ -1108,7 +1197,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     "assignedIP does not match netd subnet — verify subnet alignment on the kanata side",
                     metadata: [
                         "assigned_ip": .string(ipStr),
-                        "netd_subnet": .string(netdSubnet),
+                        "netd_subnet": .string(netdSubnet)
                     ])
             }
         } else {
@@ -1128,20 +1217,9 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         //
         // Prefix reconstruction: the gateway is always prefix::1 or prefix::<n>, so the /64
         // network prefix is recovered via deriveIPv6Prefix(fromGateway:) and fed to IPv6Deriver.
-        let ipv6Address: CIDRv6?
-        let ipv6Gateway: IPv6Address?
-        if let gw6 = injectedIPv6Gateway,
-            let prefix6 = deriveIPv6Prefix(fromGateway: gw6),
-            let derivedAddr = KanataCore.IPv6Deriver.podIPv6(ipv4: ipStr, prefix: prefix6),
-            let cidr6 = try? CIDRv6("\(derivedAddr)/64"),
-            let gw6Addr = try? IPv6Address(gw6)
-        {
-            ipv6Address = cidr6
-            ipv6Gateway = gw6Addr
-        } else {
-            ipv6Address = nil
-            ipv6Gateway = nil
-        }
+        let (ipv6Address, ipv6Gateway) = deriveIPv6Config(
+            injectedIPv6Gateway: injectedIPv6Gateway, ipStr: ipStr
+        )
 
         // Use VmnetNetwork.Interface (containerization 0.33.4 API) to support IPv6.
         // Argument order: reference first, then ipv4Address/ipv4Gateway, then optional ipv6 fields.
@@ -1214,19 +1292,11 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         logger.info(
             "resolv.conf generated",
             metadata: ["policy": .string(request.dnsConfig.policy), "len": "\(resolvConfContent.count)"])
-        let resolvConfMounts: [Containerization.Mount]
-        if !resolvConfContent.isEmpty && !request.runDir.isEmpty {
-            let podRunDir = "\(request.runDir)/pods/\(request.podUID)"
-            try FileManager.default.createDirectory(atPath: podRunDir, withIntermediateDirectories: true)
-            let resolvHostPath = "\(podRunDir)/resolv.conf"
-            try resolvConfContent.write(toFile: resolvHostPath, atomically: true, encoding: .utf8)
-            resolvConfMounts = [
-                Mount.share(source: resolvHostPath, destination: "/etc/resolv.conf")
-            ]
-            logger.info("resolv.conf host file written", metadata: ["path": .string(resolvHostPath)])
-        } else {
-            resolvConfMounts = []
-        }
+        let resolvConfMounts = try buildResolvConfMount(
+            content: resolvConfContent,
+            runDir: request.runDir,
+            podUID: request.podUID
+        )
 
         for asset in assets {
             let spec = asset.spec
@@ -1292,7 +1362,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "initContainer exited",
                 metadata: [
                     "id": .string(cid),
-                    "exit_code": "\(status.exitCode)",
+                    "exit_code": "\(status.exitCode)"
                 ])
             guard status.exitCode == 0 else {
                 throw InitContainerFailedError(containerName: cid, exitCode: status.exitCode)
@@ -1323,7 +1393,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             metadata: [
                 "vm": .string(vmName),
                 "ip": .string(ipStr),
-                "boot_time": "\(now)",
+                "boot_time": "\(now)"
             ])
 
         // Monitor PID 1 exit for each main container via waitContainer.
@@ -1333,47 +1403,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         for asset in assets where !asset.isInit {
             let cid = asset.spec.id
             Task { [weak self] in
-                guard let self else { return }
-                do {
-                    let status = try await pod.waitContainer(cid)
-                    self.lock.withLock {
-                        self.containerStatuses[cid] = ContainerStatusEntry(
-                            state: "terminated",
-                            exitCode: status.exitCode,
-                            reason: status.exitCode == 0 ? "Completed" : "Error"
-                        )
-                    }
-                    self.logger.info(
-                        "container exited",
-                        metadata: [
-                            "id": .string(cid),
-                            "exit_code": "\(status.exitCode)",
-                        ])
-                } catch {
-                    self.lock.withLock {
-                        self.containerStatuses[cid] = ContainerStatusEntry(
-                            state: "terminated",
-                            exitCode: -1,
-                            reason: "\(error)"
-                        )
-                    }
-                    self.logger.warning(
-                        "container wait error",
-                        metadata: [
-                            "id": .string(cid),
-                            "error": "\(error)",
-                        ])
-                }
-                // Check whether all main containers are terminated; stop the VM if so.
-                let allDone = self.lock.withLock {
-                    appContainerIDs.allSatisfy { id in
-                        self.containerStatuses[id]?.state == "terminated"
-                    }
-                }
-                if allDone {
-                    self.logger.info("all app containers exited — stopping VM")
-                    await self.requestStop(gracePeriodSeconds: 0)
-                }
+                await self?.monitorContainerExit(pod: pod, containerID: cid, allContainerIDs: appContainerIDs)
             }
         }
 
@@ -1494,7 +1524,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     "injectResolvConf: exec failed",
                     metadata: [
                         "container": .string(containerID), "exit": "\(status.exitCode)",
-                        "stderr": .string(stderr.prefix(200).description),
+                        "stderr": .string(stderr.prefix(200).description)
                     ])
             } else {
                 logger.debug(
@@ -1570,7 +1600,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         [
             "\(namespace).svc.\(clusterDomain)",
             "svc.\(clusterDomain)",
-            clusterDomain,
+            clusterDomain
         ]
     }
 
@@ -1648,12 +1678,11 @@ public struct ImagePullError: Error, CustomStringConvertible {
 ///
 /// Extracted as a free function so it can be unit-tested without network I/O.
 public func isImagePullFailure(_ error: any Error) -> Bool {
-    if let e = error as? RegistryClient.Error,
-        case .invalidStatus(_, let status, _) = e
-    {
+    if let registryError = error as? RegistryClient.Error,
+        case .invalidStatus(_, let status, _) = registryError {
         return status.code >= 400 && status.code < 500
     }
-    if let e = error as? ContainerizationError, e.code == .notFound {
+    if let containerizationError = error as? ContainerizationError, containerizationError.code == .notFound {
         return true
     }
     return false
@@ -1664,10 +1693,10 @@ public func isImagePullFailure(_ error: any Error) -> Bool {
 final class DataAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private var _data = Data()
-    func append(_ d: Data) {
+    func append(_ data: Data) {
         lock.lock()
         defer { lock.unlock() }
-        _data.append(d)
+        _data.append(data)
     }
     var data: Data {
         lock.lock()
@@ -1728,7 +1757,7 @@ final class UncheckedSendableBox<T>: @unchecked Sendable {
 
 /// Completion tag for the exec handler's concurrent tasks, so the join logic can wait for the
 /// output-drain (Task A) and exit-code (Task C) tasks SPECIFICALLY rather than by completion order.
-enum ExecTaskOutcome: Sendable {
+enum ExecTaskOutcome: Sendable, Hashable {
     case output  // Task A: stdout/stderr drain finished (outputBridge closed).
     case stdin  // Task B: inbound stdin relay finished (stdin_close or client disconnect).
     case exit  // Task C: process exited and exit-code message was written.

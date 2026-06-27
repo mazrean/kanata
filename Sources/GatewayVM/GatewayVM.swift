@@ -381,7 +381,7 @@ public actor GatewayVM: GatewayControl {
                     "GatewayVM: ip addr del failed",
                     metadata: [
                         "vip": .string(vip), "exit": "\(result.exitCode)",
-                        "stderr": .string(result.stderr.prefix(200).description),
+                        "stderr": .string(result.stderr.prefix(200).description)
                     ])
                 throw GatewayVMError.execFailed(
                     command: "ip addr del \(vip)/32 dev \(Self.gwNICName)",
@@ -403,7 +403,7 @@ public actor GatewayVM: GatewayControl {
                     "GatewayVM: ip addr add failed",
                     metadata: [
                         "vip": .string(vip), "exit": "\(result.exitCode)",
-                        "stderr": .string(result.stderr.prefix(200).description),
+                        "stderr": .string(result.stderr.prefix(200).description)
                     ])
                 throw GatewayVMError.execFailed(
                     command: "ip addr add \(vip)/32 dev \(Self.gwNICName)",
@@ -578,7 +578,7 @@ public actor GatewayVM: GatewayControl {
 
     // MARK: - Private: utilities
 
-    private func shellQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    private func shellQuote(_ str: String) -> String {
+        "'" + str.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

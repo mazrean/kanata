@@ -140,11 +140,11 @@ extension PodRuntimeImpl: ExecRunner {
                     // Send the setup message first, then relay upstream events.
                     // ExecSetup has no stdin/stdout/stderr flags (per vm-track's ExecSetup definition).
                     let setup: ShimV1_ExecSetup = {
-                        var s = ShimV1_ExecSetup()
-                        s.containerID = params.containerName
-                        s.command = params.command
-                        s.tty = params.tty
-                        return s
+                        var setup = ShimV1_ExecSetup()
+                        setup.containerID = params.containerName
+                        setup.command = params.command
+                        setup.tty = params.tty
+                        return setup
                     }()
 
                     let grpcRequest = GRPCCore.StreamingClientRequest<ShimV1_ExecClientMessage>(
@@ -256,13 +256,13 @@ final class ShimExecSession: ExecSession, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         cancelled = true
-        let t = drivingTask
+        let task = drivingTask
         drivingTask = nil
-        return t
+        return task
     }
 
     func cancel() async {
-        let t = markCancelledAndTakeTask()
+        let task = markCancelledAndTakeTask()
 
         // QA-2026-06-23 #3 (CRITICAL): cancel ordering is the real unlock for the proxy wedge.
         //
@@ -295,22 +295,22 @@ final class ShimExecSession: ExecSession, @unchecked Sendable {
         //      writer is never abandoned un-finished. We therefore do NOT need to block the caller
         //      for the full server reap window (C1 bounds the server to a few seconds anyway); a
         //      brief drain keeps the hot teardown path from stalling (M2).
-        if let t {
+        if let task {
             // Brief drain: race graceful completion against a short deadline so we don't hold the
             // teardown path open while the server runs its full reap grace. Safety does not depend
             // on the server finishing within this window (see note above).
             let drainNanos: UInt64 = 250_000_000  // 250ms
             await withTaskGroup(of: Void.self) { group in
-                group.addTask { await t.value }
+                group.addTask { await task.value }
                 group.addTask { try? await Task.sleep(nanoseconds: drainNanos) }
                 _ = await group.next()
-                group.cancelAll()  // cancels only these waiter sub-tasks, not the driving Task t.
+                group.cancelAll()  // cancels only these waiter sub-tasks, not the driving Task task.
             }
             // If the driving Task is still running after the drain window, cancel it. Its producing
             // closure has already returned (clientStream finished above), so this cannot abandon an
             // un-finished writer; it only interrupts the response-message consumer, which is safe.
-            if !t.isCancelled {
-                t.cancel()
+            if !task.isCancelled {
+                task.cancel()
             }
         }
     }

@@ -27,7 +27,7 @@ final class FakeRawRestClientForToken: RawRestClient, @unchecked Sendable {
         tokenRequestPaths.append(path)
         tokenRequestBodies.append(body)
         if shouldFail {
-            return RawRestResponse(statusCode: 403, body: "Forbidden".data(using: .utf8))
+            return RawRestResponse(statusCode: 403, body: Data("Forbidden".utf8))
         }
         let responseJSON = """
             {
@@ -96,7 +96,7 @@ struct TokenManagerTests {
 
         // Validate the first request body (for audience: "kubernetes.io")
         #expect(!rc.tokenRequestBodies.isEmpty)
-        let body = try JSONSerialization.jsonObject(with: rc.tokenRequestBodies[0]) as! [String: Any]
+        let body = try #require(JSONSerialization.jsonObject(with: rc.tokenRequestBodies[0]) as? [String: Any])
         #expect((body["kind"] as? String) == "TokenRequest")
         let spec = body["spec"] as? [String: Any]
         #expect(spec != nil)
@@ -134,8 +134,8 @@ struct TokenManagerTests {
             }
         }
 
-        for await t in stream {
-            receivedTokens = t
+        for await tokens in stream {
+            receivedTokens = tokens
             break
         }
         task.cancel()
@@ -194,8 +194,8 @@ struct TokenManagerTests {
             }
         }
 
-        for await t in stream {
-            receivedTokens = t
+        for await tokens in stream {
+            receivedTokens = tokens
             break
         }
         task.cancel()
@@ -233,8 +233,8 @@ struct TokenManagerTests {
             }
         }
         let task = Task { for await _ in stream {} }
-        for await t in stream {
-            receivedTokens = t
+        for await tokens in stream {
+            receivedTokens = tokens
             break
         }
         task.cancel()

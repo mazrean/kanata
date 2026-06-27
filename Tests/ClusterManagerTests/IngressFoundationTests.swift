@@ -220,9 +220,9 @@ struct ClusterConfigExtraPortMappingsTests {
 struct ClusterDescriptorBackwardCompatTests {
 
     private let decoder: JSONDecoder = {
-        let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
-        return d
+        let jsonDecoder = JSONDecoder()
+        jsonDecoder.dateDecodingStrategy = .iso8601
+        return jsonDecoder
     }()
 
     /// Legacy JSON without loadBalancerVIPStart/End or nodes[].extraPortMappings
@@ -315,7 +315,7 @@ struct ClusterDescriptorBackwardCompatTests {
                     gatewayIP: "192.168.200.5",
                     extraPortMappings: [
                         ExtraPortMapping(containerPort: 80, hostPort: 8080),
-                        ExtraPortMapping(containerPort: 443, hostPort: 8443, protocol: "TCP", listenAddress: "0.0.0.0"),
+                        ExtraPortMapping(containerPort: 443, hostPort: 8443, protocol: "TCP", listenAddress: "0.0.0.0")
                     ]
                 )
             ]
@@ -350,8 +350,8 @@ struct ClusterPathsVIPTests {
     @Test("all elements in the VIP list have the correct IP format")
     func vipListAllCorrect() {
         let vips = ClusterPaths.loadBalancerVIPs(subnet: "192.168.200.0")
-        for (i, vip) in vips.enumerated() {
-            #expect(vip == "192.168.200.\(200 + i)")
+        for (index, vip) in vips.enumerated() {
+            #expect(vip == "192.168.200.\(200 + index)")
         }
     }
 
@@ -434,39 +434,39 @@ struct ExtraPortMappingTests {
 
     @Test("default values are correct")
     func defaults() {
-        let m = ExtraPortMapping(containerPort: 80, hostPort: 8080)
-        #expect(m.containerPort == 80)
-        #expect(m.hostPort == 8080)
-        #expect(m.protocol == "TCP")
-        #expect(m.listenAddress == "127.0.0.1")
+        let mapping = ExtraPortMapping(containerPort: 80, hostPort: 8080)
+        #expect(mapping.containerPort == 80)
+        #expect(mapping.hostPort == 8080)
+        #expect(mapping.protocol == "TCP")
+        #expect(mapping.listenAddress == "127.0.0.1")
     }
 
     @Test("can be initialized with all fields specified")
     func allFields() {
-        let m = ExtraPortMapping(
+        let mapping = ExtraPortMapping(
             containerPort: 53,
             hostPort: 5300,
             protocol: "UDP",
             listenAddress: "0.0.0.0"
         )
-        #expect(m.containerPort == 53)
-        #expect(m.hostPort == 5300)
-        #expect(m.protocol == "UDP")
-        #expect(m.listenAddress == "0.0.0.0")
+        #expect(mapping.containerPort == 53)
+        #expect(mapping.hostPort == 5300)
+        #expect(mapping.protocol == "UDP")
+        #expect(mapping.listenAddress == "0.0.0.0")
     }
 
     @Test("Equatable: same values are equal")
     func equatable() {
-        let a = ExtraPortMapping(containerPort: 80, hostPort: 8080)
-        let b = ExtraPortMapping(containerPort: 80, hostPort: 8080)
-        #expect(a == b)
+        let first = ExtraPortMapping(containerPort: 80, hostPort: 8080)
+        let second = ExtraPortMapping(containerPort: 80, hostPort: 8080)
+        #expect(first == second)
     }
 
     @Test("Equatable: different fields are not equal")
     func equatableNotEqual() {
-        let a = ExtraPortMapping(containerPort: 80, hostPort: 8080)
-        let b = ExtraPortMapping(containerPort: 80, hostPort: 9090)
-        #expect(a != b)
+        let first = ExtraPortMapping(containerPort: 80, hostPort: 8080)
+        let second = ExtraPortMapping(containerPort: 80, hostPort: 9090)
+        #expect(first != second)
     }
 
     @Test("Codable round-trip")

@@ -48,15 +48,15 @@ enum LifecycleHook: Sendable {
     /// derive the fallback port (first declared port, else 80). `logger`, when provided, warns
     /// on an unresolvable named port before falling back.
     static func from(
-        _ h: core.v1.LifecycleHandler, podIP: String,
+        _ handler: core.v1.LifecycleHandler, podIP: String,
         containerPorts: [core.v1.ContainerPort]?, logger: Logger? = nil
     ) -> LifecycleHook? {
-        if let exec = h.exec {
+        if let exec = handler.exec {
             let cmd = exec.command ?? []
             guard !cmd.isEmpty else { return nil }
             return .exec(command: cmd)
         }
-        if let http = h.httpGet {
+        if let http = handler.httpGet {
             let host = (http.host.flatMap { $0.isEmpty ? nil : $0 }) ?? podIP
             let port = resolvePort(http.port, containerPorts: containerPorts, kind: "httpGet", logger: logger)
             let path = http.path ?? "/"
@@ -64,12 +64,12 @@ enum LifecycleHook: Sendable {
             let hdrs = (http.httpHeaders ?? []).map { ($0.name, $0.value) }
             return .httpGet(host: host, port: port, path: path, scheme: scheme, headers: hdrs)
         }
-        if let tcp = h.tcpSocket {
+        if let tcp = handler.tcpSocket {
             let host = (tcp.host.flatMap { $0.isEmpty ? nil : $0 }) ?? podIP
             let port = resolvePort(tcp.port, containerPorts: containerPorts, kind: "tcpSocket", logger: logger)
             return .tcpSocket(host: host, port: port)
         }
-        if let sleepAction = h.sleep {
+        if let sleepAction = handler.sleep {
             return .sleep(seconds: Int(sleepAction.seconds))
         }
         return nil
@@ -108,8 +108,7 @@ struct LifecycleRunner: Sendable {
     /// or nil if all hooks succeeded / none defined.
     /// Each hook is bounded by a 120s defensive ceiling (D-timeout(postStart)).
     func runPostStart(pod: core.v1.Pod, podUID: String, podIP: String)
-        async -> (container: String, message: String)?
-    {
+        async -> (container: String, message: String)? {
         for container in pod.spec?.containers ?? [] {
             guard let handler = container.lifecycle?.postStart else { continue }
             guard
@@ -152,8 +151,7 @@ struct LifecycleRunner: Sendable {
     /// Returns (failures, elapsed) so the caller can compute remaining stopPod budget.
     /// Never throws.
     func runPreStop(pod: core.v1.Pod, podUID: String, podIP: String, budget: Duration)
-        async -> (failures: [(container: String, message: String)], elapsed: Duration)
-    {
+        async -> (failures: [(container: String, message: String)], elapsed: Duration) {
         let clock = ContinuousClock()
         let start = clock.now
 
@@ -232,8 +230,7 @@ struct LifecycleRunner: Sendable {
     /// group.cancelAll() and await session.cancel() are called on EVERY exit path
     /// (success, failure, timeout). A leaked session fd previously wedged entire clusters.
     func executeHook(_ hook: LifecycleHook, podUID: String, containerName: String, timeout: Duration?)
-        async -> Bool
-    {
+        async -> Bool {
         switch hook {
         case .sleep(let seconds):
             let sleepDuration: Duration
@@ -310,7 +307,7 @@ struct LifecycleRunner: Sendable {
                 "lifecycle exec: startExec error",
                 metadata: [
                     "pod": .string(podUID), "container": .string(containerName),
-                    "error": .string("\(error)"),
+                    "error": .string("\(error)")
                 ])
             return false
         }
@@ -335,8 +332,8 @@ struct LifecycleRunner: Sendable {
 
             // Task 2: optional timeout watchdog
             group.addTask {
-                if let t = timeout {
-                    try? await Task.sleep(for: t)
+                if let timeoutDuration = timeout {
+                    try? await Task.sleep(for: timeoutDuration)
                 } else {
                     // No timeout: suspend forever until the event-drain task finishes.
                     // This task will be cancelled by group.cancelAll() after the first task returns.
@@ -345,10 +342,10 @@ struct LifecycleRunner: Sendable {
                 return false
             }
 
-            let r = await group.next() ?? false
+            let result = await group.next() ?? false
             group.cancelAll()
             await session.cancel()
-            return r
+            return result
         }
 
         return result

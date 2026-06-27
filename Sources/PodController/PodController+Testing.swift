@@ -31,7 +31,7 @@ public final class FakePodRuntime: PodRuntime, @unchecked Sendable {
     public var stoppedPods: [String] = []
     public var statuses: [String: PodRuntimeStatus] = [:]
     public var recoveredPods: [PodRuntimeStatus] = []
-    public var startError: Error? = nil
+    public var startError: Error?
 
     public init() {}
 

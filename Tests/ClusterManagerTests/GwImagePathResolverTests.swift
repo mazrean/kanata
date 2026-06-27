@@ -69,7 +69,7 @@ struct GwImagePathResolverTests {
         let fm = MockFileManager()
         fm.directories = [
             "/opt/kanata/share/kanata/gw-image",
-            "/base/.artifacts/gw-image",
+            "/base/.artifacts/gw-image"
         ]
 
         let dir = try GwImagePathResolver.resolve(

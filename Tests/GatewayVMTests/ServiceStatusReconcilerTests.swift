@@ -52,9 +52,9 @@ final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
     var getStatusCode: Int = 200
 
     func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
-        let body = """
+        let body = Data("""
             {"metadata":{"resourceVersion":"42","name":"svc","namespace":"default"}}
-            """.data(using: .utf8)
+            """.utf8)
         return RawRestResponse(statusCode: getStatusCode, body: body)
     }
 

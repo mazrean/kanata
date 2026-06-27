@@ -49,8 +49,8 @@ public struct LaunchdJobStatus: Sendable {
     /// - Parameter output: Full stdout of `/bin/launchctl print gui/<uid>/<label>`.
     /// - Returns: Parse result.
     public static func parse(_ output: String) -> LaunchdJobStatus {
-        var pid: Int? = nil
-        var lastExitCode: Int? = nil
+        var pid: Int?
+        var lastExitCode: Int?
 
         for line in output.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -59,8 +59,8 @@ public struct LaunchdJobStatus: Sendable {
             if pid == nil, trimmed.hasPrefix("pid = ") {
                 let value = trimmed.dropFirst("pid = ".count)
                     .trimmingCharacters(in: .whitespaces)
-                if let n = Int(value) {
-                    pid = n
+                if let number = Int(value) {
+                    pid = number
                 }
             }
 
@@ -71,8 +71,8 @@ public struct LaunchdJobStatus: Sendable {
                 if let range = trimmed.range(of: "last exit code = ") {
                     let value = String(trimmed[range.upperBound...])
                         .trimmingCharacters(in: .whitespaces)
-                    if let n = Int(value) {
-                        lastExitCode = n
+                    if let number = Int(value) {
+                        lastExitCode = number
                     }
                 }
             }

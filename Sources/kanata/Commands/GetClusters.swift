@@ -46,8 +46,8 @@ struct GetClusters: AsyncParsableCommand {
         let nodesWidth = max(5, clusters.map { "\($0.nodes.count)".count }.max() ?? 5)
 
         // Pad with spaces on the right to align to `width` characters. Never truncate.
-        func col(_ s: String, _ w: Int) -> String {
-            s.count >= w ? s : s + String(repeating: " ", count: w - s.count)
+        func col(_ str: String, _ width: Int) -> String {
+            str.count >= width ? str : str + String(repeating: " ", count: width - str.count)
         }
 
         // Header

@@ -133,14 +133,14 @@ final class PathRoutedHealthClient: RawRestClient, @unchecked Sendable {
         guard var seq = podResponders[name], !seq.isEmpty else {
             return .http(statusCode: 404, body: nil)
         }
-        let r: Response
+        let response: Response
         if seq.count == 1 {
-            r = seq[0]
+            response = seq[0]
         } else {
-            r = seq.removeFirst()
+            response = seq.removeFirst()
             podResponders[name] = seq
         }
-        return r
+        return response
     }
 
     private func nextListPods() -> Response {
@@ -152,14 +152,14 @@ final class PathRoutedHealthClient: RawRestClient, @unchecked Sendable {
             }
             return .error("listPods disabled (simulating large-response stall)")
         }
-        let r: Response
+        let response: Response
         if seq.count == 1 {
-            r = seq[0]
+            response = seq[0]
         } else {
-            r = seq.removeFirst()
+            response = seq.removeFirst()
             listPodsResponses = seq
         }
-        return r
+        return response
     }
 
     private func nextServiceAccount() -> Response {
@@ -215,7 +215,7 @@ private enum PodFixtures {
 
     /// JSON for a single pod that is Running+Ready.
     static func readyPodJSON(name: String) -> Data {
-        """
+        Data("""
         {
             "metadata": {"name": "\(name)", "namespace": "kube-system"},
             "status": {
@@ -224,19 +224,19 @@ private enum PodFixtures {
                 "containerStatuses": [{"ready": true}]
             }
         }
-        """.data(using: .utf8)!
+        """.utf8)
     }
 
     /// JSON for a single pod that is Pending.
     static func pendingPodJSON(name: String) -> Data {
-        """
+        Data("""
         {
             "metadata": {"name": "\(name)", "namespace": "kube-system"},
             "status": {
                 "phase": "Pending"
             }
         }
-        """.data(using: .utf8)!
+        """.utf8)
     }
 
     /// Generates a podResponders table where per-pod GET returns Ready for all components.
@@ -284,7 +284,7 @@ struct ControlPlaneReadinessTests {
             healthResponses: [
                 .error("connection refused"),  // /readyz attempt 1
                 .http(statusCode: 503, body: nil),  // /readyz attempt 2
-                .http(statusCode: 200, body: nil),  // /readyz attempt 3 → Phase A complete
+                .http(statusCode: 200, body: nil)  // /readyz attempt 3 → Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -306,7 +306,7 @@ struct ControlPlaneReadinessTests {
 
         // apiserverWaiting called at least 3 times
         let waitingEvents = progressEvents.compactMap {
-            if case .apiserverWaiting(let a) = $0 { return a } else { return nil }
+            if case .apiserverWaiting(let attempt) = $0 { return attempt } else { return nil }
         }
         #expect(waitingEvents.count >= 3, "apiserverWaiting should be called 3 or more times")
 
@@ -369,7 +369,7 @@ struct ControlPlaneReadinessTests {
         let apiName = "kube-apiserver-\(nodeName)"
         podResponders[apiName] = [
             .http(statusCode: 200, body: PodFixtures.pendingPodJSON(name: apiName)),
-            .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: apiName)),
+            .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: apiName))
         ]
 
         // remaining components: Pending on attempts 1 and 2 → Ready from attempt 3
@@ -378,7 +378,7 @@ struct ControlPlaneReadinessTests {
             podResponders[name] = [
                 .http(statusCode: 200, body: PodFixtures.pendingPodJSON(name: name)),
                 .http(statusCode: 200, body: PodFixtures.pendingPodJSON(name: name)),
-                .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: name)),
+                .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: name))
             ]
         }
 
@@ -400,8 +400,8 @@ struct ControlPlaneReadinessTests {
 
         let result = await waiter.wait { event in
             progressEvents.append(event)
-            if case .componentReady(let c) = event {
-                componentReadyEvents.append(c)
+            if case .componentReady(let component) = event {
+                componentReadyEvents.append(component)
             }
         }
 
@@ -450,8 +450,8 @@ struct ControlPlaneReadinessTests {
         )
 
         let result = await waiter.wait { event in
-            if case .componentReady(let c) = event {
-                componentReadyEvents.append(c)
+            if case .componentReady(let component) = event {
+                componentReadyEvents.append(component)
             }
         }
 
@@ -497,7 +497,7 @@ struct ControlPlaneReadinessTests {
         let client = PathRoutedHealthClient(
             healthResponses: [
                 .error("not yet"),  // /readyz attempt 1 → unreachable
-                .http(statusCode: 200, body: nil),  // /readyz attempt 2 → Phase A complete
+                .http(statusCode: 200, body: nil)  // /readyz attempt 2 → Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -560,7 +560,7 @@ struct ControlPlaneReadinessTests {
                 .error("refused"),
                 .http(statusCode: 503, body: nil),
                 .error("refused again"),
-                .http(statusCode: 200, body: nil),  // Phase A complete
+                .http(statusCode: 200, body: nil)  // Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -576,18 +576,18 @@ struct ControlPlaneReadinessTests {
         )
 
         _ = await waiter.wait { event in
-            if case .apiserverWaiting(let a) = event {
-                attempts.append(a)
+            if case .apiserverWaiting(let attempt) = event {
+                attempts.append(attempt)
             }
         }
 
         #expect(attempts.count >= 3, "apiserverWaiting should be called at least 3 times")
         // starts at 1 and is consecutive
         #expect(attempts.first == 1, "attempt should start at 1")
-        for i in 1..<attempts.count {
+        for index in 1..<attempts.count {
             #expect(
-                attempts[i] == attempts[i - 1] + 1,
-                "attempt should increase monotonically: \(attempts[i-1]) → \(attempts[i])")
+                attempts[index] == attempts[index - 1] + 1,
+                "attempt should increase monotonically: \(attempts[index-1]) → \(attempts[index])")
         }
     }
 
@@ -595,11 +595,11 @@ struct ControlPlaneReadinessTests {
 
     @Test("ReadinessResult.notReady: returns not-yet-Ready components")
     func readinessResultNotReadyProp() {
-        let statuses = ControlPlaneComponent.allCases.map { c in
+        let statuses = ControlPlaneComponent.allCases.map { component in
             ComponentStatus(
-                component: c,
-                isReady: c == .etcd,  // only etcd is Ready
-                podName: "\(c.rawValue)-node"
+                component: component,
+                isReady: component == .etcd,  // only etcd is Ready
+                podName: "\(component.rawValue)-node"
             )
         }
         let result = ReadinessResult(success: false, components: statuses, elapsed: .seconds(1))
@@ -616,8 +616,8 @@ struct ControlPlaneReadinessTests {
 
     @Test("ReadinessResult: notReady is empty when success=true")
     func readinessResultSuccessNotReadyEmpty() {
-        let statuses = ControlPlaneComponent.allCases.map { c in
-            ComponentStatus(component: c, isReady: true, podName: "\(c.rawValue)-node")
+        let statuses = ControlPlaneComponent.allCases.map { component in
+            ComponentStatus(component: component, isReady: true, podName: "\(component.rawValue)-node")
         }
         let result = ReadinessResult(success: true, components: statuses, elapsed: .seconds(5))
 
@@ -637,7 +637,7 @@ struct ControlPlaneReadinessTests {
             let name = "\(component.staticPodName)-\(nodeName)"
             podResponders[name] = [
                 .error("transient error"),
-                .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: name)),
+                .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: name))
             ]
         }
 
@@ -700,7 +700,7 @@ struct ControlPlaneReadinessTests {
             serviceAccountResponses: [
                 .http(statusCode: 404, body: nil),  // attempt 1: not yet created
                 .http(statusCode: 404, body: nil),  // attempt 2: not yet created
-                .http(statusCode: 200, body: nil),  // attempt 3: created
+                .http(statusCode: 200, body: nil)  // attempt 3: created
             ]
         )
 

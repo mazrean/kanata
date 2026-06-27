@@ -23,8 +23,8 @@ enum NamedPortResolver {
     static func resolve(_ port: IntOrString, containerPorts: [core.v1.ContainerPort]?) -> Int? {
         guard let raw = stringify(port) else { return nil }
         // int case: "80", string case: "http" (quotes already trimmed by stringify).
-        if let n = Int(raw) {
-            return n
+        if let intValue = Int(raw) {
+            return intValue
         }
         // Named port: match by name against the container's declared ports.
         return containerPorts?.first { $0.name == raw }.map { Int($0.containerPort) }

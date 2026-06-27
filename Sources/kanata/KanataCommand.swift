@@ -51,7 +51,7 @@ struct Kanata: AsyncParsableCommand {
             Delete.self,
             Get.self,
             Kubeconfig.self,
-            RunNode.self,
+            RunNode.self
         ]
     )
 }
@@ -251,12 +251,7 @@ struct RunNode: AsyncParsableCommand {
         }
 
         // Overwrite with per-cluster values where the flag is still at its default (explicit values are preserved)
-        if runDir == RunNode.defaultRunDir { runDir = paths.runDir }
-        if cpPkiDir == RunNode.defaultCpPkiDir { cpPkiDir = paths.pkiDir }
-        if cpManifestDir == RunNode.defaultCpManifestDir { cpManifestDir = paths.staticPodsDir }
-        if cpDnsConfigDir == RunNode.defaultCpDnsConfigDir { cpDnsConfigDir = paths.coreDNSConfigDir }
-        if podSubnet == RunNode.defaultPodSubnet { podSubnet = desc.subnet }
-        if kubeletPort == RunNode.defaultKubeletPort { kubeletPort = desc.kubeletPort }
+        applyClusterOverrides(paths: paths, desc: desc)
 
         // Per-cluster admin kubeconfig / kubeconfig name (ADR §E-2)
         let effectiveAdminKubeconfigPath = paths.adminKubeconfigPath
@@ -362,64 +357,16 @@ struct RunNode: AsyncParsableCommand {
         // but passing NIOSSLTrustRoots to KubeletServer would require a direct NIOSSL import.
         // Instead, pass it as PEM bytes and let KubeletServer parse them internally.
         // Extraction order: context → cluster → certificate-authority-data.
-        let clusterCAPEMBytes: [UInt8]? = {
-            let targetContext = kubeContext.isEmpty ? kubeConfig.currentContext : kubeContext
-            guard let ctx = kubeConfig.contexts?.first(where: { $0.name == targetContext })?.context,
-                let cluster = kubeConfig.clusters?.first(where: { $0.name == ctx.cluster })?.cluster
-            else {
-                logger.warning("M11 mTLS: could not resolve cluster from kubeconfig context")
-                return nil
-            }
-            if let caData = cluster.certificateAuthorityData {
-                logger.info("M11 mTLS: cluster CA from certificate-authority-data (\(caData.count) bytes)")
-                return [UInt8](caData)
-            }
-            logger.warning("M11 mTLS: cluster has no certificate-authority-data, mTLS peer cert will be nil")
-            return nil
-        }()
+        let clusterCAPEMBytes: [UInt8]? = extractClusterCA(kubeConfig: kubeConfig, logger: logger)
 
         // M12 node identity: when bootstrap-mode=on, submit a client CSR with the bootstrap token,
         // wait for automatic approval by csrapprover, and acquire a node client cert.
         // Rebuild RawRestClient with the obtained x509 cert and pass it to all subsequent components.
         // bootstrap-mode=off (default) keeps the admin kubeconfig in place (regression guard).
-        let rawRestClient: any RawRestClient
-        if bootstrapMode == "on" {
-            guard !bootstrapToken.isEmpty else {
-                logger.error("kanata: bootstrap-mode=on requires --bootstrap-token")
-                throw ExitCode(1)
-            }
-            logger.info("kanata: bootstrap-mode=on, starting client CSR bootstrap...")
-            let (nodeCert, nodeKey) = try await clientCSRBootstrap(
-                bootstrapToken: bootstrapToken,
-                nodeName: nodeName,
-                baseConfig: kubeClient.config,
-                runDir: runDir,
-                logger: Logger(label: "kanata.bootstrap")
-            )
-            // Build an x509 RawRestClient from the node client cert (MTELG enforced)
-            // Create a new config that replaces the admin kubeconfig's authentication with x509
-            let nodeConfig = KubernetesClientConfig(
-                masterURL: kubeClient.config.masterURL,
-                namespace: kubeClient.config.namespace,
-                authentication: .x509(clientCertificate: nodeCert, clientKey: nodeKey),
-                trustRoots: kubeClient.config.trustRoots,
-                insecureSkipTLSVerify: kubeClient.config.insecureSkipTLSVerify,
-                timeout: kubeClient.config.timeout,
-                redirectConfiguration: kubeClient.config.redirectConfiguration
-            )
-            rawRestClient = try KubernetesRawRestClient(config: nodeConfig, logger: logger)
-            logger.info(
-                "kanata: bootstrap-mode=on, node client cert acquired",
-                metadata: ["node": .string(nodeName)]
-            )
-        } else {
-            // off = use admin kubeconfig as-is (compatible with M1–M11, regression guard)
-            rawRestClient = try KubernetesRawRestClient(
-                config: kubeClient.config,
-                logger: logger
-            )
-            logger.info("kanata: bootstrap-mode=off, using admin kubeconfig")
-        }
+        let rawRestClient: any RawRestClient = try await buildRawRestClient(
+            kubeClient: kubeClient,
+            logger: logger
+        )
 
         // Build PodRuntime before PKI/CP startup so that the vmnet network is created early
         // and its read-back value can be compared against the assigned subnet (ADR-0022 §subnet/PKI rewiring).
@@ -466,7 +413,7 @@ struct RunNode: AsyncParsableCommand {
                 "kanata: vmnet read-back subnet does not match assigned subnet — aborting because PKI certificate IPs would be mismatched",
                 metadata: [
                     "assigned": .string(podSubnet),
-                    "actual": .string(actualSubnet),
+                    "actual": .string(actualSubnet)
                 ]
             )
             // The vmnet network was created (actualSubnet is non-nil), so it must be released (CFRelease).
@@ -579,31 +526,10 @@ struct RunNode: AsyncParsableCommand {
         //   none    → both reviewer and accessReviewer are nil (all unauthenticated; regression guard)
         //   enforce → TokenReviewer only (checks authenticated)
         //   rbac    → TokenReviewer + SubjectAccessReviewer (401 + 403)
-        let tokenReviewer: (any TokenReviewer)?
-        let accessReviewer: (any AccessReviewer)?
-        switch authMode {
-        case "enforce":
-            tokenReviewer = KubeTokenReviewer(
-                rawRestClient: rawRestClient,
-                logger: Logger(label: "kanata.tokenreviewer")
-            )
-            accessReviewer = nil
-            logger.info("kanata: auth-mode=enforce, TokenReview API enabled")
-        case "rbac":
-            tokenReviewer = KubeTokenReviewer(
-                rawRestClient: rawRestClient,
-                logger: Logger(label: "kanata.tokenreviewer")
-            )
-            accessReviewer = KubeSubjectAccessReviewer(
-                rawRestClient: rawRestClient,
-                logger: Logger(label: "kanata.accessreviewer")
-            )
-            logger.info("kanata: auth-mode=rbac, TokenReview + SubjectAccessReview enabled")
-        default:
-            tokenReviewer = nil
-            accessReviewer = nil
-            logger.info("kanata: auth-mode=none, authentication disabled")
-        }
+        let (tokenReviewer, accessReviewer) = buildAuthReviewers(
+            rawRestClient: rawRestClient,
+            logger: logger
+        )
 
         // MARK: - Shared services: finalize the full node name list before GwImageDir resolution (for N-9 SAN)
 
@@ -882,7 +808,7 @@ struct RunNode: AsyncParsableCommand {
                     "node": .string(nodeDesc.name),
                     "role": .string(nodeDesc.role.rawValue),
                     "kubeletPort": .string("\(nodeDesc.kubeletPort)"),
-                    "gatewayIP": .string(nodeDesc.gatewayIP),
+                    "gatewayIP": .string(nodeDesc.gatewayIP)
                 ])
         }
 
@@ -913,7 +839,7 @@ struct RunNode: AsyncParsableCommand {
                         "kanata: gateway VM boot failed — ClusterIP routing unavailable",
                         metadata: [
                             "node": .string(capturedNodeTag),
-                            "error": .string("\(error)"),
+                            "error": .string("\(error)")
                         ]
                     )
                 }
@@ -968,7 +894,7 @@ struct RunNode: AsyncParsableCommand {
             metadata: [
                 "subnet": .string(desc.subnet),
                 "vipStart": .stringConvertible(desc.loadBalancerVIPStart),
-                "vipEnd": .stringConvertible(desc.loadBalancerVIPEnd),
+                "vipEnd": .stringConvertible(desc.loadBalancerVIPEnd)
             ])
 
         // HostPortProxy: aggregate extraPortMappings from all nodes; skip startup if empty.
@@ -1049,7 +975,7 @@ struct RunNode: AsyncParsableCommand {
                         metadata: [
                             "attempt": .stringConvertible(attempt),
                             "delaySeconds": .stringConvertible(delaySec),
-                            "error": .string("\(error)"),
+                            "error": .string("\(error)")
                         ]
                     )
                     try? await Task.sleep(for: .seconds(delaySec))
@@ -1210,6 +1136,112 @@ struct RunNode: AsyncParsableCommand {
             await stack.nodeController.shutdown()
         }
         logger.info("kanata stopped")
+    }
+
+    // MARK: - Private helpers (extracted to reduce cyclomatic complexity of run())
+
+    /// Overwrites flag defaults with per-cluster values from ClusterPaths / ClusterDescriptor.
+    /// Flags explicitly provided by the user (≠ default value) are preserved (ADR §G-1).
+    private mutating func applyClusterOverrides(paths: ClusterPaths, desc: ClusterDescriptor) {
+        if runDir == RunNode.defaultRunDir { runDir = paths.runDir }
+        if cpPkiDir == RunNode.defaultCpPkiDir { cpPkiDir = paths.pkiDir }
+        if cpManifestDir == RunNode.defaultCpManifestDir { cpManifestDir = paths.staticPodsDir }
+        if cpDnsConfigDir == RunNode.defaultCpDnsConfigDir { cpDnsConfigDir = paths.coreDNSConfigDir }
+        if podSubnet == RunNode.defaultPodSubnet { podSubnet = desc.subnet }
+        if kubeletPort == RunNode.defaultKubeletPort { kubeletPort = desc.kubeletPort }
+    }
+
+    /// Extracts the cluster CA PEM bytes from kubeconfig for M11 mTLS.
+    private func extractClusterCA(kubeConfig: KubeConfig, logger: Logger) -> [UInt8]? {
+        let targetContext = kubeContext.isEmpty ? kubeConfig.currentContext : kubeContext
+        guard
+            let ctx = kubeConfig.contexts?.first(where: { $0.name == targetContext })?.context,
+            let cluster = kubeConfig.clusters?.first(where: { $0.name == ctx.cluster })?.cluster
+        else {
+            logger.warning("M11 mTLS: could not resolve cluster from kubeconfig context")
+            return nil
+        }
+        if let caData = cluster.certificateAuthorityData {
+            logger.info("M11 mTLS: cluster CA from certificate-authority-data (\(caData.count) bytes)")
+            return [UInt8](caData)
+        }
+        logger.warning("M11 mTLS: cluster has no certificate-authority-data, mTLS peer cert will be nil")
+        return nil
+    }
+
+    /// Builds a `RawRestClient` using either client-CSR bootstrap (bootstrap-mode=on)
+    /// or the admin kubeconfig directly (bootstrap-mode=off, default).
+    private func buildRawRestClient(
+        kubeClient: KubernetesClient,
+        logger: Logger
+    ) async throws -> any RawRestClient {
+        if bootstrapMode == "on" {
+            guard !bootstrapToken.isEmpty else {
+                logger.error("kanata: bootstrap-mode=on requires --bootstrap-token")
+                throw ExitCode(1)
+            }
+            logger.info("kanata: bootstrap-mode=on, starting client CSR bootstrap...")
+            let (nodeCert, nodeKey) = try await clientCSRBootstrap(
+                bootstrapToken: bootstrapToken,
+                nodeName: nodeName,
+                baseConfig: kubeClient.config,
+                runDir: runDir,
+                logger: Logger(label: "kanata.bootstrap")
+            )
+            // Replace admin authentication with the obtained x509 node client cert.
+            let nodeConfig = KubernetesClientConfig(
+                masterURL: kubeClient.config.masterURL,
+                namespace: kubeClient.config.namespace,
+                authentication: .x509(clientCertificate: nodeCert, clientKey: nodeKey),
+                trustRoots: kubeClient.config.trustRoots,
+                insecureSkipTLSVerify: kubeClient.config.insecureSkipTLSVerify,
+                timeout: kubeClient.config.timeout,
+                redirectConfiguration: kubeClient.config.redirectConfiguration
+            )
+            let client = try KubernetesRawRestClient(config: nodeConfig, logger: logger)
+            logger.info(
+                "kanata: bootstrap-mode=on, node client cert acquired",
+                metadata: ["node": .string(nodeName)]
+            )
+            return client
+        } else {
+            // off = use admin kubeconfig as-is (compatible with M1–M11, regression guard)
+            logger.info("kanata: bootstrap-mode=off, using admin kubeconfig")
+            return try KubernetesRawRestClient(config: kubeClient.config, logger: logger)
+        }
+    }
+
+    /// Builds the token reviewer and access reviewer pair based on `authMode`.
+    private func buildAuthReviewers(
+        rawRestClient: any RawRestClient,
+        logger: Logger
+    ) -> (tokenReviewer: (any TokenReviewer)?, accessReviewer: (any AccessReviewer)?) {
+        switch authMode {
+        case "enforce":
+            logger.info("kanata: auth-mode=enforce, TokenReview API enabled")
+            return (
+                KubeTokenReviewer(
+                    rawRestClient: rawRestClient,
+                    logger: Logger(label: "kanata.tokenreviewer")
+                ),
+                nil
+            )
+        case "rbac":
+            logger.info("kanata: auth-mode=rbac, TokenReview + SubjectAccessReview enabled")
+            return (
+                KubeTokenReviewer(
+                    rawRestClient: rawRestClient,
+                    logger: Logger(label: "kanata.tokenreviewer")
+                ),
+                KubeSubjectAccessReviewer(
+                    rawRestClient: rawRestClient,
+                    logger: Logger(label: "kanata.accessreviewer")
+                )
+            )
+        default:
+            logger.info("kanata: auth-mode=none, authentication disabled")
+            return (nil, nil)
+        }
     }
 }
 

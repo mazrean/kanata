@@ -56,22 +56,22 @@ public struct NodeDescriptor: Codable, Sendable, Equatable {
     }
 
     public init(from decoder: any Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        name = try c.decode(String.self, forKey: .name)
-        role = try c.decode(NodeRole.self, forKey: .role)
-        kubeletPort = try c.decode(Int.self, forKey: .kubeletPort)
-        gatewayIP = try c.decode(String.self, forKey: .gatewayIP)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        role = try container.decode(NodeRole.self, forKey: .role)
+        kubeletPort = try container.decode(Int.self, forKey: .kubeletPort)
+        gatewayIP = try container.decode(String.self, forKey: .gatewayIP)
         // Backward compatibility: old cluster.json does not have extraPortMappings, so use decodeIfPresent
-        extraPortMappings = try c.decodeIfPresent([ExtraPortMapping].self, forKey: .extraPortMappings) ?? []
+        extraPortMappings = try container.decodeIfPresent([ExtraPortMapping].self, forKey: .extraPortMappings) ?? []
     }
 
     public func encode(to encoder: any Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(name, forKey: .name)
-        try c.encode(role, forKey: .role)
-        try c.encode(kubeletPort, forKey: .kubeletPort)
-        try c.encode(gatewayIP, forKey: .gatewayIP)
-        try c.encode(extraPortMappings, forKey: .extraPortMappings)
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(name, forKey: .name)
+        try container.encode(role, forKey: .role)
+        try container.encode(kubeletPort, forKey: .kubeletPort)
+        try container.encode(gatewayIP, forKey: .gatewayIP)
+        try container.encode(extraPortMappings, forKey: .extraPortMappings)
     }
 }
 

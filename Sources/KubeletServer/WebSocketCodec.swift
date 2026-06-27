@@ -26,13 +26,19 @@ public enum K8sChannel: UInt8, Sendable {
 /// Resize event
 public struct ResizeEvent: Codable, Sendable {
     /// Number of columns
-    public let Width: UInt16
+    public let width: UInt16
     /// Number of rows
-    public let Height: UInt16
+    public let height: UInt16
 
     public init(width: UInt16, height: UInt16) {
-        self.Width = width
-        self.Height = height
+        self.width = width
+        self.height = height
+    }
+
+    // kubectl sends {"Width":<w>,"Height":<h>} — map lowercase Swift names to JSON keys.
+    enum CodingKeys: String, CodingKey {
+        case width = "Width"
+        case height = "Height"
     }
 }
 
@@ -58,7 +64,7 @@ public enum ExecStatus: Sendable {
                         "causes": [
                             ["reason": "ExitCode", "message": "\(code)"]
                         ]
-                    ] as [String: Any],
+                    ] as [String: Any]
                 ]
                 return try JSONSerialization.data(withJSONObject: obj)
             case .unauthorized:
@@ -68,7 +74,7 @@ public enum ExecStatus: Sendable {
                     "status": "Failure",
                     "message": "Unauthorized",
                     "reason": "Unauthorized",
-                    "code": 401,
+                    "code": 401
                 ]
                 return try JSONSerialization.data(withJSONObject: obj)
             case .forbidden:
@@ -78,7 +84,7 @@ public enum ExecStatus: Sendable {
                     "status": "Failure",
                     "message": "Forbidden",
                     "reason": "Forbidden",
-                    "code": 403,
+                    "code": 403
                 ]
                 return try JSONSerialization.data(withJSONObject: obj)
             }

@@ -315,8 +315,8 @@ public struct Resolver: Sendable {
                     // Ignore missing resource when optional: true
                     do {
                         let cm = try await fetchConfigMap(cmName)
-                        for (k, v) in cm.data ?? [:] {
-                            result["\(prefix)\(k)"] = v
+                        for (key, value) in cm.data ?? [:] {
+                            result["\(prefix)\(key)"] = value
                         }
                     } catch ResolveError.configMapNotFound where cmRef.optional == true {
                         logger.debug(
@@ -330,12 +330,12 @@ public struct Resolver: Sendable {
                         let secret = try await fetchSecret(secretName)
                         // Secret.data holds base64-encoded strings (SwiftkubeModel retains the wire format as-is).
                         // Decode base64 to a UTF-8 string for use as an env var.
-                        for (k, v) in secret.data ?? [:] {
-                            result["\(prefix)\(k)"] = decodeSecretValue(v)
+                        for (key, value) in secret.data ?? [:] {
+                            result["\(prefix)\(key)"] = decodeSecretValue(value)
                         }
                         // stringData is plaintext
-                        for (k, v) in secret.stringData ?? [:] {
-                            result["\(prefix)\(k)"] = v
+                        for (key, value) in secret.stringData ?? [:] {
+                            result["\(prefix)\(key)"] = value
                         }
                     } catch ResolveError.secretNotFound where secretRef.optional == true {
                         logger.debug(
@@ -345,69 +345,83 @@ public struct Resolver: Sendable {
                 }
             }
 
+            // Resolves a single valueFrom source to a string value, or nil if the source is
+            // optional and the referenced key/resource is absent (caller skips the env var).
+            func resolveValueFrom(
+                _ valueFrom: core.v1.EnvVarSource,
+                envVar: core.v1.EnvVar
+            ) async throws -> String? {
+                if let cmKeyRef = valueFrom.configMapKeyRef {
+                    let cmName = cmKeyRef.name ?? ""
+                    let key = cmKeyRef.key
+                    do {
+                        let cm = try await fetchConfigMap(cmName)
+                        guard let value = cm.data?[key] else {
+                            if cmKeyRef.optional == true {
+                                logger.debug(
+                                    "Resolver: optional configMapKeyRef missing key, skipping",
+                                    metadata: ["cm": .string(cmName), "key": .string(key)])
+                                return nil
+                            }
+                            throw ResolveError.configMapKeyNotFound(configMapName: cmName, key: key)
+                        }
+                        return value
+                    } catch ResolveError.configMapNotFound where cmKeyRef.optional == true {
+                        logger.debug(
+                            "Resolver: optional ConfigMap not found, skipping",
+                            metadata: ["name": .string(cmName)])
+                        return nil
+                    }
+                } else if let secretKeyRef = valueFrom.secretKeyRef {
+                    let secretName = secretKeyRef.name ?? ""
+                    let key = secretKeyRef.key
+                    do {
+                        let secret = try await fetchSecret(secretName)
+                        // Secret.data holds base64-encoded strings; Secret.stringData is plaintext.
+                        // Merge with stringData taking priority, base64-decode and pass to env.
+                        let rawValue: String?
+                        if let sv = secret.stringData?[key] {
+                            rawValue = sv  // plaintext
+                        } else if let b64 = secret.data?[key] {
+                            rawValue = decodeSecretValue(b64)  // base64 decode
+                        } else {
+                            rawValue = nil
+                        }
+                        guard let value = rawValue else {
+                            if secretKeyRef.optional == true {
+                                logger.debug(
+                                    "Resolver: optional secretKeyRef missing key, skipping",
+                                    metadata: ["secret": .string(secretName), "key": .string(key)])
+                                return nil
+                            }
+                            throw ResolveError.secretKeyNotFound(secretName: secretName, key: key)
+                        }
+                        return value
+                    } catch ResolveError.secretNotFound where secretKeyRef.optional == true {
+                        logger.debug(
+                            "Resolver: optional Secret not found, skipping",
+                            metadata: ["name": .string(secretName)])
+                        return nil
+                    }
+                } else if let fieldRef = valueFrom.fieldRef {
+                    return try resolveFieldRef(fieldRef.fieldPath)
+                } else if let resourceFieldRef = valueFrom.resourceFieldRef {
+                    return try resolveResourceFieldRef(
+                        resourceFieldRef.resource,
+                        container: container
+                    )
+                }
+                return nil
+            }
+
             // env (plain value / valueFrom entries)
             for envVar in container.env ?? [] {
                 if let plainValue = envVar.value {
                     // plain value ($(VAR) expansion is out of scope for M3)
                     result[envVar.name] = plainValue
                 } else if let valueFrom = envVar.valueFrom {
-                    if let cmKeyRef = valueFrom.configMapKeyRef {
-                        let cmName = cmKeyRef.name ?? ""
-                        let key = cmKeyRef.key
-                        do {
-                            let cm = try await fetchConfigMap(cmName)
-                            guard let v = cm.data?[key] else {
-                                if cmKeyRef.optional == true {
-                                    logger.debug(
-                                        "Resolver: optional configMapKeyRef missing key, skipping",
-                                        metadata: ["cm": .string(cmName), "key": .string(key)])
-                                    continue
-                                }
-                                throw ResolveError.configMapKeyNotFound(configMapName: cmName, key: key)
-                            }
-                            result[envVar.name] = v
-                        } catch ResolveError.configMapNotFound where cmKeyRef.optional == true {
-                            logger.debug(
-                                "Resolver: optional ConfigMap not found, skipping",
-                                metadata: ["name": .string(cmName)])
-                        }
-                    } else if let secretKeyRef = valueFrom.secretKeyRef {
-                        let secretName = secretKeyRef.name ?? ""
-                        let key = secretKeyRef.key
-                        do {
-                            let secret = try await fetchSecret(secretName)
-                            // Secret.data holds base64-encoded strings; Secret.stringData is plaintext.
-                            // Merge with stringData taking priority, base64-decode and pass to env.
-                            let rawValue: String?
-                            if let sv = secret.stringData?[key] {
-                                rawValue = sv  // plaintext
-                            } else if let b64 = secret.data?[key] {
-                                rawValue = decodeSecretValue(b64)  // base64 decode
-                            } else {
-                                rawValue = nil
-                            }
-                            guard let value = rawValue else {
-                                if secretKeyRef.optional == true {
-                                    logger.debug(
-                                        "Resolver: optional secretKeyRef missing key, skipping",
-                                        metadata: ["secret": .string(secretName), "key": .string(key)])
-                                    continue
-                                }
-                                throw ResolveError.secretKeyNotFound(secretName: secretName, key: key)
-                            }
-                            result[envVar.name] = value
-                        } catch ResolveError.secretNotFound where secretKeyRef.optional == true {
-                            logger.debug(
-                                "Resolver: optional Secret not found, skipping",
-                                metadata: ["name": .string(secretName)])
-                        }
-                    } else if let fieldRef = valueFrom.fieldRef {
-                        result[envVar.name] = try resolveFieldRef(fieldRef.fieldPath)
-                    } else if let resourceFieldRef = valueFrom.resourceFieldRef {
-                        result[envVar.name] = try resolveResourceFieldRef(
-                            resourceFieldRef.resource,
-                            container: container
-                        )
+                    if let value = try await resolveValueFrom(valueFrom, envVar: envVar) {
+                        result[envVar.name] = value
                     }
                 }
             }
@@ -416,160 +430,22 @@ public struct Resolver: Sendable {
         }
 
         // --- Volume materialization ---
-        var resolvedVolumes: [String: ResolvedVolumeSource] = [:]
-
-        for vol in pod.spec?.volumes ?? [] {
-            let volDir = "\(podVolumesDir)/\(vol.name)"
-            try FileManager.default.createDirectory(atPath: volDir, withIntermediateDirectories: true)
-
-            if vol.emptyDir != nil {
-                // emptyDir: use the empty directory as-is with read-write access
-                resolvedVolumes[vol.name] = ResolvedVolumeSource(
-                    name: vol.name,
-                    hostPath: volDir,
-                    readOnly: false
-                )
-
-            } else if let cmVol = vol.configMap {
-                let cmName = cmVol.name ?? ""
-                do {
-                    let cm = try await fetchConfigMap(cmName)
-                    try materializeConfigMap(cm, to: volDir, items: cmVol.items)
-                } catch ResolveError.configMapNotFound where cmVol.optional == true {
-                    logger.debug(
-                        "Resolver: optional ConfigMap volume not found, using empty dir",
-                        metadata: ["name": .string(cmName)])
-                }
-                resolvedVolumes[vol.name] = ResolvedVolumeSource(
-                    name: vol.name,
-                    hostPath: volDir,
-                    readOnly: true
-                )
-
-            } else if let secretVol = vol.secret {
-                let secretName = secretVol.secretName ?? ""
-                do {
-                    let secret = try await fetchSecret(secretName)
-                    try materializeSecret(secret, to: volDir, items: secretVol.items)
-                } catch ResolveError.secretNotFound where secretVol.optional == true {
-                    logger.debug(
-                        "Resolver: optional Secret volume not found, using empty dir",
-                        metadata: ["name": .string(secretName)])
-                }
-                resolvedVolumes[vol.name] = ResolvedVolumeSource(
-                    name: vol.name,
-                    hostPath: volDir,
-                    readOnly: true
-                )
-
-            } else if let daVol = vol.downwardAPI {
-                try materializeDownwardAPI(
-                    daVol,
-                    to: volDir,
-                    pod: pod,
-                    podIP: podIP,
-                    nodeName: nodeName,
-                    resolveFieldRef: resolveFieldRef
-                )
-                resolvedVolumes[vol.name] = ResolvedVolumeSource(
-                    name: vol.name,
-                    hostPath: volDir,
-                    readOnly: true
-                )
-
-            } else if let projVol = vol.projected {
-                try await materializeProjected(
-                    projVol,
-                    to: volDir,
-                    pod: pod,
-                    podIP: podIP,
-                    saTokens: saTokens,
-                    fetchConfigMap: fetchConfigMap,
-                    fetchSecret: fetchSecret,
-                    resolveFieldRef: resolveFieldRef
-                )
-                resolvedVolumes[vol.name] = ResolvedVolumeSource(
-                    name: vol.name,
-                    hostPath: volDir,
-                    readOnly: true
-                )
-
-            } else if let pvcVol = vol.persistentVolumeClaim {
-                // Resolve PVC → PV → hostPath.
-                // Fetch the PVC from the pod's namespace.
-                let claimName = pvcVol.claimName
-                let pvc: core.v1.PersistentVolumeClaim
-                do {
-                    pvc = try await pvcClient.getPersistentVolumeClaim(namespace: namespace, name: claimName)
-                } catch let error as SwiftkubeClientError {
-                    if case .statusError(let status) = error, status.code == 404 {
-                        throw ResolveError.pvcNotBound(namespace: namespace, name: claimName)
-                    }
-                    throw error
-                }
-
-                // Require the PVC to be Bound with a non-empty volumeName.
-                let pvName = pvc.spec?.volumeName ?? ""
-                let phase = pvc.status?.phase ?? ""
-                guard phase == "Bound", !pvName.isEmpty else {
-                    throw ResolveError.pvcNotBound(namespace: namespace, name: claimName)
-                }
-
-                // Fetch the cluster-scoped PV.
-                let pv: core.v1.PersistentVolume
-                do {
-                    pv = try await pvClient.getPersistentVolume(name: pvName)
-                } catch let error as SwiftkubeClientError {
-                    if case .statusError(let status) = error, status.code == 404 {
-                        throw ResolveError.pvNotHostPath(pvName: pvName)
-                    }
-                    throw error
-                }
-
-                // Only hostPath PVs are supported (provisioned by the kanata host-path provisioner).
-                guard let hp = pv.spec?.hostPath?.path, !hp.isEmpty else {
-                    throw ResolveError.pvNotHostPath(pvName: pvName)
-                }
-
-                // readOnly is true if either the PVC volume source requests it or the PVC spec's accessMode is ReadOnly.
-                let readOnly = pvcVol.readOnly == true
-                resolvedVolumes[vol.name] = ResolvedVolumeSource(
-                    name: vol.name,
-                    hostPath: hp,
-                    readOnly: readOnly
-                )
-                logger.debug(
-                    "Resolver: PVC resolved to PV hostPath",
-                    metadata: [
-                        "volume": .string(vol.name), "pvc": .string(claimName),
-                        "pv": .string(pvName), "path": .string(hp),
-                    ])
-
-            } else if let hpVol = vol.hostPath {
-                // hostPath is rejected by validatePodSpec for regular Pods,
-                // but is permitted for static pods (kanata.io/static-pod=true) for PKI mounts etc.
-                // Pass the host-side path through directly as a virtiofs mount.
-                let isStaticPod = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
-                if isStaticPod {
-                    let hp = hpVol.path
-                    resolvedVolumes[vol.name] = ResolvedVolumeSource(
-                        name: vol.name,
-                        hostPath: hp,
-                        readOnly: false
-                    )
-                    logger.debug(
-                        "Resolver: hostPath pass-through for static pod",
-                        metadata: ["volume": .string(vol.name), "path": .string(hp)])
-                }
-                // For regular Pods, do not add to resolvedVolumes (validation should have rejected it, but guard defensively)
-            }
-        }
+        let resolvedVolumes = try await resolveVolumeSources(
+            volumes: pod.spec?.volumes ?? [],
+            podVolumesDir: podVolumesDir,
+            pod: pod,
+            podIP: podIP,
+            saTokens: saTokens,
+            fetchConfigMap: fetchConfigMap,
+            fetchSecret: fetchSecret,
+            resolveFieldRef: resolveFieldRef
+        )
 
         // --- volumes → VolumeSpec conversion (Pod level) ---
         // Include only volumes that containers reference via volumeMounts in the Pod's virtiofs mounts
         var mountedVolumeNames: Set<String> = []
-        for c in (pod.spec?.containers ?? []) + (pod.spec?.initContainers ?? []) {
-            for vm in c.volumeMounts ?? [] {
+        for container in (pod.spec?.containers ?? []) + (pod.spec?.initContainers ?? []) {
+            for vm in container.volumeMounts ?? [] {
                 mountedVolumeNames.insert(vm.name)
             }
         }
@@ -611,81 +487,27 @@ public struct Resolver: Sendable {
 
         // Init containers
         var initContainerSpecs: [ContainerSpec] = []
-        for c in pod.spec?.initContainers ?? [] {
-            let spec = try await buildContainerSpec(c)
+        for container in pod.spec?.initContainers ?? [] {
+            let spec = try await buildContainerSpec(container)
             initContainerSpecs.append(spec)
         }
 
         // Regular containers
         var containerSpecs: [ContainerSpec] = []
-        for c in pod.spec?.containers ?? [] {
-            let spec = try await buildContainerSpec(c)
+        for container in pod.spec?.containers ?? [] {
+            let spec = try await buildContainerSpec(container)
             containerSpecs.append(spec)
         }
 
-        // Aggregate resource requests/limits for VM sizing.
-        // Memory: prefer limits over requests (limits defines the hard cap the container expects).
-        // Add 128 MiB overhead for the Linux kernel, vminit, and virtiofs daemons.
-        // Floor at 512 MiB to prevent under-allocation on nodes that set no resource fields.
-        let memoryOverheadBytes: Int64 = 128 * 1024 * 1024
-        let memoryFloorBytes: Int64 = 512 * 1024 * 1024
-        var cpus = 1
-        var containerMemoryBytes: Int64 = 0
-        for c in pod.spec?.containers ?? [] {
-            if let cpuStr = c.resources?.requests?["cpu"]?.description {
-                cpus = max(cpus, parseCPU(cpuStr))
-            }
-            // limits["memory"] takes priority; fall back to requests["memory"].
-            let memStr =
-                c.resources?.limits?["memory"]?.description
-                ?? c.resources?.requests?["memory"]?.description
-            if let memStr {
-                containerMemoryBytes = max(containerMemoryBytes, parseMemory(memStr))
-            }
-        }
-        // Apply overhead and floor. When no memory field is set, containerMemoryBytes is 0 and
-        // the floor keeps the VM at 512 MiB (backward-compatible default).
-        let memoryBytes: Int64 =
-            containerMemoryBytes > 0
-            ? max(memoryFloorBytes, containerMemoryBytes + memoryOverheadBytes)
-            : memoryFloorBytes
-
-        // Resolve restartPolicy
-        let restartPolicy: RestartPolicy
-        switch pod.spec?.restartPolicy ?? "Always" {
-        case "OnFailure": restartPolicy = .onFailure
-        case "Never": restartPolicy = .never
-        default: restartPolicy = .always
-        }
-
-        // Resolve dnsPolicy
-        let dnsPolicy: DNSPolicy
-        switch pod.spec?.dnsPolicy ?? "ClusterFirst" {
-        case "ClusterFirstWithHostNet": dnsPolicy = .clusterFirstWithHostNet
-        case "Default": dnsPolicy = .default
-        case "None": dnsPolicy = .none
-        default: dnsPolicy = .clusterFirst
-        }
-
-        // dnsConfig (spec.dnsConfig is optional)
-        let dnsConfigSpec = pod.spec?.dnsConfig
-        let dnsOptions: [String] = (dnsConfigSpec?.options ?? []).compactMap { opt in
-            guard let name = opt.name, !name.isEmpty else { return nil }
-            if let value = opt.value, !value.isEmpty {
-                return "\(name) \(value)"
-            }
-            return name
-        }
-        let dnsConfig = PodDNSConfig(
-            nameservers: dnsConfigSpec?.nameservers ?? [],
-            searches: dnsConfigSpec?.searches ?? [],
-            options: dnsOptions
-        )
+        let (cpus, memoryBytes) = aggregateContainerResources(containers: pod.spec?.containers ?? [])
+        let restartPolicy = resolveRestartPolicy(from: pod.spec)
+        let dnsPolicy = resolveDNSPolicy(from: pod.spec)
+        let dnsConfig = buildDNSConfig(from: pod.spec?.dnsConfig)
 
         // Standard k8s: use spec.hostname if set, otherwise metadata.name.
         // StatefulSet sets spec.hostname to the ordinal pod name (e.g. "web-0").
         let hostname: String = {
-            if let h = pod.spec?.hostname, !h.isEmpty { return h }
+            if let hostnameSpec = pod.spec?.hostname, !hostnameSpec.isEmpty { return hostnameSpec }
             return name
         }()
 
@@ -727,8 +549,7 @@ public struct Resolver: Sendable {
                 if let value = data[item.key] {
                     try value.write(toFile: dataDest, atomically: true, encoding: .utf8)
                 } else if let b64 = binaryData[item.key],
-                    let decoded = Data(base64Encoded: b64)
-                {
+                    let decoded = Data(base64Encoded: b64) {
                     try decoded.write(to: URL(fileURLWithPath: dataDest), options: .atomic)
                 }
                 try setFilePermissions(path: dataDest, mode: item.mode ?? 0o644, readOnly: true)
@@ -778,13 +599,13 @@ public struct Resolver: Sendable {
         // Write to files as base64-decoded binary (binary Secrets are also supported).
         // stringData entries are written as UTF-8 Data.
         var mergedData: [String: Data] = [:]
-        for (k, b64) in secret.data ?? [:] {
+        for (key, b64) in secret.data ?? [:] {
             if let data = Data(base64Encoded: b64) {
-                mergedData[k] = data
+                mergedData[key] = data
             }
         }
-        for (k, v) in secret.stringData ?? [:] {
-            mergedData[k] = Data(v.utf8)  // stringData is plaintext — override takes priority
+        for (key, value) in secret.stringData ?? [:] {
+            mergedData[key] = Data(value.utf8)  // stringData is plaintext — override takes priority
         }
 
         if let items, !items.isEmpty {
@@ -952,23 +773,187 @@ public struct Resolver: Sendable {
         try FileManager.default.setAttributes(attrs, ofItemAtPath: path)
     }
 
-    private func parseCPU(_ s: String) -> Int {
-        if s.hasSuffix("m"), let m = Int(s.dropLast()) {
-            return max(1, (m + 999) / 1000)
-        }
-        return Int(s) ?? 1
-    }
-
-    private func parseMemory(_ s: String) -> Int64 {
-        let suffixes: [(String, Int64)] = [
-            ("Ki", 1024), ("Mi", 1024 * 1024), ("Gi", 1024 * 1024 * 1024),
-            ("K", 1000), ("M", 1000 * 1000), ("G", 1000 * 1000 * 1000),
-        ]
-        for (suffix, mult) in suffixes {
-            if s.hasSuffix(suffix), let v = Int64(s.dropLast(suffix.count)) {
-                return v * mult
+    /// Materializes all declared volumes and returns a map of volume name → resolved source.
+    /// Accepts fetch closures so callers can supply caching wrappers (same pattern as materializeProjected).
+    private func resolveVolumeSources(
+        volumes: [core.v1.Volume],
+        podVolumesDir: String,
+        pod: core.v1.Pod,
+        podIP: String,
+        saTokens: [String: String],
+        fetchConfigMap: (String) async throws -> core.v1.ConfigMap,
+        fetchSecret: (String) async throws -> core.v1.Secret,
+        resolveFieldRef: (String) throws -> String
+    ) async throws -> [String: ResolvedVolumeSource] {
+        let namespace = pod.metadata?.namespace ?? ""
+        var resolvedVolumes: [String: ResolvedVolumeSource] = [:]
+        for vol in volumes {
+            let volDir = "\(podVolumesDir)/\(vol.name)"
+            try FileManager.default.createDirectory(atPath: volDir, withIntermediateDirectories: true)
+            if vol.emptyDir != nil {
+                resolvedVolumes[vol.name] = ResolvedVolumeSource(name: vol.name, hostPath: volDir, readOnly: false)
+            } else if let cmVol = vol.configMap {
+                let cmName = cmVol.name ?? ""
+                do {
+                    let cm = try await fetchConfigMap(cmName)
+                    try materializeConfigMap(cm, to: volDir, items: cmVol.items)
+                } catch ResolveError.configMapNotFound where cmVol.optional == true {
+                    logger.debug("Resolver: optional ConfigMap volume not found, using empty dir",
+                        metadata: ["name": .string(cmName)])
+                }
+                resolvedVolumes[vol.name] = ResolvedVolumeSource(name: vol.name, hostPath: volDir, readOnly: true)
+            } else if let secretVol = vol.secret {
+                let secretName = secretVol.secretName ?? ""
+                do {
+                    let secret = try await fetchSecret(secretName)
+                    try materializeSecret(secret, to: volDir, items: secretVol.items)
+                } catch ResolveError.secretNotFound where secretVol.optional == true {
+                    logger.debug("Resolver: optional Secret volume not found, using empty dir",
+                        metadata: ["name": .string(secretName)])
+                }
+                resolvedVolumes[vol.name] = ResolvedVolumeSource(name: vol.name, hostPath: volDir, readOnly: true)
+            } else if let daVol = vol.downwardAPI {
+                try materializeDownwardAPI(daVol, to: volDir, pod: pod, podIP: podIP,
+                    nodeName: nodeName, resolveFieldRef: resolveFieldRef)
+                resolvedVolumes[vol.name] = ResolvedVolumeSource(name: vol.name, hostPath: volDir, readOnly: true)
+            } else if let projVol = vol.projected {
+                try await materializeProjected(projVol, to: volDir, pod: pod, podIP: podIP,
+                    saTokens: saTokens, fetchConfigMap: fetchConfigMap, fetchSecret: fetchSecret,
+                    resolveFieldRef: resolveFieldRef)
+                resolvedVolumes[vol.name] = ResolvedVolumeSource(name: vol.name, hostPath: volDir, readOnly: true)
+            } else if let pvcVol = vol.persistentVolumeClaim {
+                if let resolved = try await resolvePVCVolumeSource(
+                    pvcVol: pvcVol, volName: vol.name, namespace: namespace) {
+                    resolvedVolumes[vol.name] = resolved
+                }
+            } else if let hpVol = vol.hostPath {
+                // hostPath permitted only for static pods (PKI mounts etc.).
+                let isStaticPod = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
+                if isStaticPod {
+                    let hp = hpVol.path
+                    resolvedVolumes[vol.name] = ResolvedVolumeSource(name: vol.name, hostPath: hp, readOnly: false)
+                    logger.debug("Resolver: hostPath pass-through for static pod",
+                        metadata: ["volume": .string(vol.name), "path": .string(hp)])
+                }
             }
         }
-        return Int64(s) ?? (512 * 1024 * 1024)
+        return resolvedVolumes
+    }
+
+    /// Resolves a PersistentVolumeClaim volume to a host-side path via PVC → PV chain.
+    private func resolvePVCVolumeSource(
+        pvcVol: core.v1.PersistentVolumeClaimVolumeSource,
+        volName: String,
+        namespace: String
+    ) async throws -> ResolvedVolumeSource? {
+        let claimName = pvcVol.claimName
+        let pvc: core.v1.PersistentVolumeClaim
+        do {
+            pvc = try await pvcClient.getPersistentVolumeClaim(namespace: namespace, name: claimName)
+        } catch let error as SwiftkubeClientError {
+            if case .statusError(let status) = error, status.code == 404 {
+                throw ResolveError.pvcNotBound(namespace: namespace, name: claimName)
+            }
+            throw error
+        }
+        let pvName = pvc.spec?.volumeName ?? ""
+        let phase = pvc.status?.phase ?? ""
+        guard phase == "Bound", !pvName.isEmpty else {
+            throw ResolveError.pvcNotBound(namespace: namespace, name: claimName)
+        }
+        let pv: core.v1.PersistentVolume
+        do {
+            pv = try await pvClient.getPersistentVolume(name: pvName)
+        } catch let error as SwiftkubeClientError {
+            if case .statusError(let status) = error, status.code == 404 {
+                throw ResolveError.pvNotHostPath(pvName: pvName)
+            }
+            throw error
+        }
+        guard let hp = pv.spec?.hostPath?.path, !hp.isEmpty else {
+            throw ResolveError.pvNotHostPath(pvName: pvName)
+        }
+        let readOnly = pvcVol.readOnly == true
+        logger.debug("Resolver: PVC resolved to PV hostPath",
+            metadata: ["volume": .string(volName), "pvc": .string(claimName),
+                       "pv": .string(pvName), "path": .string(hp)])
+        return ResolvedVolumeSource(name: volName, hostPath: hp, readOnly: readOnly)
+    }
+
+    /// Aggregates CPU and memory resource requests/limits across all containers for VM sizing.
+    private func aggregateContainerResources(
+        containers: [core.v1.Container]
+    ) -> (cpus: Int, memoryBytes: Int64) {
+        let memoryOverheadBytes: Int64 = 128 * 1024 * 1024
+        let memoryFloorBytes: Int64 = 512 * 1024 * 1024
+        var cpus = 1
+        var containerMemoryBytes: Int64 = 0
+        for container in containers {
+            if let cpuStr = container.resources?.requests?["cpu"]?.description {
+                cpus = max(cpus, parseCPU(cpuStr))
+            }
+            let memStr = container.resources?.limits?["memory"]?.description
+                ?? container.resources?.requests?["memory"]?.description
+            if let memStr {
+                containerMemoryBytes = max(containerMemoryBytes, parseMemory(memStr))
+            }
+        }
+        let memoryBytes: Int64 = containerMemoryBytes > 0
+            ? max(memoryFloorBytes, containerMemoryBytes + memoryOverheadBytes)
+            : memoryFloorBytes
+        return (cpus: cpus, memoryBytes: memoryBytes)
+    }
+
+    /// Converts the restartPolicy string to the typed enum.
+    private func resolveRestartPolicy(from spec: core.v1.PodSpec?) -> RestartPolicy {
+        switch spec?.restartPolicy ?? "Always" {
+        case "OnFailure": return .onFailure
+        case "Never": return .never
+        default: return .always
+        }
+    }
+
+    /// Converts the dnsPolicy string to the typed enum.
+    private func resolveDNSPolicy(from spec: core.v1.PodSpec?) -> DNSPolicy {
+        switch spec?.dnsPolicy ?? "ClusterFirst" {
+        case "ClusterFirstWithHostNet": return .clusterFirstWithHostNet
+        case "Default": return .default
+        case "None": return .none
+        default: return .clusterFirst
+        }
+    }
+
+    /// Builds a PodDNSConfig from the optional spec.dnsConfig field.
+    private func buildDNSConfig(from dnsConfigSpec: core.v1.PodDNSConfig?) -> PodDNSConfig {
+        let dnsOptions: [String] = (dnsConfigSpec?.options ?? []).compactMap { opt in
+            guard let name = opt.name, !name.isEmpty else { return nil }
+            if let value = opt.value, !value.isEmpty { return "\(name) \(value)" }
+            return name
+        }
+        return PodDNSConfig(
+            nameservers: dnsConfigSpec?.nameservers ?? [],
+            searches: dnsConfigSpec?.searches ?? [],
+            options: dnsOptions
+        )
+    }
+
+    private func parseCPU(_ cpuString: String) -> Int {
+        if cpuString.hasSuffix("m"), let milliCPU = Int(cpuString.dropLast()) {
+            return max(1, (milliCPU + 999) / 1000)
+        }
+        return Int(cpuString) ?? 1
+    }
+
+    private func parseMemory(_ memString: String) -> Int64 {
+        let suffixes: [(String, Int64)] = [
+            ("Ki", 1024), ("Mi", 1024 * 1024), ("Gi", 1024 * 1024 * 1024),
+            ("K", 1000), ("M", 1000 * 1000), ("G", 1000 * 1000 * 1000)
+        ]
+        for (suffix, mult) in suffixes {
+            if memString.hasSuffix(suffix), let rawValue = Int64(memString.dropLast(suffix.count)) {
+                return rawValue * mult
+            }
+        }
+        return Int64(memString) ?? (512 * 1024 * 1024)
     }
 }

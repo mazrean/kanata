@@ -5,6 +5,9 @@ included:
 excluded:
   - .build
   - .artifacts
+  - Sources/KanataShimAPI/ShimMessages.swift
+  - Sources/KanataShimAPI/ShimService.swift
+  - Sources/spikes
 
 line_length:
   warning: 200
@@ -22,24 +25,30 @@ function_body_length:
   warning: 400
   error: 800
 
+identifier_name:
+  min_length:
+    warning: 2
+    error: 1
+  max_length:
+    warning: 60
+    error: 80
+
+type_name:
+  max_length:
+    warning: 50
+    error: 60
+
+cyclomatic_complexity:
+  warning: 15
+  error: 30
+
+function_parameter_count:
+  warning: 8
+  error: 12
+
+large_tuple:
+  warning: 3
+  error: 4
+
 disabled_rules:
   - todo
-  - trailing_comma
-  - opening_brace
-  - identifier_name
-  - type_name
-  - large_tuple
-  - nesting
-  - cyclomatic_complexity
-  - function_parameter_count
-  - non_optional_string_data_conversion
-  - redundant_optional_initialization
-  - closure_parameter_position
-  - for_where
-  - redundant_string_enum_value
-  - unused_closure_parameter
-  - redundant_discardable_let
-  - force_cast
-  - force_try
-  - inclusive_language
-  - syntactic_sugar

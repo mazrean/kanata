@@ -148,7 +148,7 @@ public actor EtcdDescriptiveObjectsApplier {
                         "EtcdDescriptiveObjectsApplier: apiserver not reachable, will retry",
                         metadata: [
                             "attempt": .stringConvertible(failures),
-                            "delaySeconds": .stringConvertible(Int(delay)),
+                            "delaySeconds": .stringConvertible(Int(delay))
                         ]
                     )
                     try? await Task.sleep(for: .seconds(Int(delay)))
@@ -190,7 +190,7 @@ public actor EtcdDescriptiveObjectsApplier {
                 "EtcdDescriptiveObjectsApplier: created etcd-data PV",
                 metadata: [
                     "hostPath": .string(etcdDataDir),
-                    "capacity": .string(Self.capacity),
+                    "capacity": .string(Self.capacity)
                 ]
             )
         } catch let error as SwiftkubeClientError {
@@ -210,7 +210,7 @@ public actor EtcdDescriptiveObjectsApplier {
                 "EtcdDescriptiveObjectsApplier: PVC already exists",
                 metadata: [
                     "namespace": "\(Self.namespace)",
-                    "name": "\(Self.objectName)",
+                    "name": "\(Self.objectName)"
                 ]
             )
             return
@@ -229,7 +229,7 @@ public actor EtcdDescriptiveObjectsApplier {
                 "EtcdDescriptiveObjectsApplier: created etcd-data PVC",
                 metadata: [
                     "namespace": "\(Self.namespace)",
-                    "capacity": .string(Self.capacity),
+                    "capacity": .string(Self.capacity)
                 ]
             )
         } catch let error as SwiftkubeClientError {

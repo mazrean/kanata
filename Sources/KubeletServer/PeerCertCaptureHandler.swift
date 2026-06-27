@@ -94,7 +94,7 @@ final class PeerCertCaptureHandler: ChannelInboundHandler, RemovableChannelHandl
                 "trigger": .string(trigger),
                 "remoteAddr": .string(key),
                 "certPresent": .string(cert != nil ? "true" : "false"),
-                "certCN": .string(cert?.subjectCN ?? "(nil)"),
+                "certCN": .string(cert?.subjectCN ?? "(nil)")
             ]
         )
         return cert != nil

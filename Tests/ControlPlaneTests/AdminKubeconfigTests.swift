@@ -69,13 +69,13 @@ struct AdminKubeconfigTests {
 
         let content = try String(contentsOfFile: outPath, encoding: .utf8)
         let parsed = try Yams.load(yaml: content) as? [String: Any]
-        let p = try #require(parsed, "admin.kubeconfig could not be parsed as YAML")
+        let kubeconfig = try #require(parsed, "admin.kubeconfig could not be parsed as YAML")
 
-        #expect(p["apiVersion"] as? String == "v1", "apiVersion is not v1")
-        #expect(p["kind"] as? String == "Config", "kind is not Config")
-        #expect(p["clusters"] is [[String: Any]], "clusters is missing")
-        #expect(p["users"] is [[String: Any]], "users is missing")
-        #expect(p["contexts"] is [[String: Any]], "contexts is missing")
+        #expect(kubeconfig["apiVersion"] as? String == "v1", "apiVersion is not v1")
+        #expect(kubeconfig["kind"] as? String == "Config", "kind is not Config")
+        #expect(kubeconfig["clusters"] is [[String: Any]], "clusters is missing")
+        #expect(kubeconfig["users"] is [[String: Any]], "users is missing")
+        #expect(kubeconfig["contexts"] is [[String: Any]], "contexts is missing")
     }
 
     @Test("generate: server is fixed to https://127.0.0.1:6443 (via host proxy)")
@@ -104,10 +104,10 @@ struct AdminKubeconfigTests {
 
         let content = try String(contentsOfFile: outPath, encoding: .utf8)
         let parsed = try Yams.load(yaml: content) as? [String: Any]
-        let p = try #require(parsed)
+        let kubeconfig = try #require(parsed)
 
         // clusters[0].cluster.certificate-authority-data
-        let clusters = try #require(p["clusters"] as? [[String: Any]])
+        let clusters = try #require(kubeconfig["clusters"] as? [[String: Any]])
         let cluster0 = try #require(clusters.first)
         let clusterDetail = try #require(cluster0["cluster"] as? [String: Any])
         let caData = try #require(clusterDetail["certificate-authority-data"] as? String, "certificate-authority-data is missing")
@@ -121,7 +121,7 @@ struct AdminKubeconfigTests {
         #expect(caData == expectedCA, "certificate-authority-data does not match the base64 of ca.crt")
 
         // users[0].user
-        let users = try #require(p["users"] as? [[String: Any]])
+        let users = try #require(kubeconfig["users"] as? [[String: Any]])
         let user0 = try #require(users.first)
         let userDetail = try #require(user0["user"] as? [String: Any])
 
@@ -149,18 +149,18 @@ struct AdminKubeconfigTests {
 
         let content = try String(contentsOfFile: outPath, encoding: .utf8)
         let parsed = try Yams.load(yaml: content) as? [String: Any]
-        let p = try #require(parsed)
+        let kubeconfig = try #require(parsed)
 
-        let clusters = try #require(p["clusters"] as? [[String: Any]])
+        let clusters = try #require(kubeconfig["clusters"] as? [[String: Any]])
         #expect(clusters.first?["name"] as? String == clusterName, "clusters[0].name is not \(clusterName)")
 
-        let users = try #require(p["users"] as? [[String: Any]])
+        let users = try #require(kubeconfig["users"] as? [[String: Any]])
         #expect(users.first?["name"] as? String == userName, "users[0].name is not \(userName)")
 
-        let contexts = try #require(p["contexts"] as? [[String: Any]])
+        let contexts = try #require(kubeconfig["contexts"] as? [[String: Any]])
         #expect(contexts.first?["name"] as? String == contextName, "contexts[0].name is not \(contextName)")
 
-        #expect(p["current-context"] as? String == contextName, "current-context is not \(contextName)")
+        #expect(kubeconfig["current-context"] as? String == contextName, "current-context is not \(contextName)")
     }
 
     @Test("generate: output file permission is 0600")
@@ -293,11 +293,11 @@ struct AdminKubeconfigComponentTests {
 
         let content = try String(contentsOfFile: outPath, encoding: .utf8)
         let parsed = try Yams.load(yaml: content) as? [String: Any]
-        let p = try #require(parsed)
+        let kubeconfig = try #require(parsed)
 
-        let users = try #require(p["users"] as? [[String: Any]])
+        let users = try #require(kubeconfig["users"] as? [[String: Any]])
         #expect(users.first?["name"] as? String == userName, "users[0].name is not \(userName)")
-        #expect(p["current-context"] as? String == userName, "current-context is not \(userName)")
+        #expect(kubeconfig["current-context"] as? String == userName, "current-context is not \(userName)")
     }
 
     @Test("generateComponentKubeconfig: user name is system:kube-scheduler")
@@ -311,11 +311,11 @@ struct AdminKubeconfigComponentTests {
 
         let content = try String(contentsOfFile: outPath, encoding: .utf8)
         let parsed = try Yams.load(yaml: content) as? [String: Any]
-        let p = try #require(parsed)
+        let kubeconfig = try #require(parsed)
 
-        let users = try #require(p["users"] as? [[String: Any]])
+        let users = try #require(kubeconfig["users"] as? [[String: Any]])
         #expect(users.first?["name"] as? String == userName, "users[0].name is not \(userName)")
-        #expect(p["current-context"] as? String == userName, "current-context is not \(userName)")
+        #expect(kubeconfig["current-context"] as? String == userName, "current-context is not \(userName)")
     }
 
     @Test("generateComponentKubeconfig: output file permission is 0600")

@@ -97,23 +97,23 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     /// Returns the EventLoopGroup used by loopback gRPC.
     /// Lazily creates a dedicated MTELG on first call (in-process only).
     public func loopbackEventLoopGroup() -> any EventLoopGroup {
-        if let g = loopbackELGBox { return g }
+        if let group = loopbackELGBox { return group }
         // Thread count scales with CPU count. Guarantees a minimum of 4 threads on
         // 1-2 core systems while providing saturation headroom as the VM count grows.
         let threads = max(4, ProcessInfo.processInfo.activeProcessorCount)
-        let g = MultiThreadedEventLoopGroup(numberOfThreads: threads)
-        loopbackELGBox = g
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: threads)
+        loopbackELGBox = group
         logger.info("PodRuntime: loopback dedicated ELG created", metadata: ["threads": .stringConvertible(threads)])
-        return g
+        return group
     }
 
     /// Gracefully shuts down the dedicated loopback ELG exactly once (double-shutdown guard).
     private func shutdownLoopbackELG() {
         guard !loopbackELGShutdown else { return }
         loopbackELGShutdown = true
-        if let g = loopbackELGBox {
+        if let group = loopbackELGBox {
             logger.info("PodRuntime: releasing loopback dedicated ELG")
-            try? g.syncShutdownGracefully()
+            try? group.syncShutdownGracefully()
             loopbackELGBox = nil
         }
     }
@@ -165,7 +165,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             metadata: [
                 "hint_subnet": .string(vmnetSubnet),
                 "actual_subnet": .string(owner.actualSubnet),
-                "actual_gateway": .string(owner.actualGateway),
+                "actual_gateway": .string(owner.actualGateway)
             ])
         return owner
     }
@@ -202,7 +202,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 "context": .string(context),
                 "hint_subnet": .string(vmnetSubnet),
                 "hint_mask": .string(vmnetMask),
-                "message": .string(vmnetError.message),
+                "message": .string(vmnetError.message)
             ]
             if let status = vmnetError.status {
                 metadata["status_raw"] = .stringConvertible(status.rawValue)
@@ -216,7 +216,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                     "context": .string(context),
                     "hint_subnet": .string(vmnetSubnet),
                     "hint_mask": .string(vmnetMask),
-                    "error": .string("\(error)"),
+                    "error": .string("\(error)")
                 ])
         }
     }
@@ -314,7 +314,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 "mode": .string("in-process"),
                 "is_gateway": .stringConvertible(isGatewayPod),
                 "node_gateway_ip": .string(nodeContext.gatewayIP),
-                "node_gateway_uid": .string(nodeContext.gatewayUID),
+                "node_gateway_uid": .string(nodeContext.gatewayUID)
             ])
 
         guard #available(macOS 26.0, *) else {
@@ -350,7 +350,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                         "uid": .string(pod.uid),
                         "container": .string(initErr.containerName),
                         "exit_code": .stringConvertible(initErr.exitCode),
-                        "restartPolicy": .string(pod.restartPolicy.rawValue),
+                        "restartPolicy": .string(pod.restartPolicy.rawValue)
                     ])
 
                 let now = Date()
@@ -411,7 +411,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             "PodRuntime: pod running (in-process)",
             metadata: [
                 "uid": .string(pod.uid),
-                "ip": .string(ip),
+                "ip": .string(ip)
             ])
         return makeRunningStatus(pod: pod, ip: ip, bootTime: bootTime)
     }
@@ -428,7 +428,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             metadata: [
                 "uid": .string(uid),
                 "grace": .string("\(gracePeriod)"),
-                "mode": .string("in-process"),
+                "mode": .string("in-process")
             ])
 
         let graceSeconds = UInt32((gracePeriod.components.seconds).clamped(to: 0...3600))
@@ -467,14 +467,14 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                     "PodRuntime: stopPod hard timeout expired — forcing cleanup",
                     metadata: [
                         "uid": .string(uid),
-                        "hard_timeout_seconds": .stringConvertible(hardTimeoutSeconds),
+                        "hard_timeout_seconds": .stringConvertible(hardTimeoutSeconds)
                     ])
             } catch {
                 logger.warning(
                     "PodRuntime: stopPod requestStop error — proceeding to cleanup",
                     metadata: [
                         "uid": .string(uid),
-                        "error": .string("\(error)"),
+                        "error": .string("\(error)")
                     ])
             }
         }
@@ -533,7 +533,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 "PodRuntime: pod exited",
                 metadata: [
                     "uid": .string(uid), "exit_code": "\(exitCode)",
-                    "mode": .string("in-process"),
+                    "mode": .string("in-process")
                 ])
 
             // Decide whether to restart or return a terminal state based on restartPolicy.
@@ -558,7 +558,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                     "PodRuntime: shim exited, scheduling restart",
                     metadata: [
                         "uid": .string(uid),
-                        "restartPolicy": .string(entry.pod.restartPolicy.rawValue),
+                        "restartPolicy": .string(entry.pod.restartPolicy.rawValue)
                     ])
                 // Record the previous instance's exit info in the entry as lastState.
                 var mutableEntry = entry
@@ -662,8 +662,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         if let contents = try? fm.contentsOfDirectory(atPath: runDir) {
             for file in contents
             where file.hasSuffix(".meta") || file.hasSuffix(".sock") || file.hasSuffix(".exit")
-                || file.hasSuffix(".pid") || file.hasSuffix(".ready")
-            {
+                || file.hasSuffix(".pid") || file.hasSuffix(".ready") {
                 try? fm.removeItem(atPath: "\(runDir)/\(file)")
             }
         }
@@ -845,33 +844,33 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         req.artifactsDir = artifactsDir
         req.probeBinDir = probeBinDir
 
-        func toShimSpec(_ c: ContainerSpec) -> ShimV1_ContainerSpec {
+        func toShimSpec(_ container: ContainerSpec) -> ShimV1_ContainerSpec {
             var spec = ShimV1_ContainerSpec()
-            spec.id = c.name
-            spec.image = c.image
-            spec.command = c.command
-            spec.args = c.args
-            spec.env = c.env.map { "\($0.key)=\($0.value)" }
+            spec.id = container.name
+            spec.image = container.image
+            spec.command = container.command
+            spec.args = container.args
+            spec.env = container.env.map { "\($0.key)=\($0.value)" }
             spec.cpuMilli = Int64(pod.cpus) * 1000
             spec.memoryBytes = pod.memoryBytes
-            spec.volumeMounts = c.volumeMounts.map { vm in
-                var m = ShimV1_VolumeMount()
-                m.name = vm.volumeName
-                m.mountPath = vm.mountPath
-                m.readOnly = vm.readOnly
-                m.subPath = vm.subPath ?? ""
-                return m
+            spec.volumeMounts = container.volumeMounts.map { vm in
+                var mount = ShimV1_VolumeMount()
+                mount.name = vm.volumeName
+                mount.mountPath = vm.mountPath
+                mount.readOnly = vm.readOnly
+                mount.subPath = vm.subPath ?? ""
+                return mount
             }
             return spec
         }
 
         req.initContainers = pod.initContainers.map(toShimSpec)
         req.containers = pod.containers.map(toShimSpec)
-        req.volumes = pod.volumes.map { v in
+        req.volumes = pod.volumes.map { volume in
             var vs = ShimV1_VolumeSpec()
-            vs.name = v.name
-            vs.hostPath = v.hostPath
-            vs.readOnly = v.readOnly
+            vs.name = volume.name
+            vs.hostPath = volume.hostPath
+            vs.readOnly = volume.readOnly
             return vs
         }
         req.runDir = runDir
@@ -919,8 +918,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let prefix = parts.prefix(3).joined(separator: ".")
         // Reserve .1=host bridge, .2=apiserver, .3=etcd, .4=coreDNS, .5=gateway VM,
         // and allocate .6–.199 for pods (.200–.250 reserved for LoadBalancer VIP pool).
-        for i in 6...199 {
-            let candidate = "\(prefix).\(i)"
+        for index in 6...199 {
+            let candidate = "\(prefix).\(index)"
             if !allocatedIPs.contains(candidate) {
                 allocatedIPs.insert(candidate)
                 return candidate
@@ -943,24 +942,24 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     ) {
         let metaPath = "\(runDir)/\(uid).meta"
 
-        func toContainerJSON(_ c: ContainerSpec) -> [String: Any] {
-            let vmJSON: [[String: Any]] = c.volumeMounts.map { vm in
+        func toContainerJSON(_ container: ContainerSpec) -> [String: Any] {
+            let vmJSON: [[String: Any]] = container.volumeMounts.map { vm in
                 var entry: [String: Any] = ["volumeName": vm.volumeName, "mountPath": vm.mountPath, "readOnly": vm.readOnly]
                 if let sp = vm.subPath { entry["subPath"] = sp }
                 return entry
             }
             return [
-                "name": c.name,
-                "image": c.image,
-                "command": c.command,
-                "args": c.args,
-                "env": c.env.map { "\($0.key)=\($0.value)" },
-                "volumeMounts": vmJSON,
+                "name": container.name,
+                "image": container.image,
+                "command": container.command,
+                "args": container.args,
+                "env": container.env.map { "\($0.key)=\($0.value)" },
+                "volumeMounts": vmJSON
             ] as [String: Any]
         }
 
-        let volumesJSON: [[String: Any]] = pod.volumes.map { v in
-            ["name": v.name, "hostPath": v.hostPath, "readOnly": v.readOnly]
+        let volumesJSON: [[String: Any]] = pod.volumes.map { volume in
+            ["name": volume.name, "hostPath": volume.hostPath, "readOnly": volume.readOnly]
         }
         var dict: [String: Any] = [
             "uid": uid,
@@ -975,7 +974,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             "restartPolicy": pod.restartPolicy.rawValue,
             // Restart state. Persists restartCount/backoff across kanata restarts for CrashLoopBackOff.
             "restartCount": restartCount,
-            "backoffSeconds": backoffSeconds,
+            "backoffSeconds": backoffSeconds
         ]
         if let lastExitCode { dict["lastExitCode"] = Int(lastExitCode) }
         if let lastFinishedAt { dict["lastFinishedAt"] = lastFinishedAt.timeIntervalSince1970 }
@@ -1013,20 +1012,20 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let name = dict["name"] as? String ?? uid
 
         func parseContainerSpec(_ raw: [[String: Any]]) -> [ContainerSpec] {
-            raw.compactMap { c -> ContainerSpec? in
-                guard let cname = c["name"] as? String,
-                    let image = c["image"] as? String
+            raw.compactMap { container -> ContainerSpec? in
+                guard let cname = container["name"] as? String,
+                    let image = container["image"] as? String
                 else { return nil }
-                let command = c["command"] as? [String] ?? []
-                let args = c["args"] as? [String] ?? []
-                let envPairs = c["env"] as? [String] ?? []
+                let command = container["command"] as? [String] ?? []
+                let args = container["args"] as? [String] ?? []
+                let envPairs = container["env"] as? [String] ?? []
                 let env = Dictionary(
                     uniqueKeysWithValues: envPairs.compactMap { pair -> (String, String)? in
                         let parts = pair.split(separator: "=", maxSplits: 1)
                         guard parts.count == 2 else { return nil }
                         return (String(parts[0]), String(parts[1]))
                     })
-                let vmRaw = c["volumeMounts"] as? [[String: Any]] ?? []
+                let vmRaw = container["volumeMounts"] as? [[String: Any]] ?? []
                 let volumeMounts = vmRaw.compactMap { vm -> ContainerVolumeMount? in
                     guard let vn = vm["volumeName"] as? String,
                         let mp = vm["mountPath"] as? String
@@ -1048,11 +1047,11 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let initContainers = parseContainerSpec(dict["initContainers"] as? [[String: Any]] ?? [])
         let containers = parseContainerSpec(dict["containers"] as? [[String: Any]] ?? [])
 
-        let volumes: [VolumeSpec] = (dict["volumes"] as? [[String: Any]] ?? []).compactMap { v in
-            guard let vname = v["name"] as? String,
-                let hp = v["hostPath"] as? String
+        let volumes: [VolumeSpec] = (dict["volumes"] as? [[String: Any]] ?? []).compactMap { volume in
+            guard let vname = volume["name"] as? String,
+                let hp = volume["hostPath"] as? String
             else { return nil }
-            return VolumeSpec(name: vname, hostPath: hp, readOnly: v["readOnly"] as? Bool ?? false)
+            return VolumeSpec(name: vname, hostPath: hp, readOnly: volume["readOnly"] as? Bool ?? false)
         }
 
         let restartPolicy: RestartPolicy
@@ -1112,13 +1111,13 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         // Derive terminated reason from the exit code.
         // exit 137 = SIGKILL (128+9); the Linux OOM killer sends SIGKILL, so infer OOMKilled.
         let terminatedReason = exitCode == 137 ? "OOMKilled" : (exitCode == 0 ? "Completed" : "Error")
-        func makeTerminated(_ c: ContainerSpec) -> ContainerRuntimeStatus {
+        func makeTerminated(_ container: ContainerSpec) -> ContainerRuntimeStatus {
             ContainerRuntimeStatus(
-                name: c.name,
+                name: container.name,
                 ready: false,
-                image: c.image,
-                imageID: resolveImageID(name: c.name, image: c.image, realIDs: realImageIDs),
-                containerID: "kanata://\(pod.uid)/\(c.name)",
+                image: container.image,
+                imageID: resolveImageID(name: container.name, image: container.image, realIDs: realImageIDs),
+                containerID: "kanata://\(pod.uid)/\(container.name)",
                 startedAt: bootTime,
                 terminatedExitCode: exitCode,
                 terminatedReason: terminatedReason
@@ -1129,12 +1128,11 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         //   - All other init containers show exit 0 / "Completed" (they either passed before
         //     the failing one or never ran — both map to "Completed" for status display).
         //   - When no per-init info is available, fall back to makeTerminated (VM exit code).
-        func makeTerminatedInit(_ c: ContainerSpec) -> ContainerRuntimeStatus {
+        func makeTerminatedInit(_ container: ContainerSpec) -> ContainerRuntimeStatus {
             let initCode: Int32
             let initReason: String
-            if let failedName = lastInitContainerName, c.name == failedName,
-                let failCode = lastInitExitCode
-            {
+            if let failedName = lastInitContainerName, container.name == failedName,
+                let failCode = lastInitExitCode {
                 initCode = failCode
                 initReason = failCode == 137 ? "OOMKilled" : (failCode == 0 ? "Completed" : "Error")
             } else if lastInitContainerName != nil {
@@ -1147,11 +1145,11 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 initReason = terminatedReason
             }
             return ContainerRuntimeStatus(
-                name: c.name,
+                name: container.name,
                 ready: false,
-                image: c.image,
-                imageID: resolveImageID(name: c.name, image: c.image, realIDs: realImageIDs),
-                containerID: "kanata://\(pod.uid)/\(c.name)",
+                image: container.image,
+                imageID: resolveImageID(name: container.name, image: container.image, realIDs: realImageIDs),
+                containerID: "kanata://\(pod.uid)/\(container.name)",
                 startedAt: bootTime,
                 terminatedExitCode: initCode,
                 terminatedReason: initReason
@@ -1176,14 +1174,14 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             podUID: pod.uid,
             phase: "Running",
             podIP: ip,
-            containerStatuses: pod.containers.map { c in
+            containerStatuses: pod.containers.map { container in
                 ContainerRuntimeStatus(
-                    name: c.name,
+                    name: container.name,
                     ready: true,
                     restartCount: restartCount,
-                    image: c.image,
-                    imageID: resolveImageID(name: c.name, image: c.image, realIDs: realImageIDs),
-                    containerID: "kanata://\(pod.uid)/\(c.name)",
+                    image: container.image,
+                    imageID: resolveImageID(name: container.name, image: container.image, realIDs: realImageIDs),
+                    containerID: "kanata://\(pod.uid)/\(container.name)",
                     startedAt: bootTime
                 )
             },
@@ -1191,13 +1189,13 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             // H1 fix: explicitly set terminatedExitCode=0 / terminatedReason="Completed" so
             // buildContainerStatusEntry emits state.terminated with the correct exit code
             // instead of relying on the nil ?? 0 fallback.
-            initContainerStatuses: pod.initContainers.map { c in
+            initContainerStatuses: pod.initContainers.map { container in
                 ContainerRuntimeStatus(
-                    name: c.name,
+                    name: container.name,
                     ready: false,
-                    image: c.image,
-                    imageID: resolveImageID(name: c.name, image: c.image, realIDs: realImageIDs),
-                    containerID: "kanata://\(pod.uid)/\(c.name)",
+                    image: container.image,
+                    imageID: resolveImageID(name: container.name, image: container.image, realIDs: realImageIDs),
+                    containerID: "kanata://\(pod.uid)/\(container.name)",
                     startedAt: bootTime,
                     terminatedExitCode: 0,
                     terminatedReason: "Completed"
@@ -1213,14 +1211,14 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
     private func makeBackoffStatus(entry: ShimEntry) -> PodRuntimeStatus {
         let pod = entry.pod
         let realImageIDs = imageIDs(for: entry)
-        func waitingStatus(_ c: ContainerSpec) -> ContainerRuntimeStatus {
+        func waitingStatus(_ container: ContainerSpec) -> ContainerRuntimeStatus {
             ContainerRuntimeStatus(
-                name: c.name,
+                name: container.name,
                 ready: false,
                 restartCount: Int32(entry.restartCount),
-                image: c.image,
-                imageID: resolveImageID(name: c.name, image: c.image, realIDs: realImageIDs),
-                containerID: "kanata://\(pod.uid)/\(c.name)",
+                image: container.image,
+                imageID: resolveImageID(name: container.name, image: container.image, realIDs: realImageIDs),
+                containerID: "kanata://\(pod.uid)/\(container.name)",
                 startedAt: nil,
                 lastExitCode: entry.lastExitCode,
                 lastFinishedAt: entry.lastFinishedAt,
@@ -1232,13 +1230,13 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             phase: "Running",
             podIP: entry.assignedIP,
             containerStatuses: pod.containers.map(waitingStatus),
-            initContainerStatuses: pod.initContainers.map { c in
+            initContainerStatuses: pod.initContainers.map { container in
                 ContainerRuntimeStatus(
-                    name: c.name,
+                    name: container.name,
                     ready: false,
-                    image: c.image,
-                    imageID: resolveImageID(name: c.name, image: c.image, realIDs: realImageIDs),
-                    containerID: "kanata://\(pod.uid)/\(c.name)",
+                    image: container.image,
+                    imageID: resolveImageID(name: container.name, image: container.image, realIDs: realImageIDs),
+                    containerID: "kanata://\(pod.uid)/\(container.name)",
                     startedAt: nil
                 )
             },
@@ -1311,8 +1309,8 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         let respContainersByName = Dictionary(
             resp.containers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }
         )
-        let respInitStatuses = pod.initContainers.compactMap { c in
-            respContainersByName[c.name].map(toRuntimeStatus)
+        let respInitStatuses = pod.initContainers.compactMap { container in
+            respContainersByName[container.name].map(toRuntimeStatus)
         }
         let respAppStatuses = resp.containers.filter { appNames.contains($0.id) }.map(toRuntimeStatus)
 
@@ -1320,8 +1318,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         // the VM shell is still technically alive while all workloads have exited.
         // Override phase based on restartPolicy so kubectl shows the correct terminal state.
         if phase == "Running" && !respAppStatuses.isEmpty
-            && respAppStatuses.allSatisfy({ $0.terminatedExitCode != nil })
-        {
+            && respAppStatuses.allSatisfy({ $0.terminatedExitCode != nil }) {
             let allSucceeded = respAppStatuses.allSatisfy { $0.terminatedExitCode == 0 }
             switch pod.restartPolicy {
             case .never:
@@ -1390,7 +1387,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                         "PodRuntime: failed to remove rootfs",
                         metadata: [
                             "container": .string(container.name),
-                            "path": .string(rootfsPath), "error": .string("\(error)"),
+                            "path": .string(rootfsPath), "error": .string("\(error)")
                         ])
                 }
             }
@@ -1412,7 +1409,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                     "PodRuntime: blob GC completed",
                     metadata: [
                         "deleted_count": .string("\(deleted.count)"),
-                        "freed_bytes": .string("\(freed)"),
+                        "freed_bytes": .string("\(freed)")
                     ])
             }
         } catch {
@@ -1510,7 +1507,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 "uid": .string(uid),
                 "restart_count": .stringConvertible(entry.restartCount),
                 "wait_seconds": .stringConvertible(Int(waitSeconds)),
-                "next_backoff_seconds": .stringConvertible(entry.backoffSeconds),
+                "next_backoff_seconds": .stringConvertible(entry.backoffSeconds)
             ])
 
         Task { [weak self] in
@@ -1546,7 +1543,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             metadata: [
                 "uid": .string(uid),
                 "restart_count": .stringConvertible(entry.restartCount),
-                "mode": .string("in-process"),
+                "mode": .string("in-process")
             ])
 
         // After a crash, rebuild the VM together with its in-process service.
@@ -1573,34 +1570,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
         // All container file handles are closed after requestStop completes (CRILogFile.closeStream
         // closes the FileHandle when both streams are closed, which happens on container exit).
         // Rotate: container.log → container.log.1  (keeping one prior generation, matching CRILogFile.rotate).
-        let logBase = "\(runDir)/pods/\(uid)/logs"
-        let fm = FileManager.default
-        if let entries = try? fm.contentsOfDirectory(atPath: logBase) {
-            for entry in entries where entry.hasSuffix(".log") && !entry.hasSuffix(".log.1") {
-                let current = "\(logBase)/\(entry)"
-                let rotated = "\(current).1"
-                try? fm.removeItem(atPath: rotated)
-                try? fm.moveItem(atPath: current, toPath: rotated)
-            }
-        }
-
-        // Re-create empty log files for each container after rotation so that
-        // kubectl logs returns 200 (empty) instead of 404 during the restart gap.
-        // Between log rotation above and CRILogFile.ensureCreated() in the new VM boot,
-        // the .log files do not exist. During CrashLoopBackOff the boot can take seconds
-        // (or fail entirely), leaving the kubelet /containerLogs endpoint with no file to serve.
-        for c in pod.containers {
-            let emptyLog = "\(logBase)/\(c.name).log"
-            if !fm.fileExists(atPath: emptyLog) {
-                fm.createFile(atPath: emptyLog, contents: nil)
-            }
-        }
-        for c in pod.initContainers {
-            let emptyLog = "\(logBase)/\(c.name).log"
-            if !fm.fileExists(atPath: emptyLog) {
-                fm.createFile(atPath: emptyLog, contents: nil)
-            }
-        }
+        rotateContainerLogs(uid: uid, pod: pod)
 
         // Clean up old socket/exit files and discard the in-memory exit code.
         try? FileManager.default.removeItem(atPath: socketPath)
@@ -1708,10 +1678,38 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             metadata: [
                 "uid": .string(uid),
                 "restart_count": .stringConvertible(restartCount),
-                "ip": .string(ip),
+                "ip": .string(ip)
             ])
         restartingPods.remove(uid)
         for cb in exitCallbacks { await cb(uid) }
+    }
+}
+
+// MARK: - PodRuntimeImpl log rotation helpers
+
+extension PodRuntimeImpl {
+    /// Rotates existing container log files and recreates empty placeholders so that
+    /// `kubectl logs` returns 200 (empty) instead of 404 during the restart gap.
+    fileprivate func rotateContainerLogs(uid: String, pod: PodSpec) {
+        let logBase = "\(runDir)/pods/\(uid)/logs"
+        let fm = FileManager.default
+        if let logFiles = try? fm.contentsOfDirectory(atPath: logBase) {
+            for filename in logFiles where filename.hasSuffix(".log") && !filename.hasSuffix(".log.1") {
+                let current = "\(logBase)/\(filename)"
+                let rotated = "\(current).1"
+                try? fm.removeItem(atPath: rotated)
+                try? fm.moveItem(atPath: current, toPath: rotated)
+            }
+        }
+        // Re-create empty log files for each container after rotation.
+        for container in pod.containers {
+            let emptyLog = "\(logBase)/\(container.name).log"
+            if !fm.fileExists(atPath: emptyLog) { fm.createFile(atPath: emptyLog, contents: nil) }
+        }
+        for container in pod.initContainers {
+            let emptyLog = "\(logBase)/\(container.name).log"
+            if !fm.fileExists(atPath: emptyLog) { fm.createFile(atPath: emptyLog, contents: nil) }
+        }
     }
 }
 
@@ -1813,7 +1811,12 @@ final class InProcessServiceBox: @unchecked Sendable {
     init(_ object: AnyObject) { self.object = object }
 
     @available(macOS 26.0, *)
-    var service: PodHost.PodShimService { object as! PodHost.PodShimService }
+    var service: PodHost.PodShimService {
+        guard let svc = object as? PodHost.PodShimService else {
+            fatalError("InProcessServiceBox holds unexpected type: \(type(of: object))")
+        }
+        return svc
+    }
 
     @available(macOS 26.0, *)
     var serviceIfAvailable: PodHost.PodShimService? { object as? PodHost.PodShimService }

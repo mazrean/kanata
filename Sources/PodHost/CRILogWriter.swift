@@ -195,7 +195,7 @@ private func rfc3339Nano(_ date: Date) -> String {
     // ISO8601DateFormatter's fractionalSeconds precision is at most 6 digits (microseconds).
     // The CRI spec recommends nanoseconds, but kubelet implementations mix 6–9 digits, so 6 digits is sufficient.
     // A new formatter is created per call to avoid shared mutable state across threads.
-    let f = ISO8601DateFormatter()
-    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return f.string(from: date)
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.string(from: date)
 }

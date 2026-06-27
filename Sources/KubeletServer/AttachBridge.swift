@@ -51,7 +51,7 @@ func runAttachBridge(
             metadata: ["path": .string(logFilePath)])
         // close with a status frame (exit 1)
         let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
-        if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+        if let frameData = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(frameData)))) }
         return
     }
 
@@ -59,7 +59,7 @@ func runAttachBridge(
         "attach bridge started",
         metadata: [
             "uid": .string(uid), "container": .string(containerName),
-            "stdout": .stringConvertible(stdout), "stderr": .stringConvertible(stderr),
+            "stdout": .stringConvertible(stdout), "stderr": .stringConvertible(stderr)
         ])
 
     // Tail CRI logs with follow=true

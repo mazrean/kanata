@@ -89,7 +89,7 @@ private func makeStaticPod(
         metadata: meta.v1.ObjectMeta(
             annotations: [
                 "kanata.io/static-pod": "true",
-                "kanata.io/static-pod-ip": "192.168.200.2",
+                "kanata.io/static-pod-ip": "192.168.200.2"
             ],
             name: name,
             namespace: namespace,
@@ -148,10 +148,10 @@ struct StaticPodIntegrationTests {
             podRuntime: runtime
         )
 
-        let t = Task {
+        let task = Task {
             try? await controller.start()
         }
-        defer { t.cancel() }
+        defer { task.cancel() }
 
         // Wait briefly for the controller's static pod loop to start
         try await Task.sleep(for: .milliseconds(100))
@@ -182,10 +182,10 @@ struct StaticPodIntegrationTests {
             podRuntime: runtime
         )
 
-        let t = Task {
+        let task = Task {
             try? await controller.start()
         }
-        defer { t.cancel() }
+        defer { task.cancel() }
 
         try await Task.sleep(for: .milliseconds(100))
 
@@ -212,10 +212,10 @@ struct StaticPodIntegrationTests {
             podRuntime: runtime
         )
 
-        let t = Task {
+        let task = Task {
             try? await controller.start()
         }
-        defer { t.cancel() }
+        defer { task.cancel() }
 
         try await Task.sleep(for: .milliseconds(100))
 
@@ -241,10 +241,10 @@ struct StaticPodIntegrationTests {
             podRuntime: runtime
         )
 
-        let t = Task {
+        let task = Task {
             try? await controller.start()
         }
-        defer { t.cancel() }
+        defer { task.cancel() }
 
         try await Task.sleep(for: .milliseconds(100))
 
@@ -276,10 +276,10 @@ struct StaticPodIntegrationTests {
             podRuntime: runtime
         )
 
-        let t = Task {
+        let task = Task {
             try? await controller.start()
         }
-        defer { t.cancel() }
+        defer { task.cancel() }
 
         try await Task.sleep(for: .milliseconds(100))
 
@@ -335,7 +335,7 @@ struct StaticPodIntegrationTests {
             metadata: meta.v1.ObjectMeta(
                 annotations: [
                     "kanata.io/static-pod": "true",
-                    "kubernetes.io/config.mirror": "some-uid",
+                    "kubernetes.io/config.mirror": "some-uid"
                 ],
                 name: "etcd-kanata-test",  // already the mirror name
                 namespace: "kube-system",
@@ -385,7 +385,7 @@ struct StaticPodIntegrationTests {
                 annotations: [
                     "kanata.io/static-pod": "true",
                     "kanata.io/static-pod-ip": "192.168.200.2",
-                    "kubernetes.io/config.mirror": "etcd-stable-uid",
+                    "kubernetes.io/config.mirror": "etcd-stable-uid"
                 ],
                 name: "etcd-kanata-test",
                 namespace: "kube-system",
@@ -419,8 +419,8 @@ struct StaticPodIntegrationTests {
             logger: Logger(label: "test.mirrorput")
         )
 
-        let t = Task { try? await controller.start() }
-        defer { t.cancel() }
+        let task = Task { try? await controller.start() }
+        defer { task.cancel() }
 
         try await Task.sleep(for: .milliseconds(100))
 
@@ -438,14 +438,14 @@ struct StaticPodIntegrationTests {
         // Verify the PUT path uses the mirror name ("/api/v1/namespaces/kube-system/pods/etcd-kanata-test/status")
         let statusPaths = pathClient.putPaths.filter { $0.hasSuffix("/status") }
         #expect(!statusPaths.isEmpty, "status PUT was not issued")
-        for p in statusPaths {
+        for path in statusPaths {
             #expect(
-                p.contains("/pods/etcd-kanata-test/status"),
-                "status PUT is not using the mirror name path: \(p)"
+                path.contains("/pods/etcd-kanata-test/status"),
+                "status PUT is not using the mirror name path: \(path)"
             )
             #expect(
-                !p.contains("/pods/etcd/status"),
-                "status PUT is using the local name path instead: \(p)"
+                !path.contains("/pods/etcd/status"),
+                "status PUT is using the local name path instead: \(path)"
             )
         }
     }
@@ -469,13 +469,13 @@ struct StaticPodIntegrationTests {
 
         #expect(received.count == 3)
 
-        if case .upserted(let p) = received[0] {
-            #expect(p.metadata?.uid == "uid-1")
+        if case .upserted(let pod) = received[0] {
+            #expect(pod.metadata?.uid == "uid-1")
         } else {
             Issue.record("first event is not upserted")
         }
-        if case .upserted(let p) = received[1] {
-            #expect(p.metadata?.uid == "uid-2")
+        if case .upserted(let pod) = received[1] {
+            #expect(pod.metadata?.uid == "uid-2")
         } else {
             Issue.record("second event is not upserted")
         }
@@ -558,8 +558,8 @@ struct MirrorPodRetryTests {
             logger: Logger(label: "test.retry")
         )
 
-        let t = Task { try? await controller.start() }
-        defer { t.cancel() }
+        let task = Task { try? await controller.start() }
+        defer { task.cancel() }
 
         // Wait for the static pod loop to start
         try await Task.sleep(for: .milliseconds(100))
@@ -660,8 +660,8 @@ struct MirrorPodRetryTests {
             logger: Logger(label: "test.singleretry")
         )
 
-        let t = Task { try? await controller.start() }
-        defer { t.cancel() }
+        let task = Task { try? await controller.start() }
+        defer { task.cancel() }
 
         try await Task.sleep(for: .milliseconds(100))
 
