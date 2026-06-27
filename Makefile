@@ -256,7 +256,7 @@ $(NAT_KERNEL_ARCHIVE):
 #         container build  → docker build
 #         container run    → docker run
 #         --cwd /kernel    → -w /kernel (working directory for docker run)
-#       Other flags (--cpus, --rm, --memory, -v, --env) are compatible with docker as-is.
+#       Other flags (--rm, -v, --env) are compatible with docker as-is.
 #       build.sh and config-arm64 are referenced directly from the containerization checkout.
 build-nat-kernel: $(NAT_KERNEL_DEST)
 
@@ -274,9 +274,8 @@ $(NAT_KERNEL_DEST): $(NAT_KERNEL_ARCHIVE)
 	@# Copy source.tar.xz into the kernel/ directory as the build context
 	@cp $(NAT_KERNEL_ARCHIVE) $(CTRZ_KERNEL_DIR)/source.tar.xz
 	docker run \
-		--cpus 8 \
+		--cpus $$(nproc 2>/dev/null || sysctl -n hw.ncpu) \
 		--rm \
-		--memory 16g \
 		-v $(abspath $(CTRZ_KERNEL_DIR)):/kernel \
 		--env LOCALVERSION=-kanata-nat \
 		-w /kernel \
