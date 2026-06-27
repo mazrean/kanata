@@ -1,0 +1,45 @@
+included:
+  - Sources
+  - Tests
+
+excluded:
+  - .build
+  - .artifacts
+
+line_length:
+  warning: 200
+  error: 400
+
+type_body_length:
+  warning: 1200
+  error: 2000
+
+file_length:
+  warning: 2000
+  error: 3000
+
+function_body_length:
+  warning: 400
+  error: 800
+
+disabled_rules:
+  - todo
+  - trailing_comma
+  - opening_brace
+  - identifier_name
+  - type_name
+  - large_tuple
+  - nesting
+  - cyclomatic_complexity
+  - function_parameter_count
+  - non_optional_string_data_conversion
+  - redundant_optional_initialization
+  - closure_parameter_position
+  - for_where
+  - redundant_string_enum_value
+  - unused_closure_parameter
+  - redundant_discardable_let
+  - force_cast
+  - force_try
+  - inclusive_language
+  - syntactic_sugar

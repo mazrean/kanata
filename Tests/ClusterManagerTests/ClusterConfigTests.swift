@@ -1,8 +1,9 @@
 // Tests/ClusterManagerTests/ClusterConfigTests.swift
 
-import Testing
 import Foundation
 import Logging
+import Testing
+
 @testable import ClusterManager
 
 // MARK: - ClusterConfigParser Tests
@@ -19,13 +20,13 @@ struct ClusterConfigParserTests {
     @Test("correctly parses YAML with control-plane + 2 workers")
     func parseThreeNodeCluster() throws {
         let yaml = """
-        kind: Cluster
-        apiVersion: kind.x-k8s.io/v1alpha4
-        nodes:
-          - role: control-plane
-          - role: worker
-          - role: worker
-        """
+            kind: Cluster
+            apiVersion: kind.x-k8s.io/v1alpha4
+            nodes:
+              - role: control-plane
+              - role: worker
+              - role: worker
+            """
         let config = try parser.parse(yaml)
         #expect(config.hasControlPlane == true)
         #expect(config.workerCount == 2)
@@ -34,10 +35,10 @@ struct ClusterConfigParserTests {
     @Test("can parse worker-only (no control-plane)")
     func parseWorkerOnly() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: worker
-        """
+            kind: Cluster
+            nodes:
+              - role: worker
+            """
         let config = try parser.parse(yaml)
         #expect(config.hasControlPlane == false)
         #expect(config.workerCount == 1)
@@ -46,10 +47,10 @@ struct ClusterConfigParserTests {
     @Test("can parse control-plane-only (no workers)")
     func parseControlPlaneOnly() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: control-plane
-        """
+            kind: Cluster
+            nodes:
+              - role: control-plane
+            """
         let config = try parser.parse(yaml)
         #expect(config.hasControlPlane == true)
         #expect(config.workerCount == 0)
@@ -58,8 +59,8 @@ struct ClusterConfigParserTests {
     @Test("YAML without nodes returns hasControlPlane=false, workerCount=0")
     func parseNoNodes() throws {
         let yaml = """
-        kind: Cluster
-        """
+            kind: Cluster
+            """
         let config = try parser.parse(yaml)
         #expect(config.hasControlPlane == false)
         #expect(config.workerCount == 0)
@@ -68,11 +69,11 @@ struct ClusterConfigParserTests {
     @Test("multiple control-planes still yield hasControlPlane=true, treated as one")
     func parseMultipleControlPlane() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: control-plane
-          - role: control-plane
-        """
+            kind: Cluster
+            nodes:
+              - role: control-plane
+              - role: control-plane
+            """
         // ADR-0023 D-1: even with multiple, hasControlPlane remains true (not an error)
         let config = try parser.parse(yaml)
         #expect(config.hasControlPlane == true)
@@ -84,14 +85,14 @@ struct ClusterConfigParserTests {
     @Test("unknown top-level keys are ignored and parsing succeeds")
     func ignoreUnknownTopLevelKeys() throws {
         let yaml = """
-        kind: Cluster
-        apiVersion: kind.x-k8s.io/v1alpha4
-        name: dev
-        networking:
-          podSubnet: "10.244.0.0/16"
-        nodes:
-          - role: worker
-        """
+            kind: Cluster
+            apiVersion: kind.x-k8s.io/v1alpha4
+            name: dev
+            networking:
+              podSubnet: "10.244.0.0/16"
+            nodes:
+              - role: worker
+            """
         let config = try parser.parse(yaml)
         #expect(config.workerCount == 1)
     }
@@ -99,21 +100,21 @@ struct ClusterConfigParserTests {
     @Test("unknown keys inside nodes[] are ignored and parsing succeeds")
     func ignoreUnknownNodeKeys() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: worker
-            labels:
-              tier: backend
-            extraMounts:
-              - hostPath: /tmp
-                containerPath: /tmp
-            extraPortMappings:
-              - containerPort: 80
-                hostPort: 8080
-            kubeadmConfigPatches:
-              - |
-                apiVersion: kubeadm.k8s.io/v1beta3
-        """
+            kind: Cluster
+            nodes:
+              - role: worker
+                labels:
+                  tier: backend
+                extraMounts:
+                  - hostPath: /tmp
+                    containerPath: /tmp
+                extraPortMappings:
+                  - containerPort: 80
+                    hostPort: 8080
+                kubeadmConfigPatches:
+                  - |
+                    apiVersion: kubeadm.k8s.io/v1beta3
+            """
         let config = try parser.parse(yaml)
         #expect(config.workerCount == 1)
     }
@@ -121,11 +122,11 @@ struct ClusterConfigParserTests {
     @Test("no error for different apiVersion")
     func parseAnyApiVersion() throws {
         let yaml = """
-        kind: Cluster
-        apiVersion: kind.x-k8s.io/v1alpha3
-        nodes:
-          - role: worker
-        """
+            kind: Cluster
+            apiVersion: kind.x-k8s.io/v1alpha3
+            nodes:
+              - role: worker
+            """
         let config = try parser.parse(yaml)
         #expect(config.workerCount == 1)
     }
@@ -133,9 +134,9 @@ struct ClusterConfigParserTests {
     @Test("can parse with only a warning when kind key is absent")
     func parseNoKindKey() throws {
         let yaml = """
-        nodes:
-          - role: worker
-        """
+            nodes:
+              - role: worker
+            """
         let config = try parser.parse(yaml)
         #expect(config.workerCount == 1)
     }
@@ -145,10 +146,10 @@ struct ClusterConfigParserTests {
     @Test("throws unexpectedKind when kind is not Cluster")
     func parseUnexpectedKind() throws {
         let yaml = """
-        kind: KubeadmCluster
-        nodes:
-          - role: worker
-        """
+            kind: KubeadmCluster
+            nodes:
+              - role: worker
+            """
         #expect(throws: ClusterConfigError.unexpectedKind("KubeadmCluster")) {
             try parser.parse(yaml)
         }
@@ -157,10 +158,10 @@ struct ClusterConfigParserTests {
     @Test("throws unknownRole when nodes[].role has an unknown value")
     func parseUnknownRole() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: etcd
-        """
+            kind: Cluster
+            nodes:
+              - role: etcd
+            """
         #expect(throws: ClusterConfigError.unknownRole("etcd", index: 0)) {
             try parser.parse(yaml)
         }
@@ -169,11 +170,11 @@ struct ClusterConfigParserTests {
     @Test("throws missingRole when nodes[].role is absent")
     func parseMissingRole() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - labels:
-              tier: backend
-        """
+            kind: Cluster
+            nodes:
+              - labels:
+                  tier: backend
+            """
         #expect(throws: ClusterConfigError.missingRole(index: 0)) {
             try parser.parse(yaml)
         }
@@ -182,11 +183,11 @@ struct ClusterConfigParserTests {
     @Test("unknownRole on the second node carries index=1")
     func parseUnknownRoleSecondNode() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: worker
-          - role: load-balancer
-        """
+            kind: Cluster
+            nodes:
+              - role: worker
+              - role: load-balancer
+            """
         #expect(throws: ClusterConfigError.unknownRole("load-balancer", index: 1)) {
             try parser.parse(yaml)
         }
@@ -387,25 +388,25 @@ struct ClusterDescriptorNodesTests {
     @Test("nodes field present → used as-is")
     func decodeWithNodesField() throws {
         let json = """
-        {
-          "name": "dev",
-          "subnet": "192.168.100.0",
-          "kubeletPort": 10250,
-          "contextName": "kanata-dev",
-          "nodeLabel": "io.kanata.kanata.dev",
-          "stateDir": "/tmp/clusters/dev",
-          "createdAt": "2026-06-20T00:00:00.000Z",
-          "status": "running",
-          "serviceCIDR": "10.96.0.0/12",
-          "clusterDomain": "cluster.local",
-          "clusterDNS": "10.96.0.10",
-          "nodes": [
-            {"name": "dev-host", "role": "controlPlane", "kubeletPort": 10250, "gatewayIP": "192.168.100.5"},
-            {"name": "dev-worker", "role": "worker",       "kubeletPort": 10251, "gatewayIP": "192.168.100.6"},
-            {"name": "dev-worker2","role": "worker",       "kubeletPort": 10252, "gatewayIP": "192.168.100.7"}
-          ]
-        }
-        """
+            {
+              "name": "dev",
+              "subnet": "192.168.100.0",
+              "kubeletPort": 10250,
+              "contextName": "kanata-dev",
+              "nodeLabel": "io.kanata.kanata.dev",
+              "stateDir": "/tmp/clusters/dev",
+              "createdAt": "2026-06-20T00:00:00.000Z",
+              "status": "running",
+              "serviceCIDR": "10.96.0.0/12",
+              "clusterDomain": "cluster.local",
+              "clusterDNS": "10.96.0.10",
+              "nodes": [
+                {"name": "dev-host", "role": "controlPlane", "kubeletPort": 10250, "gatewayIP": "192.168.100.5"},
+                {"name": "dev-worker", "role": "worker",       "kubeletPort": 10251, "gatewayIP": "192.168.100.6"},
+                {"name": "dev-worker2","role": "worker",       "kubeletPort": 10252, "gatewayIP": "192.168.100.7"}
+              ]
+            }
+            """
         let data = Data(json.utf8)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -422,8 +423,8 @@ struct ClusterDescriptorNodesTests {
     func roundTripWithNodes() throws {
         let paths = try ClusterPaths(name: "rt", home: "/tmp")
         let nodes: [NodeDescriptor] = [
-            NodeDescriptor(name: "rt-host",    role: .controlPlane, kubeletPort: 10250, gatewayIP: "192.168.101.5"),
-            NodeDescriptor(name: "rt-worker",  role: .worker,        kubeletPort: 10251, gatewayIP: "192.168.101.6"),
+            NodeDescriptor(name: "rt-host", role: .controlPlane, kubeletPort: 10250, gatewayIP: "192.168.101.5"),
+            NodeDescriptor(name: "rt-worker", role: .worker, kubeletPort: 10251, gatewayIP: "192.168.101.6"),
         ]
         let original = ClusterDescriptor(
             name: "rt",

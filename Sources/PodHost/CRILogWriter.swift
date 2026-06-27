@@ -71,7 +71,7 @@ final class CRILogFile: @unchecked Sendable {
             if fileHandle == nil { openOrCreate() }
             switch stream {
             case "stdout": pendingOut.append(data)
-            default:       pendingErr.append(data)
+            default: pendingErr.append(data)
             }
             flushLines(stream: stream)
         }
@@ -90,14 +90,14 @@ final class CRILogFile: @unchecked Sendable {
             let buf: Data
             switch stream {
             case "stdout": buf = pendingOut
-            default:       buf = pendingErr
+            default: buf = pendingErr
             }
             if !buf.isEmpty {
-                let line = String(decoding: buf, as: UTF8.self)
+                let line = String(bytes: buf, encoding: .utf8) ?? ""
                 appendRaw(makeCRILine(message: line, stream: stream, tag: "P"))
                 switch stream {
                 case "stdout": pendingOut.removeAll()
-                default:       pendingErr.removeAll()
+                default: pendingErr.removeAll()
                 }
             }
             // Close the file handle when both streams are closed.
@@ -115,16 +115,16 @@ final class CRILogFile: @unchecked Sendable {
             let buf: Data
             switch stream {
             case "stdout": buf = pendingOut
-            default:       buf = pendingErr
+            default: buf = pendingErr
             }
             guard let nlIdx = buf.firstIndex(of: UInt8(ascii: "\n")) else { break }
             let lineData = buf[buf.startIndex..<nlIdx]
-            let line = String(decoding: lineData, as: UTF8.self)
+            let line = String(bytes: lineData, encoding: .utf8) ?? ""
             appendRaw(makeCRILine(message: line, stream: stream, tag: "F"))
             let rest = buf[buf.index(after: nlIdx)...]
             switch stream {
             case "stdout": pendingOut = Data(rest)
-            default:       pendingErr = Data(rest)
+            default: pendingErr = Data(rest)
             }
         }
     }

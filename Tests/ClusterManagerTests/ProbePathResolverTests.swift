@@ -1,7 +1,8 @@
 // Tests/ClusterManagerTests/ProbePathResolverTests.swift
 
-import Testing
 import Foundation
+import Testing
+
 @testable import ClusterManager
 
 @Suite("ProbePathResolver")
@@ -30,9 +31,9 @@ struct ProbePathResolverTests {
         FileManager.default.createFile(atPath: probeDir.appendingPathComponent("kanata-probe").path, contents: nil)
 
         let result = try ProbePathResolver.resolve(
-            explicit:          "myprobe",
-            kanataBinaryPath:  "/usr/local/bin/kanata",
-            baseDir:           tmp.path
+            explicit: "myprobe",
+            kanataBinaryPath: "/usr/local/bin/kanata",
+            baseDir: tmp.path
         )
 
         #expect(result == probeDir.path)
@@ -48,9 +49,9 @@ struct ProbePathResolverTests {
         FileManager.default.createFile(atPath: probeDir.appendingPathComponent("kanata-probe").path, contents: nil)
 
         let result = try ProbePathResolver.resolve(
-            explicit:          probeDir.path,
-            kanataBinaryPath:  "/usr/local/bin/kanata",
-            baseDir:           "/some/other/dir"
+            explicit: probeDir.path,
+            kanataBinaryPath: "/usr/local/bin/kanata",
+            baseDir: "/some/other/dir"
         )
 
         #expect(result == probeDir.path)
@@ -67,9 +68,9 @@ struct ProbePathResolverTests {
 
         #expect(throws: ProbePathError.self) {
             try ProbePathResolver.resolve(
-                explicit:          emptyDir.path,
-                kanataBinaryPath:  "/usr/local/bin/kanata",
-                baseDir:           tmp.path
+                explicit: emptyDir.path,
+                kanataBinaryPath: "/usr/local/bin/kanata",
+                baseDir: tmp.path
             )
         }
     }
@@ -93,9 +94,9 @@ struct ProbePathResolverTests {
         let kanataBin = binDir.appendingPathComponent("kanata").path
 
         let result = try ProbePathResolver.resolve(
-            explicit:         "",
+            explicit: "",
             kanataBinaryPath: kanataBin,
-            baseDir:          "/nonexistent/base"
+            baseDir: "/nonexistent/base"
         )
 
         // compare against the real path since URL.standardized normalizes it
@@ -122,9 +123,9 @@ struct ProbePathResolverTests {
         FileManager.default.createFile(atPath: kanataBin, contents: nil)
 
         let result = try ProbePathResolver.resolve(
-            explicit:         "",
+            explicit: "",
             kanataBinaryPath: kanataBin,
-            baseDir:          tmp.path
+            baseDir: tmp.path
         )
 
         #expect(result == devProbeDir.path)
@@ -144,9 +145,9 @@ struct ProbePathResolverTests {
 
         #expect(throws: ProbePathError.self) {
             try ProbePathResolver.resolve(
-                explicit:         "",
+                explicit: "",
                 kanataBinaryPath: kanataBin,
-                baseDir:          tmp.path
+                baseDir: tmp.path
             )
         }
     }
@@ -163,9 +164,9 @@ struct ProbePathResolverTests {
 
         do {
             try ProbePathResolver.resolve(
-                explicit:         "",
+                explicit: "",
                 kanataBinaryPath: kanataBin,
-                baseDir:          tmp.path
+                baseDir: tmp.path
             )
             Issue.record("notFound should have been thrown")
         } catch ProbePathError.notFound(let searched) {

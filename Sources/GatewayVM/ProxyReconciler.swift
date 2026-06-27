@@ -53,8 +53,8 @@ public actor ProxyReconciler {
     /// The set of gateways to which the nft ruleset is pushed (ADR-0023 D-5 fan-out).
     /// Single-node: one element. Multi-node: N elements (GatewayVM per node).
     private let gatewayControls: [any GatewayControl]
-    private let clusterDNS: String   // e.g. "10.96.0.10"
-    private let coreDNSIP: String    // e.g. "192.168.210.4" (podSubnet.4)
+    private let clusterDNS: String  // e.g. "10.96.0.10"
+    private let coreDNSIP: String  // e.g. "192.168.210.4" (podSubnet.4)
     private let logger: Logger
 
     // MARK: - Idempotency cache
@@ -134,19 +134,21 @@ public actor ProxyReconciler {
             for await (errMsg, err) in group {
                 if err != nil {
                     applyFailed = true
-                    logger.error("ProxyReconciler: failed to apply nft ruleset to a gateway",
-                                 metadata: ["error": .string(errMsg)])
+                    logger.error(
+                        "ProxyReconciler: failed to apply nft ruleset to a gateway",
+                        metadata: ["error": .string(errMsg)])
                 }
             }
         }
 
         if !applyFailed {
             lastAppliedRuleset = ruleset
-            logger.info("ProxyReconciler: nft ruleset applied to all gateways",
-                        metadata: [
-                            "gateways": .stringConvertible(gatewayControls.count),
-                            "rules": .stringConvertible(ruleCount),
-                        ])
+            logger.info(
+                "ProxyReconciler: nft ruleset applied to all gateways",
+                metadata: [
+                    "gateways": .stringConvertible(gatewayControls.count),
+                    "rules": .stringConvertible(ruleCount),
+                ])
         }
     }
 
@@ -186,7 +188,7 @@ public actor ProxyReconciler {
                     || spec.type == "NodePort" || spec.type == "LoadBalancer",
                 let clusterIP = spec.clusterIP,
                 !clusterIP.isEmpty,
-                clusterIP != "None"                              // exclude headless services
+                clusterIP != "None"  // exclude headless services
             else { continue }
 
             let svcType = spec.type ?? "ClusterIP"
@@ -237,11 +239,12 @@ public actor ProxyReconciler {
                 guard protoStr == "tcp" || protoStr == "udp" else {
                     // Protocols such as SCTP are outside the scope of nft rule generation and are skipped.
                     // A warning is logged to avoid silent skips.
-                    logger.warning("ProxyReconciler: skipping port with unsupported protocol",
-                                   metadata: [
-                                       "proto": .string(protoStr),
-                                       "port": .stringConvertible(svcPort.port),
-                                   ])
+                    logger.warning(
+                        "ProxyReconciler: skipping port with unsupported protocol",
+                        metadata: [
+                            "proto": .string(protoStr),
+                            "port": .stringConvertible(svcPort.port),
+                        ])
                     continue
                 }
 
@@ -271,8 +274,9 @@ public actor ProxyReconciler {
                 //    <proto> dport <nodePort> without daddr → DNAT to endpoints.
                 //    daddr is not pinned to a specific gateway IP to preserve the all-gateways-same-ruleset invariant.
                 //    The nodePort range (30000-32767) never conflicts with clusterIP ports.
-                if (svcType == "NodePort" || svcType == "LoadBalancer"),
-                   let nodePort = svcPort.nodePort, nodePort > 0 {
+                if svcType == "NodePort" || svcType == "LoadBalancer",
+                    let nodePort = svcPort.nodePort, nodePort > 0
+                {
                     let nodePortRules = buildNodePortDNATRule(
                         proto: protoStr,
                         nodePort: nodePort,
@@ -334,12 +338,13 @@ public actor ProxyReconciler {
         // reconciled/propagated (transient). The rule is correctly deferred until the slice arrives;
         // a subsequent reconcile will pick it up. A persistent miss would indicate a genuine
         // misconfiguration (no container port with that name). A warning is logged for visibility.
-        logger.warning("ProxyReconciler: named targetPort not yet resolved in EndpointSlice, deferring rule",
-                       metadata: [
-                           "svcPortName": .string(svcPortName ?? "(nil)"),
-                           "svcTargetPort": .string(svcTargetPort.map { "\($0)" } ?? "(nil)"),
-                           "proto": .string(proto),
-                       ])
+        logger.warning(
+            "ProxyReconciler: named targetPort not yet resolved in EndpointSlice, deferring rule",
+            metadata: [
+                "svcPortName": .string(svcPortName ?? "(nil)"),
+                "svcTargetPort": .string(svcTargetPort.map { "\($0)" } ?? "(nil)"),
+                "proto": .string(proto),
+            ])
         return nil
     }
 

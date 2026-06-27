@@ -208,7 +208,8 @@ public final class APIServerProxy: Sendable {
         for _ in 1...60 {
             if Task.isCancelled { return }
             if let session = await tunnelManager.currentSession(),
-               let s = await session.openStream() {
+                let s = await session.openStream()
+            {
                 openedSession = session
                 stream = s
                 break
@@ -301,9 +302,10 @@ public final class APIServerProxy: Sendable {
                         if written > 0 {
                             offset += written
                         } else if written < 0
-                            && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                            && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                        {
                             if errno != EINTR {
-                                usleep(1000) // 1ms backoff on EAGAIN/EWOULDBLOCK
+                                usleep(1000)  // 1ms backoff on EAGAIN/EWOULDBLOCK
                             }
                             continue
                         } else {
@@ -378,21 +380,23 @@ actor TunnelManager {
             // Start the persistent exec session running kanata-probe tcp-proxy.
             let execSession: any ExecSession
             do {
-                guard let s = try await execRunner.startExec(
-                    podUID: podUID,
-                    params: ExecParams(
-                        containerName: "kube-apiserver",
-                        command: [
-                            "/run/kanata/bin/kanata-probe",
-                            "tcp-proxy",
-                            "--upstream", "127.0.0.1:6443",
-                        ],
-                        tty: false,
-                        stdin: true,
-                        stdout: true,
-                        stderr: false
+                guard
+                    let s = try await execRunner.startExec(
+                        podUID: podUID,
+                        params: ExecParams(
+                            containerName: "kube-apiserver",
+                            command: [
+                                "/run/kanata/bin/kanata-probe",
+                                "tcp-proxy",
+                                "--upstream", "127.0.0.1:6443",
+                            ],
+                            tty: false,
+                            stdin: true,
+                            stdout: true,
+                            stderr: false
+                        )
                     )
-                ) else {
+                else {
                     logger.debug("TunnelManager: startExec returned nil — retrying in \(backoff)s")
                     try? await Task.sleep(for: .seconds(backoff))
                     backoff = min(backoff * 2, maxBackoff)

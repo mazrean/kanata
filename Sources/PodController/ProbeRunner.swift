@@ -54,8 +54,10 @@ enum ProbeSpec: Sendable {
     /// containerPorts is the container's declared ports, used to resolve named ports and to
     /// derive the fallback port (first declared port, else 80). `logger`, when provided, warns
     /// on an unresolvable named port before falling back.
-    static func from(_ probe: core.v1.Probe, podIP: String,
-                     containerPorts: [core.v1.ContainerPort]?, logger: Logger? = nil) -> ProbeSpec? {
+    static func from(
+        _ probe: core.v1.Probe, podIP: String,
+        containerPorts: [core.v1.ContainerPort]?, logger: Logger? = nil
+    ) -> ProbeSpec? {
         if let exec = probe.exec {
             let cmd = exec.command ?? []
             guard !cmd.isEmpty else { return nil }
@@ -79,14 +81,17 @@ enum ProbeSpec: Sendable {
 
     /// Resolves a probe port via NamedPortResolver, falling back to the first declared
     /// containerPort (else 80) when a named port cannot be matched. Warns on an unresolved name.
-    private static func resolvePort(_ port: IntOrString, containerPorts: [core.v1.ContainerPort]?,
-                                    kind: String, logger: Logger?) -> Int {
+    private static func resolvePort(
+        _ port: IntOrString, containerPorts: [core.v1.ContainerPort]?,
+        kind: String, logger: Logger?
+    ) -> Int {
         if let resolved = NamedPortResolver.resolve(port, containerPorts: containerPorts) {
             return resolved
         }
         let fallback = containerPorts?.first.map { Int($0.containerPort) } ?? 80
-        logger?.warning("probe: unresolved named port, falling back",
-                        metadata: ["kind": .string(kind), "fallbackPort": .stringConvertible(fallback)])
+        logger?.warning(
+            "probe: unresolved named port, falling back",
+            metadata: ["kind": .string(kind), "fallbackPort": .stringConvertible(fallback)])
         return fallback
     }
 }
@@ -242,9 +247,12 @@ actor ProbeRunner {
                 state.successCount += 1
                 state.lastSuccess = true
 
-                logger.debug("probe success",
-                             metadata: ["pod": .string(podUID), "container": .string(containerName),
-                                        "type": .string("\(type)"), "successCount": .stringConvertible(state.successCount)])
+                logger.debug(
+                    "probe success",
+                    metadata: [
+                        "pod": .string(podUID), "container": .string(containerName),
+                        "type": .string("\(type)"), "successCount": .stringConvertible(state.successCount),
+                    ])
 
                 if state.successCount >= config.successThreshold {
                     await handleSuccess(type: type, state: &state, config: config)
@@ -256,9 +264,12 @@ actor ProbeRunner {
                 state.failureCount += 1
                 state.lastSuccess = false
 
-                logger.debug("probe failure",
-                             metadata: ["pod": .string(podUID), "container": .string(containerName),
-                                        "type": .string("\(type)"), "failureCount": .stringConvertible(state.failureCount)])
+                logger.debug(
+                    "probe failure",
+                    metadata: [
+                        "pod": .string(podUID), "container": .string(containerName),
+                        "type": .string("\(type)"), "failureCount": .stringConvertible(state.failureCount),
+                    ])
 
                 if state.failureCount >= config.failureThreshold {
                     await handleFailure(type: type, state: &state, config: config)
@@ -277,8 +288,9 @@ actor ProbeRunner {
     private func handleSuccess(type: ProbeType, state: inout ProbeState, config: ProbeConfig) async {
         switch type {
         case .startup:
-            logger.info("probe: startup passed",
-                        metadata: ["pod": .string(podUID), "container": .string(containerName)])
+            logger.info(
+                "probe: startup passed",
+                metadata: ["pod": .string(podUID), "container": .string(containerName)])
             startupPassed = true
             // If no readiness probe is configured, synthesize readiness=true now so the container
             // becomes Ready after startup succeeds (otherwise it would stay NotReady forever).
@@ -287,8 +299,9 @@ actor ProbeRunner {
             state.successCount = 0
 
         case .readiness:
-            logger.info("probe: readiness ready",
-                        metadata: ["pod": .string(podUID), "container": .string(containerName)])
+            logger.info(
+                "probe: readiness ready",
+                metadata: ["pod": .string(podUID), "container": .string(containerName)])
             await readinessCallback(true)
             state.successCount = 0
 
@@ -301,36 +314,50 @@ actor ProbeRunner {
     private func handleFailure(type: ProbeType, state: inout ProbeState, config: ProbeConfig) async {
         switch type {
         case .startup:
-            logger.warning("probe: startup failed (failureThreshold reached), triggering restart",
-                           metadata: ["pod": .string(podUID), "container": .string(containerName),
-                                      "failureThreshold": .stringConvertible(config.failureThreshold)])
+            logger.warning(
+                "probe: startup failed (failureThreshold reached), triggering restart",
+                metadata: [
+                    "pod": .string(podUID), "container": .string(containerName),
+                    "failureThreshold": .stringConvertible(config.failureThreshold),
+                ])
             // M4: Emit Unhealthy event for startup probe failure
-            await eventCallback("Startup", "Unhealthy",
-                                "Startup probe failed for container \(containerName) after \(config.failureThreshold) consecutive failures")
+            await eventCallback(
+                "Startup", "Unhealthy",
+                "Startup probe failed for container \(containerName) after \(config.failureThreshold) consecutive failures")
             // Emit Killing event before triggering restart
-            await eventCallback("Startup", "Killing",
-                                "Container \(containerName) failed startup probe, will be restarted")
+            await eventCallback(
+                "Startup", "Killing",
+                "Container \(containerName) failed startup probe, will be restarted")
             await restarter?.restartContainer(podUID: podUID, containerName: containerName)
 
         case .liveness:
-            logger.warning("probe: liveness failed (failureThreshold reached), triggering restart",
-                           metadata: ["pod": .string(podUID), "container": .string(containerName),
-                                      "failureThreshold": .stringConvertible(config.failureThreshold)])
+            logger.warning(
+                "probe: liveness failed (failureThreshold reached), triggering restart",
+                metadata: [
+                    "pod": .string(podUID), "container": .string(containerName),
+                    "failureThreshold": .stringConvertible(config.failureThreshold),
+                ])
             // M4: Emit Unhealthy event for liveness probe failure
-            await eventCallback("Liveness", "Unhealthy",
-                                "Liveness probe failed for container \(containerName) after \(config.failureThreshold) consecutive failures")
+            await eventCallback(
+                "Liveness", "Unhealthy",
+                "Liveness probe failed for container \(containerName) after \(config.failureThreshold) consecutive failures")
             // L3: Emit Killing event before triggering restart
-            await eventCallback("Liveness", "Killing",
-                                "Container \(containerName) failed liveness probe, will be restarted")
+            await eventCallback(
+                "Liveness", "Killing",
+                "Container \(containerName) failed liveness probe, will be restarted")
             await restarter?.restartContainer(podUID: podUID, containerName: containerName)
 
         case .readiness:
-            logger.info("probe: readiness not ready",
-                        metadata: ["pod": .string(podUID), "container": .string(containerName),
-                                   "failureThreshold": .stringConvertible(config.failureThreshold)])
+            logger.info(
+                "probe: readiness not ready",
+                metadata: [
+                    "pod": .string(podUID), "container": .string(containerName),
+                    "failureThreshold": .stringConvertible(config.failureThreshold),
+                ])
             // M4: Emit Unhealthy event for readiness probe failure
-            await eventCallback("Readiness", "Unhealthy",
-                                "Readiness probe failed for container \(containerName)")
+            await eventCallback(
+                "Readiness", "Unhealthy",
+                "Readiness probe failed for container \(containerName)")
             await readinessCallback(false)
         }
     }
@@ -347,12 +374,14 @@ actor ProbeRunner {
         case .exec(let cmd):
             command = cmd
         case .httpGet(let host, let port, let path, let scheme, let headers):
-            command = ProbeRunner.httpGetProbeCommand(host: host, port: port, path: path,
-                                                      scheme: scheme, headers: headers,
-                                                      timeoutSeconds: timeoutSeconds)
+            command = ProbeRunner.httpGetProbeCommand(
+                host: host, port: port, path: path,
+                scheme: scheme, headers: headers,
+                timeoutSeconds: timeoutSeconds)
         case .tcpSocket(let host, let port):
-            command = ProbeRunner.tcpSocketProbeCommand(host: host, port: port,
-                                                        timeoutSeconds: timeoutSeconds)
+            command = ProbeRunner.tcpSocketProbeCommand(
+                host: host, port: port,
+                timeoutSeconds: timeoutSeconds)
         }
         return await executeExecProbe(command: command, timeoutSeconds: timeoutSeconds)
     }
@@ -377,14 +406,18 @@ actor ProbeRunner {
         do {
             sessionOrNil = try await execRunner.startExec(podUID: podUID, params: params)
         } catch {
-            logger.debug("probe exec: startExec error",
-                         metadata: ["pod": .string(podUID), "container": .string(containerName),
-                                    "error": .string("\(error)")])
+            logger.debug(
+                "probe exec: startExec error",
+                metadata: [
+                    "pod": .string(podUID), "container": .string(containerName),
+                    "error": .string("\(error)"),
+                ])
             return false
         }
         guard let session = sessionOrNil else {
-            logger.debug("probe exec: no session (shim not found)",
-                         metadata: ["pod": .string(podUID), "container": .string(containerName)])
+            logger.debug(
+                "probe exec: no session (shim not found)",
+                metadata: ["pod": .string(podUID), "container": .string(containerName)])
             return false
         }
 
@@ -421,15 +454,17 @@ actor ProbeRunner {
             return result
         }
         // First attempt was inconclusive (stream closed before exit code). Retry once.
-        logger.debug("probe exec: stream closed without exit code, retrying",
-                     metadata: ["pod": .string(podUID), "container": .string(containerName)])
+        logger.debug(
+            "probe exec: stream closed without exit code, retrying",
+            metadata: ["pod": .string(podUID), "container": .string(containerName)])
         if let result = await executeExecProbeOnce(command: command, timeoutSeconds: timeoutSeconds) {
             return result
         }
         // Double-nil: both attempts were inconclusive. Treat as success to avoid a false-negative
         // restart (a transient exec channel issue should not kill a healthy container).
-        logger.debug("probe exec: double inconclusive, treating as success to avoid false-negative kill",
-                     metadata: ["pod": .string(podUID), "container": .string(containerName)])
+        logger.debug(
+            "probe exec: double inconclusive, treating as success to avoid false-negative kill",
+            metadata: ["pod": .string(podUID), "container": .string(containerName)])
         return true
     }
 
@@ -505,17 +540,20 @@ actor PodProbeController {
             var readinessDef: (ProbeSpec, ProbeConfig)?
 
             if let probe = container.startupProbe,
-               let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
+                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger)
+            {
                 startupDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }
             if let probe = container.livenessProbe,
-               let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
+                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger)
+            {
                 livenessDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }
             if let probe = container.readinessProbe,
-               let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
+                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger)
+            {
                 readinessDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }
@@ -551,8 +589,9 @@ actor PodProbeController {
         }
 
         if !hasAnyProbe {
-            logger.debug("PodProbeController: no probes defined",
-                         metadata: ["uid": .string(podUID)])
+            logger.debug(
+                "PodProbeController: no probes defined",
+                metadata: ["uid": .string(podUID)])
         }
     }
 

@@ -32,7 +32,7 @@ actor MuxSession {
     private let session: any ExecSession
     private let logger: Logger
     private var streams: [UInt32: MuxStream] = [:]
-    private var nextStreamID: UInt32 = 1   // odd IDs for client-originated streams
+    private var nextStreamID: UInt32 = 1  // odd IDs for client-originated streams
     private let frameReader = MuxFrameReader()
     private nonisolated(unsafe) var readTask: Task<Void, Never>?
     private var alive = true
@@ -67,7 +67,7 @@ actor MuxSession {
         guard alive else { return nil }
 
         let id = nextStreamID
-        nextStreamID &+= 2   // wrapping add; stays odd
+        nextStreamID &+= 2  // wrapping add; stays odd
 
         // Capture `self` weakly so the closure doesn't extend the session's
         // lifetime beyond what the caller expects.

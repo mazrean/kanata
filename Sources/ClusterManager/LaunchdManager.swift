@@ -51,55 +51,55 @@ public struct LaunchdManager: Sendable {
         homeDir: String
     ) -> String {
         let name = paths.name
-        let label = paths.nodeLabel   // "io.kanata.kanata.<name>"
+        let label = paths.nodeLabel  // "io.kanata.kanata.<name>"
         let stateDir = paths.stateDir
 
         return """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key>
-            <string>\(label)</string>
-            <key>ProgramArguments</key>
-            <array>
-                <string>\(kanataBinaryPath)</string>
-                <string>run-node</string>
-                <string>--cluster</string>
-                <string>\(name)</string>
-                <string>--kernel-path</string>
-                <string>\(kernelPath)</string>
-                <string>--nat-kernel-path</string>
-                <string>\(natKernelPath)</string>
-                <string>--probe-bin-dir</string>
-                <string>\(probeBinDir)</string>
-                <string>--artifacts-dir</string>
-                <string>\(artifactsDir)</string>
-                <string>--gw-image-dir</string>
-                <string>\(gwImageDir)</string>
-            </array>
-            <key>RunAtLoad</key>
-            <true/>
-            <key>KeepAlive</key>
-            <true/>
-            <key>StandardOutPath</key>
-            <string>/tmp/kanata-\(name).log</string>
-            <key>StandardErrorPath</key>
-            <string>/tmp/kanata-\(name).log</string>
-            <key>WorkingDirectory</key>
-            <string>\(stateDir)</string>
-            <key>EnvironmentVariables</key>
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
             <dict>
-                <key>HOME</key>
-                <string>\(homeDir)</string>
+                <key>Label</key>
+                <string>\(label)</string>
+                <key>ProgramArguments</key>
+                <array>
+                    <string>\(kanataBinaryPath)</string>
+                    <string>run-node</string>
+                    <string>--cluster</string>
+                    <string>\(name)</string>
+                    <string>--kernel-path</string>
+                    <string>\(kernelPath)</string>
+                    <string>--nat-kernel-path</string>
+                    <string>\(natKernelPath)</string>
+                    <string>--probe-bin-dir</string>
+                    <string>\(probeBinDir)</string>
+                    <string>--artifacts-dir</string>
+                    <string>\(artifactsDir)</string>
+                    <string>--gw-image-dir</string>
+                    <string>\(gwImageDir)</string>
+                </array>
+                <key>RunAtLoad</key>
+                <true/>
+                <key>KeepAlive</key>
+                <true/>
+                <key>StandardOutPath</key>
+                <string>/tmp/kanata-\(name).log</string>
+                <key>StandardErrorPath</key>
+                <string>/tmp/kanata-\(name).log</string>
+                <key>WorkingDirectory</key>
+                <string>\(stateDir)</string>
+                <key>EnvironmentVariables</key>
+                <dict>
+                    <key>HOME</key>
+                    <string>\(homeDir)</string>
+                </dict>
+                <key>ExitTimeout</key>
+                <integer>\(LaunchdManager.nodeExitTimeoutSeconds)</integer>
+                <key>ThrottleInterval</key>
+                <integer>30</integer>
             </dict>
-            <key>ExitTimeout</key>
-            <integer>\(LaunchdManager.nodeExitTimeoutSeconds)</integer>
-            <key>ThrottleInterval</key>
-            <integer>30</integer>
-        </dict>
-        </plist>
-        """
+            </plist>
+            """
     }
 
     // MARK: - launchd operations
@@ -179,7 +179,7 @@ public enum LaunchdError: Error, CustomStringConvertible {
 
     public var description: String {
         switch self {
-        case let .nonZeroExit(command, exitCode):
+        case .nonZeroExit(let command, let exitCode):
             return "launchctl command exited with code \(exitCode): \(command)"
         }
     }

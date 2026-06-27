@@ -123,7 +123,8 @@ extension ShimV1_ContainerSpec: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
 {
     public static let protoMessageName: String = "kanata.shim.v1.ContainerSpec"
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}id\0\0\u{02}image\0\0\u{03}command\0\0\u{04}args\0\0\u{05}env\0\0\u{06}working_dir\0\0\u{07}cpu_milli\0\0\u{08}memory_bytes\0\0\u{09}volume_mounts\0"
+        bytecode:
+            "\0\u{01}id\0\0\u{02}image\0\0\u{03}command\0\0\u{04}args\0\0\u{05}env\0\0\u{06}working_dir\0\0\u{07}cpu_milli\0\0\u{08}memory_bytes\0\0\u{09}volume_mounts\0"
     )
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -269,7 +270,14 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
 {
     public static let protoMessageName: String = "kanata.shim.v1.CreatePodRequest"
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\0\u{04}assigned_ip\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\0\u{0A}init_containers\0\0\u{0B}containers\0\0\u{0C}volumes\0\0\u{0D}run_dir\0\0\u{0E}dns_config\0\0\u{0F}probe_bin_dir\0\0\u{10}hostname\0"
+        bytecode:
+            """
+            \0\u{01}pod_uid\0\0\u{02}pod_name\0\0\u{03}namespace\0\
+            \0\u{04}assigned_ip\0\0\u{07}kernel_path\0\0\u{08}artifacts_dir\0\
+            \0\u{0A}init_containers\0\0\u{0B}containers\0\0\u{0C}volumes\0\
+            \0\u{0D}run_dir\0\0\u{0E}dns_config\0\0\u{0F}probe_bin_dir\0\
+            \0\u{10}hostname\0
+            """
     )
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -287,11 +295,12 @@ extension ShimV1_CreatePodRequest: SwiftProtobuf.Message, SwiftProtobuf._Message
             case 11: try { try decoder.decodeRepeatedMessageField(value: &self.containers) }()
             case 12: try { try decoder.decodeRepeatedMessageField(value: &self.volumes) }()
             case 13: try { try decoder.decodeSingularStringField(value: &self.runDir) }()
-            case 14: try {
-                var v: ShimV1_DNSConfig? = self.dnsConfig
-                try decoder.decodeSingularMessageField(value: &v)
-                if let v { self.dnsConfig = v }
-            }()
+            case 14:
+                try {
+                    var v: ShimV1_DNSConfig? = self.dnsConfig
+                    try decoder.decodeSingularMessageField(value: &v)
+                    if let v { self.dnsConfig = v }
+                }()
             case 15: try { try decoder.decodeSingularStringField(value: &self.probeBinDir) }()
             case 16: try { try decoder.decodeSingularStringField(value: &self.hostname) }()
             default: break
@@ -394,7 +403,7 @@ extension ShimV1_StatusRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-        while let _ = try decoder.nextFieldNumber() {}
+        while (try decoder.nextFieldNumber()) != nil {}
     }
 
     public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
@@ -567,7 +576,7 @@ extension ShimV1_StopPodResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageI
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-        while let _ = try decoder.nextFieldNumber() {}
+        while (try decoder.nextFieldNumber()) != nil {}
     }
 
     public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
@@ -599,7 +608,8 @@ extension ShimV1_ExecSetup: SwiftProtobuf.Message, SwiftProtobuf._MessageImpleme
 {
     public static let protoMessageName: String = "kanata.shim.v1.ExecSetup"
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap(
-        bytecode: "\0\u{01}container_id\0\0\u{02}process_id\0\0\u{03}command\0\0\u{04}tty\0\0\u{05}tty_rows\0\0\u{06}tty_cols\0\0\u{07}env\0\0\u{08}working_dir\0"
+        bytecode:
+            "\0\u{01}container_id\0\0\u{02}process_id\0\0\u{03}command\0\0\u{04}tty\0\0\u{05}tty_rows\0\0\u{06}tty_cols\0\0\u{07}env\0\0\u{08}working_dir\0"
     )
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -699,19 +709,31 @@ public struct ShimV1_ExecClientMessage: Sendable {
 
     // Convenience accessors
     public var setup: ShimV1_ExecSetup {
-        get { if case .setup(let v) = payload { return v }; return ShimV1_ExecSetup() }
+        get {
+            if case .setup(let v) = payload { return v }
+            return ShimV1_ExecSetup()
+        }
         set { payload = .setup(newValue) }
     }
     public var stdinChunk: Data {
-        get { if case .stdinChunk(let v) = payload { return v }; return Data() }
+        get {
+            if case .stdinChunk(let v) = payload { return v }
+            return Data()
+        }
         set { payload = .stdinChunk(newValue) }
     }
     public var resize: ShimV1_ResizeEvent {
-        get { if case .resize(let v) = payload { return v }; return ShimV1_ResizeEvent() }
+        get {
+            if case .resize(let v) = payload { return v }
+            return ShimV1_ResizeEvent()
+        }
         set { payload = .resize(newValue) }
     }
     public var stdinClose: Bool {
-        get { if case .stdinClose(let v) = payload { return v }; return false }
+        get {
+            if case .stdinClose(let v) = payload { return v }
+            return false
+        }
         set { payload = .stdinClose(newValue) }
     }
 
@@ -790,15 +812,24 @@ public struct ShimV1_ExecServerMessage: Sendable {
     public var payload: OneOf_Payload? = nil
 
     public var stdoutChunk: Data {
-        get { if case .stdoutChunk(let v) = payload { return v }; return Data() }
+        get {
+            if case .stdoutChunk(let v) = payload { return v }
+            return Data()
+        }
         set { payload = .stdoutChunk(newValue) }
     }
     public var stderrChunk: Data {
-        get { if case .stderrChunk(let v) = payload { return v }; return Data() }
+        get {
+            if case .stderrChunk(let v) = payload { return v }
+            return Data()
+        }
         set { payload = .stderrChunk(newValue) }
     }
     public var exitCode: Int32 {
-        get { if case .exitCode(let v) = payload { return v }; return 0 }
+        get {
+            if case .exitCode(let v) = payload { return v }
+            return 0
+        }
         set { payload = .exitCode(newValue) }
     }
 
@@ -872,7 +903,7 @@ extension ShimV1_StatisticsRequest: SwiftProtobuf.Message, SwiftProtobuf._Messag
     public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
 
     public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-        while let _ = try decoder.nextFieldNumber() {}
+        while (try decoder.nextFieldNumber()) != nil {}
     }
 
     public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {

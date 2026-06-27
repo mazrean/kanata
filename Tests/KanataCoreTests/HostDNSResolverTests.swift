@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+
 @testable import KanataCore
 
 // MARK: - filterUpstreamDNS
@@ -298,20 +299,20 @@ struct ParseScutilDNSOutputTests {
     @Test("typical scutil --dns output extracts addresses")
     func typicalOutput() {
         let sample = """
-        DNS configuration
+            DNS configuration
 
-        resolver #1
-          search domain[0] : local
-          nameserver[0] : 8.8.8.8
-          nameserver[1] : 8.8.4.4
-          if_index : 5 (en0)
-          flags    : Request A records
-          reach    : 0x00000002 (Reachable)
+            resolver #1
+              search domain[0] : local
+              nameserver[0] : 8.8.8.8
+              nameserver[1] : 8.8.4.4
+              if_index : 5 (en0)
+              flags    : Request A records
+              reach    : 0x00000002 (Reachable)
 
-        resolver #2
-          nameserver[0] : 192.168.1.1
-          if_index : 6 (en1)
-        """
+            resolver #2
+              nameserver[0] : 192.168.1.1
+              if_index : 6 (en1)
+            """
         let result = parseScutilDNSOutput(sample)
         #expect(result.contains("8.8.8.8"))
         #expect(result.contains("8.8.4.4"))
@@ -321,9 +322,9 @@ struct ParseScutilDNSOutputTests {
     @Test("duplicates in scutil output are deduped")
     func scutilDuplicatesDeduped() {
         let sample = """
-          nameserver[0] : 8.8.8.8
-          nameserver[1] : 8.8.8.8
-        """
+              nameserver[0] : 8.8.8.8
+              nameserver[1] : 8.8.8.8
+            """
         let result = parseScutilDNSOutput(sample)
         #expect(result.filter { $0 == "8.8.8.8" }.count == 1)
     }
@@ -337,10 +338,10 @@ struct ParseScutilDNSOutputTests {
     @Test("lines without nameserver prefix are ignored")
     func irrelevantLinesIgnored() {
         let sample = """
-        DNS configuration
-          search domain[0] : example.com
-          flags : 0x00000000
-        """
+            DNS configuration
+              search domain[0] : example.com
+              flags : 0x00000000
+            """
         let result = parseScutilDNSOutput(sample)
         #expect(result.isEmpty)
     }
@@ -348,9 +349,9 @@ struct ParseScutilDNSOutputTests {
     @Test("order of addresses matches order of appearance")
     func orderMatches() {
         let sample = """
-          nameserver[0] : 1.2.3.4
-          nameserver[1] : 5.6.7.8
-        """
+              nameserver[0] : 1.2.3.4
+              nameserver[1] : 5.6.7.8
+            """
         let result = parseScutilDNSOutput(sample)
         #expect(result == ["1.2.3.4", "5.6.7.8"])
     }

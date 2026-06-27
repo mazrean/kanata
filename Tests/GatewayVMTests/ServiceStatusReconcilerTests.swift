@@ -53,8 +53,8 @@ final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
 
     func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
         let body = """
-        {"metadata":{"resourceVersion":"42","name":"svc","namespace":"default"}}
-        """.data(using: .utf8)
+            {"metadata":{"resourceVersion":"42","name":"svc","namespace":"default"}}
+            """.data(using: .utf8)
         return RawRestResponse(statusCode: getStatusCode, body: body)
     }
 
@@ -83,11 +83,14 @@ private func makeService(
     clusterIP: String = "10.96.0.1",
     loadBalancerVIPs: [String] = []
 ) -> core.v1.Service {
-    let status: core.v1.ServiceStatus? = loadBalancerVIPs.isEmpty ? nil : core.v1.ServiceStatus(
-        loadBalancer: core.v1.LoadBalancerStatus(
-            ingress: loadBalancerVIPs.map { ip in core.v1.LoadBalancerIngress(ip: ip) }
+    let status: core.v1.ServiceStatus? =
+        loadBalancerVIPs.isEmpty
+        ? nil
+        : core.v1.ServiceStatus(
+            loadBalancer: core.v1.LoadBalancerStatus(
+                ingress: loadBalancerVIPs.map { ip in core.v1.LoadBalancerIngress(ip: ip) }
+            )
         )
-    )
     return core.v1.Service(
         metadata: meta.v1.ObjectMeta(
             name: name,
@@ -141,8 +144,8 @@ struct VIPAllocatorTests {
     @Test("pool exhaustion: returns nil")
     func exhaustion() {
         var allocator = VIPAllocator(subnet: "192.168.100.0", start: 200, end: 200)
-        _ = allocator.allocate()            // .200 already allocated
-        let overflow = allocator.allocate() // pool exhausted
+        _ = allocator.allocate()  // .200 already allocated
+        let overflow = allocator.allocate()  // pool exhausted
         #expect(overflow == nil)
     }
 
@@ -228,8 +231,8 @@ struct ServiceStatusReconcilerTests {
     func patchesLoadBalancerService() async throws {
         let svc = makeService(name: "my-lb", uid: "uid-1", type: "LoadBalancer")
         let fakeClient = FakeK8sServiceClient(services: [svc], resourceVersion: "1")
-        let fakeRest   = FakeRawRestClient()
-        let logger     = makeLogger()
+        let fakeRest = FakeRawRestClient()
+        let logger = makeLogger()
 
         let reconciler = ServiceStatusReconciler(
             serviceClient: fakeClient,
@@ -255,7 +258,7 @@ struct ServiceStatusReconcilerTests {
 
         // Verify the body contains the VIP
         let status = call.body["status"] as? [String: Any]
-        let lb     = status?["loadBalancer"] as? [String: Any]
+        let lb = status?["loadBalancer"] as? [String: Any]
         let ingress = lb?["ingress"] as? [[String: Any]]
         #expect(ingress?.first?["ip"] as? String == "192.168.100.200")
     }
@@ -265,8 +268,8 @@ struct ServiceStatusReconcilerTests {
     func skipsClusterIPService() async throws {
         let svc = makeService(name: "my-clusterip", uid: "uid-2", type: "ClusterIP")
         let fakeClient = FakeK8sServiceClient(services: [svc], resourceVersion: "1")
-        let fakeRest   = FakeRawRestClient()
-        let logger     = makeLogger()
+        let fakeRest = FakeRawRestClient()
+        let logger = makeLogger()
 
         let reconciler = ServiceStatusReconciler(
             serviceClient: fakeClient,
@@ -293,8 +296,8 @@ struct ServiceStatusReconcilerTests {
             loadBalancerVIPs: ["192.168.100.200"]
         )
         let fakeClient = FakeK8sServiceClient(services: [svc], resourceVersion: "1")
-        let fakeRest   = FakeRawRestClient()
-        let logger     = makeLogger()
+        let fakeRest = FakeRawRestClient()
+        let logger = makeLogger()
 
         let reconciler = ServiceStatusReconciler(
             serviceClient: fakeClient,
@@ -317,8 +320,8 @@ struct ServiceStatusReconcilerTests {
         let svc1 = makeService(name: "svc-1", uid: "uid-a", type: "LoadBalancer")
         let svc2 = makeService(name: "svc-2", uid: "uid-b", type: "LoadBalancer")
         let fakeClient = FakeK8sServiceClient(services: [svc1, svc2], resourceVersion: "1")
-        let fakeRest   = FakeRawRestClient()
-        let logger     = makeLogger()
+        let fakeRest = FakeRawRestClient()
+        let logger = makeLogger()
 
         let reconciler = ServiceStatusReconciler(
             serviceClient: fakeClient,
@@ -335,8 +338,8 @@ struct ServiceStatusReconcilerTests {
 
         // Verify the two allocated VIPs are distinct
         let vips = fakeRest.patchCalls.compactMap { call -> String? in
-            let status  = call.body["status"] as? [String: Any]
-            let lb      = status?["loadBalancer"] as? [String: Any]
+            let status = call.body["status"] as? [String: Any]
+            let lb = status?["loadBalancer"] as? [String: Any]
             let ingress = lb?["ingress"] as? [[String: Any]]
             return ingress?.first?["ip"] as? String
         }
@@ -351,9 +354,9 @@ struct ServiceStatusReconcilerTests {
     func onVIPsChangedCalledAfterAllocation() async throws {
         let svc = makeService(name: "lb-svc", uid: "uid-alloc", type: "LoadBalancer")
         let fakeClient = FakeK8sServiceClient(services: [svc], resourceVersion: "1")
-        let fakeRest   = FakeRawRestClient()
-        let recorder   = VIPCallbackRecorder()
-        let logger     = makeLogger()
+        let fakeRest = FakeRawRestClient()
+        let recorder = VIPCallbackRecorder()
+        let logger = makeLogger()
 
         let reconciler = ServiceStatusReconciler(
             serviceClient: fakeClient,
@@ -380,9 +383,9 @@ struct ServiceStatusReconcilerTests {
     func onVIPsChangedCalledAfterDeletion() async throws {
         let svc = makeService(name: "lb-del", uid: "uid-del", type: "LoadBalancer")
         let fakeClient = ControlledFakeK8sServiceClient(services: [svc], resourceVersion: "1")
-        let fakeRest   = FakeRawRestClient()
-        let recorder   = VIPCallbackRecorder()
-        let logger     = makeLogger()
+        let fakeRest = FakeRawRestClient()
+        let recorder = VIPCallbackRecorder()
+        let logger = makeLogger()
 
         let reconciler = ServiceStatusReconciler(
             serviceClient: fakeClient,
@@ -418,9 +421,9 @@ struct ServiceStatusReconcilerTests {
     func onVIPsChangedCalledAfterTypeChange() async throws {
         let lbSvc = makeService(name: "lb-type", uid: "uid-type", type: "LoadBalancer")
         let fakeClient = ControlledFakeK8sServiceClient(services: [lbSvc], resourceVersion: "1")
-        let fakeRest   = FakeRawRestClient()
-        let recorder   = VIPCallbackRecorder()
-        let logger     = makeLogger()
+        let fakeRest = FakeRawRestClient()
+        let recorder = VIPCallbackRecorder()
+        let logger = makeLogger()
 
         let reconciler = ServiceStatusReconciler(
             serviceClient: fakeClient,
@@ -454,20 +457,20 @@ struct ServiceStatusReconcilerTests {
     @Test("VIP is returned to the pool when PATCH 409 retry limit is exceeded")
     func vipReturnedToPoolOnPatchRetryExhausted() async throws {
         // Stub that returns 409 more than maxRetries(5) times
-        let fakeRest   = FakeRawRestClient()
+        let fakeRest = FakeRawRestClient()
         fakeRest.patchStatusCode = 409
 
         let svc = makeService(name: "retry-svc", uid: "uid-retry", type: "LoadBalancer")
         let fakeClient = FakeK8sServiceClient(services: [svc], resourceVersion: "1")
-        let recorder   = VIPCallbackRecorder()
-        let logger     = makeLogger()
+        let recorder = VIPCallbackRecorder()
+        let logger = makeLogger()
 
         let reconciler = ServiceStatusReconciler(
             serviceClient: fakeClient,
             rawRestClient: fakeRest,
             subnet: "192.168.100.0",
             vipStart: 200,
-            vipEnd: 200, // only one VIP in the pool
+            vipEnd: 200,  // only one VIP in the pool
             onVIPsChanged: { vips in await recorder.callback(vips) },
             logger: logger
         )

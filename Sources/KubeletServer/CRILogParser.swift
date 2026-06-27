@@ -70,7 +70,8 @@ public enum CRILogParser {
     ///   - includeTimestamp: If true, prepends an RFC3339Nano timestamp to the line
     /// - Returns: Output line (with trailing \n)
     public static func formatEntry(_ entry: CRILogEntry, includeTimestamp: Bool) -> String {
-        let prefix = includeTimestamp
+        let prefix =
+            includeTimestamp
             ? "\(makeCRIFormatter().string(from: entry.timestamp)) "
             : ""
         return "\(prefix)\(entry.body)\n"

@@ -34,16 +34,16 @@ struct RenderTests {
     @Test("All 9 tokens are replaced and \"{{\" does not remain in the output")
     func allTokensReplaced() {
         let template = """
-        apiserver: {{CP_APISERVER_IP}}
-        etcd: {{CP_ETCD_IP}}
-        pki: {{PKI_DIR}}
-        k8s: {{K8S_VERSION}}
-        etcd-ver: {{ETCD_VERSION}}
-        etcd-data: {{ETCD_DATA_DIR}}
-        dns-ip: {{CP_DNS_IP}}
-        dns-dir: {{COREDNS_CONFIG_DIR}}
-        dns-ver: {{COREDNS_VERSION}}
-        """
+            apiserver: {{CP_APISERVER_IP}}
+            etcd: {{CP_ETCD_IP}}
+            pki: {{PKI_DIR}}
+            k8s: {{K8S_VERSION}}
+            etcd-ver: {{ETCD_VERSION}}
+            etcd-data: {{ETCD_DATA_DIR}}
+            dns-ip: {{CP_DNS_IP}}
+            dns-dir: {{COREDNS_CONFIG_DIR}}
+            dns-ver: {{COREDNS_VERSION}}
+            """
         let result = ControlPlaneStaticPods.render(template: template, parameters: params)
         #expect(!result.contains("{{"))
         #expect(result.contains("10.0.0.2"), "CP_APISERVER_IP was not substituted")
@@ -379,8 +379,9 @@ struct ManifestValidityTests {
             StaticPodManifestParser.parse(data, logger: logger),
             "Parsing kube-apiserver.yaml returned nil"
         )
-        #expect(pod.metadata?.name == "kube-apiserver",
-                "kube-apiserver.yaml metadata.name is invalid: \(pod.metadata?.name ?? "nil")")
+        #expect(
+            pod.metadata?.name == "kube-apiserver",
+            "kube-apiserver.yaml metadata.name is invalid: \(pod.metadata?.name ?? "nil")")
     }
 
     @Test("kube-controller-manager.yaml is parsed into core.v1.Pod by StaticPodManifestParser.parse")
@@ -396,8 +397,9 @@ struct ManifestValidityTests {
             StaticPodManifestParser.parse(data, logger: logger),
             "Parsing kube-controller-manager.yaml returned nil"
         )
-        #expect(pod.metadata?.name == "kube-controller-manager",
-                "kube-controller-manager.yaml metadata.name is invalid: \(pod.metadata?.name ?? "nil")")
+        #expect(
+            pod.metadata?.name == "kube-controller-manager",
+            "kube-controller-manager.yaml metadata.name is invalid: \(pod.metadata?.name ?? "nil")")
     }
 
     @Test("kube-scheduler.yaml is parsed into core.v1.Pod by StaticPodManifestParser.parse")
@@ -413,8 +415,9 @@ struct ManifestValidityTests {
             StaticPodManifestParser.parse(data, logger: logger),
             "Parsing kube-scheduler.yaml returned nil"
         )
-        #expect(pod.metadata?.name == "kube-scheduler",
-                "kube-scheduler.yaml metadata.name is invalid: \(pod.metadata?.name ?? "nil")")
+        #expect(
+            pod.metadata?.name == "kube-scheduler",
+            "kube-scheduler.yaml metadata.name is invalid: \(pod.metadata?.name ?? "nil")")
     }
 
     @Test("All manifests have namespace kube-system")
@@ -431,8 +434,9 @@ struct ManifestValidityTests {
                 StaticPodManifestParser.parse(data, logger: logger),
                 "Parsing \(file) returned nil"
             )
-            #expect(pod.metadata?.namespace == "kube-system",
-                    "\(podName) namespace is not kube-system: \(pod.metadata?.namespace ?? "nil")")
+            #expect(
+                pod.metadata?.namespace == "kube-system",
+                "\(podName) namespace is not kube-system: \(pod.metadata?.namespace ?? "nil")")
         }
     }
 
@@ -449,8 +453,9 @@ struct ManifestValidityTests {
             StaticPodManifestParser.parse(data, logger: logger),
             "Parsing coredns.yaml returned nil"
         )
-        #expect(pod.metadata?.name == "coredns",
-                "coredns.yaml metadata.name is invalid: \(pod.metadata?.name ?? "nil")")
+        #expect(
+            pod.metadata?.name == "coredns",
+            "coredns.yaml metadata.name is invalid: \(pod.metadata?.name ?? "nil")")
     }
 
     @Test("All manifests carry the kanata.io/static-pod: \"true\" annotation")
@@ -467,8 +472,9 @@ struct ManifestValidityTests {
                 StaticPodManifestParser.parse(data, logger: logger),
                 "Parsing \(file) returned nil"
             )
-            #expect(pod.metadata?.annotations?["kanata.io/static-pod"] == "true",
-                    "\(podName) is missing the kanata.io/static-pod annotation")
+            #expect(
+                pod.metadata?.annotations?["kanata.io/static-pod"] == "true",
+                "\(podName) is missing the kanata.io/static-pod annotation")
         }
     }
 }

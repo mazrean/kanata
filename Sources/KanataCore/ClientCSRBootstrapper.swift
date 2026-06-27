@@ -225,8 +225,8 @@ private func pollForClientCertificate(
 
         let response = try await rawRestClient.get(path: path)
         if (200..<300).contains(response.statusCode),
-           let data = response.body,
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let data = response.body,
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         {
             // Inspect approval/denial conditions and log them.
             if let status = json["status"] as? [String: Any] {
@@ -248,11 +248,11 @@ private func pollForClientCertificate(
                     }
                 }
                 if let certBase64 = status["certificate"] as? String,
-                   !certBase64.isEmpty,
-                   // Kubernetes base64-encodes the raw PEM, which contains newlines.
-                   // Use .ignoreUnknownCharacters to tolerate them.
-                   let certData = Data(base64Encoded: certBase64, options: .ignoreUnknownCharacters),
-                   let certPEM = String(data: certData, encoding: .utf8)
+                    !certBase64.isEmpty,
+                    // Kubernetes base64-encodes the raw PEM, which contains newlines.
+                    // Use .ignoreUnknownCharacters to tolerate them.
+                    let certData = Data(base64Encoded: certBase64, options: .ignoreUnknownCharacters),
+                    let certPEM = String(data: certData, encoding: .utf8)
                 {
                     return certPEM
                 }

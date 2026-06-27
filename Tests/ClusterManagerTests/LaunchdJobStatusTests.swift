@@ -1,7 +1,8 @@
 // Tests/ClusterManagerTests/LaunchdJobStatusTests.swift
 
-import Testing
 import Foundation
+import Testing
+
 @testable import ClusterManager
 
 @Suite("LaunchdJobStatus.parse")
@@ -12,17 +13,17 @@ struct LaunchdJobStatusTests {
     @Test("isRunning=true when pid line is present")
     func runningJobIsRunning() {
         let output = """
-        gui/501/io.kanata.kanata.dev = {
-            active count = 1
-            path = /Users/user/Library/LaunchAgents/io.kanata.kanata.dev.plist
-            type = LaunchAgent
-            state = running
+            gui/501/io.kanata.kanata.dev = {
+                active count = 1
+                path = /Users/user/Library/LaunchAgents/io.kanata.kanata.dev.plist
+                type = LaunchAgent
+                state = running
 
-            runs = 1
-            pid = 12345
-            last exit code = (never exited)
-        }
-        """
+                runs = 1
+                pid = 12345
+                last exit code = (never exited)
+            }
+            """
         let status = LaunchdJobStatus.parse(output)
         #expect(status.isRunning == true)
         #expect(status.pid == 12345)
@@ -31,12 +32,12 @@ struct LaunchdJobStatusTests {
     @Test("running job with last exit code = (never exited) → lastExitCode=nil")
     func runningJobNeverExited() {
         let output = """
-        gui/501/io.kanata.kanata.dev = {
-            runs = 1
-            pid = 12345
-            last exit code = (never exited)
-        }
-        """
+            gui/501/io.kanata.kanata.dev = {
+                runs = 1
+                pid = 12345
+                last exit code = (never exited)
+            }
+            """
         let status = LaunchdJobStatus.parse(output)
         #expect(status.lastExitCode == nil)
     }
@@ -44,12 +45,12 @@ struct LaunchdJobStatusTests {
     @Test("running with last exit code = 0 → hasFailed=false")
     func runningJobHasNotFailed() {
         let output = """
-        gui/501/io.kanata.kanata.dev = {
-            runs = 2
-            pid = 12345
-            last exit code = 0
-        }
-        """
+            gui/501/io.kanata.kanata.dev = {
+                runs = 2
+                pid = 12345
+                last exit code = 0
+            }
+            """
         let status = LaunchdJobStatus.parse(output)
         #expect(status.isRunning == true)
         #expect(status.lastExitCode == 0)
@@ -61,16 +62,16 @@ struct LaunchdJobStatusTests {
     @Test("no pid line, last exit code = 78 → isRunning=false, hasFailed=true")
     func failedJobExitCode78() {
         let output = """
-        gui/501/io.kanata.kanata.dev = {
-            active count = 0
-            path = /Users/user/Library/LaunchAgents/io.kanata.kanata.dev.plist
-            type = LaunchAgent
-            state = waiting
+            gui/501/io.kanata.kanata.dev = {
+                active count = 0
+                path = /Users/user/Library/LaunchAgents/io.kanata.kanata.dev.plist
+                type = LaunchAgent
+                state = waiting
 
-            runs = 3
-            last exit code = 78
-        }
-        """
+                runs = 3
+                last exit code = 78
+            }
+            """
         let status = LaunchdJobStatus.parse(output)
         #expect(status.isRunning == false)
         #expect(status.pid == nil)
@@ -81,11 +82,11 @@ struct LaunchdJobStatusTests {
     @Test("no pid line, last exit code = 1 → hasFailed=true")
     func failedJobExitCode1() {
         let output = """
-        gui/501/io.kanata.kanata.dev = {
-            runs = 5
-            last exit code = 1
-        }
-        """
+            gui/501/io.kanata.kanata.dev = {
+                runs = 5
+                last exit code = 1
+            }
+            """
         let status = LaunchdJobStatus.parse(output)
         #expect(status.isRunning == false)
         #expect(status.lastExitCode == 1)
@@ -97,11 +98,11 @@ struct LaunchdJobStatusTests {
     @Test("no last exit code line → lastExitCode=nil, hasFailed=false")
     func noExitCodeLine() {
         let output = """
-        gui/501/io.kanata.kanata.dev = {
-            active count = 0
-            state = waiting
-        }
-        """
+            gui/501/io.kanata.kanata.dev = {
+                active count = 0
+                state = waiting
+            }
+            """
         let status = LaunchdJobStatus.parse(output)
         #expect(status.isRunning == false)
         #expect(status.lastExitCode == nil)
@@ -124,9 +125,9 @@ struct LaunchdJobStatusTests {
     func indentedLines() {
         // launchctl output normally returns indented lines
         let output = """
-            pid = 42
-            last exit code = 0
-        """
+                pid = 42
+                last exit code = 0
+            """
         let status = LaunchdJobStatus.parse(output)
         #expect(status.isRunning == true)
         #expect(status.pid == 42)

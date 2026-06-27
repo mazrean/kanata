@@ -67,8 +67,8 @@ enum ResourceMetrics {
     /// Generates the container label string.
     /// Escapes `"`, `\`, and newlines within label values.
     private static func containerLabels(_ c: PodContainerMetrics) -> String {
-        let ns        = escapeLabel(c.namespace)
-        let pod       = escapeLabel(c.podName)
+        let ns = escapeLabel(c.namespace)
+        let pod = escapeLabel(c.podName)
         let container = escapeLabel(c.containerName)
         return "namespace=\"\(ns)\",pod=\"\(pod)\",container=\"\(container)\""
     }

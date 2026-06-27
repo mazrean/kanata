@@ -52,9 +52,7 @@ public func normalizeImageReference(_ ref: String) -> String {
     // Determine whether the reference already includes a domain:
     // the first component contains "." or ":", or equals "localhost".
     let firstComponent = namePart.split(separator: "/", maxSplits: 1).first.map(String.init) ?? namePart
-    let hasDomain = firstComponent.contains(".") ||
-                    firstComponent.contains(":") ||
-                    firstComponent == "localhost"
+    let hasDomain = firstComponent.contains(".") || firstComponent.contains(":") || firstComponent == "localhost"
 
     if hasDomain {
         // Already contains a domain → append tagPart.

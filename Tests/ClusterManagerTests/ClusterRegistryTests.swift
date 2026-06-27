@@ -1,7 +1,8 @@
 // Tests/ClusterManagerTests/ClusterRegistryTests.swift
 
-import Testing
 import Foundation
+import Testing
+
 @testable import ClusterManager
 
 // MARK: - Helpers
@@ -131,9 +132,9 @@ struct ClusterRegistryTests {
         defer { try? FileManager.default.removeItem(atPath: root) }
 
         let registry = ClusterRegistry(clustersRoot: root)
-        let a = try makeDescriptor(name: "dev",     subnet: "192.168.100.0", kubeletPort: 10250)
+        let a = try makeDescriptor(name: "dev", subnet: "192.168.100.0", kubeletPort: 10250)
         let b = try makeDescriptor(name: "staging", subnet: "192.168.101.0", kubeletPort: 10251)
-        let c = try makeDescriptor(name: "ci",      subnet: "192.168.102.0", kubeletPort: 10252)
+        let c = try makeDescriptor(name: "ci", subnet: "192.168.102.0", kubeletPort: 10252)
         try await registry.add(a)
         try await registry.add(b)
         try await registry.add(c)

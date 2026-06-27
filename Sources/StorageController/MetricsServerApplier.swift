@@ -299,7 +299,7 @@ public actor MetricsServerApplier {
                         name: "https",
                         port: 443,
                         targetPort: svcTargetPort
-                    ),
+                    )
                 ],
                 selector: ["k8s-app": Self.name]
             )
@@ -359,7 +359,7 @@ public actor MetricsServerApplier {
             periodSeconds: 10
         )
         let containerPorts: [core.v1.ContainerPort] = [
-            core.v1.ContainerPort(containerPort: 4443, name: "https", protocol: "TCP"),
+            core.v1.ContainerPort(containerPort: 4443, name: "https", protocol: "TCP")
         ]
         let secCtx = core.v1.SecurityContext(
             allowPrivilegeEscalation: false,
@@ -367,7 +367,7 @@ public actor MetricsServerApplier {
             runAsNonRoot: true
         )
         let mounts: [core.v1.VolumeMount] = [
-            core.v1.VolumeMount(mountPath: "/tmp", name: "tmp-dir"),
+            core.v1.VolumeMount(mountPath: "/tmp", name: "tmp-dir")
         ]
         let container = core.v1.Container(
             args: containerArgs,
@@ -381,7 +381,7 @@ public actor MetricsServerApplier {
         )
         let nodeSelector: [String: String] = ["kubernetes.io/os": "linux"]
         let volumes: [core.v1.Volume] = [
-            core.v1.Volume(emptyDir: core.v1.EmptyDirVolumeSource(), name: "tmp-dir"),
+            core.v1.Volume(emptyDir: core.v1.EmptyDirVolumeSource(), name: "tmp-dir")
         ]
         let podSpec = core.v1.PodSpec(
             containers: [container],

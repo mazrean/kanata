@@ -147,7 +147,7 @@ public actor KubeSubjectAccessReviewer: AccessReviewer {
         let path = "/apis/authorization.k8s.io/v1/subjectaccessreviews"
 
         var resourceAttributes: [String: Any] = [
-            "verb":     attributes.verb,
+            "verb": attributes.verb,
             "resource": attributes.resource,
         ]
         if !attributes.subresource.isEmpty {
@@ -164,8 +164,8 @@ public actor KubeSubjectAccessReviewer: AccessReviewer {
             "apiVersion": "authorization.k8s.io/v1",
             "kind": "SubjectAccessReview",
             "spec": [
-                "user":               username,
-                "groups":             groups,
+                "user": username,
+                "groups": groups,
                 "resourceAttributes": resourceAttributes,
             ] as [String: Any],
         ]

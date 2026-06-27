@@ -138,7 +138,7 @@ struct AdminKubeconfigTests {
     func namesMatchArguments() throws {
         let clusterName = "kanata"
         let contextName = "kanata"
-        let userName    = "kanata-admin"
+        let userName = "kanata-admin"
 
         let (_, outPath) = try makePKIAndGenerate(
             clusterName: clusterName,

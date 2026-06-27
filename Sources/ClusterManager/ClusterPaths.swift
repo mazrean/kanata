@@ -24,30 +24,30 @@ public struct ClusterPaths: Sendable {
     // MARK: - launchd / Mach service
 
     /// launchd node label (= "io.kanata.kanata.<name>")
-    public var nodeLabel: String       { "io.kanata.kanata.\(name)" }
+    public var nodeLabel: String { "io.kanata.kanata.\(name)" }
 
     // MARK: - Directory / file paths
 
     /// Root directory for all clusters (= "~/.kanata/clusters")
-    public var clustersRoot: String     { "\(home)/.kanata/clusters" }
+    public var clustersRoot: String { "\(home)/.kanata/clusters" }
 
     /// State root directory for this cluster (= "~/.kanata/clusters/<name>")
-    public var stateDir: String         { "\(clustersRoot)/\(name)" }
+    public var stateDir: String { "\(clustersRoot)/\(name)" }
 
     /// Runtime file directory (= "~/.kanata/clusters/<name>/run")
-    public var runDir: String           { "\(stateDir)/run" }
+    public var runDir: String { "\(stateDir)/run" }
 
     /// PKI file directory (= "~/.kanata/clusters/<name>/pki")
-    public var pkiDir: String           { "\(stateDir)/pki" }
+    public var pkiDir: String { "\(stateDir)/pki" }
 
     /// Static pod manifest directory (= "~/.kanata/clusters/<name>/static-pods")
-    public var staticPodsDir: String    { "\(stateDir)/static-pods" }
+    public var staticPodsDir: String { "\(stateDir)/static-pods" }
 
     /// Storage root directory for persistent volumes and etcd data (= "~/.kanata/clusters/<name>/storage")
-    public var storageDir: String       { "\(stateDir)/storage" }
+    public var storageDir: String { "\(stateDir)/storage" }
 
     /// etcd data directory mounted as a hostPath volume (= "~/.kanata/clusters/<name>/storage/etcd-data")
-    public var etcdDataDir: String      { "\(storageDir)/etcd-data" }
+    public var etcdDataDir: String { "\(storageDir)/etcd-data" }
 
     /// Returns the backing host directory for a dynamically provisioned PersistentVolume.
     ///
@@ -65,18 +65,18 @@ public struct ClusterPaths: Sendable {
     public var clusterMetadataPath: String { "\(stateDir)/cluster.json" }
 
     /// Node launchd plist path (= "~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist")
-    public var nodePlistPath: String    { "\(stateDir)/io.kanata.kanata.\(name).plist" }
+    public var nodePlistPath: String { "\(stateDir)/io.kanata.kanata.\(name).plist" }
 
     // MARK: - kubeconfig names
 
     /// kubeconfig context name (= "kanata-<name>")
-    public var contextName: String      { "kanata-\(name)" }
+    public var contextName: String { "kanata-\(name)" }
 
     /// kubeconfig cluster name (= "kanata-<name>")
-    public var kubeClusterName: String  { "kanata-\(name)" }
+    public var kubeClusterName: String { "kanata-\(name)" }
 
     /// kubeconfig user name (= "kanata-<name>-admin")
-    public var kubeUserName: String     { "kanata-\(name)-admin" }
+    public var kubeUserName: String { "kanata-\(name)-admin" }
 
     // MARK: - Per-node derivation helpers (pure functions)
 

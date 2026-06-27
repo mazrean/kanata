@@ -282,9 +282,9 @@ struct ControlPlaneReadinessTests {
         // Phase A: succeeds on the 3rd attempt. Phase B: all components immediately Ready.
         let client = PathRoutedHealthClient(
             healthResponses: [
-                .error("connection refused"),           // /readyz attempt 1
-                .http(statusCode: 503, body: nil),      // /readyz attempt 2
-                .http(statusCode: 200, body: nil),      // /readyz attempt 3 → Phase A complete
+                .error("connection refused"),  // /readyz attempt 1
+                .http(statusCode: 503, body: nil),  // /readyz attempt 2
+                .http(statusCode: 200, body: nil),  // /readyz attempt 3 → Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -326,7 +326,7 @@ struct ControlPlaneReadinessTests {
         let waiter = ControlPlaneReadiness(
             client: client,
             nodeName: nodeName,
-            timeout: .milliseconds(100),   // timeout immediately after 100ms
+            timeout: .milliseconds(100),  // timeout immediately after 100ms
             pollInterval: .milliseconds(10),
             logger: logger
         )
@@ -336,8 +336,9 @@ struct ControlPlaneReadinessTests {
         }
 
         #expect(!result.success, "success should be false on timeout")
-        #expect(result.notReady.count == ControlPlaneComponent.allCases.count,
-                "all components should be notReady on timeout")
+        #expect(
+            result.notReady.count == ControlPlaneComponent.allCases.count,
+            "all components should be notReady on timeout")
 
         // apiserverReady is not called
         let hasApiserverReady = progressEvents.contains {
@@ -405,8 +406,9 @@ struct ControlPlaneReadinessTests {
         }
 
         #expect(result.success, "all components became Ready so success should be true")
-        #expect(componentReadyEvents.count == ControlPlaneComponent.allCases.count,
-                "componentReady should be called 5 times")
+        #expect(
+            componentReadyEvents.count == ControlPlaneComponent.allCases.count,
+            "componentReady should be called 5 times")
 
         // etcd should be the first to become Ready
         #expect(componentReadyEvents.first == .etcd, "etcd should become Ready first")
@@ -494,8 +496,8 @@ struct ControlPlaneReadinessTests {
     func progressCallbackOrder() async {
         let client = PathRoutedHealthClient(
             healthResponses: [
-                .error("not yet"),                   // /readyz attempt 1 → unreachable
-                .http(statusCode: 200, body: nil),   // /readyz attempt 2 → Phase A complete
+                .error("not yet"),  // /readyz attempt 1 → unreachable
+                .http(statusCode: 200, body: nil),  // /readyz attempt 2 → Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -534,8 +536,9 @@ struct ControlPlaneReadinessTests {
         }.last
 
         if let waitingIdx = lastWaitingIdx, let readyIdx = apiserverReadyIdx {
-            #expect(waitingIdx < readyIdx,
-                    "apiserverWaiting should come before apiserverReady")
+            #expect(
+                waitingIdx < readyIdx,
+                "apiserverWaiting should come before apiserverReady")
         }
 
         // componentReady comes after apiserverReady
@@ -543,8 +546,9 @@ struct ControlPlaneReadinessTests {
             if case .componentReady = $0 { return true } else { return false }
         }
         if let readyIdx = apiserverReadyIdx, let componentIdx = firstComponentReadyIdx {
-            #expect(readyIdx < componentIdx,
-                    "apiserverReady should come before componentReady")
+            #expect(
+                readyIdx < componentIdx,
+                "apiserverReady should come before componentReady")
         }
     }
 
@@ -556,7 +560,7 @@ struct ControlPlaneReadinessTests {
                 .error("refused"),
                 .http(statusCode: 503, body: nil),
                 .error("refused again"),
-                .http(statusCode: 200, body: nil),   // Phase A complete
+                .http(statusCode: 200, body: nil),  // Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -581,8 +585,9 @@ struct ControlPlaneReadinessTests {
         // starts at 1 and is consecutive
         #expect(attempts.first == 1, "attempt should start at 1")
         for i in 1..<attempts.count {
-            #expect(attempts[i] == attempts[i - 1] + 1,
-                    "attempt should increase monotonically: \(attempts[i-1]) → \(attempts[i])")
+            #expect(
+                attempts[i] == attempts[i - 1] + 1,
+                "attempt should increase monotonically: \(attempts[i-1]) → \(attempts[i])")
         }
     }
 
@@ -599,8 +604,9 @@ struct ControlPlaneReadinessTests {
         }
         let result = ReadinessResult(success: false, components: statuses, elapsed: .seconds(1))
 
-        #expect(result.notReady.count == ControlPlaneComponent.allCases.count - 1,
-                "all components except etcd should be in notReady")
+        #expect(
+            result.notReady.count == ControlPlaneComponent.allCases.count - 1,
+            "all components except etcd should be in notReady")
         #expect(!result.notReady.contains(.etcd), "etcd should not be in notReady")
         #expect(result.notReady.contains(.kubeApiserver))
         #expect(result.notReady.contains(.kubeControllerManager))
@@ -662,7 +668,7 @@ struct ControlPlaneReadinessTests {
         // per-pod GET returns all components Ready.
         // → verify that waitForComponents can return success=true.
         let client = PathRoutedHealthClient(
-            healthResponses: [.http(statusCode: 200, body: nil)],   // Phase A: succeeds immediately
+            healthResponses: [.http(statusCode: 200, body: nil)],  // Phase A: succeeds immediately
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName),
             listPodsResponses: nil  // listPods always fails
         )
@@ -677,8 +683,9 @@ struct ControlPlaneReadinessTests {
 
         let result = await waiter.wait { _ in }
 
-        #expect(result.success,
-                "should be success=true when small getPod succeeds even though large listPods always fails")
+        #expect(
+            result.success,
+            "should be success=true when small getPod succeeds even though large listPods always fails")
         #expect(result.notReady.isEmpty, "notReady should be empty since all components are Ready")
     }
 
@@ -691,9 +698,9 @@ struct ControlPlaneReadinessTests {
             healthResponses: [.http(statusCode: 200, body: nil)],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName),
             serviceAccountResponses: [
-                .http(statusCode: 404, body: nil),   // attempt 1: not yet created
-                .http(statusCode: 404, body: nil),   // attempt 2: not yet created
-                .http(statusCode: 200, body: nil),   // attempt 3: created
+                .http(statusCode: 404, body: nil),  // attempt 1: not yet created
+                .http(statusCode: 404, body: nil),  // attempt 2: not yet created
+                .http(statusCode: 200, body: nil),  // attempt 3: created
             ]
         )
 
@@ -784,7 +791,7 @@ struct ControlPlaneComponentTests {
         let nodeName = "my-node"
         for component in ControlPlaneComponent.allCases {
             let expected = "\(component.rawValue)-\(nodeName)"
-            let actual   = "\(component.staticPodName)-\(nodeName)"
+            let actual = "\(component.staticPodName)-\(nodeName)"
             #expect(actual == expected)
         }
     }

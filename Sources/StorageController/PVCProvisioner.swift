@@ -234,11 +234,12 @@ public actor PVCProvisioner {
     /// Provisions a PV for the given eligible PVC.
     private func provision(_ pvc: core.v1.PersistentVolumeClaim) async {
         guard let uid = pvc.metadata?.uid else {
-            logger.warning("PVCProvisioner: PVC has no UID, skipping",
-                           metadata: [
-                               "namespace": .string(pvc.metadata?.namespace ?? ""),
-                               "name": .string(pvc.metadata?.name ?? ""),
-                           ])
+            logger.warning(
+                "PVCProvisioner: PVC has no UID, skipping",
+                metadata: [
+                    "namespace": .string(pvc.metadata?.namespace ?? ""),
+                    "name": .string(pvc.metadata?.name ?? ""),
+                ])
             return
         }
 
@@ -246,30 +247,34 @@ public actor PVCProvisioner {
         let ns = pvc.metadata?.namespace ?? "default"
         let name = pvc.metadata?.name ?? ""
 
-        logger.info("PVCProvisioner: provisioning PV",
-                    metadata: [
-                        "pvName": .string(pvName),
-                        "pvcNamespace": .string(ns),
-                        "pvcName": .string(name),
-                    ])
+        logger.info(
+            "PVCProvisioner: provisioning PV",
+            metadata: [
+                "pvName": .string(pvName),
+                "pvcNamespace": .string(ns),
+                "pvcName": .string(name),
+            ])
 
         // Idempotency: skip if the PV already exists.
         do {
             _ = try await pvClient.getPV(name: pvName)
-            logger.debug("PVCProvisioner: PV already exists, skipping",
-                         metadata: ["pvName": .string(pvName)])
+            logger.debug(
+                "PVCProvisioner: PV already exists, skipping",
+                metadata: ["pvName": .string(pvName)])
             return
         } catch let error as SwiftkubeClientError {
             if case .statusError(let status) = error, status.code == 404 {
                 // Expected: PV does not exist yet. Continue provisioning.
             } else {
-                logger.error("PVCProvisioner: error checking PV existence",
-                             metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
+                logger.error(
+                    "PVCProvisioner: error checking PV existence",
+                    metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
                 return
             }
         } catch {
-            logger.error("PVCProvisioner: error checking PV existence",
-                         metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
+            logger.error(
+                "PVCProvisioner: error checking PV existence",
+                metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
             return
         }
 
@@ -282,8 +287,9 @@ public actor PVCProvisioner {
                 attributes: nil
             )
         } catch {
-            logger.error("PVCProvisioner: failed to create host directory",
-                         metadata: ["path": .string(hostDir), "error": .string("\(error)")])
+            logger.error(
+                "PVCProvisioner: failed to create host directory",
+                metadata: ["path": .string(hostDir), "error": .string("\(error)")])
             return
         }
 
@@ -309,16 +315,18 @@ public actor PVCProvisioner {
         // Create the PV object on the API server.
         do {
             _ = try await pvClient.createPV(pv)
-            logger.info("PVCProvisioner: PV created",
-                        metadata: [
-                            "pvName": .string(pvName),
-                            "hostDir": .string(hostDir),
-                            "capacity": .string(capacity),
-                            "reclaimPolicy": .string(reclaimPolicy),
-                        ])
+            logger.info(
+                "PVCProvisioner: PV created",
+                metadata: [
+                    "pvName": .string(pvName),
+                    "hostDir": .string(hostDir),
+                    "capacity": .string(capacity),
+                    "reclaimPolicy": .string(reclaimPolicy),
+                ])
         } catch {
-            logger.error("PVCProvisioner: failed to create PV",
-                         metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
+            logger.error(
+                "PVCProvisioner: failed to create PV",
+                metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
             // Clean up the directory we just created if PV creation fails.
             try? FileManager.default.removeItem(atPath: hostDir)
             return
@@ -334,16 +342,19 @@ public actor PVCProvisioner {
         } catch let error as SwiftkubeClientError {
             if case .statusError(let status) = error, status.code == 404 {
                 // PV already gone; nothing to do.
-                logger.debug("PVCProvisioner: PV already absent on PVC delete",
-                             metadata: ["pvName": .string(pvName)])
+                logger.debug(
+                    "PVCProvisioner: PV already absent on PVC delete",
+                    metadata: ["pvName": .string(pvName)])
                 return
             }
-            logger.error("PVCProvisioner: failed to fetch PV during cleanup",
-                         metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
+            logger.error(
+                "PVCProvisioner: failed to fetch PV during cleanup",
+                metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
             return
         } catch {
-            logger.error("PVCProvisioner: failed to fetch PV during cleanup",
-                         metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
+            logger.error(
+                "PVCProvisioner: failed to fetch PV during cleanup",
+                metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
             return
         }
 
@@ -351,8 +362,9 @@ public actor PVCProvisioner {
 
         switch reclaimPolicy {
         case "Retain":
-            logger.info("PVCProvisioner: reclaimPolicy=Retain, leaving PV and host directory",
-                        metadata: ["pvName": .string(pvName)])
+            logger.info(
+                "PVCProvisioner: reclaimPolicy=Retain, leaving PV and host directory",
+                metadata: ["pvName": .string(pvName)])
             return
         default:
             // Default is Delete for dynamically provisioned volumes.
@@ -365,22 +377,26 @@ public actor PVCProvisioner {
         // Delete the PV object.
         do {
             try await pvClient.deletePV(name: pvName)
-            logger.info("PVCProvisioner: PV deleted",
-                        metadata: ["pvName": .string(pvName)])
+            logger.info(
+                "PVCProvisioner: PV deleted",
+                metadata: ["pvName": .string(pvName)])
         } catch {
-            logger.error("PVCProvisioner: failed to delete PV",
-                         metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
+            logger.error(
+                "PVCProvisioner: failed to delete PV",
+                metadata: ["pvName": .string(pvName), "error": .string("\(error)")])
         }
 
         // Remove the backing directory.
         if let dir = hostDir {
             do {
                 try FileManager.default.removeItem(atPath: dir)
-                logger.info("PVCProvisioner: host directory removed",
-                            metadata: ["path": .string(dir)])
+                logger.info(
+                    "PVCProvisioner: host directory removed",
+                    metadata: ["path": .string(dir)])
             } catch {
-                logger.warning("PVCProvisioner: failed to remove host directory",
-                               metadata: ["path": .string(dir), "error": .string("\(error)")])
+                logger.warning(
+                    "PVCProvisioner: failed to remove host directory",
+                    metadata: ["path": .string(dir), "error": .string("\(error)")])
             }
         }
     }
@@ -402,7 +418,7 @@ public actor PVCProvisioner {
         core.v1.PersistentVolume(
             metadata: meta.v1.ObjectMeta(
                 annotations: [
-                    "kanata.io/provisioned-by": "storagecontroller.kanata.io",
+                    "kanata.io/provisioned-by": "storagecontroller.kanata.io"
                 ],
                 name: pvName
             ),

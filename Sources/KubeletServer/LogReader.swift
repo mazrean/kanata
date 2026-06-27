@@ -147,8 +147,9 @@ public struct LogReader: Sendable {
 
         // --- Phase 2: follow mode ---
         guard let fh = FileHandle(forReadingAtPath: logFilePath) else {
-            logger.warning("LogReader: streamEntries follow: cannot open file",
-                           metadata: ["path": .string(logFilePath)])
+            logger.warning(
+                "LogReader: streamEntries follow: cannot open file",
+                metadata: ["path": .string(logFilePath)])
             return
         }
         defer { try? fh.close() }

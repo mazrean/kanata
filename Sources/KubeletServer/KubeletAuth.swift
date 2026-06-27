@@ -105,8 +105,8 @@ func authorize(
         // peer cert auth: use CN as the user (O is not needed for authenticated-only check).
         // If CN is non-empty, peer cert authentication succeeds → .allow.
         if let cert = peerCertificate,
-           let cn = cert.subjectCN,
-           !cn.isEmpty
+            let cn = cert.subjectCN,
+            !cn.isEmpty
         {
             return .allow
         }
@@ -127,8 +127,8 @@ func authorize(
         // peer cert auth: pass CN/O as user/groups to SAR.
         // Use the peer cert path if CN is non-empty.
         if let cert = peerCertificate,
-           let cn = cert.subjectCN,
-           !cn.isEmpty
+            let cn = cert.subjectCN,
+            !cn.isEmpty
         {
             // accessReviewer nil = enforce mode → allow with authenticated check only (m9 compatible)
             guard let accessReviewer else {

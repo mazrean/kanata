@@ -19,10 +19,10 @@ public enum ProbePathError: Error, CustomStringConvertible {
         case .notFound(let searched):
             let list = searched.map { "  - \($0)" }.joined(separator: "\n")
             return """
-            kanata-probe binary not found. Searched the following paths:
-            \(list)
-            Verify that the brew installation is correct or that .build/kanata-probe exists.
-            """
+                kanata-probe binary not found. Searched the following paths:
+                \(list)
+                Verify that the brew installation is correct or that .build/kanata-probe exists.
+                """
         }
     }
 }

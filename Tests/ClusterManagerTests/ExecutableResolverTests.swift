@@ -1,7 +1,8 @@
 // Tests/ClusterManagerTests/ExecutableResolverTests.swift
 
-import Testing
 import Foundation
+import Testing
+
 @testable import ClusterManager
 
 @Suite("ExecutableResolver")

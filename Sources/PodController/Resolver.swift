@@ -249,11 +249,11 @@ public struct Resolver: Sendable {
         // downwardAPI fieldRef resolution helper
         func resolveFieldRef(_ fieldPath: String) throws -> String {
             switch fieldPath {
-            case "metadata.name":        return name
-            case "metadata.namespace":   return namespace
-            case "metadata.uid":         return uid
-            case "status.podIP":         return podIP
-            case "spec.nodeName":        return nodeName
+            case "metadata.name": return name
+            case "metadata.namespace": return namespace
+            case "metadata.uid": return uid
+            case "status.podIP": return podIP
+            case "spec.nodeName": return nodeName
             case "spec.serviceAccountName":
                 return pod.spec?.serviceAccountName ?? "default"
             case "metadata.labels":
@@ -298,14 +298,14 @@ public struct Resolver: Sendable {
             // Applying user-defined envFrom/env afterwards lets the Pod spec override them (last-write wins).
             let kHost = kubernetesServiceHost
             let kPort = kubernetesServicePort
-            result["KUBERNETES_SERVICE_HOST"]                         = kHost
-            result["KUBERNETES_SERVICE_PORT"]                         = kPort
-            result["KUBERNETES_SERVICE_PORT_HTTPS"]                   = kPort
-            result["KUBERNETES_PORT"]                                 = "tcp://\(kHost):\(kPort)"
-            result["KUBERNETES_PORT_\(kPort)_TCP"]                   = "tcp://\(kHost):\(kPort)"
-            result["KUBERNETES_PORT_\(kPort)_TCP_PROTO"]             = "tcp"
-            result["KUBERNETES_PORT_\(kPort)_TCP_PORT"]              = kPort
-            result["KUBERNETES_PORT_\(kPort)_TCP_ADDR"]              = kHost
+            result["KUBERNETES_SERVICE_HOST"] = kHost
+            result["KUBERNETES_SERVICE_PORT"] = kPort
+            result["KUBERNETES_SERVICE_PORT_HTTPS"] = kPort
+            result["KUBERNETES_PORT"] = "tcp://\(kHost):\(kPort)"
+            result["KUBERNETES_PORT_\(kPort)_TCP"] = "tcp://\(kHost):\(kPort)"
+            result["KUBERNETES_PORT_\(kPort)_TCP_PROTO"] = "tcp"
+            result["KUBERNETES_PORT_\(kPort)_TCP_PORT"] = kPort
+            result["KUBERNETES_PORT_\(kPort)_TCP_ADDR"] = kHost
 
             // envFrom (configMapRef / secretRef bulk) — spec field: containers[].envFrom
             for envFrom in container.envFrom ?? [] {
@@ -319,8 +319,9 @@ public struct Resolver: Sendable {
                             result["\(prefix)\(k)"] = v
                         }
                     } catch ResolveError.configMapNotFound where cmRef.optional == true {
-                        logger.debug("Resolver: optional ConfigMap not found, skipping",
-                                     metadata: ["name": .string(cmName)])
+                        logger.debug(
+                            "Resolver: optional ConfigMap not found, skipping",
+                            metadata: ["name": .string(cmName)])
                     }
                 }
                 if let secretRef = envFrom.secretRef {
@@ -337,8 +338,9 @@ public struct Resolver: Sendable {
                             result["\(prefix)\(k)"] = v
                         }
                     } catch ResolveError.secretNotFound where secretRef.optional == true {
-                        logger.debug("Resolver: optional Secret not found, skipping",
-                                     metadata: ["name": .string(secretName)])
+                        logger.debug(
+                            "Resolver: optional Secret not found, skipping",
+                            metadata: ["name": .string(secretName)])
                     }
                 }
             }
@@ -356,16 +358,18 @@ public struct Resolver: Sendable {
                             let cm = try await fetchConfigMap(cmName)
                             guard let v = cm.data?[key] else {
                                 if cmKeyRef.optional == true {
-                                    logger.debug("Resolver: optional configMapKeyRef missing key, skipping",
-                                                 metadata: ["cm": .string(cmName), "key": .string(key)])
+                                    logger.debug(
+                                        "Resolver: optional configMapKeyRef missing key, skipping",
+                                        metadata: ["cm": .string(cmName), "key": .string(key)])
                                     continue
                                 }
                                 throw ResolveError.configMapKeyNotFound(configMapName: cmName, key: key)
                             }
                             result[envVar.name] = v
                         } catch ResolveError.configMapNotFound where cmKeyRef.optional == true {
-                            logger.debug("Resolver: optional ConfigMap not found, skipping",
-                                         metadata: ["name": .string(cmName)])
+                            logger.debug(
+                                "Resolver: optional ConfigMap not found, skipping",
+                                metadata: ["name": .string(cmName)])
                         }
                     } else if let secretKeyRef = valueFrom.secretKeyRef {
                         let secretName = secretKeyRef.name ?? ""
@@ -384,16 +388,18 @@ public struct Resolver: Sendable {
                             }
                             guard let value = rawValue else {
                                 if secretKeyRef.optional == true {
-                                    logger.debug("Resolver: optional secretKeyRef missing key, skipping",
-                                                 metadata: ["secret": .string(secretName), "key": .string(key)])
+                                    logger.debug(
+                                        "Resolver: optional secretKeyRef missing key, skipping",
+                                        metadata: ["secret": .string(secretName), "key": .string(key)])
                                     continue
                                 }
                                 throw ResolveError.secretKeyNotFound(secretName: secretName, key: key)
                             }
                             result[envVar.name] = value
                         } catch ResolveError.secretNotFound where secretKeyRef.optional == true {
-                            logger.debug("Resolver: optional Secret not found, skipping",
-                                         metadata: ["name": .string(secretName)])
+                            logger.debug(
+                                "Resolver: optional Secret not found, skipping",
+                                metadata: ["name": .string(secretName)])
                         }
                     } else if let fieldRef = valueFrom.fieldRef {
                         result[envVar.name] = try resolveFieldRef(fieldRef.fieldPath)
@@ -430,8 +436,9 @@ public struct Resolver: Sendable {
                     let cm = try await fetchConfigMap(cmName)
                     try materializeConfigMap(cm, to: volDir, items: cmVol.items)
                 } catch ResolveError.configMapNotFound where cmVol.optional == true {
-                    logger.debug("Resolver: optional ConfigMap volume not found, using empty dir",
-                                 metadata: ["name": .string(cmName)])
+                    logger.debug(
+                        "Resolver: optional ConfigMap volume not found, using empty dir",
+                        metadata: ["name": .string(cmName)])
                 }
                 resolvedVolumes[vol.name] = ResolvedVolumeSource(
                     name: vol.name,
@@ -445,8 +452,9 @@ public struct Resolver: Sendable {
                     let secret = try await fetchSecret(secretName)
                     try materializeSecret(secret, to: volDir, items: secretVol.items)
                 } catch ResolveError.secretNotFound where secretVol.optional == true {
-                    logger.debug("Resolver: optional Secret volume not found, using empty dir",
-                                 metadata: ["name": .string(secretName)])
+                    logger.debug(
+                        "Resolver: optional Secret volume not found, using empty dir",
+                        metadata: ["name": .string(secretName)])
                 }
                 resolvedVolumes[vol.name] = ResolvedVolumeSource(
                     name: vol.name,
@@ -530,9 +538,12 @@ public struct Resolver: Sendable {
                     hostPath: hp,
                     readOnly: readOnly
                 )
-                logger.debug("Resolver: PVC resolved to PV hostPath",
-                             metadata: ["volume": .string(vol.name), "pvc": .string(claimName),
-                                        "pv": .string(pvName), "path": .string(hp)])
+                logger.debug(
+                    "Resolver: PVC resolved to PV hostPath",
+                    metadata: [
+                        "volume": .string(vol.name), "pvc": .string(claimName),
+                        "pv": .string(pvName), "path": .string(hp),
+                    ])
 
             } else if let hpVol = vol.hostPath {
                 // hostPath is rejected by validatePodSpec for regular Pods,
@@ -546,8 +557,9 @@ public struct Resolver: Sendable {
                         hostPath: hp,
                         readOnly: false
                     )
-                    logger.debug("Resolver: hostPath pass-through for static pod",
-                                 metadata: ["volume": .string(vol.name), "path": .string(hp)])
+                    logger.debug(
+                        "Resolver: hostPath pass-through for static pod",
+                        metadata: ["volume": .string(vol.name), "path": .string(hp)])
                 }
                 // For regular Pods, do not add to resolvedVolumes (validation should have rejected it, but guard defensively)
             }
@@ -564,11 +576,12 @@ public struct Resolver: Sendable {
 
         var podVolumeSpecs: [VolumeSpec] = []
         for (volName, resolved) in resolvedVolumes where mountedVolumeNames.contains(volName) {
-            podVolumeSpecs.append(VolumeSpec(
-                name: volName,
-                hostPath: resolved.hostPath,
-                readOnly: resolved.readOnly
-            ))
+            podVolumeSpecs.append(
+                VolumeSpec(
+                    name: volName,
+                    hostPath: resolved.hostPath,
+                    readOnly: resolved.readOnly
+                ))
         }
 
         // --- Container spec builder helper ---
@@ -623,7 +636,8 @@ public struct Resolver: Sendable {
                 cpus = max(cpus, parseCPU(cpuStr))
             }
             // limits["memory"] takes priority; fall back to requests["memory"].
-            let memStr = c.resources?.limits?["memory"]?.description
+            let memStr =
+                c.resources?.limits?["memory"]?.description
                 ?? c.resources?.requests?["memory"]?.description
             if let memStr {
                 containerMemoryBytes = max(containerMemoryBytes, parseMemory(memStr))
@@ -631,7 +645,8 @@ public struct Resolver: Sendable {
         }
         // Apply overhead and floor. When no memory field is set, containerMemoryBytes is 0 and
         // the floor keeps the VM at 512 MiB (backward-compatible default).
-        let memoryBytes: Int64 = containerMemoryBytes > 0
+        let memoryBytes: Int64 =
+            containerMemoryBytes > 0
             ? max(memoryFloorBytes, containerMemoryBytes + memoryOverheadBytes)
             : memoryFloorBytes
 
@@ -639,17 +654,17 @@ public struct Resolver: Sendable {
         let restartPolicy: RestartPolicy
         switch pod.spec?.restartPolicy ?? "Always" {
         case "OnFailure": restartPolicy = .onFailure
-        case "Never":     restartPolicy = .never
-        default:          restartPolicy = .always
+        case "Never": restartPolicy = .never
+        default: restartPolicy = .always
         }
 
         // Resolve dnsPolicy
         let dnsPolicy: DNSPolicy
         switch pod.spec?.dnsPolicy ?? "ClusterFirst" {
         case "ClusterFirstWithHostNet": dnsPolicy = .clusterFirstWithHostNet
-        case "Default":                 dnsPolicy = .default
-        case "None":                    dnsPolicy = .none
-        default:                        dnsPolicy = .clusterFirst
+        case "Default": dnsPolicy = .default
+        case "None": dnsPolicy = .none
+        default: dnsPolicy = .clusterFirst
         }
 
         // dnsConfig (spec.dnsConfig is optional)
@@ -712,7 +727,8 @@ public struct Resolver: Sendable {
                 if let value = data[item.key] {
                     try value.write(toFile: dataDest, atomically: true, encoding: .utf8)
                 } else if let b64 = binaryData[item.key],
-                          let decoded = Data(base64Encoded: b64) {
+                    let decoded = Data(base64Encoded: b64)
+                {
                     try decoded.write(to: URL(fileURLWithPath: dataDest), options: .atomic)
                 }
                 try setFilePermissions(path: dataDest, mode: item.mode ?? 0o644, readOnly: true)
@@ -843,8 +859,9 @@ public struct Resolver: Sendable {
                     let cm = try await fetchConfigMap(cmName)
                     try materializeConfigMap(cm, to: dir, items: cmProj.items)
                 } catch ResolveError.configMapNotFound where cmProj.optional == true {
-                    logger.debug("Resolver: optional projected ConfigMap not found, skipping",
-                                 metadata: ["name": .string(cmName)])
+                    logger.debug(
+                        "Resolver: optional projected ConfigMap not found, skipping",
+                        metadata: ["name": .string(cmName)])
                 }
 
             } else if let secretProj = source.secret {
@@ -853,8 +870,9 @@ public struct Resolver: Sendable {
                     let secret = try await fetchSecret(secretName)
                     try materializeSecret(secret, to: dir, items: secretProj.items)
                 } catch ResolveError.secretNotFound where secretProj.optional == true {
-                    logger.debug("Resolver: optional projected Secret not found, skipping",
-                                 metadata: ["name": .string(secretName)])
+                    logger.debug(
+                        "Resolver: optional projected Secret not found, skipping",
+                        metadata: ["name": .string(secretName)])
                 }
 
             } else if let daProj = source.downwardAPI {
@@ -883,8 +901,9 @@ public struct Resolver: Sendable {
                     try token.write(toFile: dest, atomically: true, encoding: .utf8)
                     try setFilePermissions(path: dest, mode: 0o600, readOnly: false)
                 } else {
-                    logger.warning("Resolver: SA token for audience '\(audience)' not available, writing empty",
-                                   metadata: ["path": .string(dest)])
+                    logger.warning(
+                        "Resolver: SA token for audience '\(audience)' not available, writing empty",
+                        metadata: ["path": .string(dest)])
                     try "".write(toFile: dest, atomically: true, encoding: .utf8)
                 }
             }
@@ -917,7 +936,8 @@ public struct Resolver: Sendable {
     /// Intended for env use. On decode failure, returns the raw base64 string (better than corrupted data).
     private func decodeSecretValue(_ b64: String) -> String {
         guard let data = Data(base64Encoded: b64),
-              let str = String(data: data, encoding: .utf8) else {
+            let str = String(data: data, encoding: .utf8)
+        else {
             logger.warning("Resolver: Secret.data value is not valid base64-encoded UTF-8, using raw value")
             return b64
         }

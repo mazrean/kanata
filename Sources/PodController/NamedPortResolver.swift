@@ -34,7 +34,8 @@ enum NamedPortResolver {
     /// present in the string case. Returns the raw int text or the bare name.
     private static func stringify(_ value: IntOrString) -> String? {
         guard let data = try? JSONEncoder().encode(value),
-              let str = String(data: data, encoding: .utf8) else { return nil }
+            let str = String(data: data, encoding: .utf8)
+        else { return nil }
         // int case: "80", string case: "\"http\""
         return str.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
     }

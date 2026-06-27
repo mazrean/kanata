@@ -1,10 +1,10 @@
 import Foundation
+import HummingbirdWebSocket
 import KanataCore
 import Logging
 import NIOCore
 import NIOFoundationCompat
 import NIOPosix
-import HummingbirdWebSocket
 
 // MARK: - portforward WebSocket bridge
 //
@@ -77,27 +77,40 @@ func runPortForwardBridge(
             if compressed.isEmpty {
                 // The persistent SPDY zlib context returned 0 bytes with Z_BUF_ERROR.
                 // This normally does not occur with Z_SYNC_FLUSH and non-empty input.
-                logger.warning("portforward: SYN_REPLY compressed headers is empty",
-                               metadata: ["streamID": .stringConvertible(streamID)])
+                logger.warning(
+                    "portforward: SYN_REPLY compressed headers is empty",
+                    metadata: ["streamID": .stringConvertible(streamID)])
             }
-            logger.info("portforward: sending SYN_REPLY",
-                        metadata: ["streamID": .stringConvertible(streamID),
-                                   "compressedHeaderBytes": .stringConvertible(compressed.count)])
+            logger.info(
+                "portforward: sending SYN_REPLY",
+                metadata: [
+                    "streamID": .stringConvertible(streamID),
+                    "compressedHeaderBytes": .stringConvertible(compressed.count),
+                ])
             let frame = SPDYFrameSerializer.synReply(streamID: streamID, compressedHeaders: compressed)
             do {
                 try await outbound.write(.binary(ByteBuffer(bytes: Array(frame))))
-                logger.info("portforward: SYN_REPLY sent ok",
-                            metadata: ["streamID": .stringConvertible(streamID),
-                                       "totalFrameBytes": .stringConvertible(frame.count)])
+                logger.info(
+                    "portforward: SYN_REPLY sent ok",
+                    metadata: [
+                        "streamID": .stringConvertible(streamID),
+                        "totalFrameBytes": .stringConvertible(frame.count),
+                    ])
             } catch {
-                logger.warning("portforward: SYN_REPLY write error",
-                               metadata: ["streamID": .stringConvertible(streamID),
-                                          "error": .string("\(error)")])
+                logger.warning(
+                    "portforward: SYN_REPLY write error",
+                    metadata: [
+                        "streamID": .stringConvertible(streamID),
+                        "error": .string("\(error)"),
+                    ])
             }
         } catch {
-            logger.warning("portforward: SYN_REPLY encode error",
-                           metadata: ["streamID": .stringConvertible(streamID),
-                                      "error": .string("\(error)")])
+            logger.warning(
+                "portforward: SYN_REPLY encode error",
+                metadata: [
+                    "streamID": .stringConvertible(streamID),
+                    "error": .string("\(error)"),
+                ])
         }
     }
 
@@ -109,9 +122,12 @@ func runPortForwardBridge(
 
     do {
         for try await msg in inbound {
-            logger.debug("portforward: inbound msg",
-                         metadata: ["opcode": .string("\(msg.opcode)"),
-                                    "bytes": .stringConvertible(msg.data.readableBytes)])
+            logger.debug(
+                "portforward: inbound msg",
+                metadata: [
+                    "opcode": .string("\(msg.opcode)"),
+                    "bytes": .stringConvertible(msg.data.readableBytes),
+                ])
             guard msg.opcode == .binary else { continue }
             let raw = Data(buffer: msg.data)
 
@@ -120,104 +136,108 @@ func runPortForwardBridge(
             let frames = parser.feedAndParse(raw)
             for frame in frames {
 
-            switch frame {
+                switch frame {
 
-            case .synStream(let streamID, let flags, let headers):
-                let streamType = headers[portforwardStreamTypeHeader] ?? ""
-                let portStr    = headers[portforwardPortHeader] ?? "0"
-                let requestID  = headers[portforwardRequestIDHeader] ?? ""
-                guard let port = UInt16(portStr), port > 0 else {
-                    await sendRstStream(streamID: streamID, status: 1)
-                    continue
-                }
-
-                logger.info("portforward: SYN_STREAM received",
-                            metadata: ["streamID": .stringConvertible(streamID),
-                                       "type": .string(streamType),
-                                       "port": .stringConvertible(port),
-                                       "requestID": .string(requestID)])
-
-                let stream = PortForwardStream(streamID: streamID, port: port, streamType: streamType)
-                await session.addStream(stream, requestID: requestID)
-
-                // Send SYN_REPLY immediately
-                await sendSynReply(streamID: streamID, headers: [:])
-
-                if streamType == portforwardStreamTypeData {
-                    // Establish TCP connection and start bridging
-                    let target = "\(podIP):\(port)"
-                    logger.info("portforward: connecting TCP", metadata: ["target": .string(target)])
-                    do {
-                        let channel = try await connectTCP(
-                            host: podIP,
-                            port: Int(port),
-                            group: group,
-                            streamID: streamID,
-                            outbound: outbound,
-                            logger: logger
-                        )
-                        await session.setChannel(streamID: streamID, channel: channel)
-                    } catch {
-                        logger.warning("portforward: TCP connect failed",
-                                       metadata: ["target": .string(target), "error": .string("\(error)")])
-                        // Send the error to the error stream
-                        let errData = "\(error)".data(using: .utf8) ?? Data()
-                        if let errStreamID = await session.errorStreamID(requestID: requestID) {
-                            let errFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0, payload: errData)
-                            try? await outbound.write(.binary(ByteBuffer(bytes: Array(errFrame))))
-                            let finFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0x01, payload: Data())
-                            try? await outbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
-                        }
+                case .synStream(let streamID, let flags, let headers):
+                    let streamType = headers[portforwardStreamTypeHeader] ?? ""
+                    let portStr = headers[portforwardPortHeader] ?? "0"
+                    let requestID = headers[portforwardRequestIDHeader] ?? ""
+                    guard let port = UInt16(portStr), port > 0 else {
                         await sendRstStream(streamID: streamID, status: 1)
+                        continue
                     }
-                }
-                // error streams do not establish a TCP connection
 
-                let _ = flags  // FIN on SYN_STREAM is rare; ignore it
+                    logger.info(
+                        "portforward: SYN_STREAM received",
+                        metadata: [
+                            "streamID": .stringConvertible(streamID),
+                            "type": .string(streamType),
+                            "port": .stringConvertible(port),
+                            "requestID": .string(requestID),
+                        ])
 
-            case .data(let streamID, let flags, let payload):
-                if !payload.isEmpty {
-                    if let channel = await session.channel(streamID: streamID) {
-                        var buf = channel.allocator.buffer(capacity: payload.count)
-                        buf.writeBytes(payload)
-                        try? await channel.writeAndFlush(buf)
+                    let stream = PortForwardStream(streamID: streamID, port: port, streamType: streamType)
+                    await session.addStream(stream, requestID: requestID)
+
+                    // Send SYN_REPLY immediately
+                    await sendSynReply(streamID: streamID, headers: [:])
+
+                    if streamType == portforwardStreamTypeData {
+                        // Establish TCP connection and start bridging
+                        let target = "\(podIP):\(port)"
+                        logger.info("portforward: connecting TCP", metadata: ["target": .string(target)])
+                        do {
+                            let channel = try await connectTCP(
+                                host: podIP,
+                                port: Int(port),
+                                group: group,
+                                streamID: streamID,
+                                outbound: outbound,
+                                logger: logger
+                            )
+                            await session.setChannel(streamID: streamID, channel: channel)
+                        } catch {
+                            logger.warning(
+                                "portforward: TCP connect failed",
+                                metadata: ["target": .string(target), "error": .string("\(error)")])
+                            // Send the error to the error stream
+                            let errData = "\(error)".data(using: .utf8) ?? Data()
+                            if let errStreamID = await session.errorStreamID(requestID: requestID) {
+                                let errFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0, payload: errData)
+                                try? await outbound.write(.binary(ByteBuffer(bytes: Array(errFrame))))
+                                let finFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0x01, payload: Data())
+                                try? await outbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
+                            }
+                            await sendRstStream(streamID: streamID, status: 1)
+                        }
                     }
-                }
-                // FIN flag → TCP close
-                if flags & 0x01 != 0 {
+                    // error streams do not establish a TCP connection
+
+                    let _ = flags  // FIN on SYN_STREAM is rare; ignore it
+
+                case .data(let streamID, let flags, let payload):
+                    if !payload.isEmpty {
+                        if let channel = await session.channel(streamID: streamID) {
+                            var buf = channel.allocator.buffer(capacity: payload.count)
+                            buf.writeBytes(payload)
+                            try? await channel.writeAndFlush(buf)
+                        }
+                    }
+                    // FIN flag → TCP close
+                    if flags & 0x01 != 0 {
+                        if let channel = await session.channel(streamID: streamID) {
+                            try? await channel.close()
+                            await session.removeStream(streamID: streamID)
+                        }
+                    }
+
+                case .rstStream(let streamID, _):
                     if let channel = await session.channel(streamID: streamID) {
                         try? await channel.close()
-                        await session.removeStream(streamID: streamID)
                     }
+                    await session.removeStream(streamID: streamID)
+
+                case .ping(let id):
+                    // Respond to PING (server replies with an even ID)
+                    // PING frame: [0x80, 0x03, 0x00, 0x06(type), 0x00, 0x00, 0x00, 0x04(len), id(4)]
+                    var pingReply = Data(count: 12)
+                    pingReply[0] = 0x80
+                    pingReply[1] = 0x03
+                    pingReply[2] = 0x00
+                    pingReply[3] = 0x06
+                    pingReply[4] = 0x00
+                    pingReply[5] = 0x00
+                    pingReply[6] = 0x00
+                    pingReply[7] = 0x04
+                    pingReply[8] = UInt8((id >> 24) & 0xFF)
+                    pingReply[9] = UInt8((id >> 16) & 0xFF)
+                    pingReply[10] = UInt8((id >> 8) & 0xFF)
+                    pingReply[11] = UInt8(id & 0xFF)
+                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(pingReply))))
+
+                case .settings, .goAway, .synReply, .windowUpdate, .unknown:
+                    break  // ignore
                 }
-
-            case .rstStream(let streamID, _):
-                if let channel = await session.channel(streamID: streamID) {
-                    try? await channel.close()
-                }
-                await session.removeStream(streamID: streamID)
-
-            case .ping(let id):
-                // Respond to PING (server replies with an even ID)
-                // PING frame: [0x80, 0x03, 0x00, 0x06(type), 0x00, 0x00, 0x00, 0x04(len), id(4)]
-                var pingReply = Data(count: 12)
-                pingReply[0] = 0x80
-                pingReply[1] = 0x03
-                pingReply[2] = 0x00
-                pingReply[3] = 0x06
-                pingReply[4] = 0x00
-                pingReply[5] = 0x00
-                pingReply[6] = 0x00
-                pingReply[7] = 0x04
-                pingReply[8]  = UInt8((id >> 24) & 0xFF)
-                pingReply[9]  = UInt8((id >> 16) & 0xFF)
-                pingReply[10] = UInt8((id >>  8) & 0xFF)
-                pingReply[11] = UInt8( id        & 0xFF)
-                try? await outbound.write(.binary(ByteBuffer(bytes: Array(pingReply))))
-
-            case .settings, .goAway, .synReply, .windowUpdate, .unknown:
-                break  // ignore
-            }
             }  // end for frame in frames
         }
     } catch {
@@ -271,27 +291,40 @@ func runPortForwardBridgeViaExec(
         do {
             let compressed = try compressor.compress(headers)
             if compressed.isEmpty {
-                logger.warning("portforward: SYN_REPLY compressed headers is empty",
-                               metadata: ["streamID": .stringConvertible(streamID)])
+                logger.warning(
+                    "portforward: SYN_REPLY compressed headers is empty",
+                    metadata: ["streamID": .stringConvertible(streamID)])
             }
-            logger.info("portforward: sending SYN_REPLY",
-                        metadata: ["streamID": .stringConvertible(streamID),
-                                   "compressedHeaderBytes": .stringConvertible(compressed.count)])
+            logger.info(
+                "portforward: sending SYN_REPLY",
+                metadata: [
+                    "streamID": .stringConvertible(streamID),
+                    "compressedHeaderBytes": .stringConvertible(compressed.count),
+                ])
             let frame = SPDYFrameSerializer.synReply(streamID: streamID, compressedHeaders: compressed)
             do {
                 try await outbound.write(.binary(ByteBuffer(bytes: Array(frame))))
-                logger.info("portforward: SYN_REPLY sent ok",
-                            metadata: ["streamID": .stringConvertible(streamID),
-                                       "totalFrameBytes": .stringConvertible(frame.count)])
+                logger.info(
+                    "portforward: SYN_REPLY sent ok",
+                    metadata: [
+                        "streamID": .stringConvertible(streamID),
+                        "totalFrameBytes": .stringConvertible(frame.count),
+                    ])
             } catch {
-                logger.warning("portforward: SYN_REPLY write error",
-                               metadata: ["streamID": .stringConvertible(streamID),
-                                          "error": .string("\(error)")])
+                logger.warning(
+                    "portforward: SYN_REPLY write error",
+                    metadata: [
+                        "streamID": .stringConvertible(streamID),
+                        "error": .string("\(error)"),
+                    ])
             }
         } catch {
-            logger.warning("portforward: SYN_REPLY encode error",
-                           metadata: ["streamID": .stringConvertible(streamID),
-                                      "error": .string("\(error)")])
+            logger.warning(
+                "portforward: SYN_REPLY encode error",
+                metadata: [
+                    "streamID": .stringConvertible(streamID),
+                    "error": .string("\(error)"),
+                ])
         }
     }
 
@@ -310,184 +343,192 @@ func runPortForwardBridgeViaExec(
 
     do {
         for try await msg in inbound {
-            logger.debug("portforward: inbound msg",
-                         metadata: ["opcode": .string("\(msg.opcode)"),
-                                    "bytes": .stringConvertible(msg.data.readableBytes)])
+            logger.debug(
+                "portforward: inbound msg",
+                metadata: [
+                    "opcode": .string("\(msg.opcode)"),
+                    "bytes": .stringConvertible(msg.data.readableBytes),
+                ])
             guard msg.opcode == .binary else { continue }
             let raw = Data(buffer: msg.data)
 
             let frames = parser.feedAndParse(raw)
             for frame in frames {
 
-            switch frame {
+                switch frame {
 
-            case .synStream(let streamID, let flags, let headers):
-                let streamType = headers[portforwardStreamTypeHeader] ?? ""
-                let portStr    = headers[portforwardPortHeader] ?? "0"
-                let requestID  = headers[portforwardRequestIDHeader] ?? ""
-                guard let port = UInt16(portStr), port > 0 else {
-                    await sendRstStream(streamID: streamID, status: 1)
-                    continue
-                }
+                case .synStream(let streamID, let flags, let headers):
+                    let streamType = headers[portforwardStreamTypeHeader] ?? ""
+                    let portStr = headers[portforwardPortHeader] ?? "0"
+                    let requestID = headers[portforwardRequestIDHeader] ?? ""
+                    guard let port = UInt16(portStr), port > 0 else {
+                        await sendRstStream(streamID: streamID, status: 1)
+                        continue
+                    }
 
-                logger.info("portforward: SYN_STREAM received",
-                            metadata: ["streamID": .stringConvertible(streamID),
-                                       "type": .string(streamType),
-                                       "port": .stringConvertible(port),
-                                       "requestID": .string(requestID)])
-
-                let stream = PortForwardStream(streamID: streamID, port: port, streamType: streamType)
-                await pfSession.addStream(stream, requestID: requestID)
-
-                // Send SYN_REPLY immediately
-                await sendSynReply(streamID: streamID, headers: [:])
-
-                if streamType == portforwardStreamTypeData {
-                    // Start exec session: kanata-probe portforward --host 127.0.0.1 --port <port>
-                    // The probe connects via the VM-internal loopback — no direct podIP reachability needed.
                     logger.info(
-                        "portforward: starting exec relay",
+                        "portforward: SYN_STREAM received",
                         metadata: [
                             "streamID": .stringConvertible(streamID),
+                            "type": .string(streamType),
                             "port": .stringConvertible(port),
-                        ]
-                    )
-                    do {
-                        guard let execSess = try await execRunner.startExec(
-                            podUID: podUID,
-                            params: ExecParams(
-                                containerName: containerName,
-                                command: [
-                                    "/run/kanata/bin/kanata-probe",
-                                    "portforward",
-                                    "--host", "127.0.0.1",
-                                    "--port", "\(port)",
-                                ],
-                                tty: false,
-                                stdin: true,
-                                stdout: true,
-                                stderr: false
-                            )
-                        ) else {
+                            "requestID": .string(requestID),
+                        ])
+
+                    let stream = PortForwardStream(streamID: streamID, port: port, streamType: streamType)
+                    await pfSession.addStream(stream, requestID: requestID)
+
+                    // Send SYN_REPLY immediately
+                    await sendSynReply(streamID: streamID, headers: [:])
+
+                    if streamType == portforwardStreamTypeData {
+                        // Start exec session: kanata-probe portforward --host 127.0.0.1 --port <port>
+                        // The probe connects via the VM-internal loopback — no direct podIP reachability needed.
+                        logger.info(
+                            "portforward: starting exec relay",
+                            metadata: [
+                                "streamID": .stringConvertible(streamID),
+                                "port": .stringConvertible(port),
+                            ]
+                        )
+                        do {
+                            guard
+                                let execSess = try await execRunner.startExec(
+                                    podUID: podUID,
+                                    params: ExecParams(
+                                        containerName: containerName,
+                                        command: [
+                                            "/run/kanata/bin/kanata-probe",
+                                            "portforward",
+                                            "--host", "127.0.0.1",
+                                            "--port", "\(port)",
+                                        ],
+                                        tty: false,
+                                        stdin: true,
+                                        stdout: true,
+                                        stderr: false
+                                    )
+                                )
+                            else {
+                                logger.warning(
+                                    "portforward: startExec returned nil",
+                                    metadata: ["streamID": .stringConvertible(streamID), "port": .stringConvertible(port)]
+                                )
+                                let errMsg = "exec session not available".data(using: .utf8) ?? Data()
+                                if let errStreamID = await pfSession.errorStreamID(requestID: requestID) {
+                                    let errFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0, payload: errMsg)
+                                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(errFrame))))
+                                    let finFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0x01, payload: Data())
+                                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
+                                }
+                                await sendRstStream(streamID: streamID, status: 1)
+                                continue
+                            }
+
+                            await pfSession.setExecSession(streamID: streamID, execSession: execSess)
+
+                            // Drive exec stdout → SPDY DATA frames in a background Task.
+                            // This Task runs concurrently with the inbound WebSocket loop.
+                            // Captures outbound and streamID by value; does not hold pfSession reference
+                            // to avoid actor reentrancy issues in the hot path.
+                            let capturedStreamID = streamID
+                            let capturedOutbound = outbound
+                            let capturedSession = execSess
+                            let capturedLogger = logger
+                            Task {
+                                for await event in capturedSession.serverEvents {
+                                    switch event {
+                                    case .stdout(let data):
+                                        let dataFrame = SPDYFrameSerializer.dataFrame(
+                                            streamID: capturedStreamID, flags: 0, payload: data
+                                        )
+                                        try? await capturedOutbound.write(.binary(ByteBuffer(bytes: Array(dataFrame))))
+                                    case .stderr:
+                                        break  // stderr disabled in ExecParams; ignore
+                                    case .exitCode:
+                                        // Probe exited — send FIN to the SPDY data stream
+                                        let finFrame = SPDYFrameSerializer.dataFrame(
+                                            streamID: capturedStreamID, flags: 0x01, payload: Data()
+                                        )
+                                        try? await capturedOutbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
+                                        capturedLogger.debug(
+                                            "portforward: exec relay exited",
+                                            metadata: ["streamID": .stringConvertible(capturedStreamID)]
+                                        )
+                                        return
+                                    }
+                                }
+                                // Stream closed without exit code (e.g. session cancelled)
+                                let finFrame = SPDYFrameSerializer.dataFrame(
+                                    streamID: capturedStreamID, flags: 0x01, payload: Data()
+                                )
+                                try? await capturedOutbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
+                            }
+                        } catch {
                             logger.warning(
-                                "portforward: startExec returned nil",
-                                metadata: ["streamID": .stringConvertible(streamID), "port": .stringConvertible(port)]
+                                "portforward: startExec failed",
+                                metadata: [
+                                    "streamID": .stringConvertible(streamID),
+                                    "port": .stringConvertible(port),
+                                    "error": .string("\(error)"),
+                                ]
                             )
-                            let errMsg = "exec session not available".data(using: .utf8) ?? Data()
+                            let errData = "\(error)".data(using: .utf8) ?? Data()
                             if let errStreamID = await pfSession.errorStreamID(requestID: requestID) {
-                                let errFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0, payload: errMsg)
+                                let errFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0, payload: errData)
                                 try? await outbound.write(.binary(ByteBuffer(bytes: Array(errFrame))))
                                 let finFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0x01, payload: Data())
                                 try? await outbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
                             }
                             await sendRstStream(streamID: streamID, status: 1)
-                            continue
                         }
-
-                        await pfSession.setExecSession(streamID: streamID, execSession: execSess)
-
-                        // Drive exec stdout → SPDY DATA frames in a background Task.
-                        // This Task runs concurrently with the inbound WebSocket loop.
-                        // Captures outbound and streamID by value; does not hold pfSession reference
-                        // to avoid actor reentrancy issues in the hot path.
-                        let capturedStreamID = streamID
-                        let capturedOutbound = outbound
-                        let capturedSession = execSess
-                        let capturedLogger = logger
-                        Task {
-                            for await event in capturedSession.serverEvents {
-                                switch event {
-                                case .stdout(let data):
-                                    let dataFrame = SPDYFrameSerializer.dataFrame(
-                                        streamID: capturedStreamID, flags: 0, payload: data
-                                    )
-                                    try? await capturedOutbound.write(.binary(ByteBuffer(bytes: Array(dataFrame))))
-                                case .stderr:
-                                    break  // stderr disabled in ExecParams; ignore
-                                case .exitCode:
-                                    // Probe exited — send FIN to the SPDY data stream
-                                    let finFrame = SPDYFrameSerializer.dataFrame(
-                                        streamID: capturedStreamID, flags: 0x01, payload: Data()
-                                    )
-                                    try? await capturedOutbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
-                                    capturedLogger.debug(
-                                        "portforward: exec relay exited",
-                                        metadata: ["streamID": .stringConvertible(capturedStreamID)]
-                                    )
-                                    return
-                                }
-                            }
-                            // Stream closed without exit code (e.g. session cancelled)
-                            let finFrame = SPDYFrameSerializer.dataFrame(
-                                streamID: capturedStreamID, flags: 0x01, payload: Data()
-                            )
-                            try? await capturedOutbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
-                        }
-                    } catch {
-                        logger.warning(
-                            "portforward: startExec failed",
-                            metadata: [
-                                "streamID": .stringConvertible(streamID),
-                                "port": .stringConvertible(port),
-                                "error": .string("\(error)"),
-                            ]
-                        )
-                        let errData = "\(error)".data(using: .utf8) ?? Data()
-                        if let errStreamID = await pfSession.errorStreamID(requestID: requestID) {
-                            let errFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0, payload: errData)
-                            try? await outbound.write(.binary(ByteBuffer(bytes: Array(errFrame))))
-                            let finFrame = SPDYFrameSerializer.dataFrame(streamID: errStreamID, flags: 0x01, payload: Data())
-                            try? await outbound.write(.binary(ByteBuffer(bytes: Array(finFrame))))
-                        }
-                        await sendRstStream(streamID: streamID, status: 1)
                     }
-                }
-                // error streams do not establish an exec session
+                    // error streams do not establish an exec session
 
-                let _ = flags  // FIN on SYN_STREAM is rare; ignore it
+                    let _ = flags  // FIN on SYN_STREAM is rare; ignore it
 
-            case .data(let streamID, let flags, let payload):
-                // Forward payload to exec stdin
-                if !payload.isEmpty {
-                    if let execSess = await pfSession.execSession(streamID: streamID) {
-                        await execSess.send(.stdin(payload))
+                case .data(let streamID, let flags, let payload):
+                    // Forward payload to exec stdin
+                    if !payload.isEmpty {
+                        if let execSess = await pfSession.execSession(streamID: streamID) {
+                            await execSess.send(.stdin(payload))
+                        }
                     }
-                }
-                // FIN flag → close exec session (teardown discipline: must cancel on FIN)
-                if flags & 0x01 != 0 {
+                    // FIN flag → close exec session (teardown discipline: must cancel on FIN)
+                    if flags & 0x01 != 0 {
+                        if let execSess = await pfSession.execSession(streamID: streamID) {
+                            await cancelExecSession(execSess)
+                            await pfSession.removeStream(streamID: streamID)
+                        }
+                    }
+
+                case .rstStream(let streamID, _):
+                    // Peer aborted this stream — cancel exec session immediately (fd leak prevention)
                     if let execSess = await pfSession.execSession(streamID: streamID) {
                         await cancelExecSession(execSess)
-                        await pfSession.removeStream(streamID: streamID)
                     }
+                    await pfSession.removeStream(streamID: streamID)
+
+                case .ping(let id):
+                    // Respond to PING (server replies with an even ID)
+                    var pingReply = Data(count: 12)
+                    pingReply[0] = 0x80
+                    pingReply[1] = 0x03
+                    pingReply[2] = 0x00
+                    pingReply[3] = 0x06
+                    pingReply[4] = 0x00
+                    pingReply[5] = 0x00
+                    pingReply[6] = 0x00
+                    pingReply[7] = 0x04
+                    pingReply[8] = UInt8((id >> 24) & 0xFF)
+                    pingReply[9] = UInt8((id >> 16) & 0xFF)
+                    pingReply[10] = UInt8((id >> 8) & 0xFF)
+                    pingReply[11] = UInt8(id & 0xFF)
+                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(pingReply))))
+
+                case .settings, .goAway, .synReply, .windowUpdate, .unknown:
+                    break  // ignore
                 }
-
-            case .rstStream(let streamID, _):
-                // Peer aborted this stream — cancel exec session immediately (fd leak prevention)
-                if let execSess = await pfSession.execSession(streamID: streamID) {
-                    await cancelExecSession(execSess)
-                }
-                await pfSession.removeStream(streamID: streamID)
-
-            case .ping(let id):
-                // Respond to PING (server replies with an even ID)
-                var pingReply = Data(count: 12)
-                pingReply[0] = 0x80
-                pingReply[1] = 0x03
-                pingReply[2] = 0x00
-                pingReply[3] = 0x06
-                pingReply[4] = 0x00
-                pingReply[5] = 0x00
-                pingReply[6] = 0x00
-                pingReply[7] = 0x04
-                pingReply[8]  = UInt8((id >> 24) & 0xFF)
-                pingReply[9]  = UInt8((id >> 16) & 0xFF)
-                pingReply[10] = UInt8((id >>  8) & 0xFF)
-                pingReply[11] = UInt8( id        & 0xFF)
-                try? await outbound.write(.binary(ByteBuffer(bytes: Array(pingReply))))
-
-            case .settings, .goAway, .synReply, .windowUpdate, .unknown:
-                break  // ignore
-            }
             }  // end for frame in frames
         }
     } catch {
@@ -566,11 +607,12 @@ private func connectTCP(
 ) async throws -> Channel {
     let bootstrap = ClientBootstrap(group: group)
         .channelInitializer { channel in
-            channel.pipeline.addHandler(PortForwardTCPHandler(
-                streamID: streamID,
-                outbound: outbound,
-                logger: logger
-            ))
+            channel.pipeline.addHandler(
+                PortForwardTCPHandler(
+                    streamID: streamID,
+                    outbound: outbound,
+                    logger: logger
+                ))
         }
 
     return try await bootstrap.connect(host: host, port: port).get()
@@ -613,8 +655,9 @@ private final class PortForwardTCPHandler: ChannelInboundHandler, @unchecked Sen
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
-        logger.warning("portforward TCP error",
-                       metadata: ["streamID": .stringConvertible(streamID), "error": .string("\(error)")])
+        logger.warning(
+            "portforward TCP error",
+            metadata: ["streamID": .stringConvertible(streamID), "error": .string("\(error)")])
         context.close(promise: nil)
     }
 }

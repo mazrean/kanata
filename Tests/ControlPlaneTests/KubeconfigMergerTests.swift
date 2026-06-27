@@ -188,7 +188,7 @@ struct KubeconfigMergerBasicTests {
 
         let result = try loadYAML(userKubeconfig)
         let clusterNames = (result["clusters"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        let userNames    = (result["users"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+        let userNames = (result["users"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
         let contextNames = (result["contexts"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
 
         #expect(clusterNames.contains("kanata"), "kanata cluster was not added")

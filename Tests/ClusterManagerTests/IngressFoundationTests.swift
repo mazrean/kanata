@@ -5,9 +5,10 @@
 // - ClusterDescriptor backward-compatible decoding (old JSON without new fields → default values)
 // - Correctness of VIP range derivation
 
-import Testing
 import Foundation
 import Logging
+import Testing
+
 @testable import ClusterManager
 
 // MARK: - ExtraPortMapping Parse Tests
@@ -24,17 +25,17 @@ struct ClusterConfigExtraPortMappingsTests {
     @Test("only control-plane has extraPortMappings")
     func parseControlPlaneMappings() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: control-plane
-            extraPortMappings:
-              - containerPort: 80
-                hostPort: 8080
-              - containerPort: 443
-                hostPort: 8443
-                protocol: TCP
-                listenAddress: 0.0.0.0
-        """
+            kind: Cluster
+            nodes:
+              - role: control-plane
+                extraPortMappings:
+                  - containerPort: 80
+                    hostPort: 8080
+                  - containerPort: 443
+                    hostPort: 8443
+                    protocol: TCP
+                    listenAddress: 0.0.0.0
+            """
         let config = try parser.parse(yaml)
         #expect(config.hasControlPlane == true)
         #expect(config.workerCount == 0)
@@ -47,8 +48,8 @@ struct ClusterConfigExtraPortMappingsTests {
         let first = cpMappings[0]
         #expect(first.containerPort == 80)
         #expect(first.hostPort == 8080)
-        #expect(first.protocol == "TCP")              // default
-        #expect(first.listenAddress == "127.0.0.1")   // default
+        #expect(first.protocol == "TCP")  // default
+        #expect(first.listenAddress == "127.0.0.1")  // default
 
         let second = cpMappings[1]
         #expect(second.containerPort == 443)
@@ -60,14 +61,14 @@ struct ClusterConfigExtraPortMappingsTests {
     @Test("only worker has extraPortMappings")
     func parseWorkerMappings() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: worker
-            extraPortMappings:
-              - containerPort: 30080
-                hostPort: 30080
-                protocol: UDP
-        """
+            kind: Cluster
+            nodes:
+              - role: worker
+                extraPortMappings:
+                  - containerPort: 30080
+                    hostPort: 30080
+                    protocol: UDP
+            """
         let config = try parser.parse(yaml)
         #expect(config.workerCount == 1)
         #expect(config.nodePortMappings.count == 1)
@@ -83,20 +84,20 @@ struct ClusterConfigExtraPortMappingsTests {
     @Test("both control-plane and worker have extraPortMappings")
     func parseBothRolesMappings() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: control-plane
-            extraPortMappings:
-              - containerPort: 80
-                hostPort: 8080
-          - role: worker
-            extraPortMappings:
-              - containerPort: 3000
-                hostPort: 3000
-              - containerPort: 3001
-                hostPort: 3001
-                listenAddress: 0.0.0.0
-        """
+            kind: Cluster
+            nodes:
+              - role: control-plane
+                extraPortMappings:
+                  - containerPort: 80
+                    hostPort: 8080
+              - role: worker
+                extraPortMappings:
+                  - containerPort: 3000
+                    hostPort: 3000
+                  - containerPort: 3001
+                    hostPort: 3001
+                    listenAddress: 0.0.0.0
+            """
         let config = try parser.parse(yaml)
         #expect(config.hasControlPlane == true)
         #expect(config.workerCount == 1)
@@ -121,11 +122,11 @@ struct ClusterConfigExtraPortMappingsTests {
     @Test("nodes with omitted extraPortMappings become empty arrays")
     func parseNoMappings() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: control-plane
-          - role: worker
-        """
+            kind: Cluster
+            nodes:
+              - role: control-plane
+              - role: worker
+            """
         let config = try parser.parse(yaml)
         #expect(config.nodePortMappings.count == 2)
         #expect(config.nodePortMappings[0].isEmpty)
@@ -135,8 +136,8 @@ struct ClusterConfigExtraPortMappingsTests {
     @Test("nodePortMappings is empty when nodes is absent")
     func parseNoNodes() throws {
         let yaml = """
-        kind: Cluster
-        """
+            kind: Cluster
+            """
         let config = try parser.parse(yaml)
         #expect(config.nodePortMappings.isEmpty)
     }
@@ -144,36 +145,36 @@ struct ClusterConfigExtraPortMappingsTests {
     @Test("only one node has mappings, the other does not")
     func parsePartialMappings() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: control-plane
-          - role: worker
-            extraPortMappings:
-              - containerPort: 8080
-                hostPort: 8080
-        """
+            kind: Cluster
+            nodes:
+              - role: control-plane
+              - role: worker
+                extraPortMappings:
+                  - containerPort: 8080
+                    hostPort: 8080
+            """
         let config = try parser.parse(yaml)
         #expect(config.nodePortMappings.count == 2)
-        #expect(config.nodePortMappings[0].isEmpty)          // control-plane: none
-        #expect(config.nodePortMappings[1].count == 1)       // worker: present
+        #expect(config.nodePortMappings[0].isEmpty)  // control-plane: none
+        #expect(config.nodePortMappings[1].count == 1)  // worker: present
         #expect(config.nodePortMappings[1][0].containerPort == 8080)
     }
 
     @Test("each of multiple workers has its own mappings")
     func parseMultipleWorkersMappings() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: control-plane
-          - role: worker
-            extraPortMappings:
-              - containerPort: 80
-                hostPort: 8080
-          - role: worker
-            extraPortMappings:
-              - containerPort: 443
-                hostPort: 8443
-        """
+            kind: Cluster
+            nodes:
+              - role: control-plane
+              - role: worker
+                extraPortMappings:
+                  - containerPort: 80
+                    hostPort: 8080
+              - role: worker
+                extraPortMappings:
+                  - containerPort: 443
+                    hostPort: 8443
+            """
         let config = try parser.parse(yaml)
         #expect(config.workerCount == 2)
         #expect(config.nodePortMappings.count == 3)
@@ -187,13 +188,13 @@ struct ClusterConfigExtraPortMappingsTests {
     @Test("omitting protocol defaults to TCP")
     func parseDefaultProtocol() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: worker
-            extraPortMappings:
-              - containerPort: 80
-                hostPort: 8080
-        """
+            kind: Cluster
+            nodes:
+              - role: worker
+                extraPortMappings:
+                  - containerPort: 80
+                    hostPort: 8080
+            """
         let config = try parser.parse(yaml)
         #expect(config.nodePortMappings[0][0].protocol == "TCP")
     }
@@ -201,13 +202,13 @@ struct ClusterConfigExtraPortMappingsTests {
     @Test("omitting listenAddress defaults to 127.0.0.1")
     func parseDefaultListenAddress() throws {
         let yaml = """
-        kind: Cluster
-        nodes:
-          - role: worker
-            extraPortMappings:
-              - containerPort: 80
-                hostPort: 8080
-        """
+            kind: Cluster
+            nodes:
+              - role: worker
+                extraPortMappings:
+                  - containerPort: 80
+                    hostPort: 8080
+            """
         let config = try parser.parse(yaml)
         #expect(config.nodePortMappings[0][0].listenAddress == "127.0.0.1")
     }
@@ -265,20 +266,20 @@ struct ClusterDescriptorBackwardCompatTests {
     @Test("legacy JSON (no nodes field at all) → default backfill + default values for all fields")
     func decodeLegacyNoNodesField() throws {
         let json = """
-        {
-          "name": "old",
-          "subnet": "192.168.101.0",
-          "kubeletPort": 10251,
-          "contextName": "kanata-old",
-          "nodeLabel": "io.kanata.kanata.old",
-          "stateDir": "/tmp/clusters/old",
-          "createdAt": "2026-01-01T00:00:00.000Z",
-          "status": "running",
-          "serviceCIDR": "10.96.0.0/12",
-          "clusterDomain": "cluster.local",
-          "clusterDNS": "10.96.0.10"
-        }
-        """
+            {
+              "name": "old",
+              "subnet": "192.168.101.0",
+              "kubeletPort": 10251,
+              "contextName": "kanata-old",
+              "nodeLabel": "io.kanata.kanata.old",
+              "stateDir": "/tmp/clusters/old",
+              "createdAt": "2026-01-01T00:00:00.000Z",
+              "status": "running",
+              "serviceCIDR": "10.96.0.0/12",
+              "clusterDomain": "cluster.local",
+              "clusterDNS": "10.96.0.10"
+            }
+            """
         let data = Data(json.utf8)
         let descriptor = try decoder.decode(ClusterDescriptor.self, from: data)
         // nodes backward compatibility
@@ -316,7 +317,7 @@ struct ClusterDescriptorBackwardCompatTests {
                         ExtraPortMapping(containerPort: 80, hostPort: 8080),
                         ExtraPortMapping(containerPort: 443, hostPort: 8443, protocol: "TCP", listenAddress: "0.0.0.0"),
                     ]
-                ),
+                )
             ]
         )
 

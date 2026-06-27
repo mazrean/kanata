@@ -1,6 +1,6 @@
 import Logging
-import NIOCore
 import NIOConcurrencyHelpers
+import NIOCore
 import NIOSSL
 import NIOTLS
 

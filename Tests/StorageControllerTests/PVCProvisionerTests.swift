@@ -145,7 +145,7 @@ struct PVCProvisionerPureHelperTests {
         // Quantity.description normalizes; we verify a non-empty value is returned.
         let capacity = PVCProvisioner.capacityFrom(pvc: pvc)
         #expect(!capacity.isEmpty)
-        #expect(capacity != "1Gi") // Must differ from the default
+        #expect(capacity != "1Gi")  // Must differ from the default
     }
 
     @Test("capacityFrom returns 1Gi when no requests set")

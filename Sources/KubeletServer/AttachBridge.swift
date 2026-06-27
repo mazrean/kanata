@@ -46,17 +46,21 @@ func runAttachBridge(
     let logFilePath = "\(logsBaseDir)/pods/\(uid)/logs/\(containerName).log"
 
     guard FileManager.default.fileExists(atPath: logFilePath) else {
-        logger.warning("attach: log file not found",
-                       metadata: ["path": .string(logFilePath)])
+        logger.warning(
+            "attach: log file not found",
+            metadata: ["path": .string(logFilePath)])
         // close with a status frame (exit 1)
         let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
         if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
         return
     }
 
-    logger.info("attach bridge started",
-                metadata: ["uid": .string(uid), "container": .string(containerName),
-                           "stdout": .stringConvertible(stdout), "stderr": .stringConvertible(stderr)])
+    logger.info(
+        "attach bridge started",
+        metadata: [
+            "uid": .string(uid), "container": .string(containerName),
+            "stdout": .stringConvertible(stdout), "stderr": .stringConvertible(stderr),
+        ])
 
     // Tail CRI logs with follow=true
     let query = ContainerLogsQuery(
@@ -73,8 +77,8 @@ func runAttachBridge(
     // Drain inbound in a separate Task (stdin is ignored, but keep the WebSocket open)
     let drainTask = Task {
         do {
-            for try await _ in inbound { }
-        } catch { }
+            for try await _ in inbound {}
+        } catch {}
     }
     defer { drainTask.cancel() }
 
@@ -99,6 +103,7 @@ func runAttachBridge(
         }
     }
 
-    logger.info("attach bridge done",
-                metadata: ["uid": .string(uid), "container": .string(containerName)])
+    logger.info(
+        "attach bridge done",
+        metadata: ["uid": .string(uid), "container": .string(containerName)])
 }

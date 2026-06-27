@@ -160,8 +160,9 @@ actor PodInformer {
                 failures += 1
                 let delay = min(baseDelay * pow(2.0, Double(failures - 1)), maxDelay)
                 let delayInt = Int(delay)
-                logger.warning("PodInformer error; restarting in \(delayInt)s",
-                               metadata: ["error": .string("\(error)"), "failures": .stringConvertible(failures)])
+                logger.warning(
+                    "PodInformer error; restarting in \(delayInt)s",
+                    metadata: ["error": .string("\(error)"), "failures": .stringConvertible(failures)])
                 try? await Task.sleep(for: .seconds(delayInt))
             }
         }
@@ -204,10 +205,11 @@ actor PodInformer {
         logger.debug("PodInformer: relist", metadata: ["node": .string(nodeName)])
         let (pods, rv) = try await podClient.listPods(nodeName: nodeName)
 
-        let newCache = Dictionary(uniqueKeysWithValues: pods.compactMap { pod -> (String, core.v1.Pod)? in
-            guard let uid = pod.metadata?.uid else { return nil }
-            return (uid, pod)
-        })
+        let newCache = Dictionary(
+            uniqueKeysWithValues: pods.compactMap { pod -> (String, core.v1.Pod)? in
+                guard let uid = pod.metadata?.uid else { return nil }
+                return (uid, pod)
+            })
 
         // Objects present before relist but absent after → deleted
         for (uid, old) in cache where newCache[uid] == nil {
@@ -227,8 +229,9 @@ actor PodInformer {
 
         cache = newCache
         resourceVersion = rv
-        logger.debug("PodInformer: relist done",
-                     metadata: ["count": .stringConvertible(cache.count), "rv": .string(rv)])
+        logger.debug(
+            "PodInformer: relist done",
+            metadata: ["count": .stringConvertible(cache.count), "rv": .string(rv)])
     }
 
     /// Watch loop. Throws on 410 Gone or ERROR events to trigger a relist.
@@ -246,8 +249,9 @@ actor PodInformer {
                 handleDeleted(pod)
             case .error(let code):
                 // ERROR event (including 410 Gone) → relist required
-                logger.info("PodInformer: watch ERROR event, forcing relist",
-                            metadata: ["code": .stringConvertible(code)])
+                logger.info(
+                    "PodInformer: watch ERROR event, forcing relist",
+                    metadata: ["code": .stringConvertible(code)])
                 throw PodInformerError.watchError
             }
         }

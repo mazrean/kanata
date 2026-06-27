@@ -31,10 +31,10 @@ public enum ArtifactPathError: Error, CustomStringConvertible {
         case .notFoundSearched(let searched):
             let list = searched.map { "  - \($0)" }.joined(separator: "\n")
             return """
-            artifact path not found. Searched the following paths:
-            \(list)
-            Verify that the brew installation is correct or that .artifacts/... exists relative to the cwd.
-            """
+                artifact path not found. Searched the following paths:
+                \(list)
+                Verify that the brew installation is correct or that .artifacts/... exists relative to the cwd.
+                """
         }
     }
 }
@@ -82,9 +82,9 @@ public enum ArtifactPaths {
         }
 
         return ResolvedArtifactPaths(
-            kernelPath:    absKernel,
+            kernelPath: absKernel,
             natKernelPath: absNatKernel,
-            artifactsDir:  absArtifacts
+            artifactsDir: absArtifacts
         )
     }
 

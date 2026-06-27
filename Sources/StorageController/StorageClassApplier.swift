@@ -120,7 +120,7 @@ public struct StorageClassApplier: Sendable {
                 annotations: [
                     // Marks this class as the cluster-wide default so that PVCs with
                     // an empty storageClassName are automatically routed to this class.
-                    "storageclass.kubernetes.io/is-default-class": "true",
+                    "storageclass.kubernetes.io/is-default-class": "true"
                 ],
                 name: storageClassNameStandard
             ),

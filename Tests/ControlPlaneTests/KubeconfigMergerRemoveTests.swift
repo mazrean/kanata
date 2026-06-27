@@ -132,7 +132,7 @@ struct KubeconfigMergerRemoveTests {
             clusters: [rmClusterEntry(name: "kanata-dev", server: "https://192.168.100.2:6443")],
             users: [rmUserEntry(name: "kanata-dev-admin")],
             contexts: [rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin")],
-            currentContext: "kanata-dev"   // matches the removed entry
+            currentContext: "kanata-dev"  // matches the removed entry
         )
         try rmWriteYAML(initial, to: kubeconfigPath)
 
@@ -167,7 +167,7 @@ struct KubeconfigMergerRemoveTests {
                 rmContextEntry(name: "kind-kind", cluster: "kind", user: "kind-admin"),
                 rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin"),
             ],
-            currentContext: "kind-kind"   // does not match the removed entry
+            currentContext: "kind-kind"  // does not match the removed entry
         )
         try rmWriteYAML(initial, to: kubeconfigPath)
 

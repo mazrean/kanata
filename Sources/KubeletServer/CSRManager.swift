@@ -281,13 +281,14 @@ public actor CSRManager {
 
             let response = try await rawRestClient.get(path: path)
             if (200..<300).contains(response.statusCode),
-               let data = response.body,
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let status = json["status"] as? [String: Any],
-               let certBase64 = status["certificate"] as? String,
-               !certBase64.isEmpty,
-               let certData = Data(base64Encoded: certBase64),
-               let certPEM = String(data: certData, encoding: .utf8) {
+                let data = response.body,
+                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let status = json["status"] as? [String: Any],
+                let certBase64 = status["certificate"] as? String,
+                !certBase64.isEmpty,
+                let certData = Data(base64Encoded: certBase64),
+                let certPEM = String(data: certData, encoding: .utf8)
+            {
                 return certPEM
             }
 

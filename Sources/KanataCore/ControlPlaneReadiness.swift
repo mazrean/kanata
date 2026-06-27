@@ -25,11 +25,11 @@ import Logging
 
 /// The 5 components that make up the control plane.
 public enum ControlPlaneComponent: String, CaseIterable, Sendable, Hashable, CustomStringConvertible {
-    case etcd                  = "etcd"
-    case kubeApiserver         = "kube-apiserver"
+    case etcd = "etcd"
+    case kubeApiserver = "kube-apiserver"
     case kubeControllerManager = "kube-controller-manager"
-    case kubeScheduler         = "kube-scheduler"
-    case coredns               = "coredns"
+    case kubeScheduler = "kube-scheduler"
+    case coredns = "coredns"
 
     /// Prefix of the mirror pod name registered in kube-system (nodeName is appended by the caller).
     public var staticPodName: String { rawValue }
@@ -271,16 +271,20 @@ public struct ControlPlaneReadiness: Sendable {
                         await onProgress(.componentReady(component))
                         logger.info(
                             "ControlPlaneReadiness: component Ready",
-                            metadata: ["component": .string(component.rawValue),
-                                       "pod": .string(mirrorName)]
+                            metadata: [
+                                "component": .string(component.rawValue),
+                                "pod": .string(mirrorName),
+                            ]
                         )
                     }
                 } catch {
                     // Transient error: log a warning and continue polling without marking ready.
                     logger.warning(
                         "ControlPlaneReadiness: getPod error (keep waiting)",
-                        metadata: ["component": .string(component.rawValue),
-                                   "error": .string("\(error)")]
+                        metadata: [
+                            "component": .string(component.rawValue),
+                            "error": .string("\(error)"),
+                        ]
                     )
                 }
             }
@@ -398,8 +402,8 @@ public struct ControlPlaneReadiness: Sendable {
             "spec": [
                 "clusterIP": clusterDNS,
                 "ports": [
-                    ["name": "dns",     "port": 53,   "protocol": "UDP"],
-                    ["name": "dns-tcp", "port": 53,   "protocol": "TCP"],
+                    ["name": "dns", "port": 53, "protocol": "UDP"],
+                    ["name": "dns-tcp", "port": 53, "protocol": "TCP"],
                     ["name": "metrics", "port": 9153, "protocol": "TCP"],
                 ],
                 "type": "ClusterIP",
@@ -419,12 +423,14 @@ public struct ControlPlaneReadiness: Sendable {
             )
             switch response.statusCode {
             case 201:
-                logger.info("ControlPlaneReadiness: kube-dns Service created",
-                            metadata: ["clusterIP": .string(clusterDNS)])
+                logger.info(
+                    "ControlPlaneReadiness: kube-dns Service created",
+                    metadata: ["clusterIP": .string(clusterDNS)])
             case 409:
                 // Already exists — idempotent; nothing to do.
-                logger.debug("ControlPlaneReadiness: kube-dns Service already exists (409 — skipping)",
-                             metadata: ["clusterIP": .string(clusterDNS)])
+                logger.debug(
+                    "ControlPlaneReadiness: kube-dns Service already exists (409 — skipping)",
+                    metadata: ["clusterIP": .string(clusterDNS)])
             default:
                 let bodyStr = response.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 logger.warning(

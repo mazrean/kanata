@@ -116,8 +116,9 @@ actor ServiceInformer {
                 failures += 1
                 let delay = min(baseDelay * pow(2.0, Double(failures - 1)), maxDelay)
                 let delayInt = Int(delay)
-                logger.warning("ServiceInformer error; restarting in \(delayInt)s",
-                               metadata: ["error": .string("\(error)"), "failures": .stringConvertible(failures)])
+                logger.warning(
+                    "ServiceInformer error; restarting in \(delayInt)s",
+                    metadata: ["error": .string("\(error)"), "failures": .stringConvertible(failures)])
                 try? await Task.sleep(for: .seconds(delayInt))
             }
         }
@@ -149,10 +150,11 @@ actor ServiceInformer {
         logger.debug("ServiceInformer: relist")
         let (svcs, rv) = try await serviceClient.listServices()
 
-        let newCache = Dictionary(uniqueKeysWithValues: svcs.compactMap { svc -> (String, core.v1.Service)? in
-            guard let uid = svc.metadata?.uid else { return nil }
-            return (uid, svc)
-        })
+        let newCache = Dictionary(
+            uniqueKeysWithValues: svcs.compactMap { svc -> (String, core.v1.Service)? in
+                guard let uid = svc.metadata?.uid else { return nil }
+                return (uid, svc)
+            })
 
         let oldCache = cache
         cache = newCache
@@ -172,8 +174,9 @@ actor ServiceInformer {
             }
         }
 
-        logger.debug("ServiceInformer: relist done",
-                     metadata: ["count": .stringConvertible(cache.count), "rv": .string(rv)])
+        logger.debug(
+            "ServiceInformer: relist done",
+            metadata: ["count": .stringConvertible(cache.count), "rv": .string(rv)])
     }
 
     private func runWatchLoop() async throws {
@@ -189,8 +192,9 @@ actor ServiceInformer {
             case .deleted(let svc):
                 handleDeleted(svc)
             case .error(let code):
-                logger.info("ServiceInformer: watch ERROR event, forcing relist",
-                            metadata: ["code": .stringConvertible(code)])
+                logger.info(
+                    "ServiceInformer: watch ERROR event, forcing relist",
+                    metadata: ["code": .stringConvertible(code)])
                 throw ServiceInformerError.watchError
             }
         }

@@ -110,7 +110,7 @@ public actor KubeTokenReviewer: TokenReviewer {
             "apiVersion": "authentication.k8s.io/v1",
             "kind": "TokenReview",
             "spec": [
-                "token": token,
+                "token": token
             ] as [String: Any],
         ]
 

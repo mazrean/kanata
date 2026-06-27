@@ -63,11 +63,13 @@ public actor DnsZoneReconciler {
         let zoneData = buildZoneData(services: services, endpointSlices: endpointSlices)
         do {
             try await gatewayControl.applyDNSZone(zoneData)
-            logger.info("DnsZoneReconciler: DNS zone applied",
-                        metadata: ["records": .stringConvertible(countRecords(zoneData))])
+            logger.info(
+                "DnsZoneReconciler: DNS zone applied",
+                metadata: ["records": .stringConvertible(countRecords(zoneData))])
         } catch {
-            logger.error("DnsZoneReconciler: failed to apply DNS zone",
-                         metadata: ["error": .string("\(error)")])
+            logger.error(
+                "DnsZoneReconciler: failed to apply DNS zone",
+                metadata: ["error": .string("\(error)")])
         }
     }
 

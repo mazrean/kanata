@@ -48,10 +48,11 @@ private func sarResponse(allowed: Bool) -> Data {
 struct SubjectAccessReviewerTests {
 
     private func makeReviewer(allowed: Bool, ttl: TimeInterval = 30) -> KubeSubjectAccessReviewer {
-        let client = FakeRawRestClient(nextResponse: RawRestResponse(
-            statusCode: 201,
-            body: sarResponse(allowed: allowed)
-        ))
+        let client = FakeRawRestClient(
+            nextResponse: RawRestResponse(
+                statusCode: 201,
+                body: sarResponse(allowed: allowed)
+            ))
         return KubeSubjectAccessReviewer(
             rawRestClient: client,
             logger: .init(label: "test"),
@@ -110,10 +111,11 @@ struct SubjectAccessReviewerTests {
     @Test("isAllowed: TTL=0 calls the API on every invocation")
     func cacheMissOnExpiredTTL() async {
         // reviewer that returns allowed: true, TTL=0
-        let client = FakeRawRestClient(nextResponse: RawRestResponse(
-            statusCode: 201,
-            body: sarResponse(allowed: true)
-        ))
+        let client = FakeRawRestClient(
+            nextResponse: RawRestResponse(
+                statusCode: 201,
+                body: sarResponse(allowed: true)
+            ))
         let reviewer = KubeSubjectAccessReviewer(
             rawRestClient: client,
             logger: .init(label: "test"),
@@ -133,10 +135,11 @@ struct SubjectAccessReviewerTests {
 
     @Test("isAllowed: different username is a separate cache entry")
     func cacheDifferentUsername() async {
-        let client = FakeRawRestClient(nextResponse: RawRestResponse(
-            statusCode: 201,
-            body: sarResponse(allowed: true)
-        ))
+        let client = FakeRawRestClient(
+            nextResponse: RawRestResponse(
+                statusCode: 201,
+                body: sarResponse(allowed: true)
+            ))
         let reviewer = KubeSubjectAccessReviewer(
             rawRestClient: client,
             logger: .init(label: "test"),
@@ -154,10 +157,11 @@ struct SubjectAccessReviewerTests {
 
     @Test("isAllowed: different ResourceAttributesQuery is a separate cache entry")
     func cacheDifferentAttrs() async {
-        let client = FakeRawRestClient(nextResponse: RawRestResponse(
-            statusCode: 201,
-            body: sarResponse(allowed: true)
-        ))
+        let client = FakeRawRestClient(
+            nextResponse: RawRestResponse(
+                statusCode: 201,
+                body: sarResponse(allowed: true)
+            ))
         let reviewer = KubeSubjectAccessReviewer(
             rawRestClient: client,
             logger: .init(label: "test"),

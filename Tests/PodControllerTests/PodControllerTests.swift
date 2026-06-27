@@ -45,9 +45,11 @@ final class FakePodClient: K8sPodClient, @unchecked Sendable {
     }
 
     func getPod(namespace: String, name: String) async throws -> core.v1.Pod {
-        guard let pod = podStore.values.first(where: {
-            $0.metadata?.namespace == namespace && $0.metadata?.name == name
-        }) else {
+        guard
+            let pod = podStore.values.first(where: {
+                $0.metadata?.namespace == namespace && $0.metadata?.name == name
+            })
+        else {
             throw SwiftkubeClientError.statusError(meta.v1.Status(code: 404, reason: "NotFound", status: "Failure"))
         }
         return pod
@@ -296,11 +298,13 @@ struct PodControllerTests {
         let pod = core.v1.Pod(
             metadata: meta.v1.ObjectMeta(name: "pvc-pod", namespace: "default", uid: "uid-pvc"),
             spec: core.v1.PodSpec(
-                containers: [core.v1.Container(
-                    image: "nginx:alpine",
-                    name: "nginx",
-                    volumeMounts: [core.v1.VolumeMount(mountPath: "/data", name: "data")]
-                )],
+                containers: [
+                    core.v1.Container(
+                        image: "nginx:alpine",
+                        name: "nginx",
+                        volumeMounts: [core.v1.VolumeMount(mountPath: "/data", name: "data")]
+                    )
+                ],
                 volumes: [volume]
             )
         )
@@ -319,11 +323,13 @@ struct PodControllerTests {
         let pod = core.v1.Pod(
             metadata: meta.v1.ObjectMeta(name: "hp-pod", namespace: "default", uid: "uid-hp"),
             spec: core.v1.PodSpec(
-                containers: [core.v1.Container(
-                    image: "nginx:alpine",
-                    name: "nginx",
-                    volumeMounts: [core.v1.VolumeMount(mountPath: "/host", name: "host-vol")]
-                )],
+                containers: [
+                    core.v1.Container(
+                        image: "nginx:alpine",
+                        name: "nginx",
+                        volumeMounts: [core.v1.VolumeMount(mountPath: "/host", name: "host-vol")]
+                    )
+                ],
                 volumes: [volume]
             )
         )
@@ -599,8 +605,9 @@ struct PodControllerTests {
         let metadata = try #require(json["metadata"] as? [String: Any])
         let name = try #require(metadata["name"] as? String)
 
-        #expect(name.hasPrefix("event-pod."),
-                "metadata.name does not start with 'event-pod.' prefix: \(name)")
+        #expect(
+            name.hasPrefix("event-pod."),
+            "metadata.name does not start with 'event-pod.' prefix: \(name)")
         #expect(!name.isEmpty, "metadata.name is empty")
     }
 
@@ -648,8 +655,9 @@ struct PodControllerTests {
 
         // POST path should be /api/v1/namespaces/default/events
         let postedPath = try #require(rawClient.postedEventPaths.first)
-        #expect(postedPath == "/api/v1/namespaces/default/events",
-                "Event POST path differs from expected: \(postedPath)")
+        #expect(
+            postedPath == "/api/v1/namespaces/default/events",
+            "Event POST path differs from expected: \(postedPath)")
     }
 
     // MARK: 2 Pods running concurrently (ADR-0008 gate regression guard)
@@ -761,8 +769,7 @@ struct PodControllerMultiNodeTests {
         // Wait until each controller starts its node's Pod (max 30 s)
         let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
-            if runtime1.startedPods.contains("uid-w1") &&
-               runtime2.startedPods.contains("uid-w2") { break }
+            if runtime1.startedPods.contains("uid-w1") && runtime2.startedPods.contains("uid-w2") { break }
             try await Task.sleep(for: .milliseconds(50))
         }
         t1.cancel()
@@ -771,16 +778,20 @@ struct PodControllerMultiNodeTests {
         _ = try? await t2.value
 
         // controller1 should start uid-w1 and not start uid-w2
-        #expect(runtime1.startedPods.contains("uid-w1"),
-                "controller1(dev-worker) should start its own node's pod")
-        #expect(!runtime1.startedPods.contains("uid-w2"),
-                "controller1(dev-worker) should not start another node's pod")
+        #expect(
+            runtime1.startedPods.contains("uid-w1"),
+            "controller1(dev-worker) should start its own node's pod")
+        #expect(
+            !runtime1.startedPods.contains("uid-w2"),
+            "controller1(dev-worker) should not start another node's pod")
 
         // controller2 should start uid-w2 and not start uid-w1
-        #expect(runtime2.startedPods.contains("uid-w2"),
-                "controller2(dev-worker2) should start its own node's pod")
-        #expect(!runtime2.startedPods.contains("uid-w1"),
-                "controller2(dev-worker2) should not start another node's pod")
+        #expect(
+            runtime2.startedPods.contains("uid-w2"),
+            "controller2(dev-worker2) should start its own node's pod")
+        #expect(
+            !runtime2.startedPods.contains("uid-w1"),
+            "controller2(dev-worker2) should not start another node's pod")
     }
 
     @Test("2 instances have distinct NodeNetworkContexts")
@@ -867,14 +878,16 @@ struct PodControllerMultiNodeTests {
         _ = try? await t2.value
 
         // context1 should be passed to ctrl1's startPod
-        let ctx1 = try #require(await runtime1.capturedContexts["uid-ctx1"],
-                                "ctrl1(host) startPod was not called")
+        let ctx1 = try #require(
+            await runtime1.capturedContexts["uid-ctx1"],
+            "ctrl1(host) startPod was not called")
         #expect(ctx1.gatewayIP == "192.168.200.5", "ctrl1 gatewayIP should match context1")
         #expect(ctx1.gatewayUID == "kanata-gateway-host", "ctrl1 gatewayUID should match context1")
 
         // context2 should be passed to ctrl2's startPod
-        let ctx2 = try #require(await runtime2.capturedContexts["uid-ctx2"],
-                                "ctrl2(dev-worker) startPod was not called")
+        let ctx2 = try #require(
+            await runtime2.capturedContexts["uid-ctx2"],
+            "ctrl2(dev-worker) startPod was not called")
         #expect(ctx2.gatewayIP == "192.168.200.6", "ctrl2 gatewayIP should match context2")
         #expect(ctx2.gatewayUID == "kanata-gateway-worker", "ctrl2 gatewayUID should match context2")
     }
@@ -1143,8 +1156,9 @@ struct PodStatusPutLabelsTests {
         let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let metadata = try #require(json["metadata"] as? [String: Any])
-        let labels = try #require(metadata["labels"] as? [String: String],
-                                  "metadata.labels not present in status PUT body")
+        let labels = try #require(
+            metadata["labels"] as? [String: String],
+            "metadata.labels not present in status PUT body")
 
         #expect(labels["app"] == "nginx", "labels[app] not preserved")
         #expect(labels["version"] == "v1", "labels[version] not preserved")
@@ -1191,8 +1205,9 @@ struct PodStatusPutLabelsTests {
         let body = try #require(rawClient.lastPodStatusPutBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let metadata = try #require(json["metadata"] as? [String: Any])
-        let annotations = try #require(metadata["annotations"] as? [String: String],
-                                       "metadata.annotations not present in status PUT body")
+        let annotations = try #require(
+            metadata["annotations"] as? [String: String],
+            "metadata.annotations not present in status PUT body")
         #expect(annotations["custom/note"] == "hello")
     }
 
@@ -1228,8 +1243,9 @@ struct PodStatusPutLabelsTests {
         let metadata = try #require(json["metadata"] as? [String: Any])
         // When no labels are present, the metadata["labels"] key itself may be absent (do not include an empty dict in JSON)
         let labels = metadata["labels"] as? [String: String]
-        #expect(labels == nil || labels!.isEmpty,
-                "metadata.labels should not appear in the output for a Pod without labels")
+        #expect(
+            labels == nil || labels!.isEmpty,
+            "metadata.labels should not appear in the output for a Pod without labels")
     }
 }
 
@@ -1364,11 +1380,11 @@ struct PodControllerPerNodeTests {
         t0.cancel()
         t1.cancel()
 
-        #expect(runtime0.startedPods.contains("uid-w"),  "pod-w should be started in controller0's runtime")
+        #expect(runtime0.startedPods.contains("uid-w"), "pod-w should be started in controller0's runtime")
         #expect(runtime1.startedPods.contains("uid-w2"), "pod-w2 should be started in controller1's runtime")
         // No cross-contamination
         #expect(!runtime0.startedPods.contains("uid-w2"), "pod-w2 should not leak into controller0's runtime")
-        #expect(!runtime1.startedPods.contains("uid-w"),  "pod-w should not leak into controller1's runtime")
+        #expect(!runtime1.startedPods.contains("uid-w"), "pod-w should not leak into controller1's runtime")
     }
 }
 
@@ -1432,11 +1448,13 @@ struct PodStatusReportingTests {
         _ = try? await t.value
 
         // stopPod must have been called
-        #expect(runtime.stoppedPods.contains("job-pod-uid"),
-                "stopPod should be called for Job-owned pod")
+        #expect(
+            runtime.stoppedPods.contains("job-pod-uid"),
+            "stopPod should be called for Job-owned pod")
         // deletePod must NOT be called — Job controller is responsible for GC
-        #expect(!podClient.deletedPodNames.contains("job-pod"),
-                "deletePod must NOT be called for Job-owned pod (would break finalizer tracking)")
+        #expect(
+            !podClient.deletedPodNames.contains("job-pod"),
+            "deletePod must NOT be called for Job-owned pod (would break finalizer tracking)")
     }
 
     @Test("standalone pod with deletionTimestamp → deletePod IS called")
@@ -1472,8 +1490,9 @@ struct PodStatusReportingTests {
         _ = try? await t.value
 
         #expect(runtime.stoppedPods.contains("standalone-uid"))
-        #expect(podClient.deletedPodNames.contains("test-pod"),
-                "deletePod should be called for standalone pod so it is GC'd")
+        #expect(
+            podClient.deletedPodNames.contains("test-pod"),
+            "deletePod should be called for standalone pod so it is GC'd")
     }
 
     // MARK: F-Job Bug#3 + backoffLimit: actual exit code in containerStatus
@@ -1538,10 +1557,12 @@ struct PodStatusReportingTests {
         let containerStatuses = try #require(status["containerStatuses"] as? [[String: Any]])
         let workerStatus = try #require(containerStatuses.first)
         let state = try #require(workerStatus["state"] as? [String: Any])
-        let terminated = try #require(state["terminated"] as? [String: Any],
-                                      "state.terminated not present in status PUT for Failed pod")
-        let exitCode = try #require(terminated["exitCode"] as? Int,
-                                    "terminated.exitCode missing")
+        let terminated = try #require(
+            state["terminated"] as? [String: Any],
+            "state.terminated not present in status PUT for Failed pod")
+        let exitCode = try #require(
+            terminated["exitCode"] as? Int,
+            "terminated.exitCode missing")
         #expect(exitCode == 42, "terminated.exitCode should be 42 (actual exit code), not 0")
         let reason = try #require(terminated["reason"] as? String)
         #expect(reason == "Error", "terminated.reason should be 'Error' for non-zero exit")
@@ -1653,16 +1674,18 @@ struct PodStatusReportingTests {
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
             return json["reason"] as? String
         }
-        #expect(!postedReasons.contains("Pulled"),
-                "Pulled event must NOT be emitted when startPod fails (got reasons: \(postedReasons))")
+        #expect(
+            !postedReasons.contains("Pulled"),
+            "Pulled event must NOT be emitted when startPod fails (got reasons: \(postedReasons))")
 
         // A Warning event must be posted
         let eventTypes = eventBodies.compactMap { data -> String? in
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
             return json["type"] as? String
         }
-        #expect(eventTypes.contains("Warning"),
-                "A Warning event must be emitted on startPod failure (got types: \(eventTypes))")
+        #expect(
+            eventTypes.contains("Warning"),
+            "A Warning event must be emitted on startPod failure (got types: \(eventTypes))")
 
         // M7: The status PUT must set phase=Pending (not Failed) for image pull failures.
         // Real kubelet keeps pods in Pending with ErrImagePull/ImagePullBackOff waiting reasons.
@@ -1708,11 +1731,13 @@ struct PodStatusReportingTests {
         let containerStatuses = try #require(status["containerStatuses"] as? [[String: Any]])
         let cs = try #require(containerStatuses.first)
         let state = try #require(cs["state"] as? [String: Any])
-        let waiting = try #require(state["waiting"] as? [String: Any],
-                                   "state.waiting should be present for ErrImagePull")
+        let waiting = try #require(
+            state["waiting"] as? [String: Any],
+            "state.waiting should be present for ErrImagePull")
         let waitingReason = try #require(waiting["reason"] as? String)
-        #expect(waitingReason == "ErrImagePull",
-                "waiting.reason should be ErrImagePull, got \(waitingReason)")
+        #expect(
+            waitingReason == "ErrImagePull",
+            "waiting.reason should be ErrImagePull, got \(waitingReason)")
     }
 
     // MARK: F-ready: CrashLoopBackOff pod must show Ready=False
@@ -1727,7 +1752,7 @@ struct PodStatusReportingTests {
             image: "busybox",
             imageID: "busybox@sha256:test",
             containerID: "kanata://\(uid)/worker",
-            startedAt: nil    // nil = not running (between restarts)
+            startedAt: nil  // nil = not running (between restarts)
         )
         let runtimeStatus = PodRuntimeStatus(
             podUID: uid,
@@ -1777,8 +1802,9 @@ struct PodStatusReportingTests {
             "Ready condition not present"
         )
         let readyStatus = try #require(readyCondition["status"] as? String)
-        #expect(readyStatus == "False",
-                "CrashLoopBackOff pod (cs.ready=false) must have Ready=False, not True")
+        #expect(
+            readyStatus == "False",
+            "CrashLoopBackOff pod (cs.ready=false) must have Ready=False, not True")
     }
 
     @Test("normally Running pod (cs.ready=true) → Ready condition is True")
@@ -1841,8 +1867,9 @@ struct PodStatusReportingTests {
             "Ready condition not present"
         )
         let readyStatus = try #require(readyCondition["status"] as? String)
-        #expect(readyStatus == "True",
-                "Normally Running pod (cs.ready=true) must have Ready=True")
+        #expect(
+            readyStatus == "True",
+            "Normally Running pod (cs.ready=true) must have Ready=True")
     }
 }
 
@@ -1975,8 +2002,9 @@ struct PodControllerQATests {
         let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let status = try #require(json["status"] as? [String: Any])
-        #expect(status["phase"] as? String == "Failed",
-                "phase must be Failed for initContainerFailed")
+        #expect(
+            status["phase"] as? String == "Failed",
+            "phase must be Failed for initContainerFailed")
 
         let initStatuses = try #require(
             status["initContainerStatuses"] as? [[String: Any]],
@@ -2011,11 +2039,13 @@ struct PodControllerQATests {
                 name: "poststart-rerun", namespace: "default", resourceVersion: "1", uid: uid
             ),
             spec: core.v1.PodSpec(
-                containers: [core.v1.Container(
-                    image: "nginx:alpine",
-                    lifecycle: lifecycle,
-                    name: "nginx"
-                )],
+                containers: [
+                    core.v1.Container(
+                        image: "nginx:alpine",
+                        lifecycle: lifecycle,
+                        name: "nginx"
+                    )
+                ],
                 nodeName: "kanata-test"
             )
         )
@@ -2034,7 +2064,7 @@ struct PodControllerQATests {
         // which means postStartGeneration[uid] has been set).
         let startDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < startDeadline {
-            if rawClient.putCount >= 2 { break }   // both startPod PUTs completed
+            if rawClient.putCount >= 2 { break }  // both startPod PUTs completed
             try await Task.sleep(for: .milliseconds(50))
         }
 
@@ -2079,8 +2109,9 @@ struct PodControllerQATests {
             "Ready condition not present"
         )
         let readyStatus = try #require(readyCondition["status"] as? String)
-        #expect(readyStatus == "False",
-                "Ready must be False when container is restarting (cs.ready=false) during postStart re-run")
+        #expect(
+            readyStatus == "False",
+            "Ready must be False when container is restarting (cs.ready=false) during postStart re-run")
     }
 
     // MARK: Readiness probe: initial Ready=False
@@ -2101,11 +2132,13 @@ struct PodControllerQATests {
                 name: "readiness-pod", namespace: "default", resourceVersion: "1", uid: uid
             ),
             spec: core.v1.PodSpec(
-                containers: [core.v1.Container(
-                    image: "nginx:alpine",
-                    name: "nginx",
-                    readinessProbe: readinessProbe
-                )],
+                containers: [
+                    core.v1.Container(
+                        image: "nginx:alpine",
+                        name: "nginx",
+                        readinessProbe: readinessProbe
+                    )
+                ],
                 nodeName: "kanata-test"
             )
         )
@@ -2136,8 +2169,9 @@ struct PodControllerQATests {
             "Ready condition not present"
         )
         let readyStatus = try #require(readyCondition["status"] as? String)
-        #expect(readyStatus == "False",
-                "Pod with readiness probe must show Ready=False before probe is evaluated (Fix 3: containerReadiness initialized before first PUT)")
+        #expect(
+            readyStatus == "False",
+            "Pod with readiness probe must show Ready=False before probe is evaluated (Fix 3: containerReadiness initialized before first PUT)")
     }
 
     // MARK: CrashLoopBackOff backoff: no double start
@@ -2280,11 +2314,13 @@ struct PodControllerQATests {
                 name: "poststart-notready", namespace: "default", resourceVersion: "1", uid: uid
             ),
             spec: core.v1.PodSpec(
-                containers: [core.v1.Container(
-                    image: "nginx:alpine",
-                    lifecycle: lifecycle,
-                    name: "nginx"
-                )],
+                containers: [
+                    core.v1.Container(
+                        image: "nginx:alpine",
+                        lifecycle: lifecycle,
+                        name: "nginx"
+                    )
+                ],
                 nodeName: "kanata-test"
             )
         )
@@ -2315,7 +2351,8 @@ struct PodControllerQATests {
             "Ready condition not present"
         )
         let readyStatus = try #require(readyCondition["status"] as? String)
-        #expect(readyStatus == "False",
-                "Pod with postStart hook must show Ready=False before hooks complete (Fix 2)")
+        #expect(
+            readyStatus == "False",
+            "Pod with postStart hook must show Ready=False before hooks complete (Fix 2)")
     }
 }

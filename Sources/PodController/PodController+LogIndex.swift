@@ -10,7 +10,8 @@ extension PodController: PodLogIndex {
         let cache = await informer.snapshot()
         for (uid, pod) in cache {
             guard pod.metadata?.namespace == namespace,
-                  pod.metadata?.name == name else { continue }
+                pod.metadata?.name == name
+            else { continue }
             return uid
         }
         return nil

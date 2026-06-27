@@ -5,9 +5,9 @@
 // Pure functions that receive the used set from the caller (ClusterRegistry actor).
 
 #if canImport(Darwin)
-import Darwin
+    import Darwin
 #elseif canImport(Glibc)
-import Glibc
+    import Glibc
 #endif
 
 /// Allocates subnets in "192.168.<N>.0/24" format in the range N=100-199.
@@ -173,7 +173,8 @@ public struct KubeletPortAllocator: Sendable {
             candidate += 1
         }
         throw PortExhaustedError(
-            description: "cannot find \(count) consecutive free kubelet ports in 10250–10349; no free band found after excluding existing cluster bands and OS-occupied ports"
+            description:
+                "cannot find \(count) consecutive free kubelet ports in 10250–10349; no free band found after excluding existing cluster bands and OS-occupied ports"
         )
     }
 }

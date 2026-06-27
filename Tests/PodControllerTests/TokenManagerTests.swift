@@ -30,15 +30,15 @@ final class FakeRawRestClientForToken: RawRestClient, @unchecked Sendable {
             return RawRestResponse(statusCode: 403, body: "Forbidden".data(using: .utf8))
         }
         let responseJSON = """
-        {
-            "apiVersion": "authentication.k8s.io/v1",
-            "kind": "TokenRequest",
-            "status": {
-                "token": "\(tokenToReturn)",
-                "expirationTimestamp": "\(expiresAt)"
+            {
+                "apiVersion": "authentication.k8s.io/v1",
+                "kind": "TokenRequest",
+                "status": {
+                    "token": "\(tokenToReturn)",
+                    "expirationTimestamp": "\(expiresAt)"
+                }
             }
-        }
-        """
+            """
         return RawRestResponse(statusCode: 201, body: responseJSON.data(using: .utf8))
     }
 
@@ -73,8 +73,7 @@ struct TokenManagerTests {
         try await Task.sleep(for: .milliseconds(100))
         task.cancel()
 
-        #expect(rc.tokenRequestPaths.first ==
-            "/api/v1/namespaces/mynamespace/serviceaccounts/mysa/token")
+        #expect(rc.tokenRequestPaths.first == "/api/v1/namespaces/mynamespace/serviceaccounts/mysa/token")
     }
 
     @Test("TokenRequest body contains audiences, expirationSeconds, and boundObjectRef")

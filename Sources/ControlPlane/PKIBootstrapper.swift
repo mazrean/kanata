@@ -1,7 +1,7 @@
 import Foundation
 import Logging
-import X509
 import SwiftASN1
+import X509
 import _CryptoExtras
 
 // MARK: - PKIBootstrapper
@@ -348,9 +348,11 @@ public enum PKIBootstrapper {
         guard let data = pem.data(using: .utf8) else {
             throw PKIError(description: "PEM encoding failed: \(path)")
         }
-        FileManager.default.createFile(atPath: path, contents: data, attributes: [
-            .posixPermissions: 0o600 as NSNumber,
-        ])
+        FileManager.default.createFile(
+            atPath: path, contents: data,
+            attributes: [
+                .posixPermissions: 0o600 as NSNumber
+            ])
         // createFile handles overwrites, but re-apply attributes to be safe.
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o600 as NSNumber],

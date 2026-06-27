@@ -99,13 +99,13 @@ public actor GatewayVM: GatewayControl {
     // MARK: Configuration
 
     private let natKernelPath: String
-    private let podSubnet: String       // e.g. "192.168.210.0"
+    private let podSubnet: String  // e.g. "192.168.210.0"
     /// Gateway VM UID for this node. ADR-0023 D-5: "kanata-gateway-<nodeName>".
     /// For single-node backward compatibility, pass PodRuntimeImpl.gatewayUID ("kanata-gateway").
     private let nodeUID: String
     /// Gateway VM IP for this node (podSubnet .5/.6/.7…).
     /// ADR-0023 D-3: nodeIndex=0→.5, 1→.6, 2→.7. The caller computes this via ClusterPaths.gatewayIP.
-    private let gatewayIP: String       // e.g. "192.168.210.5"
+    private let gatewayIP: String  // e.g. "192.168.210.5"
     private let podRuntime: PodRuntimeImpl
     /// Directory where PodRuntimeImpl stores shim metadata.
     /// Allows file-based shim liveness checks even if ensureRunning is called before recoverPods.
@@ -211,8 +211,9 @@ public actor GatewayVM: GatewayControl {
         // If the NAT kernel does not exist, skip gateway startup.
         // ClusterIP and DNS will not be available, but Pods continue to run.
         guard FileManager.default.fileExists(atPath: natKernelPath) else {
-            logger.warning("GatewayVM: NAT kernel not found, skipping gateway boot",
-                           metadata: ["path": .string(natKernelPath)])
+            logger.warning(
+                "GatewayVM: NAT kernel not found, skipping gateway boot",
+                metadata: ["path": .string(natKernelPath)])
             return
         }
 
@@ -220,13 +221,15 @@ public actor GatewayVM: GatewayControl {
         // registerGatewayUID is idempotent, so calling it before or after recover is safe.
         await podRuntime.registerGatewayUID(nodeUID)
         if let socketPath = await podRuntime.gatewaySocketPath(uid: nodeUID) {
-            logger.debug("GatewayVM: gateway shim already running (via recoverPods)",
-                         metadata: ["uid": .string(nodeUID), "socket": .string(socketPath)])
+            logger.debug(
+                "GatewayVM: gateway shim already running (via recoverPods)",
+                metadata: ["uid": .string(nodeUID), "socket": .string(socketPath)])
             return
         }
 
-        logger.info("GatewayVM: starting gateway shim-pod",
-                    metadata: ["uid": .string(nodeUID), "ip": .string(gatewayIP), "kernel": .string(natKernelPath)])
+        logger.info(
+            "GatewayVM: starting gateway shim-pod",
+            metadata: ["uid": .string(nodeUID), "ip": .string(gatewayIP), "kernel": .string(natKernelPath)])
 
         // Import the gw image into ImageStore from the local OCI Layout.
         // This ensures shim's CreatePod hits store.get() and does not need a network pull.
@@ -238,15 +241,18 @@ public actor GatewayVM: GatewayControl {
             do {
                 let store = try ImageStore(path: URL(fileURLWithPath: imagesDir))
                 let loaded = try await store.load(from: gwOCIURL)
-                logger.info("GatewayVM: gw image loaded from local OCI layout",
-                            metadata: ["ref": .string(loaded.first?.reference ?? "?"), "dir": .string(gwOCIURL.path)])
+                logger.info(
+                    "GatewayVM: gw image loaded from local OCI layout",
+                    metadata: ["ref": .string(loaded.first?.reference ?? "?"), "dir": .string(gwOCIURL.path)])
             } catch {
-                logger.warning("GatewayVM: failed to load gw image from OCI layout, shim will pull",
-                               metadata: ["error": .string(error.localizedDescription)])
+                logger.warning(
+                    "GatewayVM: failed to load gw image from OCI layout, shim will pull",
+                    metadata: ["error": .string(error.localizedDescription)])
             }
         } else {
-            logger.warning("GatewayVM: gw OCI layout not found, shim will pull from registry",
-                           metadata: ["dir": .string(gwOCIURL.path)])
+            logger.warning(
+                "GatewayVM: gw OCI layout not found, shim will pull from registry",
+                metadata: ["dir": .string(gwOCIURL.path)])
         }
 
         // Reserve the .1 IP from the pool before calling startPod.
@@ -264,7 +270,7 @@ public actor GatewayVM: GatewayControl {
                     name: Self.gwContainerID,
                     image: Self.gwImage,
                     command: Self.gwCommand
-                ),
+                )
             ],
             volumes: [],
             cpus: 1,
@@ -298,8 +304,9 @@ public actor GatewayVM: GatewayControl {
             args: ["sh", "-c", "printf '%s' \(shellQuote(ruleset)) | /usr/sbin/nft -f -"]
         )
         if result.exitCode != 0 {
-            logger.error("GatewayVM: nft -f failed",
-                         metadata: ["exit": "\(result.exitCode)", "stderr": .string(result.stderr.prefix(300).description)])
+            logger.error(
+                "GatewayVM: nft -f failed",
+                metadata: ["exit": "\(result.exitCode)", "stderr": .string(result.stderr.prefix(300).description)])
             throw GatewayVMError.execFailed(
                 command: "nft -f -",
                 exitCode: result.exitCode,
@@ -328,8 +335,9 @@ public actor GatewayVM: GatewayControl {
             try data.write(to: URL(fileURLWithPath: hostsPath), options: .atomic)
         } catch {
             // Do not fall back to a direct write when the atomic write fails (avoids a partial-write state).
-            logger.warning("GatewayVM: failed to write CoreDNS hosts file",
-                           metadata: ["error": .string(error.localizedDescription)])
+            logger.warning(
+                "GatewayVM: failed to write CoreDNS hosts file",
+                metadata: ["error": .string(error.localizedDescription)])
             throw error
         }
 
@@ -352,11 +360,12 @@ public actor GatewayVM: GatewayControl {
             return
         }
 
-        let toAdd    = desired.subtracting(appliedVIPs)
+        let toAdd = desired.subtracting(appliedVIPs)
         let toRemove = appliedVIPs.subtracting(desired)
 
-        logger.info("GatewayVM: applying VIP diff",
-                    metadata: ["add": "\(toAdd.count)", "del": "\(toRemove.count)", "nic": .string(Self.gwNICName)])
+        logger.info(
+            "GatewayVM: applying VIP diff",
+            metadata: ["add": "\(toAdd.count)", "del": "\(toRemove.count)", "nic": .string(Self.gwNICName)])
 
         // Remove first to avoid assigning duplicate IPs.
         for vip in toRemove.sorted() {
@@ -368,9 +377,12 @@ public actor GatewayVM: GatewayControl {
             if result.exitCode != 0 {
                 // EADDRNOTAVAIL (address not assigned) is effectively a no-op; log as warning only.
                 // Other errors are thrown to the caller.
-                logger.warning("GatewayVM: ip addr del failed",
-                               metadata: ["vip": .string(vip), "exit": "\(result.exitCode)",
-                                          "stderr": .string(result.stderr.prefix(200).description)])
+                logger.warning(
+                    "GatewayVM: ip addr del failed",
+                    metadata: [
+                        "vip": .string(vip), "exit": "\(result.exitCode)",
+                        "stderr": .string(result.stderr.prefix(200).description),
+                    ])
                 throw GatewayVMError.execFailed(
                     command: "ip addr del \(vip)/32 dev \(Self.gwNICName)",
                     exitCode: result.exitCode,
@@ -387,9 +399,12 @@ public actor GatewayVM: GatewayControl {
                 args: ["ip", "addr", "add", "\(vip)/32", "dev", Self.gwNICName]
             )
             if result.exitCode != 0 {
-                logger.error("GatewayVM: ip addr add failed",
-                             metadata: ["vip": .string(vip), "exit": "\(result.exitCode)",
-                                        "stderr": .string(result.stderr.prefix(200).description)])
+                logger.error(
+                    "GatewayVM: ip addr add failed",
+                    metadata: [
+                        "vip": .string(vip), "exit": "\(result.exitCode)",
+                        "stderr": .string(result.stderr.prefix(200).description),
+                    ])
                 throw GatewayVMError.execFailed(
                     command: "ip addr add \(vip)/32 dev \(Self.gwNICName)",
                     exitCode: result.exitCode,
@@ -400,8 +415,9 @@ public actor GatewayVM: GatewayControl {
 
         // Update internal state for diff computation on the next call.
         appliedVIPs = desired
-        logger.info("GatewayVM: VIPs applied",
-                    metadata: ["active": "\(appliedVIPs.count)", "nic": .string(Self.gwNICName)])
+        logger.info(
+            "GatewayVM: VIPs applied",
+            metadata: ["active": "\(appliedVIPs.count)", "nic": .string(Self.gwNICName)])
     }
 
     // MARK: - Private: initial setup
@@ -424,8 +440,9 @@ public actor GatewayVM: GatewayControl {
             let result = try? await execInGW(socketPath: socketPath, args: ["nft", "list", "ruleset"])
             if result?.exitCode == 0 {
                 toolsReady = true
-                logger.info("GatewayVM: gw container tools ready",
-                            metadata: ["attempt": "\(attempt + 1)"])
+                logger.info(
+                    "GatewayVM: gw container tools ready",
+                    metadata: ["attempt": "\(attempt + 1)"])
                 break
             }
         }

@@ -15,11 +15,11 @@ import NIOCore
 
 /// Channel ID for v5.channel.k8s.io
 public enum K8sChannel: UInt8, Sendable {
-    case stdin       = 0
-    case stdout      = 1
-    case stderr      = 2
-    case error       = 3
-    case resize      = 4
+    case stdin = 0
+    case stdout = 1
+    case stderr = 2
+    case error = 3
+    case resize = 4
     case streamClose = 255
 }
 

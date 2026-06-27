@@ -124,8 +124,9 @@ actor PVCInformer {
                 failures += 1
                 let delay = min(baseDelay * pow(2.0, Double(failures - 1)), maxDelay)
                 let delayInt = Int(delay)
-                logger.warning("PVCInformer error; restarting in \(delayInt)s",
-                               metadata: ["error": .string("\(error)"), "failures": .stringConvertible(failures)])
+                logger.warning(
+                    "PVCInformer error; restarting in \(delayInt)s",
+                    metadata: ["error": .string("\(error)"), "failures": .stringConvertible(failures)])
                 try? await Task.sleep(for: .seconds(delayInt))
             }
         }
@@ -165,10 +166,11 @@ actor PVCInformer {
         logger.debug("PVCInformer: relist")
         let (pvcs, rv) = try await pvcClient.listPVCs()
 
-        let newCache = Dictionary(uniqueKeysWithValues: pvcs.compactMap { pvc -> (String, core.v1.PersistentVolumeClaim)? in
-            guard let uid = pvc.metadata?.uid else { return nil }
-            return (uid, pvc)
-        })
+        let newCache = Dictionary(
+            uniqueKeysWithValues: pvcs.compactMap { pvc -> (String, core.v1.PersistentVolumeClaim)? in
+                guard let uid = pvc.metadata?.uid else { return nil }
+                return (uid, pvc)
+            })
 
         // Objects present before relist but absent after → deleted
         for (uid, old) in cache where newCache[uid] == nil {
@@ -188,8 +190,9 @@ actor PVCInformer {
 
         cache = newCache
         resourceVersion = rv
-        logger.debug("PVCInformer: relist done",
-                     metadata: ["count": .stringConvertible(cache.count), "rv": .string(rv)])
+        logger.debug(
+            "PVCInformer: relist done",
+            metadata: ["count": .stringConvertible(cache.count), "rv": .string(rv)])
     }
 
     /// Watch loop. Throws on 410 Gone or ERROR events to trigger a relist.
@@ -206,8 +209,9 @@ actor PVCInformer {
             case .deleted(let pvc):
                 handleDeleted(pvc)
             case .error(let code):
-                logger.info("PVCInformer: watch ERROR event, forcing relist",
-                            metadata: ["code": .stringConvertible(code)])
+                logger.info(
+                    "PVCInformer: watch ERROR event, forcing relist",
+                    metadata: ["code": .stringConvertible(code)])
                 throw PVCInformerError.watchError
             }
         }

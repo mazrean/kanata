@@ -96,7 +96,7 @@ struct PKIBootstrapperIdempotencyTests {
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
         let apiserverIP = "192.168.210.2"
-        let etcdIP      = "192.168.210.3"
+        let etcdIP = "192.168.210.3"
 
         // First call
         try PKIBootstrapper.ensurePKI(
@@ -144,7 +144,7 @@ struct PKIBootstrapperIdempotencyTests {
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
         let apiserverIP = "192.168.210.2"
-        let etcdIP      = "192.168.210.3"
+        let etcdIP = "192.168.210.3"
 
         try PKIBootstrapper.ensurePKI(
             pkiDir: pkiDir,
@@ -219,7 +219,7 @@ struct PKIBootstrapperCertContentTests {
         if let bcExt = try cert.extensions.basicConstraints {
             switch bcExt {
             case .isCertificateAuthority:
-                break // OK
+                break  // OK
             default:
                 Issue.record("ca.crt basicConstraints is not CA:true")
             }
@@ -356,7 +356,8 @@ struct PKIBootstrapperCertContentTests {
             #expect(dnsNames.contains("kubernetes"), "apiserver.crt SAN does not contain DNS:kubernetes")
             #expect(dnsNames.contains("kubernetes.default"), "apiserver.crt SAN does not contain DNS:kubernetes.default")
             #expect(dnsNames.contains("kubernetes.default.svc"), "apiserver.crt SAN does not contain kubernetes.default.svc")
-            #expect(dnsNames.contains("kubernetes.default.svc.cluster.local"), "apiserver.crt SAN does not contain kubernetes.default.svc.cluster.local")
+            #expect(
+                dnsNames.contains("kubernetes.default.svc.cluster.local"), "apiserver.crt SAN does not contain kubernetes.default.svc.cluster.local")
         } else {
             Issue.record("apiserver.crt has no SAN extension")
         }
@@ -466,7 +467,7 @@ struct PKIBootstrapperCertContentTests {
 
         let caCerts = ["ca.crt", "etcd/ca.crt", "front-proxy-ca.crt"]
         let now = Date()
-        let expectedMinDays: TimeInterval = 3640 * 86400 // 10-day margin below 3650 days
+        let expectedMinDays: TimeInterval = 3640 * 86400  // 10-day margin below 3650 days
 
         for rel in caCerts {
             let cert = try loadCert(pkiDir: pkiDir, rel: rel)

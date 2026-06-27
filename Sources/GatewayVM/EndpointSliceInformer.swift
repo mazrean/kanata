@@ -65,7 +65,7 @@ actor EndpointSliceInformer {
     private let logger: Logger
     private let pollInterval: Duration
 
-    private var cache: [String: RawEndpointSlice] = [:]   // uid → slice
+    private var cache: [String: RawEndpointSlice] = [:]  // uid → slice
 
     private let eventContinuation: AsyncStream<EndpointSliceWatchEvent>.Continuation
 
@@ -99,8 +99,9 @@ actor EndpointSliceInformer {
                 failures += 1
                 let delay = min(baseDelay * pow(2.0, Double(failures - 1)), maxDelay)
                 let delayInt = Int(delay)
-                logger.warning("EndpointSliceInformer error; retrying in \(delayInt)s",
-                               metadata: ["error": .string("\(error)"), "failures": .stringConvertible(failures)])
+                logger.warning(
+                    "EndpointSliceInformer error; retrying in \(delayInt)s",
+                    metadata: ["error": .string("\(error)"), "failures": .stringConvertible(failures)])
                 try? await Task.sleep(for: .seconds(delayInt))
             }
         }
@@ -139,18 +140,21 @@ actor EndpointSliceInformer {
             if let old = oldCache[uid] {
                 if old != new {
                     let epCount = new.endpoints.count
-                    logger.debug("EndpointSliceInformer: modified",
-                                 metadata: ["uid": .string(uid), "endpoints": .stringConvertible(epCount)])
+                    logger.debug(
+                        "EndpointSliceInformer: modified",
+                        metadata: ["uid": .string(uid), "endpoints": .stringConvertible(epCount)])
                     eventContinuation.yield(.modified(new))
                 }
             } else {
-                logger.debug("EndpointSliceInformer: added",
-                             metadata: ["uid": .string(uid)])
+                logger.debug(
+                    "EndpointSliceInformer: added",
+                    metadata: ["uid": .string(uid)])
                 eventContinuation.yield(.added(new))
             }
         }
 
-        logger.debug("EndpointSliceInformer: poll done",
-                     metadata: ["count": .stringConvertible(cache.count)])
+        logger.debug(
+            "EndpointSliceInformer: poll done",
+            metadata: ["count": .stringConvertible(cache.count)])
     }
 }

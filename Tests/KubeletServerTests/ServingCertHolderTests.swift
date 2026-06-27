@@ -38,7 +38,7 @@ struct ServingCertHolderTests {
 
         let (got, _) = holder.currentCertAndKey()
         let derExpected = try cert.toDERBytes()
-        let derGot     = try got.toDERBytes()
+        let derGot = try got.toDERBytes()
         #expect(derExpected == derGot)
     }
 
@@ -52,7 +52,7 @@ struct ServingCertHolderTests {
         holder.update(cert: cert2, key: key2)
 
         let (got, _) = holder.currentCertAndKey()
-        let der2   = try cert2.toDERBytes()
+        let der2 = try cert2.toDERBytes()
         let derGot = try got.toDERBytes()
         #expect(der2 == derGot, "cert2 should be returned after update()")
     }
@@ -69,7 +69,7 @@ struct ServingCertHolderTests {
         let (after, _) = holder.currentCertAndKey()
 
         let derBefore = try before.toDERBytes()
-        let derAfter  = try after.toDERBytes()
+        let derAfter = try after.toDERBytes()
         #expect(derBefore != derAfter, "cert DER should differ before and after update()")
     }
 
@@ -85,7 +85,7 @@ struct ServingCertHolderTests {
         holder.update(cert: cert3, key: key3)
 
         let (got, _) = holder.currentCertAndKey()
-        let der3   = try cert3.toDERBytes()
+        let der3 = try cert3.toDERBytes()
         let derGot = try got.toDERBytes()
         #expect(der3 == derGot, "cert3 — the last one updated — should be returned")
     }

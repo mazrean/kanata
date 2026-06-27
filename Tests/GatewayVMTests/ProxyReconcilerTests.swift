@@ -61,13 +61,16 @@ private func makeService(
         )
     }
     // Set LoadBalancer VIPs in status
-    let status: core.v1.ServiceStatus? = loadBalancerVIPs.isEmpty ? nil : core.v1.ServiceStatus(
-        loadBalancer: core.v1.LoadBalancerStatus(
-            ingress: loadBalancerVIPs.map { ip in
-                core.v1.LoadBalancerIngress(ip: ip)
-            }
+    let status: core.v1.ServiceStatus? =
+        loadBalancerVIPs.isEmpty
+        ? nil
+        : core.v1.ServiceStatus(
+            loadBalancer: core.v1.LoadBalancerStatus(
+                ingress: loadBalancerVIPs.map { ip in
+                    core.v1.LoadBalancerIngress(ip: ip)
+                }
+            )
         )
-    )
     return core.v1.Service(
         metadata: meta.v1.ObjectMeta(
             name: name,
@@ -201,7 +204,7 @@ struct ProxyReconcilerTests {
         #expect(ruleset.contains("ip daddr 10.96.1.2 tcp dport 80 ct state new meta mark 0 dnat to 10.0.0.2:8080"))
         #expect(ruleset.contains("ip daddr 10.96.1.2 tcp dport 80 ct state new meta mark 1 dnat to 10.0.0.3:8080"))
         // mark set line must appear before mark dnat lines (ordering guarantee)
-        let markSetIdx  = ruleset.range(of: "meta mark set numgen inc mod 2").map { ruleset.distance(from: ruleset.startIndex, to: $0.lowerBound) }
+        let markSetIdx = ruleset.range(of: "meta mark set numgen inc mod 2").map { ruleset.distance(from: ruleset.startIndex, to: $0.lowerBound) }
         let mark0DnatIdx = ruleset.range(of: "meta mark 0 dnat").map { ruleset.distance(from: ruleset.startIndex, to: $0.lowerBound) }
         if let setIdx = markSetIdx, let dnatIdx = mark0DnatIdx {
             #expect(setIdx < dnatIdx, "mark set rule must appear before mark dnat rule")
@@ -694,7 +697,7 @@ struct ProxyReconcilerTests {
             name: "kube-dns-slice",
             uid: "slice-uid-dns",
             serviceName: "kube-dns",
-            addresses: [["172.18.0.5"]],   // kind node-side IP
+            addresses: [["172.18.0.5"]],  // kind node-side IP
             ports: [(name: "dns", port: 53, proto: "UDP")]
         )
 
@@ -762,8 +765,8 @@ struct ProxyReconcilerTests {
             uid: "svc-uid-kube-dns-phaseD",
             clusterIP: "10.96.0.10",
             ports: [
-                (name: "dns",     port: 53,   targetPort: 53,   proto: "UDP", nodePort: nil),
-                (name: "dns-tcp", port: 53,   targetPort: 53,   proto: "TCP", nodePort: nil),
+                (name: "dns", port: 53, targetPort: 53, proto: "UDP", nodePort: nil),
+                (name: "dns-tcp", port: 53, targetPort: 53, proto: "TCP", nodePort: nil),
                 (name: "metrics", port: 9153, targetPort: 9153, proto: "TCP", nodePort: nil),
             ]
         )
@@ -789,12 +792,12 @@ struct ProxyReconcilerTests {
     @Test("RawEndpointSlice: can decode JSON with endpoints=null (treated as empty array)")
     func testDecodeEndpointsNull() throws {
         let json = """
-        {
-            "metadata": {"namespace": "default", "uid": "uid-1"},
-            "addressType": "IPv4",
-            "endpoints": null
-        }
-        """.data(using: .utf8)!
+            {
+                "metadata": {"namespace": "default", "uid": "uid-1"},
+                "addressType": "IPv4",
+                "endpoints": null
+            }
+            """.data(using: .utf8)!
         let slice = try JSONDecoder().decode(RawEndpointSlice.self, from: json)
         #expect(slice.endpoints.isEmpty)
         #expect(slice.addressType == "IPv4")
@@ -803,11 +806,11 @@ struct ProxyReconcilerTests {
     @Test("RawEndpointSlice: can decode JSON with endpoints field omitted (treated as empty array)")
     func testDecodeEndpointsMissing() throws {
         let json = """
-        {
-            "metadata": {"namespace": "default", "uid": "uid-2"},
-            "addressType": "IPv4"
-        }
-        """.data(using: .utf8)!
+            {
+                "metadata": {"namespace": "default", "uid": "uid-2"},
+                "addressType": "IPv4"
+            }
+            """.data(using: .utf8)!
         let slice = try JSONDecoder().decode(RawEndpointSlice.self, from: json)
         #expect(slice.endpoints.isEmpty)
     }
@@ -815,15 +818,15 @@ struct ProxyReconcilerTests {
     @Test("RawEndpointSlice: can decode a list containing an endpoint with addresses=null")
     func testDecodeAddressesNull() throws {
         let json = """
-        {
-            "metadata": {"namespace": "default", "uid": "uid-3"},
-            "addressType": "IPv4",
-            "endpoints": [
-                {"addresses": null, "conditions": {"ready": true}},
-                {"addresses": ["10.0.0.5"], "conditions": {"ready": true}}
-            ]
-        }
-        """.data(using: .utf8)!
+            {
+                "metadata": {"namespace": "default", "uid": "uid-3"},
+                "addressType": "IPv4",
+                "endpoints": [
+                    {"addresses": null, "conditions": {"ready": true}},
+                    {"addresses": ["10.0.0.5"], "conditions": {"ready": true}}
+                ]
+            }
+            """.data(using: .utf8)!
         let slice = try JSONDecoder().decode(RawEndpointSlice.self, from: json)
         #expect(slice.endpoints.count == 2)
         // null addresses must become an empty array
@@ -958,7 +961,9 @@ struct ProxyReconcilerTests {
         let nodePortLine = lines.first { $0.contains("dport 30080") }
         if let line = nodePortLine {
             #expect(!line.contains("ip daddr"), "nodePort rule must not contain ip daddr: \(line)")
-            #expect(!line.contains("fib daddr type local"), "fib daddr type local must not be used (node InternalIP is not local to the gateway VM): \(line)")
+            #expect(
+                !line.contains("fib daddr type local"),
+                "fib daddr type local must not be used (node InternalIP is not local to the gateway VM): \(line)")
         }
     }
 
@@ -1071,7 +1076,9 @@ struct ProxyReconcilerTests {
         let nodePortLine = lines.first { $0.contains("dport 31080") }
         if let line = nodePortLine {
             #expect(!line.contains("ip daddr"), "nodePort rule must not contain ip daddr: \(line)")
-            #expect(!line.contains("fib daddr type local"), "fib daddr type local must not be used (node InternalIP is not local to the gateway VM): \(line)")
+            #expect(
+                !line.contains("fib daddr type local"),
+                "fib daddr type local must not be used (node InternalIP is not local to the gateway VM): \(line)")
         }
         // 3. VIP DNAT
         #expect(ruleset.contains("ip daddr 192.168.210.200 tcp dport 80 ct state new dnat to 10.0.0.20:8080"))
@@ -1093,7 +1100,7 @@ struct ProxyReconcilerTests {
             clusterIP: "10.96.3.2",
             ports: [(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: 31082)],
             type: "LoadBalancer"
-            // loadBalancerVIPs: [] is the default → no VIP set in status
+                // loadBalancerVIPs: [] is the default → no VIP set in status
         )
         let slice = makeEndpointSlice(
             name: "lb-svc-slice",
@@ -1194,7 +1201,9 @@ struct ProxyReconcilerTests {
         let nodePortLine = lines.first { $0.contains("dport 30999") }
         #expect(nodePortLine != nil, "nodePort rule must exist")
         if let line = nodePortLine {
-            #expect(!line.contains("fib daddr type local"), "fib daddr type local must not be used (node InternalIP is not local to the gateway VM): \(line)")
+            #expect(
+                !line.contains("fib daddr type local"),
+                "fib daddr type local must not be used (node InternalIP is not local to the gateway VM): \(line)")
             #expect(!line.contains("ip daddr"), "must not be fixed to a specific IP (same rule applies across all gateways): \(line)")
             #expect(line.contains("ct state new"), "ct state new must be present: \(line)")
         }
@@ -1338,7 +1347,7 @@ struct ProxyReconcilerTests {
                 nodePort: nil,
                 port: 80,
                 protocol: "TCP",
-                targetPort: IntOrString(stringLiteral: "http")   // named targetPort
+                targetPort: IntOrString(stringLiteral: "http")  // named targetPort
             )
         ]
         let svc = core.v1.Service(
@@ -1363,7 +1372,7 @@ struct ProxyReconcilerTests {
             ),
             addressType: "IPv4",
             endpoints: [RawEndpoint(addresses: ["10.0.3.1"], conditions: RawEndpointConditions(ready: true))],
-            ports: nil   // no ports → resolveTargetPort returns nil
+            ports: nil  // no ports → resolveTargetPort returns nil
         )
 
         let ruleset = await reconciler.buildNftRuleset(
@@ -1408,7 +1417,7 @@ struct ProxyReconcilerTests {
                         nodePort: nil,
                         port: 80,
                         protocol: "TCP",
-                        targetPort: IntOrString(stringLiteral: "http")   // named targetPort
+                        targetPort: IntOrString(stringLiteral: "http")  // named targetPort
                     )
                 ],
                 type: "ClusterIP"
@@ -1430,12 +1439,14 @@ struct ProxyReconcilerTests {
         )
 
         // DNAT must target the resolved container port 8080, matched on the Service port 80.
-        #expect(ruleset.contains("ip daddr 10.96.7.1 tcp dport 80 ct state new dnat to 10.0.4.1:8080"),
-                "named targetPort must resolve to the EndpointSlice port (8080), not the Service port (80)")
+        #expect(
+            ruleset.contains("ip daddr 10.96.7.1 tcp dport 80 ct state new dnat to 10.0.4.1:8080"),
+            "named targetPort must resolve to the EndpointSlice port (8080), not the Service port (80)")
         // The Service port 80 must not leak in as the DNAT target.
         // (":80" is checked with a trailing boundary so it does not match ":8080".)
-        #expect(!ruleset.contains("dnat to 10.0.4.1:80\n") && !ruleset.hasSuffix("dnat to 10.0.4.1:80"),
-                "Service port 80 must not be used as the DNAT target")
+        #expect(
+            !ruleset.contains("dnat to 10.0.4.1:80\n") && !ruleset.hasSuffix("dnat to 10.0.4.1:80"),
+            "Service port 80 must not be used as the DNAT target")
     }
 
     @Test("buildNftRuleset: unnamed single port (svc name nil + slice name nil) → matches resolved port")
@@ -1462,11 +1473,11 @@ struct ProxyReconcilerTests {
                 clusterIP: "10.96.8.1",
                 ports: [
                     core.v1.ServicePort(
-                        name: nil,                                       // unnamed
+                        name: nil,  // unnamed
                         nodePort: nil,
                         port: 80,
                         protocol: "TCP",
-                        targetPort: IntOrString(stringLiteral: "http")   // named → must resolve via slice
+                        targetPort: IntOrString(stringLiteral: "http")  // named → must resolve via slice
                     )
                 ],
                 type: "ClusterIP"
@@ -1487,7 +1498,8 @@ struct ProxyReconcilerTests {
             endpointSlices: ["slice-uid-unnamed1": slice]
         )
 
-        #expect(ruleset.contains("ip daddr 10.96.8.1 tcp dport 80 ct state new dnat to 10.0.5.1:8080"),
-                "unnamed port must match by protocol and resolve to the slice port (8080)")
+        #expect(
+            ruleset.contains("ip daddr 10.96.8.1 tcp dport 80 ct state new dnat to 10.0.5.1:8080"),
+            "unnamed port must match by protocol and resolve to the slice port (8080)")
     }
 }

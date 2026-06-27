@@ -47,8 +47,10 @@ enum LifecycleHook: Sendable {
     /// containerPorts is the container's declared ports, used to resolve named ports and to
     /// derive the fallback port (first declared port, else 80). `logger`, when provided, warns
     /// on an unresolvable named port before falling back.
-    static func from(_ h: core.v1.LifecycleHandler, podIP: String,
-                     containerPorts: [core.v1.ContainerPort]?, logger: Logger? = nil) -> LifecycleHook? {
+    static func from(
+        _ h: core.v1.LifecycleHandler, podIP: String,
+        containerPorts: [core.v1.ContainerPort]?, logger: Logger? = nil
+    ) -> LifecycleHook? {
         if let exec = h.exec {
             let cmd = exec.command ?? []
             guard !cmd.isEmpty else { return nil }
@@ -75,14 +77,17 @@ enum LifecycleHook: Sendable {
 
     /// Resolves a hook port via NamedPortResolver, falling back to the first declared
     /// containerPort (else 80) when a named port cannot be matched. Warns on an unresolved name.
-    private static func resolvePort(_ port: IntOrString, containerPorts: [core.v1.ContainerPort]?,
-                                    kind: String, logger: Logger?) -> Int {
+    private static func resolvePort(
+        _ port: IntOrString, containerPorts: [core.v1.ContainerPort]?,
+        kind: String, logger: Logger?
+    ) -> Int {
         if let resolved = NamedPortResolver.resolve(port, containerPorts: containerPorts) {
             return resolved
         }
         let fallback = containerPorts?.first.map { Int($0.containerPort) } ?? 80
-        logger?.warning("lifecycle: unresolved named port, falling back",
-                        metadata: ["kind": .string(kind), "fallbackPort": .stringConvertible(fallback)])
+        logger?.warning(
+            "lifecycle: unresolved named port, falling back",
+            metadata: ["kind": .string(kind), "fallbackPort": .stringConvertible(fallback)])
         return fallback
     }
 }
@@ -96,11 +101,6 @@ struct LifecycleRunner: Sendable {
     let execRunner: any ExecRunner
     let logger: Logger
 
-    init(execRunner: any ExecRunner, logger: Logger) {
-        self.execRunner = execRunner
-        self.logger = logger
-    }
-
     // MARK: - postStart
 
     /// Runs each container's postStart hook sequentially, awaited (blocking).
@@ -112,27 +112,35 @@ struct LifecycleRunner: Sendable {
     {
         for container in pod.spec?.containers ?? [] {
             guard let handler = container.lifecycle?.postStart else { continue }
-            guard let hook = LifecycleHook.from(handler, podIP: podIP,
-                                                containerPorts: container.ports, logger: logger) else {
-                logger.debug("lifecycle: postStart handler unrecognized or empty, skipping",
-                             metadata: ["pod": .string(podUID), "container": .string(container.name)])
+            guard
+                let hook = LifecycleHook.from(
+                    handler, podIP: podIP,
+                    containerPorts: container.ports, logger: logger)
+            else {
+                logger.debug(
+                    "lifecycle: postStart handler unrecognized or empty, skipping",
+                    metadata: ["pod": .string(podUID), "container": .string(container.name)])
                 continue
             }
 
-            logger.debug("lifecycle: running postStart hook",
-                         metadata: ["pod": .string(podUID), "container": .string(container.name)])
+            logger.debug(
+                "lifecycle: running postStart hook",
+                metadata: ["pod": .string(podUID), "container": .string(container.name)])
 
-            let ok = await executeHook(hook, podUID: podUID, containerName: container.name,
-                                       timeout: .seconds(120))
+            let ok = await executeHook(
+                hook, podUID: podUID, containerName: container.name,
+                timeout: .seconds(120))
             if !ok {
                 let msg = "hook execution failed or timed out (120s ceiling)"
-                logger.warning("lifecycle: postStart failed",
-                               metadata: ["pod": .string(podUID), "container": .string(container.name)])
+                logger.warning(
+                    "lifecycle: postStart failed",
+                    metadata: ["pod": .string(podUID), "container": .string(container.name)])
                 return (container: container.name, message: msg)
             }
 
-            logger.debug("lifecycle: postStart hook succeeded",
-                         metadata: ["pod": .string(podUID), "container": .string(container.name)])
+            logger.debug(
+                "lifecycle: postStart hook succeeded",
+                metadata: ["pod": .string(podUID), "container": .string(container.name)])
         }
         return nil
     }
@@ -157,10 +165,14 @@ struct LifecycleRunner: Sendable {
         var toRun: [ContainerHook] = []
         for container in pod.spec?.containers ?? [] {
             guard let handler = container.lifecycle?.preStop else { continue }
-            guard let hook = LifecycleHook.from(handler, podIP: podIP,
-                                                containerPorts: container.ports, logger: logger) else {
-                logger.debug("lifecycle: preStop handler unrecognized or empty, skipping",
-                             metadata: ["pod": .string(podUID), "container": .string(container.name)])
+            guard
+                let hook = LifecycleHook.from(
+                    handler, podIP: podIP,
+                    containerPorts: container.ports, logger: logger)
+            else {
+                logger.debug(
+                    "lifecycle: preStop handler unrecognized or empty, skipping",
+                    metadata: ["pod": .string(podUID), "container": .string(container.name)])
                 continue
             }
             toRun.append(ContainerHook(name: container.name, hook: hook))
@@ -185,8 +197,9 @@ struct LifecycleRunner: Sendable {
                     hookTimeout = budget + .seconds(2)
                 }
                 group.addTask {
-                    let ok = await self.executeHook(hook, podUID: podUID, containerName: cName,
-                                                    timeout: hookTimeout)
+                    let ok = await self.executeHook(
+                        hook, podUID: podUID, containerName: cName,
+                        timeout: hookTimeout)
                     if !ok {
                         return (container: cName, message: "hook execution failed or timed out")
                     }
@@ -233,8 +246,9 @@ struct LifecycleRunner: Sendable {
             return true
 
         case .exec(let command):
-            return await executeExecHook(command: command, podUID: podUID, containerName: containerName,
-                                         timeout: timeout)
+            return await executeExecHook(
+                command: command, podUID: podUID, containerName: containerName,
+                timeout: timeout)
 
         case .httpGet(let host, let port, let path, let scheme, let headers):
             // Derive a whole-second timeout for the kanata-probe binary.
@@ -247,11 +261,13 @@ struct LifecycleRunner: Sendable {
             } else {
                 timeoutSeconds = 1
             }
-            let command = ProbeRunner.httpGetProbeCommand(host: host, port: port, path: path,
-                                                          scheme: scheme, headers: headers,
-                                                          timeoutSeconds: timeoutSeconds)
-            return await executeExecHook(command: command, podUID: podUID, containerName: containerName,
-                                         timeout: timeout)
+            let command = ProbeRunner.httpGetProbeCommand(
+                host: host, port: port, path: path,
+                scheme: scheme, headers: headers,
+                timeoutSeconds: timeoutSeconds)
+            return await executeExecHook(
+                command: command, podUID: podUID, containerName: containerName,
+                timeout: timeout)
 
         case .tcpSocket(let host, let port):
             let timeoutSeconds: Int
@@ -260,10 +276,12 @@ struct LifecycleRunner: Sendable {
             } else {
                 timeoutSeconds = 1
             }
-            let command = ProbeRunner.tcpSocketProbeCommand(host: host, port: port,
-                                                            timeoutSeconds: timeoutSeconds)
-            return await executeExecHook(command: command, podUID: podUID, containerName: containerName,
-                                         timeout: timeout)
+            let command = ProbeRunner.tcpSocketProbeCommand(
+                host: host, port: port,
+                timeoutSeconds: timeoutSeconds)
+            return await executeExecHook(
+                command: command, podUID: podUID, containerName: containerName,
+                timeout: timeout)
         }
     }
 
@@ -271,9 +289,10 @@ struct LifecycleRunner: Sendable {
 
     /// Starts an exec session and waits for exit code 0, bounded by `timeout`.
     /// Guarantees session.cancel() on all exit paths (success, failure, timeout).
-    private func executeExecHook(command: [String], podUID: String, containerName: String,
-                                  timeout: Duration?) async -> Bool
-    {
+    private func executeExecHook(
+        command: [String], podUID: String, containerName: String,
+        timeout: Duration?
+    ) async -> Bool {
         let params = ExecParams(
             containerName: containerName,
             command: command,
@@ -287,14 +306,18 @@ struct LifecycleRunner: Sendable {
         do {
             sessionOrNil = try await execRunner.startExec(podUID: podUID, params: params)
         } catch {
-            logger.debug("lifecycle exec: startExec error",
-                         metadata: ["pod": .string(podUID), "container": .string(containerName),
-                                    "error": .string("\(error)")])
+            logger.debug(
+                "lifecycle exec: startExec error",
+                metadata: [
+                    "pod": .string(podUID), "container": .string(containerName),
+                    "error": .string("\(error)"),
+                ])
             return false
         }
         guard let session = sessionOrNil else {
-            logger.debug("lifecycle exec: no session (shim not found)",
-                         metadata: ["pod": .string(podUID), "container": .string(containerName)])
+            logger.debug(
+                "lifecycle exec: no session (shim not found)",
+                metadata: ["pod": .string(podUID), "container": .string(containerName)])
             return false
         }
 

@@ -224,10 +224,11 @@ struct NodeControllerTests {
         let rawRestClient = FakeRawRestClient()
         // renewLease follows GET (FakeLeaseClient) → PUT (FakeRawRestClient).
         // Pre-inject a Lease so that GET succeeds.
-        leaseClient.injectLease(coordination.v1.Lease(
-            metadata: .init(name: "kanata-test", namespace: "kube-node-lease", resourceVersion: "1"),
-            spec: .init(acquireTime: Date(), holderIdentity: "kanata-test", leaseDurationSeconds: 40, renewTime: Date())
-        ))
+        leaseClient.injectLease(
+            coordination.v1.Lease(
+                metadata: .init(name: "kanata-test", namespace: "kube-node-lease", resourceVersion: "1"),
+                spec: .init(acquireTime: Date(), holderIdentity: "kanata-test", leaseDurationSeconds: 40, renewTime: Date())
+            ))
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
         let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
 
@@ -243,10 +244,11 @@ struct NodeControllerTests {
         let rawRestClient = FakeRawRestClient()
         // Make all Lease PUT calls return 409
         rawRestClient.leasePutStatusCode = 409
-        leaseClient.injectLease(coordination.v1.Lease(
-            metadata: .init(name: "kanata-test", namespace: "kube-node-lease", resourceVersion: "1"),
-            spec: .init(acquireTime: Date(), holderIdentity: "kanata-test", leaseDurationSeconds: 40, renewTime: Date())
-        ))
+        leaseClient.injectLease(
+            coordination.v1.Lease(
+                metadata: .init(name: "kanata-test", namespace: "kube-node-lease", resourceVersion: "1"),
+                spec: .init(acquireTime: Date(), holderIdentity: "kanata-test", leaseDurationSeconds: 40, renewTime: Date())
+            ))
         _ = try await nodeClient.createNode(core.v1.Node(metadata: .init(name: "kanata-test")))
         let controller = makeController(nodeClient: nodeClient, leaseClient: leaseClient, rawRestClient: rawRestClient)
 
@@ -286,8 +288,9 @@ struct NodeControllerTests {
             let found = conditions.first { ($0["type"] as? String) == req.type }
             #expect(found != nil, "conditions must contain \(req.type)")
             if let c = found {
-                #expect((c["status"] as? String) == req.status,
-                        "\(req.type).status == \(req.status)")
+                #expect(
+                    (c["status"] as? String) == req.status,
+                    "\(req.type).status == \(req.status)")
                 #expect(c["reason"] != nil, "\(req.type).reason must be present")
                 #expect(c["message"] != nil, "\(req.type).message must be present")
             }
@@ -300,8 +303,9 @@ struct NodeControllerTests {
         let status2 = try #require(json2["status"] as? [String: Any])
         let conditions2 = try #require(status2["conditions"] as? [[String: Any]])
         let readyCond = conditions2.first { ($0["type"] as? String) == "Ready" }
-        #expect((readyCond?["status"] as? String) == "False",
-                "Ready.status must be False on shutdown")
+        #expect(
+            (readyCond?["status"] as? String) == "False",
+            "Ready.status must be False on shutdown")
     }
 
     @Test("NodeStatus PUT body contains capacity/allocatable/addresses/nodeInfo")
@@ -333,9 +337,9 @@ struct NodeControllerTests {
         // addresses
         let addresses = try #require(status["addresses"] as? [[String: Any]])
         let hasInternalIP = addresses.contains { ($0["type"] as? String) == "InternalIP" }
-        let hasHostname  = addresses.contains { ($0["type"] as? String) == "Hostname" }
+        let hasHostname = addresses.contains { ($0["type"] as? String) == "Hostname" }
         #expect(hasInternalIP, "addresses must contain InternalIP")
-        #expect(hasHostname,   "addresses must contain Hostname")
+        #expect(hasHostname, "addresses must contain Hostname")
 
         // nodeInfo
         let nodeInfo = try #require(status["nodeInfo"] as? [String: Any])
@@ -430,8 +434,9 @@ struct NodeControllerTests {
         let metadata = try #require(json["metadata"] as? [String: Any])
         let labels = try #require(metadata["labels"] as? [String: String])
 
-        #expect(labels["node-role.kubernetes.io/control-plane"] == "",
-                "control-plane label must be present in NodeStatus PUT body")
+        #expect(
+            labels["node-role.kubernetes.io/control-plane"] == "",
+            "control-plane label must be present in NodeStatus PUT body")
     }
 
     @Test("When isControlPlane=false, Node create POST body does not contain the control-plane label (worker)")
@@ -449,8 +454,9 @@ struct NodeControllerTests {
         let metadata = try #require(json["metadata"] as? [String: Any])
         let labels = try #require(metadata["labels"] as? [String: String])
 
-        #expect(labels["node-role.kubernetes.io/control-plane"] == nil,
-                "worker node must not carry the control-plane label")
+        #expect(
+            labels["node-role.kubernetes.io/control-plane"] == nil,
+            "worker node must not carry the control-plane label")
     }
 
     // MARK: control-plane taint (kind-compatible conditional application)
@@ -496,8 +502,9 @@ struct NodeControllerTests {
         #expect(taints.isEmpty, "no taint must be applied (regular pods should schedule directly)")
         // Regression guard against the old unconditional virtual-kubelet.io/provider:NoSchedule
         let keys = Set(taints.compactMap { $0["key"] as? String })
-        #expect(!keys.contains("virtual-kubelet.io/provider"),
-                "old provider taint must not be reinstated")
+        #expect(
+            !keys.contains("virtual-kubelet.io/provider"),
+            "old provider taint must not be reinstated")
     }
 
     // MARK: declaredFeatures regression guard
@@ -598,16 +605,18 @@ struct NodeControllerTests {
         let cpJSON = try #require(JSONSerialization.jsonObject(with: cpBody) as? [String: Any])
         let cpMeta = try #require(cpJSON["metadata"] as? [String: Any])
         let cpLabels = cpMeta["labels"] as? [String: String] ?? [:]
-        #expect(cpLabels["node-role.kubernetes.io/control-plane"] == "",
-                "CP node must carry the control-plane label")
+        #expect(
+            cpLabels["node-role.kubernetes.io/control-plane"] == "",
+            "CP node must carry the control-plane label")
 
         // worker: must not have control-plane label
         let workerBody = try #require(workerRawClient.lastNodeStatusPutBody)
         let workerJSON = try #require(JSONSerialization.jsonObject(with: workerBody) as? [String: Any])
         let workerMeta = try #require(workerJSON["metadata"] as? [String: Any])
         let workerLabels = workerMeta["labels"] as? [String: String] ?? [:]
-        #expect(workerLabels["node-role.kubernetes.io/control-plane"] == nil,
-                "worker node must not carry the control-plane label")
+        #expect(
+            workerLabels["node-role.kubernetes.io/control-plane"] == nil,
+            "worker node must not carry the control-plane label")
     }
 
     @Test("NodeStatus PUT body always contains declaredFeatures")
@@ -625,8 +634,9 @@ struct NodeControllerTests {
         let json1 = try JSONSerialization.jsonObject(with: body1) as? [String: Any]
         let status1 = json1?["status"] as? [String: Any]
         let features1 = status1?["declaredFeatures"] as? [String]
-        #expect(features1 == ["ExtendWebSocketsToKubelet"],
-                "declaredFeatures must be present on the 1st updateNodeStatus call")
+        #expect(
+            features1 == ["ExtendWebSocketsToKubelet"],
+            "declaredFeatures must be present on the 1st updateNodeStatus call")
 
         // Second call: must still be present after an additional PUT (equivalent to M2 heartbeat)
         try await controller.updateNodeStatus()
@@ -634,8 +644,9 @@ struct NodeControllerTests {
         let json2 = try JSONSerialization.jsonObject(with: body2) as? [String: Any]
         let status2 = json2?["status"] as? [String: Any]
         let features2 = status2?["declaredFeatures"] as? [String]
-        #expect(features2 == ["ExtendWebSocketsToKubelet"],
-                "declaredFeatures must not disappear on the 2nd updateNodeStatus call")
+        #expect(
+            features2 == ["ExtendWebSocketsToKubelet"],
+            "declaredFeatures must not disappear on the 2nd updateNodeStatus call")
 
         // Must also be present on shutdown (ready=false)
         try await controller.updateNodeStatus(ready: false)
@@ -643,7 +654,8 @@ struct NodeControllerTests {
         let json3 = try JSONSerialization.jsonObject(with: body3) as? [String: Any]
         let status3 = json3?["status"] as? [String: Any]
         let features3 = status3?["declaredFeatures"] as? [String]
-        #expect(features3 == ["ExtendWebSocketsToKubelet"],
-                "declaredFeatures must be present even in a NotReady PUT")
+        #expect(
+            features3 == ["ExtendWebSocketsToKubelet"],
+            "declaredFeatures must be present even in a NotReady PUT")
     }
 }

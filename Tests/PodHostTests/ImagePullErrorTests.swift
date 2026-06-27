@@ -1,8 +1,8 @@
+import ContainerizationError
 // Tests for the isImagePullFailure(_:) predicate in PodShimService.
 // Verifies that HTTP 4xx from a registry and ContainerizationError(.notFound)
 // are recognised as image-pull failures, while other errors are not.
 import ContainerizationOCI
-import ContainerizationError
 import NIOHTTP1
 import Testing
 

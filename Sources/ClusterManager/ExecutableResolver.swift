@@ -16,9 +16,9 @@ public enum ExecutableResolverError: Error, CustomStringConvertible {
         switch self {
         case .notFound(let argv0):
             return """
-            kanata binary not found (argv0="\(argv0)"). \
-            Verify that kanata is included in PATH.
-            """
+                kanata binary not found (argv0="\(argv0)"). \
+                Verify that kanata is included in PATH.
+                """
         }
     }
 }

@@ -12,47 +12,50 @@ struct ClusterIPRouteArgsTests {
     @Test("typical service CIDR and gateway IP produce correct argv")
     func testTypicalArgs() {
         let result = clusterIPRouteArgs(serviceCIDR: "10.96.0.0/12", gatewayIP: "192.168.200.5")
-        #expect(result == [
-            "/run/kanata/bin/kanata-probe",
-            "route",
-            "replace",
-            "10.96.0.0/12",
-            "via",
-            "192.168.200.5",
-            "dev",
-            "eth0",
-        ])
+        #expect(
+            result == [
+                "/run/kanata/bin/kanata-probe",
+                "route",
+                "replace",
+                "10.96.0.0/12",
+                "via",
+                "192.168.200.5",
+                "dev",
+                "eth0",
+            ])
     }
 
     @Test("alternate CIDR /16 and different gateway IP")
     func testAlternateCIDR16() {
         let result = clusterIPRouteArgs(serviceCIDR: "10.0.0.0/16", gatewayIP: "192.168.100.5")
-        #expect(result == [
-            "/run/kanata/bin/kanata-probe",
-            "route",
-            "replace",
-            "10.0.0.0/16",
-            "via",
-            "192.168.100.5",
-            "dev",
-            "eth0",
-        ])
+        #expect(
+            result == [
+                "/run/kanata/bin/kanata-probe",
+                "route",
+                "replace",
+                "10.0.0.0/16",
+                "via",
+                "192.168.100.5",
+                "dev",
+                "eth0",
+            ])
     }
 
     @Test("IPv6 service CIDR and IPv6 gateway IP")
     func testIPv6Args() {
         let result = clusterIPRouteArgs(
             serviceCIDR: "fd00::/108", gatewayIP: "fd12:3456:789a::5")
-        #expect(result == [
-            "/run/kanata/bin/kanata-probe",
-            "route",
-            "replace",
-            "fd00::/108",
-            "via",
-            "fd12:3456:789a::5",
-            "dev",
-            "eth0",
-        ])
+        #expect(
+            result == [
+                "/run/kanata/bin/kanata-probe",
+                "route",
+                "replace",
+                "fd00::/108",
+                "via",
+                "fd12:3456:789a::5",
+                "dev",
+                "eth0",
+            ])
     }
 
     @Test("probe path is always the first element")

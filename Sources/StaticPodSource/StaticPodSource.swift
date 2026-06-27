@@ -118,8 +118,9 @@ public actor StaticPodSource: StaticPodEventSource {
     /// Performs a full scan of existing manifests at startup, then receives incremental
     /// changes via DispatchSource + polling.
     public func run() async {
-        logger.info("StaticPodSource: starting",
-                    metadata: ["dir": .string(manifestDir)])
+        logger.info(
+            "StaticPodSource: starting",
+            metadata: ["dir": .string(manifestDir)])
 
         // Create the manifest directory if it does not exist.
         try? FileManager.default.createDirectory(
@@ -146,8 +147,9 @@ public actor StaticPodSource: StaticPodEventSource {
             src.resume()
             dispatchSource = src
         } else {
-            logger.warning("StaticPodSource: could not open manifest dir for FSEvents, using polling only",
-                           metadata: ["dir": .string(manifestDir)])
+            logger.warning(
+                "StaticPodSource: could not open manifest dir for FSEvents, using polling only",
+                metadata: ["dir": .string(manifestDir)])
         }
 
         defer {
@@ -193,8 +195,9 @@ public actor StaticPodSource: StaticPodEventSource {
     private func scan() async {
         let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(atPath: manifestDir) else {
-            logger.warning("StaticPodSource: cannot list manifest dir",
-                           metadata: ["dir": .string(manifestDir)])
+            logger.warning(
+                "StaticPodSource: cannot list manifest dir",
+                metadata: ["dir": .string(manifestDir)])
             return
         }
 
@@ -210,14 +213,16 @@ public actor StaticPodSource: StaticPodEventSource {
 
             // Read and parse the manifest.
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)) else {
-                logger.warning("StaticPodSource: cannot read manifest",
-                               metadata: ["path": .string(fullPath)])
+                logger.warning(
+                    "StaticPodSource: cannot read manifest",
+                    metadata: ["path": .string(fullPath)])
                 continue
             }
 
             guard var pod = StaticPodManifestParser.parse(data, logger: logger) else {
-                logger.warning("StaticPodSource: manifest parse failed",
-                               metadata: ["path": .string(fullPath)])
+                logger.warning(
+                    "StaticPodSource: manifest parse failed",
+                    metadata: ["path": .string(fullPath)])
                 continue
             }
 
@@ -243,10 +248,13 @@ public actor StaticPodSource: StaticPodEventSource {
             let existing = knownManifests[uid]
             if existing == nil || existing?.modDate != modDate {
                 knownManifests[uid] = (path: fullPath, modDate: modDate)
-                logger.info("StaticPodSource: upserted",
-                            metadata: ["uid": .string(uid),
-                                       "name": .string(pod.metadata?.name ?? ""),
-                                       "path": .string(fullPath)])
+                logger.info(
+                    "StaticPodSource: upserted",
+                    metadata: [
+                        "uid": .string(uid),
+                        "name": .string(pod.metadata?.name ?? ""),
+                        "path": .string(fullPath),
+                    ])
                 _continuation.yield(.upserted(pod))
 
                 // Register/update the mirror pod on a best-effort basis.
@@ -257,8 +265,9 @@ public actor StaticPodSource: StaticPodEventSource {
         // Detect deleted manifests.
         for (uid, entry) in knownManifests where !scannedUIDs.contains(uid) {
             knownManifests.removeValue(forKey: uid)
-            logger.info("StaticPodSource: removed",
-                        metadata: ["uid": .string(uid), "path": .string(entry.path)])
+            logger.info(
+                "StaticPodSource: removed",
+                metadata: ["uid": .string(uid), "path": .string(entry.path)])
             _continuation.yield(.removed(uid: uid))
 
             // Delete the mirror pod on a best-effort basis.
@@ -270,7 +279,8 @@ public actor StaticPodSource: StaticPodEventSource {
 
     private func upsertMirrorPod(pod: core.v1.Pod, uid: String, hash: String) async {
         guard let client = mirrorClient,
-              let name = pod.metadata?.name else { return }
+            let name = pod.metadata?.name
+        else { return }
 
         let mirrorName = Self.mirrorPodName(staticPodName: name, nodeName: nodeName)
 
@@ -280,9 +290,12 @@ public actor StaticPodSource: StaticPodEventSource {
             do {
                 try await client.deletePod(namespace: mirrorNamespace, name: existingName)
             } catch {
-                logger.warning("StaticPodSource: mirror pod delete failed (ignored)",
-                               metadata: ["name": .string(existingName),
-                                          "error": .string("\(error)")])
+                logger.warning(
+                    "StaticPodSource: mirror pod delete failed (ignored)",
+                    metadata: [
+                        "name": .string(existingName),
+                        "error": .string("\(error)"),
+                    ])
             }
         }
 
@@ -300,28 +313,37 @@ public actor StaticPodSource: StaticPodEventSource {
         do {
             let created = try await client.createPod(namespace: mirrorNamespace, mirrorPod)
             mirrorPodNames[uid] = created.metadata?.name ?? mirrorName
-            logger.info("StaticPodSource: mirror pod created",
-                        metadata: ["name": .string(mirrorName)])
+            logger.info(
+                "StaticPodSource: mirror pod created",
+                metadata: ["name": .string(mirrorName)])
         } catch {
-            logger.warning("StaticPodSource: mirror pod create failed (best-effort, ignored)",
-                           metadata: ["name": .string(mirrorName),
-                                      "error": .string("\(error)")])
+            logger.warning(
+                "StaticPodSource: mirror pod create failed (best-effort, ignored)",
+                metadata: [
+                    "name": .string(mirrorName),
+                    "error": .string("\(error)"),
+                ])
         }
     }
 
     private func deleteMirrorPod(uid: String) async {
         guard let client = mirrorClient,
-              let mirrorName = mirrorPodNames[uid] else { return }
+            let mirrorName = mirrorPodNames[uid]
+        else { return }
         mirrorPodNames.removeValue(forKey: uid)
 
         do {
             try await client.deletePod(namespace: mirrorNamespace, name: mirrorName)
-            logger.info("StaticPodSource: mirror pod deleted",
-                        metadata: ["name": .string(mirrorName)])
+            logger.info(
+                "StaticPodSource: mirror pod deleted",
+                metadata: ["name": .string(mirrorName)])
         } catch {
-            logger.warning("StaticPodSource: mirror pod delete failed (best-effort, ignored)",
-                           metadata: ["name": .string(mirrorName),
-                                      "error": .string("\(error)")])
+            logger.warning(
+                "StaticPodSource: mirror pod delete failed (best-effort, ignored)",
+                metadata: [
+                    "name": .string(mirrorName),
+                    "error": .string("\(error)"),
+                ])
         }
     }
 
@@ -346,7 +368,7 @@ public actor StaticPodSource: StaticPodEventSource {
         bytes[8] = (bytes[8] & 0x3F) | 0x80  // variant = RFC 4122
         let hex = bytes.map { String(format: "%02x", $0) }.joined()
         // Format as 8-4-4-4-12 UUID.
-        let i8  = hex.index(hex.startIndex, offsetBy: 8)
+        let i8 = hex.index(hex.startIndex, offsetBy: 8)
         let i12 = hex.index(hex.startIndex, offsetBy: 12)
         let i16 = hex.index(hex.startIndex, offsetBy: 16)
         let i20 = hex.index(hex.startIndex, offsetBy: 20)
@@ -405,8 +427,9 @@ public struct StaticPodManifestParser {
             return pod
         }
         if let preview = String(data: data.prefix(200), encoding: .utf8) {
-            logger.warning("StaticPodManifestParser: failed to parse manifest",
-                           metadata: ["preview": .string(preview)])
+            logger.warning(
+                "StaticPodManifestParser: failed to parse manifest",
+                metadata: ["preview": .string(preview)])
         }
         return nil
     }

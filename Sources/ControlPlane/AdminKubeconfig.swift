@@ -53,13 +53,13 @@ public enum AdminKubeconfig {
         logger: Logger
     ) throws -> String {
         // Base64-encode the certificate files (no line breaks)
-        let caCrtPath      = (pkiDir as NSString).appendingPathComponent("ca.crt")
-        let adminCrtPath   = (pkiDir as NSString).appendingPathComponent("admin.crt")
-        let adminKeyPath   = (pkiDir as NSString).appendingPathComponent("admin.key")
+        let caCrtPath = (pkiDir as NSString).appendingPathComponent("ca.crt")
+        let adminCrtPath = (pkiDir as NSString).appendingPathComponent("admin.crt")
+        let adminKeyPath = (pkiDir as NSString).appendingPathComponent("admin.key")
 
-        let caCrtB64      = try base64Contents(of: caCrtPath)
-        let adminCrtB64   = try base64Contents(of: adminCrtPath)
-        let adminKeyB64   = try base64Contents(of: adminKeyPath)
+        let caCrtB64 = try base64Contents(of: caCrtPath)
+        let adminCrtB64 = try base64Contents(of: adminCrtPath)
+        let adminKeyB64 = try base64Contents(of: adminKeyPath)
 
         // The admin kubeconfig always connects through the host-side proxy (policy Z).
         // 127.0.0.1 is already included in the apiserver cert's SAN (PKIBootstrapper.swift:66).
@@ -170,13 +170,13 @@ public enum AdminKubeconfig {
             return outPath
         }
 
-        let caCrtPath  = (pkiDir as NSString).appendingPathComponent("ca.crt")
-        let certPath   = (pkiDir as NSString).appendingPathComponent("\(certName).crt")
-        let keyPath    = (pkiDir as NSString).appendingPathComponent("\(certName).key")
+        let caCrtPath = (pkiDir as NSString).appendingPathComponent("ca.crt")
+        let certPath = (pkiDir as NSString).appendingPathComponent("\(certName).crt")
+        let keyPath = (pkiDir as NSString).appendingPathComponent("\(certName).key")
 
-        let caCrtB64  = try base64Contents(of: caCrtPath)
-        let certB64   = try base64Contents(of: certPath)
-        let keyB64    = try base64Contents(of: keyPath)
+        let caCrtB64 = try base64Contents(of: caCrtPath)
+        let certB64 = try base64Contents(of: certPath)
+        let keyB64 = try base64Contents(of: keyPath)
 
         // controller-manager/scheduler connect directly to apiserver inside the VM, so use the real IP.
         let server = "https://\(apiserverIP):6443"

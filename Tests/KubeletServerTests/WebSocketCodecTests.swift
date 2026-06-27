@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+
 @testable import KubeletServer
 
 @Suite("WebSocketCodec")
@@ -62,8 +63,8 @@ struct WebSocketCodecTests {
     func streamCloseFrame() {
         let frame = WebSocketCodec.streamCloseFrame(closingChannel: .stdin)
         #expect(frame.count == 2)
-        #expect(frame[frame.startIndex] == K8sChannel.streamClose.rawValue)     // 255
-        #expect(frame[frame.startIndex.advanced(by: 1)] == K8sChannel.stdin.rawValue) // 0
+        #expect(frame[frame.startIndex] == K8sChannel.streamClose.rawValue)  // 255
+        #expect(frame[frame.startIndex.advanced(by: 1)] == K8sChannel.stdin.rawValue)  // 0
     }
 
     @Test("StreamClose decode")

@@ -23,13 +23,13 @@ import NIOFoundationCompat
 private let spdyVersion: UInt16 = 3
 
 private enum SPDYFrameType: UInt16 {
-    case synStream    = 0x0001
-    case synReply     = 0x0002
-    case rstStream    = 0x0003
-    case settings     = 0x0004
-    case ping         = 0x0006
-    case goAway       = 0x0007
-    case headers      = 0x0008
+    case synStream = 0x0001
+    case synReply = 0x0002
+    case rstStream = 0x0003
+    case settings = 0x0004
+    case ping = 0x0006
+    case goAway = 0x0007
+    case headers = 0x0008
     case windowUpdate = 0x0009
 }
 
@@ -38,17 +38,17 @@ private enum SPDYFlags: UInt8 {
 }
 
 private enum SPDYRstStatus: UInt32 {
-    case protocolError  = 1
-    case cancel         = 6
+    case protocolError = 1
+    case cancel = 6
 }
 
 // K8s portforward headers (from k8s.io/apimachinery/pkg/api/v1)
 // SPDY/3 specifies lowercase header names. These are lowercase to match the lowercased() call in parseHeaderBlock.
 let portforwardStreamTypeHeader = "streamtype"
-let portforwardPortHeader       = "port"
-let portforwardStreamTypeData   = "data"
-let portforwardStreamTypeError  = "error"
-let portforwardRequestIDHeader  = "requestid"
+let portforwardPortHeader = "port"
+let portforwardStreamTypeData = "data"
+let portforwardStreamTypeError = "error"
+let portforwardRequestIDHeader = "requestid"
 
 // MARK: - SPDY frame types (parsed)
 
@@ -235,10 +235,13 @@ final class SPDYFrameParser: @unchecked Sendable {
             do {
                 results.append(try parseSingleFrame(frameData))
             } catch {
-                logger.error("portforward: SPDY frame parse error",
-                             metadata: ["error": .string("\(error)"),
-                                        "frameLen": .stringConvertible(totalLength),
-                                        "firstBytes": .string(frameData.prefix(12).map { String(format: "%02x", $0) }.joined())])
+                logger.error(
+                    "portforward: SPDY frame parse error",
+                    metadata: [
+                        "error": .string("\(error)"),
+                        "frameLen": .stringConvertible(totalLength),
+                        "firstBytes": .string(frameData.prefix(12).map { String(format: "%02x", $0) }.joined()),
+                    ])
             }
         }
 
@@ -275,7 +278,7 @@ final class SPDYFrameParser: @unchecked Sendable {
         case .synStream:
             // [0-3] streamId, [4-7] assocStreamId, [8-9] priority/slot, [10+] headers
             guard payload.count >= 10 else { throw SPDYError.invalidFrame }
-            let streamID = payload[payload.startIndex...].readBEUInt32() & 0x7FFFFFFF
+            let streamID = payload[payload.startIndex...].readBEUInt32() & 0x7FFF_FFFF
             let headersData = payload.dropFirst(10)
             let headers = try decompressor.decompress(Data(headersData))
             return .synStream(streamID: streamID, flags: flags, headers: headers)
@@ -285,15 +288,15 @@ final class SPDYFrameParser: @unchecked Sendable {
             // moby/spdystream readSynReplyFrame: reads StreamId(4) then h.length-4 bytes of headers
             // There are no "unused 4 bytes" (do not confuse with SYN_STREAM)
             guard payload.count >= 4 else { throw SPDYError.invalidFrame }
-            let streamID = payload[payload.startIndex...].readBEUInt32() & 0x7FFFFFFF
+            let streamID = payload[payload.startIndex...].readBEUInt32() & 0x7FFF_FFFF
             let headersData = payload.dropFirst(4)
             let headers = try decompressor.decompress(Data(headersData))
             return .synReply(streamID: streamID, flags: flags, headers: headers)
 
         case .rstStream:
             guard payload.count >= 8 else { throw SPDYError.invalidFrame }
-            let streamID = payload[payload.startIndex...].readBEUInt32() & 0x7FFFFFFF
-            let status   = payload[payload.startIndex...].readBEUInt32At(offset: 4)
+            let streamID = payload[payload.startIndex...].readBEUInt32() & 0x7FFF_FFFF
+            let status = payload[payload.startIndex...].readBEUInt32At(offset: 4)
             return .rstStream(streamID: streamID, status: status)
 
         case .settings:
@@ -309,8 +312,8 @@ final class SPDYFrameParser: @unchecked Sendable {
 
         case .windowUpdate:
             guard payload.count >= 8 else { throw SPDYError.invalidFrame }
-            let streamID = payload[payload.startIndex...].readBEUInt32() & 0x7FFFFFFF
-            let delta    = payload[payload.startIndex...].readBEUInt32At(offset: 4) & 0x7FFFFFFF
+            let streamID = payload[payload.startIndex...].readBEUInt32() & 0x7FFF_FFFF
+            let delta = payload[payload.startIndex...].readBEUInt32At(offset: 4) & 0x7FFF_FFFF
             return .windowUpdate(streamID: streamID, delta: delta)
 
         default:
@@ -320,7 +323,7 @@ final class SPDYFrameParser: @unchecked Sendable {
 
     private func parseDataFrame(_ raw: Data) -> SPDYFrame {
         // [0-3] streamId (bit31=0), [4] flags, [5-7] length (24-bit)
-        let streamID = raw[raw.startIndex...].readBEUInt32() & 0x7FFFFFFF
+        let streamID = raw[raw.startIndex...].readBEUInt32() & 0x7FFF_FFFF
         let flags = raw[raw.startIndex + 4]
         let length = raw[raw.startIndex...].readBEUInt24At(offset: 5)
         let payloadStart = raw.startIndex + 8
@@ -359,12 +362,12 @@ enum SPDYFrameSerializer {
         // [0-3] streamId, [4] flags, [5-7] length, [8+] data
         var frame = Data(count: 8 + payload.count)
         // streamId: high bit = 0 (data)
-        frame.writeBEUInt32(streamID & 0x7FFFFFFF, at: 0)
+        frame.writeBEUInt32(streamID & 0x7FFF_FFFF, at: 0)
         frame[4] = flags
         let len = UInt32(payload.count)
         frame[5] = UInt8((len >> 16) & 0xFF)
-        frame[6] = UInt8((len >>  8) & 0xFF)
-        frame[7] = UInt8( len        & 0xFF)
+        frame[6] = UInt8((len >> 8) & 0xFF)
+        frame[7] = UInt8(len & 0xFF)
         frame.replaceSubrange(8..., with: payload)
         return frame
     }
@@ -376,12 +379,12 @@ enum SPDYFrameSerializer {
         frame[1] = 0x03  // version 3
         let t = type.rawValue
         frame[2] = UInt8((t >> 8) & 0xFF)
-        frame[3] = UInt8( t       & 0xFF)
+        frame[3] = UInt8(t & 0xFF)
         frame[4] = flags
         let len = UInt32(payload.count)
         frame[5] = UInt8((len >> 16) & 0xFF)
-        frame[6] = UInt8((len >>  8) & 0xFF)
-        frame[7] = UInt8( len        & 0xFF)
+        frame[6] = UInt8((len >> 8) & 0xFF)
+        frame[7] = UInt8(len & 0xFF)
         frame.replaceSubrange(8..., with: payload)
         return frame
     }
@@ -404,7 +407,7 @@ final class SPDYHeaderCompressor: @unchecked Sendable {
     func compress(_ headers: [String: String]) throws -> Data {
         if !initialized {
             stream.zalloc = nil
-            stream.zfree  = nil
+            stream.zfree = nil
             stream.opaque = nil
             let rc = CNIOExtrasZlib_deflateInit2(
                 &stream,
@@ -488,15 +491,15 @@ enum SPDYError: Error, Sendable {
 
 // MARK: - Data extension helpers
 
-private extension DataProtocol {
-    func readBEUInt16At(offset: Int) -> UInt16 {
+extension DataProtocol {
+    fileprivate func readBEUInt16At(offset: Int) -> UInt16 {
         let start = index(startIndex, offsetBy: offset)
         let a = UInt16(self[start])
         let b = UInt16(self[index(start, offsetBy: 1)])
         return (a << 8) | b
     }
 
-    func readBEUInt24At(offset: Int) -> UInt32 {
+    fileprivate func readBEUInt24At(offset: Int) -> UInt32 {
         let start = index(startIndex, offsetBy: offset)
         let a = UInt32(self[start])
         let b = UInt32(self[index(start, offsetBy: 1)])
@@ -504,7 +507,7 @@ private extension DataProtocol {
         return (a << 16) | (b << 8) | c
     }
 
-    func readBEUInt32At(offset: Int) -> UInt32 {
+    fileprivate func readBEUInt32At(offset: Int) -> UInt32 {
         let start = index(startIndex, offsetBy: offset)
         let a = UInt32(self[start])
         let b = UInt32(self[index(start, offsetBy: 1)])
@@ -513,21 +516,21 @@ private extension DataProtocol {
         return (a << 24) | (b << 16) | (c << 8) | d
     }
 
-    func readBEUInt32() -> UInt32 {
+    fileprivate func readBEUInt32() -> UInt32 {
         readBEUInt32At(offset: 0)
     }
 
-    func readBEUInt16() -> UInt16 {
+    fileprivate func readBEUInt16() -> UInt16 {
         readBEUInt16At(offset: 0)
     }
 }
 
-private extension Data {
-    mutating func writeBEUInt32(_ value: UInt32, at offset: Int) {
+extension Data {
+    fileprivate mutating func writeBEUInt32(_ value: UInt32, at offset: Int) {
         self[offset + 0] = UInt8((value >> 24) & 0xFF)
         self[offset + 1] = UInt8((value >> 16) & 0xFF)
-        self[offset + 2] = UInt8((value >>  8) & 0xFF)
-        self[offset + 3] = UInt8( value        & 0xFF)
+        self[offset + 2] = UInt8((value >> 8) & 0xFF)
+        self[offset + 3] = UInt8(value & 0xFF)
     }
 }
 

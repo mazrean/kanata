@@ -146,8 +146,9 @@ public actor PodController {
         // Reconnect surviving shims after kanata restarts
         let recovered = (try? await podRuntime.recoverPods()) ?? []
         if !recovered.isEmpty {
-            logger.info("PodController: recovered pods",
-                        metadata: ["count": .stringConvertible(recovered.count)])
+            logger.info(
+                "PodController: recovered pods",
+                metadata: ["count": .stringConvertible(recovered.count)])
         }
 
         let (eventStream, continuation) = AsyncStream<PodWatchEvent>.makeStream()
@@ -177,7 +178,7 @@ public actor PodController {
             // cancelled when any sibling task exits (informer throw, cancellation, etc.).
             group.addTask { [self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 30_000_000_000) // 30 seconds
+                    try? await Task.sleep(nanoseconds: 30_000_000_000)  // 30 seconds
                     await self.syncConfigMapVolumes()
                 }
             }
@@ -203,22 +204,25 @@ public actor PodController {
 
     /// Called from the shim exit callback. Fetches the Pod by uid and re-runs reconcilePod.
     private func triggerReconcileForUID(_ uid: String) async {
-        logger.debug("PodController: shim exited, triggering reconcile",
-                     metadata: ["uid": .string(uid)])
+        logger.debug(
+            "PodController: shim exited, triggering reconcile",
+            metadata: ["uid": .string(uid)])
         // Search for the Pod by uid (namespace is unknown, so fall back to default).
         // Ideally we would look up from the PodInformer cached list, but for simplicity
         // we use getAllPods to search among Pods on the node by uid.
         do {
             let (pods, _) = try await podClient.listPods(nodeName: config.nodeName)
             guard let pod = pods.first(where: { $0.metadata?.uid == uid }) else {
-                logger.warning("PodController: triggerReconcile: pod not found",
-                               metadata: ["uid": .string(uid)])
+                logger.warning(
+                    "PodController: triggerReconcile: pod not found",
+                    metadata: ["uid": .string(uid)])
                 return
             }
             try await reconcilePod(pod)
         } catch {
-            logger.warning("PodController: triggerReconcile failed",
-                           metadata: ["uid": .string(uid), "error": .string("\(error)")])
+            logger.warning(
+                "PodController: triggerReconcile failed",
+                metadata: ["uid": .string(uid), "error": .string("\(error)")])
         }
     }
 
@@ -240,8 +244,9 @@ public actor PodController {
                 do {
                     try await self.reconcileStaticPodEvent(event)
                 } catch {
-                    self.logger.warning("PodController: static pod reconcile error",
-                                        metadata: ["error": .string("\(error)")])
+                    self.logger.warning(
+                        "PodController: static pod reconcile error",
+                        metadata: ["error": .string("\(error)")])
                 }
             }
         }
@@ -288,7 +293,8 @@ public actor PodController {
         retryIntervals: [Duration]? = nil
     ) async {
         guard let uid = pod.metadata?.uid,
-              let name = pod.metadata?.name else { return }
+            let name = pod.metadata?.name
+        else { return }
         let namespace = pod.metadata?.namespace ?? "kube-system"
         // static pod → mirror name (the apiserver-side name used for getPod / status PUT).
         guard let mirrorName = apiserverPodName(for: pod) else { return }
@@ -312,17 +318,20 @@ public actor PodController {
             if mirrorExists {
                 // Push the current runtime status before breaking.
                 if let status = try? await podRuntime.getPodStatus(uid: uid),
-                   status.phase == "Running" || status.phase == "Succeeded" || status.phase == "Failed" {
+                    status.phase == "Running" || status.phase == "Succeeded" || status.phase == "Failed"
+                {
                     try? await updatePodStatus(pod: pod, runtimeStatus: status)
                 }
-                logger.info("PodController: mirror pod exists, status pushed, handing off to reconcile",
-                            metadata: ["name": .string(name), "uid": .string(uid)])
+                logger.info(
+                    "PodController: mirror pod exists, status pushed, handing off to reconcile",
+                    metadata: ["name": .string(name), "uid": .string(uid)])
                 return
             }
 
             // Mirror pod not yet present (getPod 404) → do not break; backoff and retry.
-            logger.debug("PodController: mirror pod not yet present, will retry",
-                         metadata: ["name": .string(name), "attempt": .stringConvertible(attempt + 1)])
+            logger.debug(
+                "PodController: mirror pod not yet present, will retry",
+                metadata: ["name": .string(name), "attempt": .stringConvertible(attempt + 1)])
 
             // backoff sleep
             let sleepDuration: Duration
@@ -338,8 +347,9 @@ public actor PodController {
         }
 
         if attempt >= maxAttempts {
-            logger.warning("PodController: mirror pod creation/status push gave up after \(maxAttempts) attempts",
-                           metadata: ["name": .string(name), "uid": .string(uid)])
+            logger.warning(
+                "PodController: mirror pod creation/status push gave up after \(maxAttempts) attempts",
+                metadata: ["name": .string(name), "uid": .string(uid)])
         }
     }
 
@@ -350,7 +360,8 @@ public actor PodController {
         let namespace = pod.metadata?.namespace ?? "kube-system"
 
         var annotations = pod.metadata?.annotations ?? [:]
-        let stableUID = annotations[StaticPodSource.MirrorAnnotation.mirror]
+        let stableUID =
+            annotations[StaticPodSource.MirrorAnnotation.mirror]
             ?? pod.metadata?.uid
             ?? UUID().uuidString
 
@@ -369,7 +380,7 @@ public actor PodController {
         var mirrorMeta = pod.metadata ?? meta.v1.ObjectMeta()
         mirrorMeta.name = mirrorName
         mirrorMeta.namespace = namespace
-        mirrorMeta.uid = nil            // assigned by the apiserver
+        mirrorMeta.uid = nil  // assigned by the apiserver
         mirrorMeta.resourceVersion = nil
         mirrorMeta.annotations = annotations
 
@@ -378,11 +389,13 @@ public actor PodController {
 
         do {
             _ = try await client.createPod(namespace: namespace, mirrorPod)
-            logger.info("PodController: mirror pod created",
-                        metadata: ["name": .string(mirrorName), "namespace": .string(namespace)])
+            logger.info(
+                "PodController: mirror pod created",
+                metadata: ["name": .string(mirrorName), "namespace": .string(namespace)])
         } catch {
-            logger.debug("PodController: mirror pod create skipped (apiserver unavailable or already exists)",
-                         metadata: ["name": .string(mirrorName), "error": .string("\(error)")])
+            logger.debug(
+                "PodController: mirror pod create skipped (apiserver unavailable or already exists)",
+                metadata: ["name": .string(mirrorName), "error": .string("\(error)")])
         }
     }
 
@@ -394,8 +407,9 @@ public actor PodController {
             do {
                 try await reconcile(event: event)
             } catch {
-                logger.warning("PodController: reconcile error",
-                               metadata: ["error": .string("\(error)")])
+                logger.warning(
+                    "PodController: reconcile error",
+                    metadata: ["error": .string("\(error)")])
             }
         }
     }
@@ -412,8 +426,9 @@ public actor PodController {
     /// Handles Pod add and update events.
     private func reconcilePod(_ pod: core.v1.Pod) async throws {
         guard let uid = pod.metadata?.uid,
-              let namespace = pod.metadata?.namespace,
-              let name = pod.metadata?.name else { return }
+            let namespace = pod.metadata?.namespace,
+            let name = pod.metadata?.name
+        else { return }
 
         // Mirror pods (with the kubernetes.io/config.mirror annotation) are apiserver-visible
         // shadows; the real instance is already running via the static pod source (deterministic UID).
@@ -424,8 +439,9 @@ public actor PodController {
         // Note: pods emitted as events by the static pod source carry no mirror annotation
         //       (StaticPodSource.scan attaches only source/hash/static-pod to the real pod; mirror is a separate copy).
         if pod.metadata?.annotations?[StaticPodSource.MirrorAnnotation.mirror] != nil {
-            logger.debug("PodController: skipping mirror pod (apiserver-visible shadow of static pod)",
-                         metadata: ["namespace": .string(namespace), "name": .string(name)])
+            logger.debug(
+                "PodController: skipping mirror pod (apiserver-visible shadow of static pod)",
+                metadata: ["namespace": .string(namespace), "name": .string(name)])
             return
         }
 
@@ -435,16 +451,18 @@ public actor PodController {
 
         // If deletionTimestamp is set, follow the graceful deletion flow
         if pod.metadata?.deletionTimestamp != nil {
-            logger.info("PodController: deletionTimestamp detected",
-                        metadata: ["namespace": .string(namespace), "name": .string(name)])
+            logger.info(
+                "PodController: deletionTimestamp detected",
+                metadata: ["namespace": .string(namespace), "name": .string(name)])
             // If the Pod does not exist in PodRuntime it is already stopped.
             // A Succeeded status has already been PUT, so another stop → status PUT is unnecessary.
             // Calling stopPodGracefully without this check would trigger a watch event from the PUT
             // and create a deletionTimestamp loop.
             let existingStatus = try? await podRuntime.getPodStatus(uid: uid)
             guard existingStatus != nil else {
-                logger.debug("PodController: pod already stopped, skipping",
-                             metadata: ["namespace": .string(namespace), "name": .string(name)])
+                logger.debug(
+                    "PodController: pod already stopped, skipping",
+                    metadata: ["namespace": .string(namespace), "name": .string(name)])
                 return
             }
             guard !pendingOps.contains(uid) else { return }
@@ -455,9 +473,12 @@ public actor PodController {
                 do {
                     try await self.stopPodGracefully(pod: pod, gracePeriod: gracePeriod)
                 } catch {
-                    self.logger.warning("PodController: background stopPodGracefully failed",
-                                       metadata: ["namespace": .string(namespace), "name": .string(name),
-                                                  "uid": .string(uid), "error": .string("\(error)")])
+                    self.logger.warning(
+                        "PodController: background stopPodGracefully failed",
+                        metadata: [
+                            "namespace": .string(namespace), "name": .string(name),
+                            "uid": .string(uid), "error": .string("\(error)"),
+                        ])
                 }
             }
             return
@@ -465,11 +486,13 @@ public actor PodController {
 
         // Validate unsupported fields
         if let reason = validatePodSpec(pod) {
-            logger.warning("PodController: unsupported field, failing pod",
-                           metadata: ["uid": .string(uid), "reason": .string(reason)])
+            logger.warning(
+                "PodController: unsupported field, failing pod",
+                metadata: ["uid": .string(uid), "reason": .string(reason)])
             try await failPod(pod: pod, reason: reason)
-            try await emitEvent(pod: pod, reason: "UnsupportedField",
-                                message: reason, eventType: "Warning")
+            try await emitEvent(
+                pod: pod, reason: "UnsupportedField",
+                message: reason, eventType: "Warning")
             // Defense-in-depth: if a ReplicaSet/RC/Deployment-owned pod is rejected by validation
             // it must be deleted so the RS controller does not accumulate unbounded Failed pods
             // (each rejected pod is never cleaned up by kanata, causing runaway growth — RS-owned
@@ -479,8 +502,9 @@ public actor PodController {
             let isRSOwned = owners.contains { ["ReplicaSet", "ReplicationController", "Deployment"].contains($0.kind) }
             let isJobOwned = owners.contains { $0.kind == "Job" }
             if isRSOwned && !isJobOwned {
-                logger.info("PodController: deleting RS/RC/Deployment-owned rejected pod to prevent runaway accumulation",
-                            metadata: ["namespace": .string(namespace), "name": .string(name)])
+                logger.info(
+                    "PodController: deleting RS/RC/Deployment-owned rejected pod to prevent runaway accumulation",
+                    metadata: ["namespace": .string(namespace), "name": .string(name)])
                 try? await podClient.deletePod(namespace: namespace, name: name)
             }
             return
@@ -509,11 +533,14 @@ public actor PodController {
                     postStartFailedAt.removeValue(forKey: uid)
                     let podHasPostStart = hasAnyPostStart(pod)
                     if podHasPostStart, let runner = execRunner, let usablePodIP = status.podIP {
-                        logger.info("PodController: re-running postStart hooks after restart",
-                                    metadata: ["namespace": .string(namespace), "name": .string(name),
-                                               "uid": .string(uid),
-                                               "previous_generation": .stringConvertible(lastGen),
-                                               "current_restarts": .stringConvertible(totalRestarts)])
+                        logger.info(
+                            "PodController: re-running postStart hooks after restart",
+                            metadata: [
+                                "namespace": .string(namespace), "name": .string(name),
+                                "uid": .string(uid),
+                                "previous_generation": .stringConvertible(lastGen),
+                                "current_restarts": .stringConvertible(totalRestarts),
+                            ])
                         let lc = LifecycleRunner(execRunner: runner, logger: logger)
                         // Set generation before the suspension point to prevent a concurrent
                         // reconcile from launching a second runPostStart for the same pod.
@@ -567,11 +594,14 @@ public actor PodController {
                         c.livenessProbe != nil || c.readinessProbe != nil || c.startupProbe != nil
                     }
                     if podHasProbes, let runner = execRunner, let usablePodIP = status.podIP {
-                        logger.info("PodController: restarting probes after container restart",
-                                    metadata: ["namespace": .string(namespace), "name": .string(name),
-                                               "uid": .string(uid),
-                                               "previous_generation": .stringConvertible(probeLastGen ?? -1),
-                                               "current_restarts": .stringConvertible(totalRestarts)])
+                        logger.info(
+                            "PodController: restarting probes after container restart",
+                            metadata: [
+                                "namespace": .string(namespace), "name": .string(name),
+                                "uid": .string(uid),
+                                "previous_generation": .stringConvertible(probeLastGen ?? -1),
+                                "current_restarts": .stringConvertible(totalRestarts),
+                            ])
                         probeRestartGeneration[uid] = totalRestarts
                         await startProbes(pod: pod, podUID: uid, podIP: usablePodIP, execRunner: runner)
                     }
@@ -603,9 +633,12 @@ public actor PodController {
             do {
                 try await self.startPod(pod)
             } catch {
-                self.logger.warning("PodController: background startPod failed",
-                                   metadata: ["namespace": .string(namespace), "name": .string(name),
-                                              "uid": .string(uid), "error": .string("\(error)")])
+                self.logger.warning(
+                    "PodController: background startPod failed",
+                    metadata: [
+                        "namespace": .string(namespace), "name": .string(name),
+                        "uid": .string(uid), "error": .string("\(error)"),
+                    ])
             }
         }
     }
@@ -623,8 +656,9 @@ public actor PodController {
             } catch PodRuntimeError.podNotFound {
                 // Already stopped — ignore
             } catch {
-                self.logger.warning("PodController: background reconcileDeletedPod failed",
-                                   metadata: ["uid": .string(uid), "error": .string("\(error)")])
+                self.logger.warning(
+                    "PodController: background reconcileDeletedPod failed",
+                    metadata: ["uid": .string(uid), "error": .string("\(error)")])
             }
             // Clean up all per-pod state that stopPodGracefully would normally remove.
             // This covers force-delete / DELETED watch events that bypass stopPodGracefully.
@@ -653,8 +687,9 @@ public actor PodController {
 
     private func startPod(_ pod: core.v1.Pod) async throws {
         guard let uid = pod.metadata?.uid,
-              let namespace = pod.metadata?.namespace,
-              let name = pod.metadata?.name else { return }
+            let namespace = pod.metadata?.namespace,
+            let name = pod.metadata?.name
+        else { return }
 
         // Fix 5: record scheduled time on the first startPod call for this pod.
         if podScheduledTimes[uid] == nil {
@@ -672,16 +707,22 @@ public actor PodController {
             // Register the fixed IP in the IP pool to prevent double-allocation
             await podRuntime.reservePodIP(fixedIP)
             podIP = fixedIP
-            logger.info("PodController: using static pod fixed IP",
-                        metadata: ["namespace": .string(namespace), "name": .string(name),
-                                   "ip": .string(fixedIP)])
+            logger.info(
+                "PodController: using static pod fixed IP",
+                metadata: [
+                    "namespace": .string(namespace), "name": .string(name),
+                    "ip": .string(fixedIP),
+                ])
         } else {
             do {
                 podIP = try await podRuntime.allocatePodIP(uid: uid)
             } catch {
-                logger.error("PodController: IP allocation failed",
-                             metadata: ["namespace": .string(namespace), "name": .string(name),
-                                        "error": .string("\(error)")])
+                logger.error(
+                    "PodController: IP allocation failed",
+                    metadata: [
+                        "namespace": .string(namespace), "name": .string(name),
+                        "error": .string("\(error)"),
+                    ])
                 try await failPod(pod: pod, reason: "IPAllocationFailed: \(error)")
                 return
             }
@@ -724,8 +765,9 @@ public actor PodController {
                 tokenManagerTasks[uid]?.cancel()
                 tokenManagerTasks.removeValue(forKey: uid)
                 await podRuntime.releasePodIP(ip: podIP)
-                logger.error("PodController: TokenRequest returned no token",
-                             metadata: ["namespace": .string(namespace), "name": .string(name)])
+                logger.error(
+                    "PodController: TokenRequest returned no token",
+                    metadata: ["namespace": .string(namespace), "name": .string(name)])
                 try await failPod(pod: pod, reason: "TokenRequestFailed: no token received")
                 return
             }
@@ -748,13 +790,14 @@ public actor PodController {
                 if let cmVol = vol.configMap {
                     let cmName = cmVol.name ?? ""
                     if !cmName.isEmpty {
-                        cmRefs.append(ConfigMapVolumeRef(
-                            namespace: namespace,
-                            configMapName: cmName,
-                            volumeDir: "\(podVolumesDir)/\(vol.name)",
-                            items: cmVol.items,
-                            optional: cmVol.optional ?? false
-                        ))
+                        cmRefs.append(
+                            ConfigMapVolumeRef(
+                                namespace: namespace,
+                                configMapName: cmName,
+                                volumeDir: "\(podVolumesDir)/\(vol.name)",
+                                items: cmVol.items,
+                                optional: cmVol.optional ?? false
+                            ))
                     }
                 }
             }
@@ -765,17 +808,22 @@ public actor PodController {
             await podRuntime.releasePodIP(ip: podIP)
             tokenManagerTasks[uid]?.cancel()
             tokenManagerTasks.removeValue(forKey: uid)
-            logger.warning("PodController: resolve failed, keeping pod Pending",
-                           metadata: ["namespace": .string(namespace), "name": .string(name),
-                                      "error": .string("\(err)")])
-            try await emitEvent(pod: pod, reason: "FailedMount",
-                                message: "\(err)", eventType: "Warning")
+            logger.warning(
+                "PodController: resolve failed, keeping pod Pending",
+                metadata: [
+                    "namespace": .string(namespace), "name": .string(name),
+                    "error": .string("\(err)"),
+                ])
+            try await emitEvent(
+                pod: pod, reason: "FailedMount",
+                message: "\(err)", eventType: "Warning")
             // Fix 14: configMap/secret not found → CreateContainerConfigError (Pending, not terminal Failed)
             switch err {
             case .configMapNotFound, .secretNotFound:
-                try await failPod(pod: pod, reason: "CreateContainerConfigError: \(err)",
-                                  imagePullWaitingReason: "CreateContainerConfigError",
-                                  waitingMessage: "\(err)")
+                try await failPod(
+                    pod: pod, reason: "CreateContainerConfigError: \(err)",
+                    imagePullWaitingReason: "CreateContainerConfigError",
+                    waitingMessage: "\(err)")
             default:
                 break
             }
@@ -784,27 +832,33 @@ public actor PodController {
             await podRuntime.releasePodIP(ip: podIP)
             tokenManagerTasks[uid]?.cancel()
             tokenManagerTasks.removeValue(forKey: uid)
-            logger.error("PodController: resolve error",
-                         metadata: ["namespace": .string(namespace), "name": .string(name),
-                                    "error": .string("\(error)")])
+            logger.error(
+                "PodController: resolve error",
+                metadata: [
+                    "namespace": .string(namespace), "name": .string(name),
+                    "error": .string("\(error)"),
+                ])
             try await failPod(pod: pod, reason: "ResolveFailed: \(error)")
             return
         }
 
-        logger.info("PodController: starting pod",
-                    metadata: ["namespace": .string(namespace), "name": .string(name)])
+        logger.info(
+            "PodController: starting pod",
+            metadata: ["namespace": .string(namespace), "name": .string(name)])
 
         // N-7: nodeNetworkContext is injected at init. Pass this node's gateway IP/UID.
         // CP static Pods (kanata.io/static-pod: "true") use the vmnet host bridge (.1) as the gateway.
         // This allows the host APIServerProxy to connect to the apiserver VM directly via ARP/TCP.
         let isStaticPod = pod.metadata?.annotations?["kanata.io/static-pod"] == "true"
-        let nodeContext = isStaticPod
-            ? NodeNetworkContext(gatewayIP: nodeNetworkContext.gatewayIP,
-                                 gatewayIPv6: nodeNetworkContext.gatewayIPv6,
-                                 gatewayUID: nodeNetworkContext.gatewayUID,
-                                 useHostGateway: true,
-                                 serviceCIDR: nodeNetworkContext.serviceCIDR,
-                                 nodeName: nodeNetworkContext.nodeName)
+        let nodeContext =
+            isStaticPod
+            ? NodeNetworkContext(
+                gatewayIP: nodeNetworkContext.gatewayIP,
+                gatewayIPv6: nodeNetworkContext.gatewayIPv6,
+                gatewayUID: nodeNetworkContext.gatewayUID,
+                useHostGateway: true,
+                serviceCIDR: nodeNetworkContext.serviceCIDR,
+                nodeName: nodeNetworkContext.nodeName)
             : nodeNetworkContext
         var status: PodRuntimeStatus
         do {
@@ -812,33 +866,47 @@ public actor PodController {
         } catch {
             // Fix 9: init container failure with restartPolicy=Never → Failed phase.
             if let runtimeErr = error as? PodRuntimeError,
-               case .initContainerFailed(_, let containerName, let exitCode) = runtimeErr {
-                logger.error("PodController: init container failed (restartPolicy=Never)",
-                             metadata: ["namespace": .string(namespace), "name": .string(name),
-                                        "container": .string(containerName),
-                                        "exitCode": .stringConvertible(exitCode)])
-                try await failPod(pod: pod,
-                                  reason: "InitContainerFailed: \(containerName) exited \(exitCode)",
-                                  failedInitContainer: containerName)
+                case .initContainerFailed(_, let containerName, let exitCode) = runtimeErr
+            {
+                logger.error(
+                    "PodController: init container failed (restartPolicy=Never)",
+                    metadata: [
+                        "namespace": .string(namespace), "name": .string(name),
+                        "container": .string(containerName),
+                        "exitCode": .stringConvertible(exitCode),
+                    ])
+                try await failPod(
+                    pod: pod,
+                    reason: "InitContainerFailed: \(containerName) exited \(exitCode)",
+                    failedInitContainer: containerName)
                 return
             }
-            logger.error("PodController: startPod failed",
-                         metadata: ["namespace": .string(namespace), "name": .string(name),
-                                    "error": .string("\(error)")])
+            logger.error(
+                "PodController: startPod failed",
+                metadata: [
+                    "namespace": .string(namespace), "name": .string(name),
+                    "error": .string("\(error)"),
+                ])
             let images = spec.containers.map(\.image).joined(separator: ", ")
-            Task { try? await self.emitEvent(pod: pod, reason: "Failed",
-                                             message: "Failed to start pod (images: \(images)): \(error)",
-                                             eventType: "Warning") }
+            Task {
+                try? await self.emitEvent(
+                    pod: pod, reason: "Failed",
+                    message: "Failed to start pod (images: \(images)): \(error)",
+                    eventType: "Warning")
+            }
             // Fix 7: image pull errors use exponential backoff (ErrImagePull → ImagePullBackOff cycle).
             if isImagePullError(error) {
                 let existing = imagePullBackoff[uid]
                 let retryCount = (existing?.retryCount ?? 0) + 1
                 let waitingReason = retryCount <= 1 ? "ErrImagePull" : "ImagePullBackOff"
                 let backoffSeconds = min(10.0 * pow(2.0, Double(retryCount - 1)), 300.0)
-                imagePullBackoff[uid] = (retryCount: retryCount,
-                                         nextRetryAfter: Date().addingTimeInterval(backoffSeconds))
-                try await failPod(pod: pod, reason: "StartFailed: \(error)",
-                                  imagePullWaitingReason: waitingReason)
+                imagePullBackoff[uid] = (
+                    retryCount: retryCount,
+                    nextRetryAfter: Date().addingTimeInterval(backoffSeconds)
+                )
+                try await failPod(
+                    pod: pod, reason: "StartFailed: \(error)",
+                    imagePullWaitingReason: waitingReason)
                 Task { [self] in
                     try? await Task.sleep(for: .seconds(backoffSeconds))
                     await self.triggerReconcileForUID(uid)
@@ -904,8 +972,7 @@ public actor PodController {
         // BUG-7 fix: when the runtime returns a backoff status (init container failed with
         // OnFailure policy, restart scheduled), the pod VM is not alive. Skip ALL post-boot
         // work (route injection, events, postStart, probes) — just PUT the status and return.
-        let isBackoffStatus = !status.containerStatuses.isEmpty &&
-            status.containerStatuses.allSatisfy { $0.startedAt == nil && $0.restartCount > 0 }
+        let isBackoffStatus = !status.containerStatuses.isEmpty && status.containerStatuses.allSatisfy { $0.startedAt == nil && $0.restartCount > 0 }
         if isBackoffStatus {
             try await updatePodStatus(pod: pod, runtimeStatus: status)
             return
@@ -961,24 +1028,34 @@ public actor PodController {
                         args: routeArgs
                     ) {
                         if result.exitCode == 0 {
-                            logger.info("PodController: ClusterIP route injected",
-                                        metadata: ["namespace": .string(namespace), "name": .string(name),
-                                                   "serviceCIDR": .string(nodeContext.serviceCIDR),
-                                                   "via": .string(nodeContext.gatewayIP)])
+                            logger.info(
+                                "PodController: ClusterIP route injected",
+                                metadata: [
+                                    "namespace": .string(namespace), "name": .string(name),
+                                    "serviceCIDR": .string(nodeContext.serviceCIDR),
+                                    "via": .string(nodeContext.gatewayIP),
+                                ])
                         } else {
-                            logger.warning("PodController: ClusterIP route injection failed (non-zero exit)",
-                                           metadata: ["namespace": .string(namespace), "name": .string(name),
-                                                      "exit": .stringConvertible(result.exitCode),
-                                                      "stderr": .string(result.stderr.prefix(200).description)])
+                            logger.warning(
+                                "PodController: ClusterIP route injection failed (non-zero exit)",
+                                metadata: [
+                                    "namespace": .string(namespace), "name": .string(name),
+                                    "exit": .stringConvertible(result.exitCode),
+                                    "stderr": .string(result.stderr.prefix(200).description),
+                                ])
                         }
                     } else {
-                        logger.warning("PodController: ClusterIP route injection skipped (shim not found)",
-                                       metadata: ["namespace": .string(namespace), "name": .string(name)])
+                        logger.warning(
+                            "PodController: ClusterIP route injection skipped (shim not found)",
+                            metadata: ["namespace": .string(namespace), "name": .string(name)])
                     }
                 } catch {
-                    logger.warning("PodController: ClusterIP route injection error (best-effort, continuing)",
-                                   metadata: ["namespace": .string(namespace), "name": .string(name),
-                                              "error": .string("\(error)")])
+                    logger.warning(
+                        "PodController: ClusterIP route injection error (best-effort, continuing)",
+                        metadata: [
+                            "namespace": .string(namespace), "name": .string(name),
+                            "error": .string("\(error)"),
+                        ])
                 }
             }
         }
@@ -1026,11 +1103,14 @@ public actor PodController {
                 return
             }
         } else if hasAnyPostStart(pod) {
-            logger.warning("PodController: postStart hooks skipped (no execRunner / podIP)",
-                           metadata: ["namespace": .string(namespace), "name": .string(name),
-                                      "uid": .string(uid),
-                                      "hasExecRunner": .stringConvertible(execRunner != nil),
-                                      "hasPodIP": .stringConvertible(status.podIP != nil)])
+            logger.warning(
+                "PodController: postStart hooks skipped (no execRunner / podIP)",
+                metadata: [
+                    "namespace": .string(namespace), "name": .string(name),
+                    "uid": .string(uid),
+                    "hasExecRunner": .stringConvertible(execRunner != nil),
+                    "hasPodIP": .stringConvertible(status.podIP != nil),
+                ])
         }
 
         try await updatePodStatus(pod: pod, runtimeStatus: status)
@@ -1111,8 +1191,9 @@ public actor PodController {
             restarter: restarter,
             readinessCallback: { [weak self] uid, containerName, ready in
                 guard let self else { return }
-                await self.handleReadinessChange(pod: podRef, podUID: uid,
-                                                 containerName: containerName, ready: ready, logger: log)
+                await self.handleReadinessChange(
+                    pod: podRef, podUID: uid,
+                    containerName: containerName, ready: ready, logger: log)
             },
             eventCallback: { [weak self] uid, probeType, reason, message in
                 guard let self else { return }
@@ -1132,13 +1213,17 @@ public actor PodController {
         containerReadiness[podUID, default: [:]][containerName] = ready
 
         let allReady = containerReadiness[podUID]?.values.allSatisfy { $0 } ?? true
-        logger.info("PodController: readiness changed",
-                    metadata: ["uid": .string(podUID), "container": .string(containerName),
-                               "ready": .stringConvertible(ready), "allReady": .stringConvertible(allReady)])
+        logger.info(
+            "PodController: readiness changed",
+            metadata: [
+                "uid": .string(podUID), "container": .string(containerName),
+                "ready": .stringConvertible(ready), "allReady": .stringConvertible(allReady),
+            ])
 
         // Update Pod status to reflect the Ready condition
         guard let namespace = pod.metadata?.namespace,
-              let apiserverName = apiserverPodName(for: pod) else { return }
+            let apiserverName = apiserverPodName(for: pod)
+        else { return }
         do {
             let currentPod = try await podClient.getPod(namespace: namespace, name: apiserverName)
             if let status = try await podRuntime.getPodStatus(uid: podUID) {
@@ -1165,8 +1250,9 @@ public actor PodController {
                 try await updatePodStatus(pod: currentPod, runtimeStatus: adjustedStatus)
             }
         } catch {
-            logger.warning("PodController: readiness status update failed",
-                           metadata: ["uid": .string(podUID), "error": .string("\(error)")])
+            logger.warning(
+                "PodController: readiness status update failed",
+                metadata: ["uid": .string(podUID), "error": .string("\(error)")])
         }
     }
 
@@ -1183,8 +1269,9 @@ public actor PodController {
         do {
             try await emitEvent(pod: pod, reason: reason, message: message, eventType: eventType)
         } catch {
-            logger.warning("PodController: probe event emit failed",
-                           metadata: ["reason": .string(reason), "error": .string("\(error)")])
+            logger.warning(
+                "PodController: probe event emit failed",
+                metadata: ["reason": .string(reason), "error": .string("\(error)")])
         }
     }
 
@@ -1247,15 +1334,17 @@ public actor PodController {
 
     private func stopPodGracefully(pod: core.v1.Pod, gracePeriod: Duration, reason: StopReason = .deletion) async throws {
         guard let uid = pod.metadata?.uid,
-              let namespace = pod.metadata?.namespace,
-              let name = pod.metadata?.name else { return }
+            let namespace = pod.metadata?.namespace,
+            let name = pod.metadata?.name
+        else { return }
 
         // Stop probes and clean up all per-pod state
         await cleanupPodState(uid: uid)
 
-        try await emitEvent(pod: pod, reason: "Killing",
-                            message: "Stopping pod with grace period \(gracePeriod)",
-                            eventType: "Normal")
+        try await emitEvent(
+            pod: pod, reason: "Killing",
+            message: "Stopping pod with grace period \(gracePeriod)",
+            eventType: "Normal")
 
         // preStop hooks: best-effort, bounded by gracePeriod (+2s allowance inside runPreStop).
         // Failures emit events but NEVER block termination (D-preStop-budget).
@@ -1283,9 +1372,12 @@ public actor PodController {
                 }
                 stopBudget = max(.seconds(1), gracePeriod - elapsed)
             } else {
-                logger.warning("PodController: preStop hooks skipped (no execRunner)",
-                               metadata: ["namespace": .string(namespace), "name": .string(name),
-                                          "uid": .string(uid)])
+                logger.warning(
+                    "PodController: preStop hooks skipped (no execRunner)",
+                    metadata: [
+                        "namespace": .string(namespace), "name": .string(name),
+                        "uid": .string(uid),
+                    ])
             }
         }
 
@@ -1335,8 +1427,9 @@ public actor PodController {
         // CronJob→Job→Pod also has kind==Job in ownerReferences, so this guard covers CronJobs too.
         let isJobPod = pod.metadata?.ownerReferences?.contains { $0.kind == "Job" } ?? false
         if isJobPod {
-            logger.info("PodController: skipping deletePod for Job-owned pod (Job controller handles GC)",
-                        metadata: ["namespace": .string(namespace), "name": .string(name)])
+            logger.info(
+                "PodController: skipping deletePod for Job-owned pod (Job controller handles GC)",
+                metadata: ["namespace": .string(namespace), "name": .string(name)])
         } else {
             // Bounded retry on transient delete failures (mirrors the status-PUT retry loop).
             // If deletePod fails and is not retried, the Pod object lingers, the namespace
@@ -1346,21 +1439,28 @@ public actor PodController {
             for attempt in 1...maxRetries {
                 do {
                     try await podClient.deletePod(namespace: namespace, name: name)
-                    logger.info("PodController: pod deleted from apiserver",
-                                metadata: ["namespace": .string(namespace), "name": .string(name)])
+                    logger.info(
+                        "PodController: pod deleted from apiserver",
+                        metadata: ["namespace": .string(namespace), "name": .string(name)])
                     break
                 } catch {
                     if attempt < maxRetries {
-                        logger.warning("PodController: pod delete from apiserver failed, retrying",
-                                       metadata: ["namespace": .string(namespace), "name": .string(name),
-                                                  "attempt": .stringConvertible(attempt),
-                                                  "error": .string("\(error)")])
+                        logger.warning(
+                            "PodController: pod delete from apiserver failed, retrying",
+                            metadata: [
+                                "namespace": .string(namespace), "name": .string(name),
+                                "attempt": .stringConvertible(attempt),
+                                "error": .string("\(error)"),
+                            ])
                         try? await Task.sleep(nanoseconds: 200_000_000 * UInt64(attempt))
                         continue
                     }
-                    logger.warning("PodController: pod delete from apiserver failed after retries",
-                                   metadata: ["namespace": .string(namespace), "name": .string(name),
-                                              "error": .string("\(error)")])
+                    logger.warning(
+                        "PodController: pod delete from apiserver failed after retries",
+                        metadata: [
+                            "namespace": .string(namespace), "name": .string(name),
+                            "error": .string("\(error)"),
+                        ])
                 }
             }
         }
@@ -1371,7 +1471,8 @@ public actor PodController {
     /// Updates Pod status via raw JSON PUT. Retries up to 5 times on 409 conflict.
     private func updatePodStatus(pod: core.v1.Pod, runtimeStatus: PodRuntimeStatus) async throws {
         guard let namespace = pod.metadata?.namespace,
-              let apiserverName = apiserverPodName(for: pod) else { return }
+            let apiserverName = apiserverPodName(for: pod)
+        else { return }
 
         let path = "/api/v1/namespaces/\(namespace)/pods/\(apiserverName)/status"
         let maxRetries = 5
@@ -1380,8 +1481,9 @@ public actor PodController {
             do {
                 current = try await podClient.getPod(namespace: namespace, name: apiserverName)
             } catch {
-                logger.warning("PodController: getPod failed for status update",
-                               metadata: ["error": .string("\(error)")])
+                logger.warning(
+                    "PodController: getPod failed for status update",
+                    metadata: ["error": .string("\(error)")])
                 return
             }
             guard let rv = current.metadata?.resourceVersion else { return }
@@ -1394,14 +1496,20 @@ public actor PodController {
             }
             guard (200..<300).contains(resp.statusCode) else {
                 let bodyStr = resp.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                logger.error("PodController: Pod status PUT failed",
-                             metadata: ["statusCode": .stringConvertible(resp.statusCode),
-                                        "body": .string(bodyStr)])
+                logger.error(
+                    "PodController: Pod status PUT failed",
+                    metadata: [
+                        "statusCode": .stringConvertible(resp.statusCode),
+                        "body": .string(bodyStr),
+                    ])
                 throw PodControllerError.podStatusPutFailed(statusCode: resp.statusCode)
             }
-            logger.debug("PodController: Pod status updated",
-                         metadata: ["namespace": .string(namespace), "name": .string(apiserverName),
-                                    "phase": .string(runtimeStatus.phase)])
+            logger.debug(
+                "PodController: Pod status updated",
+                metadata: [
+                    "namespace": .string(namespace), "name": .string(apiserverName),
+                    "phase": .string(runtimeStatus.phase),
+                ])
             return
         }
     }
@@ -1524,9 +1632,10 @@ public actor PodController {
             // running or have failed should show state.waiting/PodInitializing, not
             // state.terminated/Completed. This matches real kubelet behavior.
             if !isInitContainer && !initContainersCompleted {
-                stateDict["waiting"] = [
-                    "reason": "PodInitializing",
-                ] as [String: Any]
+                stateDict["waiting"] =
+                    [
+                        "reason": "PodInitializing"
+                    ] as [String: Any]
             }
             // state (running/waiting/terminated) is independent of readiness.
             // Even while a readiness probe is failing the container is still "running",
@@ -1546,23 +1655,26 @@ public actor PodController {
                 default:
                     waitMsg = waitingReason
                 }
-                stateDict["waiting"] = [
-                    "reason": waitingReason,
-                    "message": waitMsg,
-                ] as [String: Any]
-            } else if (runtimeStatus.phase == "Running" || isInitContainer),
-                      cs.terminatedExitCode == nil,
-                      let startedAt = cs.startedAt {
+                stateDict["waiting"] =
+                    [
+                        "reason": waitingReason,
+                        "message": waitMsg,
+                    ] as [String: Any]
+            } else if runtimeStatus.phase == "Running" || isInitContainer,
+                cs.terminatedExitCode == nil,
+                let startedAt = cs.startedAt
+            {
                 // Fix 11: allow init containers to show as "running" when in-progress (terminatedExitCode==nil).
                 // When phase=="Running" and isInitContainer, they must have already completed, so
                 // terminatedExitCode==nil guard prevents erroneously showing a completed init as "running".
                 stateDict["running"] = ["startedAt": iso8601String(startedAt)] as [String: Any]
             } else if cs.lastExitCode != nil, cs.startedAt == nil {
                 // Between restarts (not yet started + previous exit info present) = waiting in CrashLoopBackOff
-                stateDict["waiting"] = [
-                    "reason": "CrashLoopBackOff",
-                    "message": "back-off restarting failed container",
-                ] as [String: Any]
+                stateDict["waiting"] =
+                    [
+                        "reason": "CrashLoopBackOff",
+                        "message": "back-off restarting failed container",
+                    ] as [String: Any]
             } else {
                 // Terminal state: use the actual exit code and reason carried by ContainerRuntimeStatus.
                 // terminatedReason is set by makeFinalStatus ("Completed" / "Error"); nil falls back to inference.
@@ -1678,14 +1790,22 @@ public actor PodController {
         // Fix 5: use the stable scheduled time for the PodScheduled condition.
         let scheduledTime = podScheduledTimes[uid].map { iso8601String($0) } ?? now
         statusDict["conditions"] = [
-            ["type": "Ready", "status": containersReady ? "True" : "False",
-             "lastTransitionTime": now] as [String: Any],
-            ["type": "ContainersReady", "status": containersReady ? "True" : "False",
-             "lastTransitionTime": now] as [String: Any],
-            ["type": "Initialized", "status": isInitialized ? "True" : "False",
-             "lastTransitionTime": now] as [String: Any],
-            ["type": "PodScheduled", "status": "True",
-             "lastTransitionTime": scheduledTime] as [String: Any],
+            [
+                "type": "Ready", "status": containersReady ? "True" : "False",
+                "lastTransitionTime": now,
+            ] as [String: Any],
+            [
+                "type": "ContainersReady", "status": containersReady ? "True" : "False",
+                "lastTransitionTime": now,
+            ] as [String: Any],
+            [
+                "type": "Initialized", "status": isInitialized ? "True" : "False",
+                "lastTransitionTime": now,
+            ] as [String: Any],
+            [
+                "type": "PodScheduled", "status": "True",
+                "lastTransitionTime": scheduledTime,
+            ] as [String: Any],
         ]
 
         // Even a PUT to the /status subresource overwrites metadata labels/annotations
@@ -1784,17 +1904,22 @@ public actor PodController {
             let resp = try await rawRestClient.post(path: path, body: data)
             guard (200..<300).contains(resp.statusCode) else {
                 let bodyStr = resp.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                logger.warning("PodController: event emit failed",
-                               metadata: ["reason": .string(reason),
-                                          "statusCode": .stringConvertible(resp.statusCode),
-                                          "body": .string(bodyStr)])
+                logger.warning(
+                    "PodController: event emit failed",
+                    metadata: [
+                        "reason": .string(reason),
+                        "statusCode": .stringConvertible(resp.statusCode),
+                        "body": .string(bodyStr),
+                    ])
                 return
             }
-            logger.debug("PodController: event emitted",
-                         metadata: ["reason": .string(reason), "pod": .string(podName)])
+            logger.debug(
+                "PodController: event emitted",
+                metadata: ["reason": .string(reason), "pod": .string(podName)])
         } catch {
-            logger.warning("PodController: event emit error",
-                           metadata: ["reason": .string(reason), "error": .string("\(error)")])
+            logger.warning(
+                "PodController: event emit error",
+                metadata: ["reason": .string(reason), "error": .string("\(error)")])
         }
     }
 
@@ -1836,7 +1961,8 @@ public actor PodController {
                 for vm in c.volumeMounts ?? [] {
                     let volName = vm.name
                     if let vol = spec.volumes?.first(where: { $0.name == volName }),
-                       vol.hostPath != nil {
+                        vol.hostPath != nil
+                    {
                         return "hostPath volume '\(volName)' in container '\(c.name)' is not supported"
                     }
                 }
@@ -1865,15 +1991,21 @@ public actor PodController {
                     try Self.materializeConfigMap(cm, to: ref.volumeDir, items: ref.items)
                 } catch {
                     if !ref.optional {
-                        logger.warning("PodController: required ConfigMap disappeared during sync",
-                                       metadata: ["uid": .string(uid),
-                                                  "configMap": .string(ref.configMapName),
-                                                  "error": .string("\(error)")])
+                        logger.warning(
+                            "PodController: required ConfigMap disappeared during sync",
+                            metadata: [
+                                "uid": .string(uid),
+                                "configMap": .string(ref.configMapName),
+                                "error": .string("\(error)"),
+                            ])
                     } else {
-                        logger.debug("PodController: optional ConfigMap sync failed",
-                                     metadata: ["uid": .string(uid),
-                                                "configMap": .string(ref.configMapName),
-                                                "error": .string("\(error)")])
+                        logger.debug(
+                            "PodController: optional ConfigMap sync failed",
+                            metadata: [
+                                "uid": .string(uid),
+                                "configMap": .string(ref.configMapName),
+                                "error": .string("\(error)"),
+                            ])
                     }
                 }
             }
@@ -1894,14 +2026,14 @@ public actor PodController {
     ) throws {
         let fm = FileManager.default
         let dataTmpDir = "\(dir)/..data_tmp"
-        let dataDir    = "\(dir)/..data"
+        let dataDir = "\(dir)/..data"
         let dataOldDir = "\(dir)/..data_old"
 
         // Remove any leftover ..data_tmp from a previous interrupted run.
         try? fm.removeItem(atPath: dataTmpDir)
         try fm.createDirectory(atPath: dataTmpDir, withIntermediateDirectories: true)
 
-        let data       = cm.data ?? [:]
+        let data = cm.data ?? [:]
         let binaryData = cm.binaryData ?? [:]
 
         // Collect the relative paths that will be exposed as symlinks.
@@ -1910,13 +2042,14 @@ public actor PodController {
         if let items, !items.isEmpty {
             for item in items {
                 entryPaths.append(item.path)
-                let dest    = "\(dataTmpDir)/\(item.path)"
+                let dest = "\(dataTmpDir)/\(item.path)"
                 let destDir = (dest as NSString).deletingLastPathComponent
                 try fm.createDirectory(atPath: destDir, withIntermediateDirectories: true)
                 if let value = data[item.key] {
                     try value.write(toFile: dest, atomically: true, encoding: .utf8)
                 } else if let b64 = binaryData[item.key],
-                          let decoded = Data(base64Encoded: b64) {
+                    let decoded = Data(base64Encoded: b64)
+                {
                     try decoded.write(to: URL(fileURLWithPath: dest), options: .atomic)
                 }
             }
@@ -1943,12 +2076,13 @@ public actor PodController {
         try? fm.removeItem(atPath: dataOldDir)
 
         // Determine top-level names that should survive (real dirs or new symlinks).
-        let newTopLevel = Set(entryPaths.map { path -> String in
-            if let slashIdx = path.firstIndex(of: "/") {
-                return String(path[path.startIndex..<slashIdx])
-            }
-            return path
-        })
+        let newTopLevel = Set(
+            entryPaths.map { path -> String in
+                if let slashIdx = path.firstIndex(of: "/") {
+                    return String(path[path.startIndex..<slashIdx])
+                }
+                return path
+            })
         let specialNames: Set<String> = ["..data", "..data_old", "..data_tmp"]
 
         // Remove stale top-level symlinks no longer present in the new data.
@@ -1965,10 +2099,10 @@ public actor PodController {
 
         // Create/update per-path symlinks with the correct relative depth prefix.
         for path in entryPaths {
-            let depth         = path.filter { $0 == "/" }.count
-            let prefix        = String(repeating: "../", count: depth)
+            let depth = path.filter { $0 == "/" }.count
+            let prefix = String(repeating: "../", count: depth)
             let symlinkTarget = "\(prefix)..data/\(path)"
-            let symlinkPath   = "\(dir)/\(path)"
+            let symlinkPath = "\(dir)/\(path)"
 
             // Ensure parent directory exists for nested paths.
             if depth > 0 {
@@ -2005,9 +2139,10 @@ public actor PodController {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: "UTC")!
         let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
-        return String(format: "%04d-%02d-%02dT%02d:%02d:%02dZ",
-                      c.year ?? 0, c.month ?? 0, c.day ?? 0,
-                      c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+        return String(
+            format: "%04d-%02d-%02dT%02d:%02d:%02dZ",
+            c.year ?? 0, c.month ?? 0, c.day ?? 0,
+            c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
     }
 }
 

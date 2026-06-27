@@ -1,13 +1,15 @@
 // Tests/ClusterManagerTests/SubnetAllocatorTests.swift
 
-import Testing
-@testable import ClusterManager
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#endif
 import Foundation
+import Testing
+
+@testable import ClusterManager
+
+#if canImport(Darwin)
+    import Darwin
+#elseif canImport(Glibc)
+    import Glibc
+#endif
 
 @Suite("SubnetAllocator")
 struct SubnetAllocatorTests {

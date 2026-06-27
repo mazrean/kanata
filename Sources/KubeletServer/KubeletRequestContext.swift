@@ -52,7 +52,8 @@ public struct KubeletRequestContext: RequestContext, WebSocketRequestContext {
         // channel wrappers, but it is an in-place upgrade on the same TCP connection, so
         // remoteAddress matches and the same entry can be referenced.
         // Falls back to stringified ObjectIdentifier if remoteAddress is unavailable (e.g., in tests).
-        let remoteAddr = source.channel.remoteAddress.map { "\($0)" }
+        let remoteAddr =
+            source.channel.remoteAddress.map { "\($0)" }
             ?? "oid:\(ObjectIdentifier(source.channel))"
         let result = globalPeerCertStore.withLockedValue { store -> NIOSSLCertificate?? in
             // store[key] is Optional<Optional<NIOSSLCertificate>>:

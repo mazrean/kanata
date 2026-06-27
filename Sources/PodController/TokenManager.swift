@@ -86,17 +86,19 @@ public actor TokenManager {
                 break
             } catch {
                 if Task.isCancelled { break }
-                logger.warning("TokenManager: token issue failed, retry in 30s",
-                               metadata: [
-                                "ns": .string(namespace),
-                                "sa": .string(serviceAccountName),
-                                "error": .string("\(error)"),
-                               ])
+                logger.warning(
+                    "TokenManager: token issue failed, retry in 30s",
+                    metadata: [
+                        "ns": .string(namespace),
+                        "sa": .string(serviceAccountName),
+                        "error": .string("\(error)"),
+                    ])
                 try? await Task.sleep(for: .seconds(30))
             }
         }
-        logger.debug("TokenManager: stopped",
-                     metadata: ["ns": .string(namespace), "sa": .string(serviceAccountName)])
+        logger.debug(
+            "TokenManager: stopped",
+            metadata: ["ns": .string(namespace), "sa": .string(serviceAccountName)])
     }
 
     /// Returns the currently held tokens.
@@ -115,8 +117,9 @@ public actor TokenManager {
 
         // Refresh timing: expirationSeconds * 0.8
         let sleepSeconds = Double(expirationSeconds) * 0.8
-        logger.debug("TokenManager: next refresh in \(Int(sleepSeconds))s",
-                     metadata: ["ns": .string(namespace), "sa": .string(serviceAccountName)])
+        logger.debug(
+            "TokenManager: next refresh in \(Int(sleepSeconds))s",
+            metadata: ["ns": .string(namespace), "sa": .string(serviceAccountName)])
         try await Task.sleep(for: .seconds(sleepSeconds))
     }
 
@@ -174,13 +177,14 @@ public actor TokenManager {
         }
 
         let decoded = try JSONDecoder().decode(TokenRequestResponse.self, from: responseData)
-        logger.info("TokenManager: token issued",
-                    metadata: [
-                     "ns": .string(namespace),
-                     "sa": .string(serviceAccountName),
-                     "audience": .string(audience.isEmpty ? "(default)" : audience),
-                     "expires": .string(decoded.status.expirationTimestamp),
-                    ])
+        logger.info(
+            "TokenManager: token issued",
+            metadata: [
+                "ns": .string(namespace),
+                "sa": .string(serviceAccountName),
+                "audience": .string(audience.isEmpty ? "(default)" : audience),
+                "expires": .string(decoded.status.expirationTimestamp),
+            ])
         return decoded.status.token
     }
 }

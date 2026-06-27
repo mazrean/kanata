@@ -4,9 +4,9 @@ import Foundation
 
 enum MuxFrameFlags: UInt8 {
     case data = 0x00
-    case syn  = 0x01
-    case fin  = 0x02
-    case rst  = 0x04
+    case syn = 0x01
+    case fin = 0x02
+    case rst = 0x04
 }
 
 // MARK: - MuxFrame
@@ -91,7 +91,7 @@ final class MuxFrameReader: @unchecked Sendable {
             guard buffer.count >= totalSize else { break }
 
             let payloadStart = buffer.startIndex + MuxFrame.headerSize
-            let payloadEnd   = buffer.startIndex + totalSize
+            let payloadEnd = buffer.startIndex + totalSize
             let payload = buffer.subdata(in: payloadStart..<payloadEnd)
 
             frames.append(MuxFrame(streamID: streamID, flags: flags, payload: payload))

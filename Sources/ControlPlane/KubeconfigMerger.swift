@@ -57,7 +57,7 @@ public enum KubeconfigMerger {
         let adminYAML = try loadYAML(path: adminKubeconfigPath)
 
         let adminClusters = namedList(from: adminYAML, key: "clusters")
-        let adminUsers    = namedList(from: adminYAML, key: "users")
+        let adminUsers = namedList(from: adminYAML, key: "users")
         let adminContexts = namedList(from: adminYAML, key: "contexts")
 
         // --- 2. Load the user kubeconfig (empty skeleton if absent) ---
@@ -162,7 +162,7 @@ public enum KubeconfigMerger {
             "KubeconfigMerger: merge complete",
             metadata: [
                 "admin": "\(adminKubeconfigPath)",
-                "dest":  "\(userKubeconfigPath)",
+                "dest": "\(userKubeconfigPath)",
             ]
         )
     }
@@ -217,7 +217,8 @@ public enum KubeconfigMerger {
 
         // --- 4. Clear current-context if it matches the removed context ---
         if let currentContext = yaml["current-context"] as? String,
-           currentContext == contextName {
+            currentContext == contextName
+        {
             yaml["current-context"] = ""
         }
 
@@ -274,8 +275,8 @@ public enum KubeconfigMerger {
             metadata: [
                 "context": "\(contextName)",
                 "cluster": "\(clusterName)",
-                "user":    "\(userName)",
-                "path":    "\(kubeconfigPath)",
+                "user": "\(userName)",
+                "path": "\(kubeconfigPath)",
             ]
         )
     }

@@ -1,9 +1,9 @@
 import Foundation
+import HTTPTypes
 import Hummingbird
 import HummingbirdCore
 import HummingbirdTLS
 import HummingbirdWebSocket
-import HTTPTypes
 import KanataCore
 import Logging
 import NIOCore
@@ -171,14 +171,12 @@ public actor KubeletServer {
         // optionalVerification = verify if a cert is present, pass through otherwise (nil check downstream).
         // Regression guard: leave TLS config unchanged when clusterCAPEMBytes == nil.
         // clusterCAPEMBytes is the certificate-authority-data (PEM) from kubeconfig, passed by main.swift.
-        var mtlsEnabled = false
         if let pemBytes = clusterCAPEMBytes {
             do {
                 let caCerts = try NIOSSLCertificate.fromPEMBytes(pemBytes)
                 if !caCerts.isEmpty {
                     tlsConfig.certificateVerification = .optionalVerification
                     tlsConfig.trustRoots = .certificates(caCerts)
-                    mtlsEnabled = true
                     logger.info(
                         "KubeletServer mTLS enabled",
                         metadata: ["caCertCount": .string("\(caCerts.count)")]
@@ -215,7 +213,7 @@ public actor KubeletServer {
         )
         let wsResponder = router.buildResponder()
         let capturedTlsConfig = tlsConfig
-        let serverBuilder = try HTTPServerBuilder { responder in
+        let serverBuilder = HTTPServerBuilder { responder in
             let wsChannel = HTTP1WebSocketUpgradeChannel(
                 responder: responder,
                 webSocketResponder: wsResponder,
@@ -421,13 +419,15 @@ public actor KubeletServer {
         // M11-A authorization is performed at the start of onUpgrade.
         // Do not throw in shouldUpgrade because throws in the Hummingbird WebSocket upgrade path
         // are swallowed as 400 (confirmed in F1 live testing).
-        func shouldUpgradeExec(request: Request, context: some RequestContext) -> RouterShouldUpgrade {
-            let protocols = request.headers[.secWebSocketProtocol]?
+        let shouldUpgradeExec: @Sendable (Request, KubeletRequestContext) -> RouterShouldUpgrade = { request, context in
+            let protocols =
+                request.headers[.secWebSocketProtocol]?
                 .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
             if protocols.contains("v5.channel.k8s.io") {
-                return .upgrade(HTTPFields([
-                    HTTPField(name: .secWebSocketProtocol, value: "v5.channel.k8s.io"),
-                ]))
+                return .upgrade(
+                    HTTPFields([
+                        HTTPField(name: .secWebSocketProtocol, value: "v5.channel.k8s.io")
+                    ]))
             }
             context.logger.warning(
                 "exec/attach: unsupported subprotocol",
@@ -436,176 +436,177 @@ public actor KubeletServer {
             return .dontUpgrade
         }
 
-        func onUpgradeExec(
-            inbound: WebSocketInboundStream, outbound: WebSocketOutboundWriter,
-            context: WebSocketRouterContext<KubeletRequestContext>
-        ) async {
-            // Path pattern: /{verb}/{namespace}/{pod}/{container}
-            // Decompose path components directly from the URI
-            let components = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
-            // components[0]=verb, [1]=ns, [2]=pod, [3]=container
-            let ns = components.count > 1 ? String(components[1]) : ""
-            let podName = components.count > 2 ? String(components[2]) : ""
-            let containerName = components.count > 3 ? String(components[3]) : ""
+        let onUpgradeExec: @Sendable (WebSocketInboundStream, WebSocketOutboundWriter, WebSocketRouterContext<KubeletRequestContext>) async -> Void =
+            { inbound, outbound, context in
+                // Path pattern: /{verb}/{namespace}/{pod}/{container}
+                // Decompose path components directly from the URI
+                let components = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
+                // components[0]=verb, [1]=ns, [2]=pod, [3]=container
+                let ns = components.count > 1 ? String(components[1]) : ""
+                let podName = components.count > 2 ? String(components[2]) : ""
+                let containerName = components.count > 3 ? String(components[3]) : ""
 
-            context.logger.info(
-                "exec/attach WebSocket",
-                metadata: [
-                    "ns": .string(ns), "pod": .string(podName),
-                    "container": .string(containerName),
-                ]
-            )
+                context.logger.info(
+                    "exec/attach WebSocket",
+                    metadata: [
+                        "ns": .string(ns), "pod": .string(podName),
+                        "container": .string(containerName),
+                    ]
+                )
 
-            // M11-A: authorization check at the start of onUpgrade.
-            // On authorization error → write Failure to ch3 (metav1.Status) and close → return.
-            // When reviewer==nil (auth-mode none), .allow is returned and the request passes through (regression guard).
-            // M11 mTLS: if a peer cert (apiserver client cert) is presented, pass CN/O to the SAR.
-            let execAttrs = websocketAttrs(nodeName: capturedNodeName)
-            let execDecision = await authorize(
-                headers: context.request.headers,
-                policy: .authorized(execAttrs),
-                reviewer: wsTokenReviewer,
-                accessReviewer: wsAccessReviewer,
-                peerCertificate: context.requestContext.peerCertificate,
-                logger: context.logger
-            )
-            switch execDecision {
-            case .unauthorized:
-                if let f = try? WebSocketCodec.statusFrame(.unauthorized) {
-                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
-                }
-                return
-            case .forbidden:
-                if let f = try? WebSocketCodec.statusFrame(.forbidden) {
-                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
-                }
-                return
-            case .allow:
-                break
-            }
-
-            guard let index = podLogIndexForExec else {
-                let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
-                if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
-                return
-            }
-            guard let uid = await index.podUID(namespace: ns, name: podName) else {
-                context.logger.warning("exec: pod not found",
-                                       metadata: ["ns": .string(ns), "pod": .string(podName)])
-                let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
-                if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
-                return
-            }
-            guard let runner = execRunner else {
-                let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
-                if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
-                return
-            }
-
-            let params = parseExecQuery(context.request, containerName: containerName)
-            do {
-                try await runExecBridge(
-                    uid: uid, params: params,
-                    runner: runner,
-                    inbound: inbound, outbound: outbound,
+                // M11-A: authorization check at the start of onUpgrade.
+                // On authorization error → write Failure to ch3 (metav1.Status) and close → return.
+                // When reviewer==nil (auth-mode none), .allow is returned and the request passes through (regression guard).
+                // M11 mTLS: if a peer cert (apiserver client cert) is presented, pass CN/O to the SAR.
+                let execAttrs = websocketAttrs(nodeName: capturedNodeName)
+                let execDecision = await authorize(
+                    headers: context.request.headers,
+                    policy: .authorized(execAttrs),
+                    reviewer: wsTokenReviewer,
+                    accessReviewer: wsAccessReviewer,
+                    peerCertificate: context.requestContext.peerCertificate,
                     logger: context.logger
                 )
-            } catch {
-                context.logger.error("exec bridge error", metadata: ["error": .string("\(error)")])
-            }
-        }
+                switch execDecision {
+                case .unauthorized:
+                    if let f = try? WebSocketCodec.statusFrame(.unauthorized) {
+                        try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
+                    }
+                    return
+                case .forbidden:
+                    if let f = try? WebSocketCodec.statusFrame(.forbidden) {
+                        try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
+                    }
+                    return
+                case .allow:
+                    break
+                }
 
-        router.ws("/exec/{namespace}/{pod}/{container}",
-                  shouldUpgrade: shouldUpgradeExec,
-                  onUpgrade: onUpgradeExec)
+                guard let index = podLogIndexForExec else {
+                    let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                    if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                    return
+                }
+                guard let uid = await index.podUID(namespace: ns, name: podName) else {
+                    context.logger.warning(
+                        "exec: pod not found",
+                        metadata: ["ns": .string(ns), "pod": .string(podName)])
+                    let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                    if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                    return
+                }
+                guard let runner = execRunner else {
+                    let errFrame = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                    if let f = errFrame { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                    return
+                }
+
+                let params = parseExecQuery(context.request, containerName: containerName)
+                do {
+                    try await runExecBridge(
+                        uid: uid, params: params,
+                        runner: runner,
+                        inbound: inbound, outbound: outbound,
+                        logger: context.logger
+                    )
+                } catch {
+                    context.logger.error("exec bridge error", metadata: ["error": .string("\(error)")])
+                }
+            }
+
+        router.ws(
+            "/exec/{namespace}/{pod}/{container}",
+            shouldUpgrade: shouldUpgradeExec,
+            onUpgrade: onUpgradeExec)
 
         // M5: /attach — stdout/stderr implemented via CRI log tail.
         // stdin is not supported because vminitd has no API to reconnect PID1 stdin after the fact (ADR-M5-attach).
         let podLogIndexForAttach = self.podLogIndex
         let logsDirForAttach = self.logsBaseDir
 
-        func onUpgradeAttach(
-            inbound: WebSocketInboundStream, outbound: WebSocketOutboundWriter,
-            context: WebSocketRouterContext<KubeletRequestContext>
-        ) async {
-            let components = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
-            let ns            = components.count > 1 ? String(components[1]) : ""
-            let podName       = components.count > 2 ? String(components[2]) : ""
-            let containerName = components.count > 3 ? String(components[3]) : ""
+        let onUpgradeAttach:
+            @Sendable (WebSocketInboundStream, WebSocketOutboundWriter, WebSocketRouterContext<KubeletRequestContext>) async -> Void = {
+                inbound, outbound, context in
+                let components = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
+                let ns = components.count > 1 ? String(components[1]) : ""
+                let podName = components.count > 2 ? String(components[2]) : ""
+                let containerName = components.count > 3 ? String(components[3]) : ""
 
-            context.logger.info(
-                "attach WebSocket",
-                metadata: [
-                    "ns": .string(ns), "pod": .string(podName),
-                    "container": .string(containerName),
-                ]
-            )
+                context.logger.info(
+                    "attach WebSocket",
+                    metadata: [
+                        "ns": .string(ns), "pod": .string(podName),
+                        "container": .string(containerName),
+                    ]
+                )
 
-            // M11-A: authorization check at the start of onUpgrade.
-            // M11 mTLS: if a peer cert (apiserver client cert) is presented, pass CN/O to the SAR.
-            let attachAttrs = websocketAttrs(nodeName: capturedNodeName)
-            let attachDecision = await authorize(
-                headers: context.request.headers,
-                policy: .authorized(attachAttrs),
-                reviewer: wsTokenReviewer,
-                accessReviewer: wsAccessReviewer,
-                peerCertificate: context.requestContext.peerCertificate,
-                logger: context.logger
-            )
-            switch attachDecision {
-            case .unauthorized:
-                if let f = try? WebSocketCodec.statusFrame(.unauthorized) {
-                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
+                // M11-A: authorization check at the start of onUpgrade.
+                // M11 mTLS: if a peer cert (apiserver client cert) is presented, pass CN/O to the SAR.
+                let attachAttrs = websocketAttrs(nodeName: capturedNodeName)
+                let attachDecision = await authorize(
+                    headers: context.request.headers,
+                    policy: .authorized(attachAttrs),
+                    reviewer: wsTokenReviewer,
+                    accessReviewer: wsAccessReviewer,
+                    peerCertificate: context.requestContext.peerCertificate,
+                    logger: context.logger
+                )
+                switch attachDecision {
+                case .unauthorized:
+                    if let f = try? WebSocketCodec.statusFrame(.unauthorized) {
+                        try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
+                    }
+                    return
+                case .forbidden:
+                    if let f = try? WebSocketCodec.statusFrame(.forbidden) {
+                        try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
+                    }
+                    return
+                case .allow:
+                    break
                 }
-                return
-            case .forbidden:
-                if let f = try? WebSocketCodec.statusFrame(.forbidden) {
-                    try? await outbound.write(.binary(ByteBuffer(bytes: Array(f))))
+
+                guard let index = podLogIndexForAttach else {
+                    let f = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                    if let f { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                    return
                 }
-                return
-            case .allow:
-                break
+                guard let uid = await index.podUID(namespace: ns, name: podName) else {
+                    context.logger.warning(
+                        "attach: pod not found",
+                        metadata: ["ns": .string(ns), "pod": .string(podName)])
+                    let f = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                    if let f { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                    return
+                }
+                guard let baseDir = logsDirForAttach else {
+                    context.logger.warning("attach: logsBaseDir not configured")
+                    let f = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
+                    if let f { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
+                    return
+                }
+
+                // Read stdout/stderr from query parameters
+                let qp = context.request.uri.queryParameters
+                let wantStdout = qp.get("stdout") != "false" && qp.get("stdout") != "0"
+                let wantStderr = qp.get("stderr") != "false" && qp.get("stderr") != "0"
+
+                await runAttachBridge(
+                    uid: uid,
+                    containerName: containerName,
+                    logsBaseDir: baseDir,
+                    stdout: wantStdout,
+                    stderr: wantStderr,
+                    inbound: inbound,
+                    outbound: outbound,
+                    logger: context.logger
+                )
             }
 
-            guard let index = podLogIndexForAttach else {
-                let f = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
-                if let f { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
-                return
-            }
-            guard let uid = await index.podUID(namespace: ns, name: podName) else {
-                context.logger.warning("attach: pod not found",
-                                       metadata: ["ns": .string(ns), "pod": .string(podName)])
-                let f = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
-                if let f { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
-                return
-            }
-            guard let baseDir = logsDirForAttach else {
-                context.logger.warning("attach: logsBaseDir not configured")
-                let f = try? WebSocketCodec.statusFrame(.nonZeroExit(1))
-                if let f { try? await outbound.write(.binary(ByteBuffer(bytes: Array(f)))) }
-                return
-            }
-
-            // Read stdout/stderr from query parameters
-            let qp = context.request.uri.queryParameters
-            let wantStdout = qp.get("stdout") != "false" && qp.get("stdout") != "0"
-            let wantStderr = qp.get("stderr") != "false" && qp.get("stderr") != "0"
-
-            await runAttachBridge(
-                uid: uid,
-                containerName: containerName,
-                logsBaseDir: baseDir,
-                stdout: wantStdout,
-                stderr: wantStderr,
-                inbound: inbound,
-                outbound: outbound,
-                logger: context.logger
-            )
-        }
-
-        router.ws("/attach/{namespace}/{pod}/{container}",
-                  shouldUpgrade: shouldUpgradeExec,
-                  onUpgrade: onUpgradeAttach)
+        router.ws(
+            "/attach/{namespace}/{pod}/{container}",
+            shouldUpgrade: shouldUpgradeExec,
+            onUpgrade: onUpgradeAttach)
 
         // F3: /metrics/resource — returns node and container metrics in Prometheus text format
         // metrics-server reads this with --kubelet-insecure-tls + SA token.
@@ -668,28 +669,28 @@ public actor KubeletServer {
         //   both nil                    → 503
         let portForwardIdx = self.portForwardIndex
         let portForwardRnr = self.portForwardRunner
-        let pfExecRunner   = self.execRunner
+        let pfExecRunner = self.execRunner
 
         // shouldUpgradePF: subprotocol check only (M5 original form). Authorization is handled at the start of onUpgradePF.
-        func shouldUpgradePF(request: Request, context: some RequestContext) -> RouterShouldUpgrade {
-            let protocols = request.headers[.secWebSocketProtocol]?
+        let shouldUpgradePF: @Sendable (Request, KubeletRequestContext) -> RouterShouldUpgrade = { request, context in
+            let protocols =
+                request.headers[.secWebSocketProtocol]?
                 .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
             // SPDY/3.1+portforward.k8s.io
             if protocols.contains("SPDY/3.1+portforward.k8s.io") {
-                return .upgrade(HTTPFields([
-                    HTTPField(name: .secWebSocketProtocol, value: "SPDY/3.1+portforward.k8s.io"),
-                ]))
+                return .upgrade(
+                    HTTPFields([
+                        HTTPField(name: .secWebSocketProtocol, value: "SPDY/3.1+portforward.k8s.io")
+                    ]))
             }
             return .dontUpgrade
         }
 
-        func onUpgradePF(
-            inbound: WebSocketInboundStream, outbound: WebSocketOutboundWriter,
-            context: WebSocketRouterContext<KubeletRequestContext>
-        ) async {
+        let onUpgradePF: @Sendable (WebSocketInboundStream, WebSocketOutboundWriter, WebSocketRouterContext<KubeletRequestContext>) async -> Void = {
+            inbound, outbound, context in
             let comps = context.request.uri.path.split(separator: "/", omittingEmptySubsequences: true)
             // /portForward/{ns}/{pod} → comps[0]=portForward, [1]=ns, [2]=pod (path layout)
-            let ns      = comps.count > 1 ? String(comps[1]) : ""
+            let ns = comps.count > 1 ? String(comps[1]) : ""
             let podName = comps.count > 2 ? String(comps[2]) : ""
 
             context.logger.info(
@@ -744,8 +745,9 @@ public actor KubeletServer {
                 return
             }
             guard let podIP = await pfIndex.podIP(namespace: ns, name: podName) else {
-                context.logger.warning("portforward: pod not found",
-                                       metadata: ["ns": .string(ns), "pod": .string(podName)])
+                context.logger.warning(
+                    "portforward: pod not found",
+                    metadata: ["ns": .string(ns), "pod": .string(podName)])
                 return
             }
 
@@ -757,12 +759,14 @@ public actor KubeletServer {
             )
         }
 
-        router.ws("/portForward/{namespace}/{pod}",
-                  shouldUpgrade: shouldUpgradePF,
-                  onUpgrade: onUpgradePF)
-        router.ws("/portForward/{namespace}/{pod}/{port}",
-                  shouldUpgrade: shouldUpgradePF,
-                  onUpgrade: onUpgradePF)
+        router.ws(
+            "/portForward/{namespace}/{pod}",
+            shouldUpgrade: shouldUpgradePF,
+            onUpgrade: onUpgradePF)
+        router.ws(
+            "/portForward/{namespace}/{pod}/{port}",
+            shouldUpgrade: shouldUpgradePF,
+            onUpgrade: onUpgradePF)
 
         return router
     }
@@ -838,10 +842,10 @@ func parseExecQuery(_ request: Request, containerName: String) -> ExecParams {
     for (key, value) in qp {
         switch key {
         case "command": commands.append(formDecode(value))
-        case "tty":     tty    = value == "true" || value == "1"
-        case "stdin":   stdin  = value != "false" && value != "0"
-        case "stdout":  stdout = value != "false" && value != "0"
-        case "stderr":  stderr = value != "false" && value != "0"
+        case "tty": tty = value == "true" || value == "1"
+        case "stdin": stdin = value != "false" && value != "0"
+        case "stdout": stdout = value != "false" && value != "0"
+        case "stderr": stderr = value != "false" && value != "0"
         default: break
         }
     }
@@ -966,7 +970,7 @@ func generateSelfSignedCert(
     // write to the same file, resulting in cert/key mismatches (source of flakiness).
     let tmpDir = FileManager.default.temporaryDirectory
     let unique = UUID().uuidString
-    let keyPath  = tmpDir.appendingPathComponent("kanata-kubelet-key-\(unique).pem").path
+    let keyPath = tmpDir.appendingPathComponent("kanata-kubelet-key-\(unique).pem").path
     let certPath = tmpDir.appendingPathComponent("kanata-kubelet-cert-\(unique).pem").path
 
     // Delete temporary files after reading cert/key.

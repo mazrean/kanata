@@ -57,20 +57,20 @@ public struct NodeDescriptor: Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        name              = try c.decode(String.self,   forKey: .name)
-        role              = try c.decode(NodeRole.self,  forKey: .role)
-        kubeletPort       = try c.decode(Int.self,       forKey: .kubeletPort)
-        gatewayIP         = try c.decode(String.self,   forKey: .gatewayIP)
+        name = try c.decode(String.self, forKey: .name)
+        role = try c.decode(NodeRole.self, forKey: .role)
+        kubeletPort = try c.decode(Int.self, forKey: .kubeletPort)
+        gatewayIP = try c.decode(String.self, forKey: .gatewayIP)
         // Backward compatibility: old cluster.json does not have extraPortMappings, so use decodeIfPresent
         extraPortMappings = try c.decodeIfPresent([ExtraPortMapping].self, forKey: .extraPortMappings) ?? []
     }
 
     public func encode(to encoder: any Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(name,              forKey: .name)
-        try c.encode(role,              forKey: .role)
-        try c.encode(kubeletPort,       forKey: .kubeletPort)
-        try c.encode(gatewayIP,         forKey: .gatewayIP)
+        try c.encode(name, forKey: .name)
+        try c.encode(role, forKey: .role)
+        try c.encode(kubeletPort, forKey: .kubeletPort)
+        try c.encode(gatewayIP, forKey: .gatewayIP)
         try c.encode(extraPortMappings, forKey: .extraPortMappings)
     }
 }
@@ -242,21 +242,21 @@ extension ClusterDescriptor: Codable {
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
 
-        name        = try container.decode(String.self,        forKey: .name)
-        subnet      = try container.decode(String.self,        forKey: .subnet)
-        kubeletPort = try container.decode(Int.self,           forKey: .kubeletPort)
-        contextName = try container.decode(String.self,        forKey: .contextName)
-        nodeLabel   = try container.decode(String.self,        forKey: .nodeLabel)
-        stateDir    = try container.decode(String.self,        forKey: .stateDir)
-        createdAt   = try container.decode(Date.self,          forKey: .createdAt)
-        status      = try container.decode(ClusterStatus.self, forKey: .status)
-        serviceCIDR   = try container.decodeIfPresent(String.self, forKey: .serviceCIDR)   ?? "10.96.0.0/12"
+        name = try container.decode(String.self, forKey: .name)
+        subnet = try container.decode(String.self, forKey: .subnet)
+        kubeletPort = try container.decode(Int.self, forKey: .kubeletPort)
+        contextName = try container.decode(String.self, forKey: .contextName)
+        nodeLabel = try container.decode(String.self, forKey: .nodeLabel)
+        stateDir = try container.decode(String.self, forKey: .stateDir)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        status = try container.decode(ClusterStatus.self, forKey: .status)
+        serviceCIDR = try container.decodeIfPresent(String.self, forKey: .serviceCIDR) ?? "10.96.0.0/12"
         clusterDomain = try container.decodeIfPresent(String.self, forKey: .clusterDomain) ?? "cluster.local"
-        clusterDNS    = try container.decodeIfPresent(String.self, forKey: .clusterDNS)    ?? "10.96.0.10"
+        clusterDNS = try container.decodeIfPresent(String.self, forKey: .clusterDNS) ?? "10.96.0.10"
 
         // Backward compatibility: fill defaults when LoadBalancer VIP range is absent
         loadBalancerVIPStart = try container.decodeIfPresent(Int.self, forKey: .loadBalancerVIPStart) ?? 200
-        loadBalancerVIPEnd   = try container.decodeIfPresent(Int.self, forKey: .loadBalancerVIPEnd)   ?? 250
+        loadBalancerVIPEnd = try container.decodeIfPresent(Int.self, forKey: .loadBalancerVIPEnd) ?? 250
 
         // Backward compatibility: fill a single host control-plane when nodes is absent
         if let decoded = try container.decodeIfPresent([NodeDescriptor].self, forKey: .nodes) {
@@ -269,26 +269,26 @@ extension ClusterDescriptor: Codable {
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
 
-        try container.encode(name,                 forKey: .name)
-        try container.encode(subnet,               forKey: .subnet)
-        try container.encode(kubeletPort,          forKey: .kubeletPort)
-        try container.encode(contextName,          forKey: .contextName)
-        try container.encode(nodeLabel,            forKey: .nodeLabel)
-        try container.encode(stateDir,             forKey: .stateDir)
-        try container.encode(createdAt,            forKey: .createdAt)
-        try container.encode(status,               forKey: .status)
-        try container.encode(serviceCIDR,          forKey: .serviceCIDR)
-        try container.encode(clusterDomain,        forKey: .clusterDomain)
-        try container.encode(clusterDNS,           forKey: .clusterDNS)
+        try container.encode(name, forKey: .name)
+        try container.encode(subnet, forKey: .subnet)
+        try container.encode(kubeletPort, forKey: .kubeletPort)
+        try container.encode(contextName, forKey: .contextName)
+        try container.encode(nodeLabel, forKey: .nodeLabel)
+        try container.encode(stateDir, forKey: .stateDir)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(status, forKey: .status)
+        try container.encode(serviceCIDR, forKey: .serviceCIDR)
+        try container.encode(clusterDomain, forKey: .clusterDomain)
+        try container.encode(clusterDNS, forKey: .clusterDNS)
         try container.encode(loadBalancerVIPStart, forKey: .loadBalancerVIPStart)
-        try container.encode(loadBalancerVIPEnd,   forKey: .loadBalancerVIPEnd)
-        try container.encode(nodes,                forKey: .nodes)
+        try container.encode(loadBalancerVIPEnd, forKey: .loadBalancerVIPEnd)
+        try container.encode(nodes, forKey: .nodes)
     }
 }
 
 public enum ClusterStatus: String, Codable, Sendable {
-    case creating   // create cluster in progress
-    case running    // registered with launchd; process is running
-    case stopped    // launchd bootout completed
-    case deleting   // delete cluster in progress
+    case creating  // create cluster in progress
+    case running  // registered with launchd; process is running
+    case stopped  // launchd bootout completed
+    case deleting  // delete cluster in progress
 }

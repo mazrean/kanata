@@ -107,7 +107,8 @@ public final class VmnetNetworkOwner: @unchecked Sendable {
     public static func create(subnet: String, mask: String) throws -> VmnetNetworkOwner {
         var configStatus: vmnet_return_t = .VMNET_FAILURE
         guard let config = vmnet_network_configuration_create(.VMNET_SHARED_MODE, &configStatus),
-              configStatus == .VMNET_SUCCESS else {
+            configStatus == .VMNET_SUCCESS
+        else {
             throw VmnetError("vmnet_network_configuration_create failed", status: configStatus)
         }
 
@@ -164,9 +165,9 @@ public final class VmnetNetworkOwner: @unchecked Sendable {
         vmnet_network_get_ipv4_subnet(networkRef, &rawSubnet, &rawMask)
 
         let subnetU32 = UInt32(bigEndian: rawSubnet.s_addr)
-        let maskU32   = UInt32(bigEndian: rawMask.s_addr)
-        let networkU32 = subnetU32 & maskU32   // network address (.0)
-        let gatewayU32 = networkU32 + 1         // gateway (.1)
+        let maskU32 = UInt32(bigEndian: rawMask.s_addr)
+        let networkU32 = subnetU32 & maskU32  // network address (.0)
+        let gatewayU32 = networkU32 + 1  // gateway (.1)
 
         return (u32ToIPString(networkU32), u32ToIPString(maskU32), u32ToIPString(gatewayU32))
     }
@@ -223,7 +224,7 @@ public final class VmnetNetworkOwner: @unchecked Sendable {
             return nil
         }
         let end = buf.firstIndex(of: 0) ?? buf.endIndex
-        let addrStr = String(decoding: buf[..<end], as: UTF8.self)
+        let addrStr = String(bytes: buf[..<end], encoding: .utf8) ?? ""
         return "\(addrStr)/\(prefixLen)"
     }
 
@@ -308,5 +309,5 @@ public func u32ToIPString(_ value: UInt32) -> String {
     var buf = [UInt8](repeating: 0, count: Int(INET_ADDRSTRLEN))
     inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN))
     let end = buf.firstIndex(of: 0) ?? buf.endIndex
-    return String(decoding: buf[..<end], as: UTF8.self)
+    return String(bytes: buf[..<end], encoding: .utf8) ?? ""
 }

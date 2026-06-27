@@ -48,8 +48,9 @@ struct StableUIDTests {
         let uid = StaticPodSource.stableUID(for: data)
         // UUID format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
         let uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
-        #expect(uid.wholeMatch(of: uuidRegex) != nil,
-                "UID does not conform to UUID format: '\(uid)'")
+        #expect(
+            uid.wholeMatch(of: uuidRegex) != nil,
+            "UID does not conform to UUID format: '\(uid)'")
     }
 
     @Test("A UID is generated even from an empty byte sequence")
@@ -58,8 +59,9 @@ struct StableUIDTests {
         #expect(!uid.isEmpty, "Empty data produced an empty UID")
         // UUID format check
         let uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
-        #expect(uid.wholeMatch(of: uuidRegex) != nil,
-                "Invalid UID produced from empty data: '\(uid)'")
+        #expect(
+            uid.wholeMatch(of: uuidRegex) != nil,
+            "Invalid UID produced from empty data: '\(uid)'")
     }
 
     @Test("version nibble is '5' (UUIDv5-equivalent)")
@@ -67,8 +69,9 @@ struct StableUIDTests {
         // Position of V in "xxxxxxxx-xxxx-Vxxx-xxxx-xxxxxxxxxxxx" = index 14 (0-based)
         let uid = StaticPodSource.stableUID(for: Data("version-nibble-check".utf8))
         let versionIdx = uid.index(uid.startIndex, offsetBy: 14)
-        #expect(uid[versionIdx] == "5",
-                "version nibble is not '5': '\(uid)'")
+        #expect(
+            uid[versionIdx] == "5",
+            "version nibble is not '5': '\(uid)'")
     }
 
     @Test("variant bits conform to RFC 4122 (0x8x-0xbx)")
@@ -78,8 +81,9 @@ struct StableUIDTests {
         let uid = StaticPodSource.stableUID(for: Data("variant-bits-check".utf8))
         let variantIdx = uid.index(uid.startIndex, offsetBy: 19)
         let variantChar = uid[variantIdx]
-        #expect(["8", "9", "a", "b"].contains(String(variantChar)),
-                "variant nibble does not conform to RFC 4122 (8/9/a/b): '\(uid)'")
+        #expect(
+            ["8", "9", "a", "b"].contains(String(variantChar)),
+            "variant nibble does not conform to RFC 4122 (8/9/a/b): '\(uid)'")
     }
 
     @Test("Returns a fixed UID for a known input (golden vector)")
@@ -88,8 +92,9 @@ struct StableUIDTests {
         // algorithm (SHA-256 leading 16 bytes + RFC 4122 bits).
         // The expected value was computed with `swift -e` and pasted here.
         let uid = StaticPodSource.stableUID(for: Data("golden-vector-m13".utf8))
-        #expect(uid == "bb1fce4e-4bd8-5834-b9b6-91b6944b5778",
-                "golden vector changed — algorithm may have been modified: '\(uid)'")
+        #expect(
+            uid == "bb1fce4e-4bd8-5834-b9b6-91b6944b5778",
+            "golden vector changed — algorithm may have been modified: '\(uid)'")
     }
 }
 
@@ -104,8 +109,9 @@ struct ManifestHashTests {
         let hash = StaticPodSource.manifestHash(data)
         #expect(hash.count == 64, "SHA-256 hex is not 64 characters: \(hash.count) characters")
         let hexRegex = /^[0-9a-f]{64}$/
-        #expect(hash.wholeMatch(of: hexRegex) != nil,
-                "manifestHash is not hex: '\(hash)'")
+        #expect(
+            hash.wholeMatch(of: hexRegex) != nil,
+            "manifestHash is not hex: '\(hash)'")
     }
 
     @Test("manifestHash determinism — same byte sequence produces the same hash")
@@ -183,16 +189,16 @@ struct StaticPodManifestParserTests {
     @Test("YAML manifest → parseable into core.v1.Pod")
     func parseValidYAML() throws {
         let yaml = """
-        apiVersion: v1
-        kind: Pod
-        metadata:
-          name: etcd
-          namespace: kube-system
-        spec:
-          containers:
-            - name: etcd
-              image: registry.k8s.io/etcd:3.5.10-0
-        """
+            apiVersion: v1
+            kind: Pod
+            metadata:
+              name: etcd
+              namespace: kube-system
+            spec:
+              containers:
+                - name: etcd
+                  image: registry.k8s.io/etcd:3.5.10-0
+            """
         guard let data = yaml.data(using: .utf8) else {
             Issue.record("Failed to convert YAML to Data")
             return
@@ -210,23 +216,23 @@ struct StaticPodManifestParserTests {
     @Test("JSON manifest → parseable into core.v1.Pod")
     func parseValidJSON() throws {
         let json = """
-        {
-          "apiVersion": "v1",
-          "kind": "Pod",
-          "metadata": {
-            "name": "kube-apiserver",
-            "namespace": "kube-system"
-          },
-          "spec": {
-            "containers": [
-              {
+            {
+              "apiVersion": "v1",
+              "kind": "Pod",
+              "metadata": {
                 "name": "kube-apiserver",
-                "image": "registry.k8s.io/kube-apiserver:v1.32.0"
+                "namespace": "kube-system"
+              },
+              "spec": {
+                "containers": [
+                  {
+                    "name": "kube-apiserver",
+                    "image": "registry.k8s.io/kube-apiserver:v1.32.0"
+                  }
+                ]
               }
-            ]
-          }
-        }
-        """
+            }
+            """
         guard let data = json.data(using: .utf8) else {
             Issue.record("Failed to convert JSON to Data")
             return
@@ -249,15 +255,15 @@ struct StaticPodManifestParserTests {
     @Test("Manifest with kind other than Pod → returns nil")
     func nonPodKindReturnsNil() {
         let yaml = """
-        apiVersion: v1
-        kind: Service
-        metadata:
-          name: my-svc
-          namespace: default
-        spec:
-          selector:
-            app: my-app
-        """
+            apiVersion: v1
+            kind: Service
+            metadata:
+              name: my-svc
+              namespace: default
+            spec:
+              selector:
+                app: my-app
+            """
         guard let data = yaml.data(using: .utf8) else { return }
         // A kind=Service manifest cannot be parsed as a Pod, so nil is expected.
         // Implementation note: if SwiftkubeModel ignores kind mismatches during decoding, the test may pass anyway.
@@ -271,19 +277,19 @@ struct StaticPodManifestParserTests {
     @Test("YAML with kanata.io/static-pod annotation → parseable")
     func parseStaticPodAnnotation() throws {
         let yaml = """
-        apiVersion: v1
-        kind: Pod
-        metadata:
-          name: kube-scheduler
-          namespace: kube-system
-          annotations:
-            kanata.io/static-pod: "true"
-            kanata.io/static-pod-ip: "192.168.200.4"
-        spec:
-          containers:
-            - name: kube-scheduler
-              image: registry.k8s.io/kube-scheduler:v1.32.0
-        """
+            apiVersion: v1
+            kind: Pod
+            metadata:
+              name: kube-scheduler
+              namespace: kube-system
+              annotations:
+                kanata.io/static-pod: "true"
+                kanata.io/static-pod-ip: "192.168.200.4"
+            spec:
+              containers:
+                - name: kube-scheduler
+                  image: registry.k8s.io/kube-scheduler:v1.32.0
+            """
         guard let data = yaml.data(using: .utf8) else { return }
         let pod = try #require(
             StaticPodManifestParser.parse(data, logger: logger),

@@ -20,10 +20,10 @@ public enum GwImagePathError: Error, CustomStringConvertible {
         case .notFound(let searched):
             let list = searched.map { "  - \($0)" }.joined(separator: "\n")
             return """
-            gw-image OCI Layout directory not found. Searched the following paths:
-            \(list)
-            Verify that the brew installation is correct or that .artifacts/gw-image exists.
-            """
+                gw-image OCI Layout directory not found. Searched the following paths:
+                \(list)
+                Verify that the brew installation is correct or that .artifacts/gw-image exists.
+                """
         }
     }
 }

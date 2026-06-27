@@ -310,13 +310,15 @@ public final class HostPortProxy: Sendable {
         _ = Darwin.fcntl(clientFD, F_SETFL, flags | O_NONBLOCK)
 
         // Service / endpoint resolution
-        guard let (podUID, podIP, targetPort) = await resolveEndpoint(
-            nodePort: nodePort,
-            serviceClient: serviceClient,
-            endpointSliceClient: endpointSliceClient,
-            findPodUID: findPodUID,
-            logger: logger
-        ) else {
+        guard
+            let (podUID, podIP, targetPort) = await resolveEndpoint(
+                nodePort: nodePort,
+                serviceClient: serviceClient,
+                endpointSliceClient: endpointSliceClient,
+                findPodUID: findPodUID,
+                logger: logger
+            )
+        else {
             logger.warning(
                 "HostPortProxy: endpoint resolution failed — closing connection",
                 metadata: ["nodePort": .string("\(nodePort)")]
@@ -340,22 +342,24 @@ public final class HostPortProxy: Sendable {
         // (uses VM-internal loopback, so no direct IP reachability from host to VM is needed).
         let session: any ExecSession
         do {
-            guard let s = try await execRunner.startExec(
-                podUID: podUID,
-                params: ExecParams(
-                    containerName: containerName,
-                    command: [
-                        "/run/kanata/bin/kanata-probe",
-                        "portforward",
-                        "--host", "127.0.0.1",
-                        "--port", "\(targetPort)",
-                    ],
-                    tty: false,
-                    stdin: true,
-                    stdout: true,
-                    stderr: false
+            guard
+                let s = try await execRunner.startExec(
+                    podUID: podUID,
+                    params: ExecParams(
+                        containerName: containerName,
+                        command: [
+                            "/run/kanata/bin/kanata-probe",
+                            "portforward",
+                            "--host", "127.0.0.1",
+                            "--port", "\(targetPort)",
+                        ],
+                        tty: false,
+                        stdin: true,
+                        stdout: true,
+                        stderr: false
+                    )
                 )
-            ) else {
+            else {
                 logger.warning(
                     "HostPortProxy: startExec returned nil",
                     metadata: ["podUID": .string(podUID), "nodePort": .string("\(nodePort)")]
@@ -419,10 +423,12 @@ public final class HostPortProxy: Sendable {
 
         // Find the Service whose nodePort matches.
         // Compared against Service.spec.ports[].nodePort.
-        guard let (targetSvc, targetSvcPort) = findServiceByNodePort(
-            services: services,
-            nodePort: nodePort
-        ) else {
+        guard
+            let (targetSvc, targetSvcPort) = findServiceByNodePort(
+                services: services,
+                nodePort: nodePort
+            )
+        else {
             logger.debug(
                 "HostPortProxy: no Service matching nodePort",
                 metadata: ["nodePort": .string("\(nodePort)")]
@@ -660,7 +666,8 @@ public final class HostPortProxy: Sendable {
                             if written > 0 {
                                 offset += written
                             } else if written < 0
-                                && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                                && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                            {
                                 continue
                             } else {
                                 return received

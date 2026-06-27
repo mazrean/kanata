@@ -30,8 +30,8 @@ struct DeleteCluster: AsyncParsableCommand {
         if getuid() == 0 {
             throw ValidationError(
                 "delete cluster must run as your normal user, not root. "
-                + "launchd's gui/<uid> domain requires your login session. "
-                + "Run: `make delete-cluster` (without sudo)."
+                    + "launchd's gui/<uid> domain requires your login session. "
+                    + "Run: `make delete-cluster` (without sudo)."
             )
         }
 

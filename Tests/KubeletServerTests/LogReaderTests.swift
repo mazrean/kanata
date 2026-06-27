@@ -82,7 +82,7 @@ struct LogReaderTests {
         let now = Date(timeIntervalSince1970: 1_750_000_100)
         let path = try writeTempLog([
             makeCRILine(offsetSecs: 0, body: "very-old"),  // ts=1_750_000_000, now - 100s
-            makeCRILine(offsetSecs: 10, body: "old"),       // ts=1_750_000_010, now - 90s
+            makeCRILine(offsetSecs: 10, body: "old"),  // ts=1_750_000_010, now - 90s
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
         // sinceSeconds=80 → sinceDate = now - 80 = 1_750_000_020
@@ -96,8 +96,8 @@ struct LogReaderTests {
     func readAllSinceSecondsFiltersCorrectly() throws {
         let now = Date(timeIntervalSince1970: 1_750_000_100)
         let path = try writeTempLog([
-            makeCRILine(offsetSecs: 30, body: "old"),   // 1_750_000_030 < sinceDate(1_750_000_070)
-            makeCRILine(offsetSecs: 80, body: "new"),   // 1_750_000_080 >= sinceDate → passes
+            makeCRILine(offsetSecs: 30, body: "old"),  // 1_750_000_030 < sinceDate(1_750_000_070)
+            makeCRILine(offsetSecs: 80, body: "new"),  // 1_750_000_080 >= sinceDate → passes
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
         let result = try reader.readAll(query: ContainerLogsQuery(sinceSeconds: 30), now: now)
@@ -110,7 +110,7 @@ struct LogReaderTests {
     @Test("timestamps=true prefixes each line with a timestamp")
     func readAllWithTimestamps() throws {
         let path = try writeTempLog([
-            makeCRILine(offsetSecs: 0, body: "msg"),
+            makeCRILine(offsetSecs: 0, body: "msg")
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
         let result = try reader.readAll(query: ContainerLogsQuery(timestamps: true))

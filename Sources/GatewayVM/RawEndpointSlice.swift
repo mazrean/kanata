@@ -38,11 +38,11 @@ public struct RawEndpointSlice: Sendable, Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        metadata    = try c.decode(RawEndpointSliceMeta.self, forKey: .metadata)
+        metadata = try c.decode(RawEndpointSliceMeta.self, forKey: .metadata)
         addressType = try c.decode(String.self, forKey: .addressType)
         // null or absent → empty array
-        endpoints   = try c.decodeIfPresent([RawEndpoint].self, forKey: .endpoints) ?? []
-        ports       = try c.decodeIfPresent([RawEndpointPort].self, forKey: .ports)
+        endpoints = try c.decodeIfPresent([RawEndpoint].self, forKey: .endpoints) ?? []
+        ports = try c.decodeIfPresent([RawEndpointPort].self, forKey: .ports)
     }
 }
 
@@ -70,11 +70,11 @@ public struct RawEndpointSliceMeta: Sendable, Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        namespace       = try c.decodeIfPresent(String.self, forKey: .namespace)
-        uid             = try c.decodeIfPresent(String.self, forKey: .uid)
+        namespace = try c.decodeIfPresent(String.self, forKey: .namespace)
+        uid = try c.decodeIfPresent(String.self, forKey: .uid)
         resourceVersion = try c.decodeIfPresent(String.self, forKey: .resourceVersion)
         // null or absent → remains nil (caller uses ?? [:])
-        labels          = try c.decodeIfPresent([String: String].self, forKey: .labels)
+        labels = try c.decodeIfPresent([String: String].self, forKey: .labels)
     }
 }
 
@@ -98,9 +98,9 @@ public struct RawEndpoint: Sendable, Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         // null or absent → empty array
-        addresses  = try c.decodeIfPresent([String].self, forKey: .addresses) ?? []
+        addresses = try c.decodeIfPresent([String].self, forKey: .addresses) ?? []
         conditions = try c.decodeIfPresent(RawEndpointConditions.self, forKey: .conditions)
-        hostname   = try c.decodeIfPresent(String.self, forKey: .hostname)
+        hostname = try c.decodeIfPresent(String.self, forKey: .hostname)
     }
 }
 

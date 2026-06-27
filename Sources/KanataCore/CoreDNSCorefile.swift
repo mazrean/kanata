@@ -42,22 +42,22 @@ public func buildCoreDNSCorefile(upstreams: [String]) -> String {
     // Without `fallthrough`, an absent name produces an immediate NXDOMAIN, which musl handles
     // correctly and which causes the resolver to try the next search domain / catch-all block.
     return """
-    cluster.local in-addr.arpa ip6.arpa {
-        hosts /etc/coredns/cluster.hosts {
-            ttl 30
-            reload 5s
+        cluster.local in-addr.arpa ip6.arpa {
+            hosts /etc/coredns/cluster.hosts {
+                ttl 30
+                reload 5s
+            }
+            cache 30
+            errors
         }
-        cache 30
-        errors
-    }
-    . {
-        forward . \(upstreamList) {
-            max_concurrent 1000
-            policy sequential
+        . {
+            forward . \(upstreamList) {
+                max_concurrent 1000
+                policy sequential
+            }
+            cache 30
+            errors
+            log . {class error}
         }
-        cache 30
-        errors
-        log . {class error}
-    }
-    """
+        """
 }

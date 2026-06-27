@@ -92,8 +92,9 @@ public struct ClusterConfigParser {
         // Warn about unknown top-level keys
         let knownTopLevelKeys: Set<String> = ["kind", "apiVersion", "name", "nodes"]
         for key in dict.keys where !knownTopLevelKeys.contains(key) {
-            logger.warning("ClusterConfig: ignoring unknown key",
-                           metadata: ["key": .string(key)])
+            logger.warning(
+                "ClusterConfig: ignoring unknown key",
+                metadata: ["key": .string(key)])
         }
 
         // Parse nodes
@@ -108,8 +109,9 @@ public struct ClusterConfigParser {
                     "role", "labels", "kubeadmConfigPatches", "extraMounts", "extraPortMappings",
                 ]
                 for key in node.keys where !knownNodeKeys.contains(key) {
-                    logger.warning("ClusterConfig: ignoring unknown key in nodes[\(index)]",
-                                   metadata: ["key": .string(key)])
+                    logger.warning(
+                        "ClusterConfig: ignoring unknown key in nodes[\(index)]",
+                        metadata: ["key": .string(key)])
                 }
 
                 guard let role = node["role"] as? String else {
@@ -212,8 +214,8 @@ extension ClusterConfigParser {
                 )
                 continue
             }
-            let proto       = entry["protocol"]      as? String ?? "TCP"
-            let listenAddr  = entry["listenAddress"]  as? String ?? "127.0.0.1"
+            let proto = entry["protocol"] as? String ?? "TCP"
+            let listenAddr = entry["listenAddress"] as? String ?? "127.0.0.1"
 
             result.append(
                 ExtraPortMapping(

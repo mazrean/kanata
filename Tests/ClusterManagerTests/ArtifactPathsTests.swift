@@ -1,7 +1,8 @@
 // Tests/ClusterManagerTests/ArtifactPathsTests.swift
 
-import Testing
 import Foundation
+import Testing
+
 @testable import ClusterManager
 
 @Suite("ArtifactPaths")
@@ -44,20 +45,20 @@ struct ArtifactPathsTests {
     func relativePathsAreAbsolutized() throws {
         let fm = MockFileManager()
         fm.readableFiles = ["/base/kernel", "/base/nat-kernel"]
-        fm.directories   = ["/base/artifacts"]
+        fm.directories = ["/base/artifacts"]
 
         let result = try ArtifactPaths.resolve(
-            kernelPath:    "kernel",
+            kernelPath: "kernel",
             natKernelPath: "nat-kernel",
-            artifactsDir:  "artifacts",
-            baseDir:       "/base",
+            artifactsDir: "artifacts",
+            baseDir: "/base",
             kanataBinaryPath: Self.kanataBin,
-            fileManager:   fm
+            fileManager: fm
         )
 
-        #expect(result.kernelPath    == "/base/kernel")
+        #expect(result.kernelPath == "/base/kernel")
         #expect(result.natKernelPath == "/base/nat-kernel")
-        #expect(result.artifactsDir  == "/base/artifacts")
+        #expect(result.artifactsDir == "/base/artifacts")
     }
 
     // MARK: - Absolute path pass-through
@@ -66,40 +67,40 @@ struct ArtifactPathsTests {
     func absolutePathsPassThrough() throws {
         let fm = MockFileManager()
         fm.readableFiles = ["/abs/kernel", "/abs/nat-kernel"]
-        fm.directories   = ["/abs/artifacts"]
+        fm.directories = ["/abs/artifacts"]
 
         let result = try ArtifactPaths.resolve(
-            kernelPath:    "/abs/kernel",
+            kernelPath: "/abs/kernel",
             natKernelPath: "/abs/nat-kernel",
-            artifactsDir:  "/abs/artifacts",
-            baseDir:       "/base",
+            artifactsDir: "/abs/artifacts",
+            baseDir: "/base",
             kanataBinaryPath: Self.kanataBin,
-            fileManager:   fm
+            fileManager: fm
         )
 
-        #expect(result.kernelPath    == "/abs/kernel")
+        #expect(result.kernelPath == "/abs/kernel")
         #expect(result.natKernelPath == "/abs/nat-kernel")
-        #expect(result.artifactsDir  == "/abs/artifacts")
+        #expect(result.artifactsDir == "/abs/artifacts")
     }
 
     @Test("mixed relative and absolute paths are each handled correctly")
     func mixedPaths() throws {
         let fm = MockFileManager()
         fm.readableFiles = ["/base/kernel", "/abs/nat-kernel"]
-        fm.directories   = ["/base/artifacts"]
+        fm.directories = ["/base/artifacts"]
 
         let result = try ArtifactPaths.resolve(
-            kernelPath:    "kernel",
+            kernelPath: "kernel",
             natKernelPath: "/abs/nat-kernel",
-            artifactsDir:  "artifacts",
-            baseDir:       "/base",
+            artifactsDir: "artifacts",
+            baseDir: "/base",
             kanataBinaryPath: Self.kanataBin,
-            fileManager:   fm
+            fileManager: fm
         )
 
-        #expect(result.kernelPath    == "/base/kernel")
+        #expect(result.kernelPath == "/base/kernel")
         #expect(result.natKernelPath == "/abs/nat-kernel")
-        #expect(result.artifactsDir  == "/base/artifacts")
+        #expect(result.artifactsDir == "/base/artifacts")
     }
 
     // MARK: - Brew layout fallback
@@ -115,15 +116,15 @@ struct ArtifactPathsTests {
         fm.directories = ["/base/artifacts"]
 
         let result = try ArtifactPaths.resolve(
-            kernelPath:    ".artifacts/kernel/vmlinux",
+            kernelPath: ".artifacts/kernel/vmlinux",
             natKernelPath: ".artifacts/nat-kernel/vmlinux",
-            artifactsDir:  "artifacts",
-            baseDir:       "/base",
+            artifactsDir: "artifacts",
+            baseDir: "/base",
             kanataBinaryPath: Self.kanataBin,
-            fileManager:   fm
+            fileManager: fm
         )
 
-        #expect(result.kernelPath    == "/opt/kanata/share/kanata/kernel/vmlinux")
+        #expect(result.kernelPath == "/opt/kanata/share/kanata/kernel/vmlinux")
         #expect(result.natKernelPath == "/opt/kanata/share/kanata/nat-kernel/vmlinux")
     }
 
@@ -139,15 +140,15 @@ struct ArtifactPathsTests {
         fm.directories = ["/base/artifacts"]
 
         let result = try ArtifactPaths.resolve(
-            kernelPath:    ".artifacts/kernel/vmlinux",
+            kernelPath: ".artifacts/kernel/vmlinux",
             natKernelPath: ".artifacts/nat-kernel/vmlinux",
-            artifactsDir:  "artifacts",
-            baseDir:       "/base",
+            artifactsDir: "artifacts",
+            baseDir: "/base",
             kanataBinaryPath: Self.kanataBin,
-            fileManager:   fm
+            fileManager: fm
         )
 
-        #expect(result.kernelPath    == "/base/.artifacts/kernel/vmlinux")
+        #expect(result.kernelPath == "/base/.artifacts/kernel/vmlinux")
         #expect(result.natKernelPath == "/base/.artifacts/nat-kernel/vmlinux")
     }
 
@@ -158,16 +159,16 @@ struct ArtifactPathsTests {
         let fm = MockFileManager()
         // do not register kernelPath
         fm.readableFiles = ["/base/nat-kernel"]
-        fm.directories   = ["/base/artifacts"]
+        fm.directories = ["/base/artifacts"]
 
         #expect(throws: ArtifactPathError.self) {
             try ArtifactPaths.resolve(
-                kernelPath:    "kernel",
+                kernelPath: "kernel",
                 natKernelPath: "nat-kernel",
-                artifactsDir:  "artifacts",
-                baseDir:       "/base",
+                artifactsDir: "artifacts",
+                baseDir: "/base",
                 kanataBinaryPath: Self.kanataBin,
-                fileManager:   fm
+                fileManager: fm
             )
         }
     }
@@ -177,16 +178,16 @@ struct ArtifactPathsTests {
         let fm = MockFileManager()
         fm.readableFiles = ["/base/kernel"]
         // do not register natKernelPath
-        fm.directories   = ["/base/artifacts"]
+        fm.directories = ["/base/artifacts"]
 
         #expect(throws: ArtifactPathError.self) {
             try ArtifactPaths.resolve(
-                kernelPath:    "kernel",
+                kernelPath: "kernel",
                 natKernelPath: "nat-kernel",
-                artifactsDir:  "artifacts",
-                baseDir:       "/base",
+                artifactsDir: "artifacts",
+                baseDir: "/base",
                 kanataBinaryPath: Self.kanataBin,
-                fileManager:   fm
+                fileManager: fm
             )
         }
     }
@@ -199,12 +200,12 @@ struct ArtifactPathsTests {
 
         #expect(throws: ArtifactPathError.self) {
             try ArtifactPaths.resolve(
-                kernelPath:    "kernel",
+                kernelPath: "kernel",
                 natKernelPath: "nat-kernel",
-                artifactsDir:  "artifacts",
-                baseDir:       "/base",
+                artifactsDir: "artifacts",
+                baseDir: "/base",
                 kanataBinaryPath: Self.kanataBin,
-                fileManager:   fm
+                fileManager: fm
             )
         }
     }
@@ -218,12 +219,12 @@ struct ArtifactPathsTests {
 
         #expect(throws: ArtifactPathError.self) {
             try ArtifactPaths.resolve(
-                kernelPath:    "kernel",
+                kernelPath: "kernel",
                 natKernelPath: "nat-kernel",
-                artifactsDir:  "artifacts",
-                baseDir:       "/base",
+                artifactsDir: "artifacts",
+                baseDir: "/base",
                 kanataBinaryPath: Self.kanataBin,
-                fileManager:   fm
+                fileManager: fm
             )
         }
     }
@@ -232,16 +233,16 @@ struct ArtifactPathsTests {
     func absoluteMissingThrowsNotFoundPath() throws {
         let fm = MockFileManager()
         fm.readableFiles = []
-        fm.directories   = []
+        fm.directories = []
 
         do {
             _ = try ArtifactPaths.resolve(
-                kernelPath:    "/missing/kernel",
+                kernelPath: "/missing/kernel",
                 natKernelPath: "/missing/nat-kernel",
-                artifactsDir:  "/missing/artifacts",
-                baseDir:       "/base",
+                artifactsDir: "/missing/artifacts",
+                baseDir: "/base",
                 kanataBinaryPath: Self.kanataBin,
-                fileManager:   fm
+                fileManager: fm
             )
             Issue.record("notFound should have been thrown")
         } catch ArtifactPathError.notFound(let path) {
@@ -253,16 +254,16 @@ struct ArtifactPathsTests {
     func relativeMissingThrowsNotFoundSearched() throws {
         let fm = MockFileManager()
         fm.readableFiles = []
-        fm.directories   = []
+        fm.directories = []
 
         do {
             _ = try ArtifactPaths.resolve(
-                kernelPath:    ".artifacts/kernel/vmlinux",
+                kernelPath: ".artifacts/kernel/vmlinux",
                 natKernelPath: ".artifacts/nat-kernel/vmlinux",
-                artifactsDir:  "artifacts",
-                baseDir:       "/base",
+                artifactsDir: "artifacts",
+                baseDir: "/base",
                 kanataBinaryPath: Self.kanataBin,
-                fileManager:   fm
+                fileManager: fm
             )
             Issue.record("notFoundSearched should have been thrown")
         } catch ArtifactPathError.notFoundSearched(let searched) {

@@ -16,15 +16,18 @@ public func primaryIPv4Address() -> String? {
         defer { ptr = current.pointee.ifa_next }
         let name = String(cString: current.pointee.ifa_name)
         guard let addr = current.pointee.ifa_addr,
-              addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            addr.pointee.sa_family == UInt8(AF_INET)
+        else { continue }
         var sa = addr.pointee
         var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-        guard getnameinfo(
-            &sa, socklen_t(MemoryLayout<sockaddr_in>.size),
-            &buf, socklen_t(buf.count),
-            nil, 0, NI_NUMERICHOST
-        ) == 0 else { continue }
-        let ip = String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        guard
+            getnameinfo(
+                &sa, socklen_t(MemoryLayout<sockaddr_in>.size),
+                &buf, socklen_t(buf.count),
+                nil, 0, NI_NUMERICHOST
+            ) == 0
+        else { continue }
+        let ip = String(bytes: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, encoding: .utf8) ?? ""
         guard ip != "127.0.0.1" else { continue }
         byName[name] = ip
     }

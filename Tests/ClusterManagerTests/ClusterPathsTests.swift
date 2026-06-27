@@ -1,7 +1,8 @@
 // Tests/ClusterManagerTests/ClusterPathsTests.swift
 
-import Testing
 import Foundation
+import Testing
+
 @testable import ClusterManager
 
 @Suite("ClusterPaths")

@@ -23,8 +23,9 @@ import KanataShimAPI
 import Logging
 import VmnetSupport
 import XPC
-import struct ContainerizationOS.Terminal
 import vmnet
+
+import struct ContainerizationOS.Terminal
 
 // MARK: - VmnetSource
 
@@ -112,10 +113,12 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     /// - Parameters:
     ///   - injectedVmnetSource: Caller-owned vmnet source. CreatePod starts the VM from this ref
     ///     without making any netd connections (Stage B in-process path).
-    public init(podUID: String, socketPath: String, logger: Logger,
-                injectedVmnetSource: VmnetSource,
-                inProcess: Bool = false,
-                onPodExited: (@Sendable (Int32) -> Void)? = nil) {
+    public init(
+        podUID: String, socketPath: String, logger: Logger,
+        injectedVmnetSource: VmnetSource,
+        inProcess: Bool = false,
+        onPodExited: (@Sendable (Int32) -> Void)? = nil
+    ) {
         self.podUID = podUID
         self.exitFilePath = "\(socketPath).exit"
         self.logger = logger
@@ -149,22 +152,25 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     public func createPodCore(
         request: ShimV1_CreatePodRequest
     ) async throws -> ShimV1_CreatePodResponse {
-        logger.info("CreatePod RPC", metadata: [
-            "pod_uid": .string(request.podUID),
-            "assigned_ip": .string(request.assignedIP),
-            "kernel": .string(request.kernelPath),
-            "init_containers": "\(request.initContainers.count)",
-            "containers": "\(request.containers.count)",
-            "volumes": "\(request.volumes.count)",
-        ])
+        logger.info(
+            "CreatePod RPC",
+            metadata: [
+                "pod_uid": .string(request.podUID),
+                "assigned_ip": .string(request.assignedIP),
+                "kernel": .string(request.kernelPath),
+                "init_containers": "\(request.initContainers.count)",
+                "containers": "\(request.containers.count)",
+                "volumes": "\(request.volumes.count)",
+            ])
 
         let allContainerIDs = request.initContainers.map(\.id) + request.containers.map(\.id)
         lock.withLock {
             vmState = .starting
             assignedIP = request.assignedIP
-            containerStatuses = Dictionary(uniqueKeysWithValues: allContainerIDs.map {
-                ($0, ContainerStatusEntry(state: "waiting", exitCode: 0, reason: ""))
-            })
+            containerStatuses = Dictionary(
+                uniqueKeysWithValues: allContainerIDs.map {
+                    ($0, ContainerStatusEntry(state: "waiting", exitCode: 0, reason: ""))
+                })
         }
 
         do {
@@ -256,7 +262,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 cs.memoryUsageBytes = mem.usageBytes
                 cs.memoryLimitBytes = mem.limitBytes
                 // working_set = usageBytes - inactiveFile (clamped to 0, per cAdvisor convention)
-                let workingSet = mem.usageBytes > mem.inactiveFile
+                let workingSet =
+                    mem.usageBytes > mem.inactiveFile
                     ? mem.usageBytes - mem.inactiveFile
                     : 0
                 cs.memoryWorkingSetBytes = workingSet
@@ -293,9 +300,11 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             }
         }
         guard acquired else {
-            logger.warning("exec: concurrent exec limit reached (30) — rejecting new session", metadata: [
-                "pod_uid": .string(podUID),
-            ])
+            logger.warning(
+                "exec: concurrent exec limit reached (30) — rejecting new session",
+                metadata: [
+                    "pod_uid": .string(podUID)
+                ])
             return GRPCCore.StreamingServerResponse(of: ShimV1_ExecServerMessage.self) { _ in
                 throw GRPCCore.RPCError(
                     code: .resourceExhausted,
@@ -312,7 +321,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         // --- Pre-read the setup message ---
         var msgIter = request.messages.makeAsyncIterator()
         guard let firstMsg = try await msgIter.next(),
-              case .setup(let setup) = firstMsg.payload
+            case .setup(let setup) = firstMsg.payload
         else {
             execSemaphore.signal()
             throw GRPCCore.RPCError(code: .invalidArgument, message: "first message must be ExecSetup")
@@ -324,12 +333,14 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             throw GRPCCore.RPCError(code: .failedPrecondition, message: "VM not running")
         }
 
-        logger.info("Exec RPC", metadata: [
-            "container": .string(setup.containerID),
-            "process_id": .string(setup.processID),
-            "command": "\(setup.command)",
-            "tty": "\(setup.tty)",
-        ])
+        logger.info(
+            "Exec RPC",
+            metadata: [
+                "container": .string(setup.containerID),
+                "process_id": .string(setup.processID),
+                "command": "\(setup.command)",
+                "tty": "\(setup.tty)",
+            ])
 
         // --- Bridge connecting stdout/stderr to the gRPC stream ---
         // Containerization's Writer is synchronous while RPCWriter is async, so AsyncStream acts as an intermediary.
@@ -356,16 +367,18 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 
             // --- CreateProcess: send the process spec to vminitd via execInContainer ---
             let processID = setup.processID.isEmpty ? UUID().uuidString : setup.processID
-            self.logger.debug("exec: creating process in vminitd", metadata: [
-                "container": .string(setup.containerID),
-                "process_id": .string(processID),
-                "command": "\(setup.command.isEmpty ? ["sh"] : setup.command)",
-                "tty": "\(setup.tty)",
-                "tty_rows": "\(setup.ttyRows)",
-                "tty_cols": "\(setup.ttyCols)",
-                "working_dir": .string(setup.workingDir.isEmpty ? "(default)" : setup.workingDir),
-                "env_count": "\(setup.env.count)",
-            ])
+            self.logger.debug(
+                "exec: creating process in vminitd",
+                metadata: [
+                    "container": .string(setup.containerID),
+                    "process_id": .string(processID),
+                    "command": "\(setup.command.isEmpty ? ["sh"] : setup.command)",
+                    "tty": "\(setup.tty)",
+                    "tty_rows": "\(setup.ttyRows)",
+                    "tty_cols": "\(setup.ttyCols)",
+                    "working_dir": .string(setup.workingDir.isEmpty ? "(default)" : setup.workingDir),
+                    "env_count": "\(setup.env.count)",
+                ])
             let process = try await pod.execInContainer(
                 setup.containerID,
                 processID: processID
@@ -384,29 +397,35 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     config.stderr = outputBridge.makeWriter(isStdout: false)
                 }
             }
-            self.logger.info("exec: process created (vminitd CreateProcess OK)", metadata: [
-                "container": .string(setup.containerID),
-                "process_id": .string(processID),
-                "tty": "\(setup.tty)",
-            ])
+            self.logger.info(
+                "exec: process created (vminitd CreateProcess OK)",
+                metadata: [
+                    "container": .string(setup.containerID),
+                    "process_id": .string(processID),
+                    "tty": "\(setup.tty)",
+                ])
 
             // --- StartProcess ---
             try await process.start()
-            self.logger.info("exec: process started (vminitd StartProcess OK)", metadata: [
-                "container": .string(setup.containerID),
-                "process_id": .string(processID),
-            ])
+            self.logger.info(
+                "exec: process started (vminitd StartProcess OK)",
+                metadata: [
+                    "container": .string(setup.containerID),
+                    "process_id": .string(processID),
+                ])
 
             // --- Initial resize (TTY only) ---
             if setup.tty && (setup.ttyRows > 0 || setup.ttyCols > 0) {
                 let cols = UInt16(clamping: setup.ttyCols)
                 let rows = UInt16(clamping: setup.ttyRows)
-                self.logger.debug("exec: initial resize (ResizeProcess)", metadata: [
-                    "container": .string(setup.containerID),
-                    "process_id": .string(processID),
-                    "cols": "\(cols)",
-                    "rows": "\(rows)",
-                ])
+                self.logger.debug(
+                    "exec: initial resize (ResizeProcess)",
+                    metadata: [
+                        "container": .string(setup.containerID),
+                        "process_id": .string(processID),
+                        "cols": "\(cols)",
+                        "rows": "\(rows)",
+                    ])
                 try? await process.resize(to: Terminal.Size(width: cols, height: rows))
             }
 
@@ -484,19 +503,23 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                                 let cols = UInt16(clamping: ev.cols)
                                 let rows = UInt16(clamping: ev.rows)
                                 guard cols > 0 && rows > 0 else {
-                                    self.logger.debug("exec: resize event skipped (cols=0 or rows=0)", metadata: [
-                                        "container": .string(setup.containerID),
-                                        "process_id": .string(processID),
-                                        "cols": "\(cols)", "rows": "\(rows)",
-                                    ])
+                                    self.logger.debug(
+                                        "exec: resize event skipped (cols=0 or rows=0)",
+                                        metadata: [
+                                            "container": .string(setup.containerID),
+                                            "process_id": .string(processID),
+                                            "cols": "\(cols)", "rows": "\(rows)",
+                                        ])
                                     break
                                 }
-                                self.logger.debug("exec: resize event (ResizeProcess)", metadata: [
-                                    "container": .string(setup.containerID),
-                                    "process_id": .string(processID),
-                                    "cols": "\(cols)",
-                                    "rows": "\(rows)",
-                                ])
+                                self.logger.debug(
+                                    "exec: resize event (ResizeProcess)",
+                                    metadata: [
+                                        "container": .string(setup.containerID),
+                                        "process_id": .string(processID),
+                                        "cols": "\(cols)",
+                                        "rows": "\(rows)",
+                                    ])
                                 try? await process.resize(to: Terminal.Size(width: cols, height: rows))
                             case .stdinClose:
                                 // Explicit half-close: stop relaying.
@@ -506,11 +529,13 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                             }
                         }
                     } catch {
-                        self.logger.debug("exec: stdin relay ended (client disconnect / iterator error)", metadata: [
-                            "container": .string(setup.containerID),
-                            "process_id": .string(processID),
-                            "error": "\(error)",
-                        ])
+                        self.logger.debug(
+                            "exec: stdin relay ended (client disconnect / iterator error)",
+                            metadata: [
+                                "container": .string(setup.containerID),
+                                "process_id": .string(processID),
+                                "error": "\(error)",
+                            ])
                     }
                     // Inline synchronous stdin EOF delivery: makes network-driven processes
                     // self-exit and lets reapingWait observe clientGone for the rest.
@@ -540,11 +565,13 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     )
                     // wait() also calls waitIoComplete() internally. Close the bridge after I/O completes.
                     outputBridge.finish()
-                    self.logger.info("exec: process exited (vminitd WaitProcess OK)", metadata: [
-                        "container": .string(setup.containerID),
-                        "process_id": .string(processID),
-                        "exit_code": "\(status.exitCode)",
-                    ])
+                    self.logger.info(
+                        "exec: process exited (vminitd WaitProcess OK)",
+                        metadata: [
+                            "container": .string(setup.containerID),
+                            "process_id": .string(processID),
+                            "exit_code": "\(status.exitCode)",
+                        ])
                     var msg = ShimV1_ExecServerMessage()
                     msg.exitCode = status.exitCode
                     try await writer.write(msg)
@@ -664,8 +691,9 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             }
             if graceDeadline == nil {
                 graceDeadline = ContinuousClock.now.advanced(by: .seconds(graceSeconds))
-                logger.info("exec: client gone — starting reap grace for guest process",
-                            metadata: meta().merging(["grace_seconds": "\(graceSeconds)"]) { _, new in new })
+                logger.info(
+                    "exec: client gone — starting reap grace for guest process",
+                    metadata: meta().merging(["grace_seconds": "\(graceSeconds)"]) { _, new in new })
             }
             guard let deadline = graceDeadline, ContinuousClock.now >= deadline else {
                 // Grace not yet expired: give the process a moment to self-exit on stdin EOF.
@@ -674,8 +702,9 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 
             // --- Phase 3: grace expired. SIGKILL the guest process, bounded by killAttemptCap. ---
             if killAttempts >= killAttemptCap {
-                logger.error("exec: SIGKILL cap exhausted — synthesizing exit (vminitd likely saturated)",
-                             metadata: meta().merging(["attempts": "\(killAttempts)"]) { _, new in new })
+                logger.error(
+                    "exec: SIGKILL cap exhausted — synthesizing exit (vminitd likely saturated)",
+                    metadata: meta().merging(["attempts": "\(killAttempts)"]) { _, new in new })
                 return Self.sigkillExitStatus
             }
             killAttempts += 1
@@ -684,14 +713,16 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             } catch {
                 // A persistently failing kill is the signal to give up, not to spin. Log and let the
                 // attempt counter drive us toward the synthesized-status backstop.
-                logger.warning("exec: SIGKILL failed",
-                               metadata: meta().merging([
-                                   "attempt": "\(killAttempts)",
-                                   "error": "\(error)",
-                               ]) { _, new in new })
+                logger.warning(
+                    "exec: SIGKILL failed",
+                    metadata: meta().merging([
+                        "attempt": "\(killAttempts)",
+                        "error": "\(error)",
+                    ]) { _, new in new })
             }
-            logger.info("exec: SIGKILL guest exec process",
-                        metadata: meta().merging(["attempt": "\(killAttempts)"]) { _, new in new })
+            logger.info(
+                "exec: SIGKILL guest exec process",
+                metadata: meta().merging(["attempt": "\(killAttempts)"]) { _, new in new })
             // Collect the real (killed) status. Common outcomes after a successful kill:
             //   - returns a killed ExitStatus → done.
             //   - throws .notFound (process already reaped) → success, synthesize 137.
@@ -741,22 +772,25 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 
         // Step 1: send SIGTERM to the PID1 of each running container (request graceful shutdown)
         if !runningIDs.isEmpty {
-            logger.info("graceful stop: sending SIGTERM to containers",
-                        metadata: ["grace": "\(gracePeriodSeconds)", "containers": "\(runningIDs)"])
+            logger.info(
+                "graceful stop: sending SIGTERM to containers",
+                metadata: ["grace": "\(gracePeriodSeconds)", "containers": "\(runningIDs)"])
             for id in runningIDs {
                 do {
                     try await pod.killContainer(id, signal: .term)
                 } catch {
-                    logger.warning("graceful stop: SIGTERM failed",
-                                   metadata: ["container": .string(id), "error": "\(error)"])
+                    logger.warning(
+                        "graceful stop: SIGTERM failed",
+                        metadata: ["container": .string(id), "error": "\(error)"])
                 }
             }
         }
 
         // Step 2: wait for the grace period. Exit early if all containers terminate first.
         if gracePeriodSeconds > 0 {
-            logger.info("graceful stop: waiting for grace period",
-                        metadata: ["grace": "\(gracePeriodSeconds)"])
+            logger.info(
+                "graceful stop: waiting for grace period",
+                metadata: ["grace": "\(gracePeriodSeconds)"])
             let deadlineNS = UInt64(gracePeriodSeconds) * 1_000_000_000
             let startNS = DispatchTime.now().uptimeNanoseconds
             while true {
@@ -777,14 +811,16 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             }
         }
         if !remainingIDs.isEmpty {
-            logger.info("graceful stop: sending SIGKILL to remaining containers",
-                        metadata: ["containers": "\(remainingIDs)"])
+            logger.info(
+                "graceful stop: sending SIGKILL to remaining containers",
+                metadata: ["containers": "\(remainingIDs)"])
             for id in remainingIDs {
                 do {
                     try await pod.killContainer(id, signal: .kill)
                 } catch {
-                    logger.warning("graceful stop: SIGKILL failed",
-                                   metadata: ["container": .string(id), "error": "\(error)"])
+                    logger.warning(
+                        "graceful stop: SIGKILL failed",
+                        metadata: ["container": .string(id), "error": "\(error)"])
                 }
             }
             // Wait briefly after SIGKILL.
@@ -824,13 +860,19 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
     private func writeExitFile(_ code: Int32, context: String) {
         do {
             try "\(code)\n".write(toFile: exitFilePath, atomically: true, encoding: .utf8)
-            logger.info("graceful stop: exit file written",
-                        metadata: ["path": .string(exitFilePath), "container_exit_code": "\(code)",
-                                   "context": .string(context)])
+            logger.info(
+                "graceful stop: exit file written",
+                metadata: [
+                    "path": .string(exitFilePath), "container_exit_code": "\(code)",
+                    "context": .string(context),
+                ])
         } catch {
-            logger.error("graceful stop: failed to write exit file",
-                         metadata: ["path": .string(exitFilePath), "error": "\(error)",
-                                    "context": .string(context)])
+            logger.error(
+                "graceful stop: failed to write exit file",
+                metadata: [
+                    "path": .string(exitFilePath), "error": "\(error)",
+                    "context": .string(context),
+                ])
         }
     }
 
@@ -875,11 +917,13 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         let source: VmnetSource = injectedVmnetSource
         switch source {
         case .injected(let injectedRef, let subnet, let gateway, let ipv6Gw):
-            logger.info("vmnet (injected): using host-owned vmnet_network_ref", metadata: [
-                "subnet": .string(subnet),
-                "gateway": .string(gateway),
-                "ipv6_gateway": .string(ipv6Gw ?? "nil"),
-            ])
+            logger.info(
+                "vmnet (injected): using host-owned vmnet_network_ref",
+                metadata: [
+                    "subnet": .string(subnet),
+                    "gateway": .string(gateway),
+                    "ipv6_gateway": .string(ipv6Gw ?? "nil"),
+                ])
             refBox = injectedRef
             resolvedSubnet = subnet.isEmpty ? nil : subnet
             injectedGateway = gateway.isEmpty ? nil : gateway
@@ -1038,12 +1082,13 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 patchedSpec.args = []
                 patchedSpec.env = cenv
 
-                assets.append(ContainerAsset(
-                    spec: patchedSpec,
-                    rootfsMount: rootfsMount,
-                    isInit: isInit,
-                    imageID: imageID
-                ))
+                assets.append(
+                    ContainerAsset(
+                        spec: patchedSpec,
+                        rootfsMount: rootfsMount,
+                        isInit: isInit,
+                        imageID: imageID
+                    ))
             }
         }
 
@@ -1059,10 +1104,12 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             let sp = netdSubnet.components(separatedBy: ".")
             subnetBase = sp.count == 4 ? sp.prefix(3).joined(separator: ".") : ipBase
             if subnetBase != ipBase {
-                logger.warning("assignedIP does not match netd subnet — verify subnet alignment on the kanata side", metadata: [
-                    "assigned_ip": .string(ipStr),
-                    "netd_subnet": .string(netdSubnet),
-                ])
+                logger.warning(
+                    "assignedIP does not match netd subnet — verify subnet alignment on the kanata side",
+                    metadata: [
+                        "assigned_ip": .string(ipStr),
+                        "netd_subnet": .string(netdSubnet),
+                    ])
             }
         } else {
             subnetBase = ipBase
@@ -1084,10 +1131,11 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         let ipv6Address: CIDRv6?
         let ipv6Gateway: IPv6Address?
         if let gw6 = injectedIPv6Gateway,
-           let prefix6 = deriveIPv6Prefix(fromGateway: gw6),
-           let derivedAddr = KanataCore.IPv6Deriver.podIPv6(ipv4: ipStr, prefix: prefix6),
-           let cidr6 = try? CIDRv6("\(derivedAddr)/64"),
-           let gw6Addr = try? IPv6Address(gw6) {
+            let prefix6 = deriveIPv6Prefix(fromGateway: gw6),
+            let derivedAddr = KanataCore.IPv6Deriver.podIPv6(ipv4: ipStr, prefix: prefix6),
+            let cidr6 = try? CIDRv6("\(derivedAddr)/64"),
+            let gw6Addr = try? IPv6Address(gw6)
+        {
             ipv6Address = cidr6
             ipv6Gateway = gw6Addr
         } else {
@@ -1137,7 +1185,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
 
         // Base path for the log directory (<run-dir>/pods/<uid>/logs/).
         // Disable log capture when run_dir is empty (backward compatibility).
-        let logBase: String? = request.runDir.isEmpty
+        let logBase: String? =
+            request.runDir.isEmpty
             ? nil
             : "\(request.runDir)/pods/\(request.podUID)/logs"
 
@@ -1148,7 +1197,9 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         // kanata-probe virtiofs share: mount the host-side directory at /run/kanata/bin in all containers as ro.
         // Skip injection when probeBinDir is empty (backward compatibility / tests).
         let kanataProbeMounts: [Containerization.Mount] =
-            request.probeBinDir.isEmpty ? [] : [
+            request.probeBinDir.isEmpty
+            ? []
+            : [
                 Mount.share(
                     source: request.probeBinDir,
                     destination: "/run/kanata/bin",
@@ -1160,8 +1211,9 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         // as /etc/resolv.conf, so DNS is available from PID 1 without requiring a post-start exec.
         // Falls back to exec-injection (injectResolvConf) when runDir is empty (backward compat / tests).
         let resolvConfContent = buildResolvConf(dns: request.dnsConfig, namespace: request.namespace)
-        logger.info("resolv.conf generated",
-                    metadata: ["policy": .string(request.dnsConfig.policy), "len": "\(resolvConfContent.count)"])
+        logger.info(
+            "resolv.conf generated",
+            metadata: ["policy": .string(request.dnsConfig.policy), "len": "\(resolvConfContent.count)"])
         let resolvConfMounts: [Containerization.Mount]
         if !resolvConfContent.isEmpty && !request.runDir.isEmpty {
             let podRunDir = "\(request.runDir)/pods/\(request.podUID)"
@@ -1236,10 +1288,12 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     reason: status.exitCode == 0 ? "Completed" : "Error"
                 )
             }
-            logger.info("initContainer exited", metadata: [
-                "id": .string(cid),
-                "exit_code": "\(status.exitCode)",
-            ])
+            logger.info(
+                "initContainer exited",
+                metadata: [
+                    "id": .string(cid),
+                    "exit_code": "\(status.exitCode)",
+                ])
             guard status.exitCode == 0 else {
                 throw InitContainerFailedError(containerName: cid, exitCode: status.exitCode)
             }
@@ -1264,11 +1318,13 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             bootTime = now
         }
 
-        logger.info("VM booted", metadata: [
-            "vm": .string(vmName),
-            "ip": .string(ipStr),
-            "boot_time": "\(now)",
-        ])
+        logger.info(
+            "VM booted",
+            metadata: [
+                "vm": .string(vmName),
+                "ip": .string(ipStr),
+                "boot_time": "\(now)",
+            ])
 
         // Monitor PID 1 exit for each main container via waitContainer.
         // When all main containers are terminated, stop the VM and transition vmState to stopped.
@@ -1287,10 +1343,12 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                             reason: status.exitCode == 0 ? "Completed" : "Error"
                         )
                     }
-                    self.logger.info("container exited", metadata: [
-                        "id": .string(cid),
-                        "exit_code": "\(status.exitCode)",
-                    ])
+                    self.logger.info(
+                        "container exited",
+                        metadata: [
+                            "id": .string(cid),
+                            "exit_code": "\(status.exitCode)",
+                        ])
                 } catch {
                     self.lock.withLock {
                         self.containerStatuses[cid] = ContainerStatusEntry(
@@ -1299,10 +1357,12 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                             reason: "\(error)"
                         )
                     }
-                    self.logger.warning("container wait error", metadata: [
-                        "id": .string(cid),
-                        "error": "\(error)",
-                    ])
+                    self.logger.warning(
+                        "container wait error",
+                        metadata: [
+                            "id": .string(cid),
+                            "error": "\(error)",
+                        ])
                 }
                 // Check whether all main containers are terminated; stop the VM if so.
                 let allDone = self.lock.withLock {
@@ -1379,7 +1439,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 return nil
             }
             // Narrow the share source to a specific file/subdir when subPath is set.
-            let shareSource = vm.subPath.isEmpty
+            let shareSource =
+                vm.subPath.isEmpty
                 ? volSpec.hostPath
                 : "\(volSpec.hostPath)/\(vm.subPath)"
             // Use the cross-container effective value for device-level ro.
@@ -1429,16 +1490,21 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             try await process.delete()
             if status.exitCode != 0 {
                 let stderr = String(data: stderrAcc.data, encoding: .utf8) ?? ""
-                logger.warning("injectResolvConf: exec failed",
-                               metadata: ["container": .string(containerID), "exit": "\(status.exitCode)",
-                                          "stderr": .string(stderr.prefix(200).description)])
+                logger.warning(
+                    "injectResolvConf: exec failed",
+                    metadata: [
+                        "container": .string(containerID), "exit": "\(status.exitCode)",
+                        "stderr": .string(stderr.prefix(200).description),
+                    ])
             } else {
-                logger.debug("injectResolvConf: /etc/resolv.conf written",
-                             metadata: ["container": .string(containerID)])
+                logger.debug(
+                    "injectResolvConf: /etc/resolv.conf written",
+                    metadata: ["container": .string(containerID)])
             }
         } catch {
-            logger.warning("injectResolvConf: exception",
-                           metadata: ["container": .string(containerID), "error": "\(error)"])
+            logger.warning(
+                "injectResolvConf: exception",
+                metadata: ["container": .string(containerID), "error": "\(error)"])
         }
     }
 
@@ -1537,9 +1603,9 @@ func deriveIPv6Prefix(fromGateway gateway: String) -> String? {
     // Replace "::" with the appropriate number of zero groups.
     if let rangeOfDouble = gateway.range(of: "::") {
         let before = String(gateway[gateway.startIndex..<rangeOfDouble.lowerBound])
-        let after  = String(gateway[rangeOfDouble.upperBound...])
+        let after = String(gateway[rangeOfDouble.upperBound...])
         let beforeGroups = before.isEmpty ? [] : before.components(separatedBy: ":")
-        let afterGroups  = after.isEmpty  ? [] : after.components(separatedBy: ":")
+        let afterGroups = after.isEmpty ? [] : after.components(separatedBy: ":")
         let missingCount = 8 - beforeGroups.count - afterGroups.count
         let zeros = Array(repeating: "0", count: max(missingCount, 0))
         expanded = (beforeGroups + zeros + afterGroups).joined(separator: ":")
@@ -1583,7 +1649,8 @@ public struct ImagePullError: Error, CustomStringConvertible {
 /// Extracted as a free function so it can be unit-tested without network I/O.
 public func isImagePullFailure(_ error: any Error) -> Bool {
     if let e = error as? RegistryClient.Error,
-       case .invalidStatus(_, let status, _) = e {
+        case .invalidStatus(_, let status, _) = e
+    {
         return status.code >= 400 && status.code < 500
     }
     if let e = error as? ContainerizationError, e.code == .notFound {
@@ -1597,8 +1664,16 @@ public func isImagePullFailure(_ error: any Error) -> Bool {
 final class DataAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private var _data = Data()
-    func append(_ d: Data) { lock.lock(); defer { lock.unlock() }; _data.append(d) }
-    var data: Data { lock.lock(); defer { lock.unlock() }; return _data }
+    func append(_ d: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        _data.append(d)
+    }
+    var data: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return _data
+    }
 }
 
 final class ClosureWriter: Containerization.Writer, @unchecked Sendable {
@@ -1609,13 +1684,15 @@ final class ClosureWriter: Containerization.Writer, @unchecked Sendable {
     init(_ handler: @Sendable @escaping (Data) -> Void) { self.handler = handler }
 
     func write(_ data: Data) throws {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard !closed else { return }
         handler(data)
     }
 
     func close() throws {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         closed = true
     }
 }
@@ -1653,8 +1730,8 @@ final class UncheckedSendableBox<T>: @unchecked Sendable {
 /// output-drain (Task A) and exit-code (Task C) tasks SPECIFICALLY rather than by completion order.
 enum ExecTaskOutcome: Sendable {
     case output  // Task A: stdout/stderr drain finished (outputBridge closed).
-    case stdin   // Task B: inbound stdin relay finished (stdin_close or client disconnect).
-    case exit    // Task C: process exited and exit-code message was written.
+    case stdin  // Task B: inbound stdin relay finished (stdin_close or client disconnect).
+    case exit  // Task C: process exited and exit-code message was written.
 }
 
 /// Thread-safe one-shot flag signalling that the exec client has disconnected and the guest process
@@ -1662,8 +1739,16 @@ enum ExecTaskOutcome: Sendable {
 final class ExecCancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var raised = false
-    func raise() { lock.lock(); raised = true; lock.unlock() }
-    var isRaised: Bool { lock.lock(); defer { lock.unlock() }; return raised }
+    func raise() {
+        lock.lock()
+        raised = true
+        lock.unlock()
+    }
+    var isRaised: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return raised
+    }
 }
 
 // MARK: - Exec I/O Adapters

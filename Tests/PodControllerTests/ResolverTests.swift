@@ -379,10 +379,12 @@ struct ResolverTests {
         )
         let pod = makePod(
             containers: [container],
-            volumes: [core.v1.Volume(
-                configMap: core.v1.ConfigMapVolumeSource(name: "my-cm"),
-                name: "config"
-            )]
+            volumes: [
+                core.v1.Volume(
+                    configMap: core.v1.ConfigMapVolumeSource(name: "my-cm"),
+                    name: "config"
+                )
+            ]
         )
         let resolver = makeResolver(configMaps: ["my-cm": cm], tmpDir: tmpDir)
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
@@ -416,10 +418,12 @@ struct ResolverTests {
         )
         let pod = makePod(
             containers: [container],
-            volumes: [core.v1.Volume(
-                name: "sec",
-                secret: core.v1.SecretVolumeSource(secretName: "my-secret")
-            )]
+            volumes: [
+                core.v1.Volume(
+                    name: "sec",
+                    secret: core.v1.SecretVolumeSource(secretName: "my-secret")
+                )
+            ]
         )
         let resolver = makeResolver(secrets: ["my-secret": secret], tmpDir: tmpDir)
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
@@ -450,19 +454,21 @@ struct ResolverTests {
             name: "mypod",
             namespace: "prod",
             containers: [container],
-            volumes: [core.v1.Volume(
-                downwardAPI: core.v1.DownwardAPIVolumeSource(items: [
-                    core.v1.DownwardAPIVolumeFile(
-                        fieldRef: core.v1.ObjectFieldSelector(fieldPath: "metadata.name"),
-                        path: "name"
-                    ),
-                    core.v1.DownwardAPIVolumeFile(
-                        fieldRef: core.v1.ObjectFieldSelector(fieldPath: "metadata.namespace"),
-                        path: "namespace"
-                    ),
-                ]),
-                name: "podinfo"
-            )]
+            volumes: [
+                core.v1.Volume(
+                    downwardAPI: core.v1.DownwardAPIVolumeSource(items: [
+                        core.v1.DownwardAPIVolumeFile(
+                            fieldRef: core.v1.ObjectFieldSelector(fieldPath: "metadata.name"),
+                            path: "name"
+                        ),
+                        core.v1.DownwardAPIVolumeFile(
+                            fieldRef: core.v1.ObjectFieldSelector(fieldPath: "metadata.namespace"),
+                            path: "namespace"
+                        ),
+                    ]),
+                    name: "podinfo"
+                )
+            ]
         )
         let resolver = makeResolver(tmpDir: tmpDir)
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
@@ -519,18 +525,20 @@ struct ResolverTests {
         )
         let pod = makePod(
             containers: [container],
-            volumes: [core.v1.Volume(
-                name: "sa-token",
-                projected: core.v1.ProjectedVolumeSource(sources: [
-                    core.v1.VolumeProjection(
-                        serviceAccountToken: core.v1.ServiceAccountTokenProjection(
-                            audience: "kubernetes.io",
-                            expirationSeconds: 3600,
-                            path: "token"
+            volumes: [
+                core.v1.Volume(
+                    name: "sa-token",
+                    projected: core.v1.ProjectedVolumeSource(sources: [
+                        core.v1.VolumeProjection(
+                            serviceAccountToken: core.v1.ServiceAccountTokenProjection(
+                                audience: "kubernetes.io",
+                                expirationSeconds: 3600,
+                                path: "token"
+                            )
                         )
-                    )
-                ])
-            )]
+                    ])
+                )
+            ]
         )
         let resolver = makeResolver(tmpDir: tmpDir)
         // Pass the "kubernetes.io" token in saTokens
@@ -593,7 +601,7 @@ struct ResolverTests {
         // Case where the user explicitly overrides KUBERNETES_SERVICE_HOST
         let container = core.v1.Container(
             env: [
-                core.v1.EnvVar(name: "KUBERNETES_SERVICE_HOST", value: "1.2.3.4"),
+                core.v1.EnvVar(name: "KUBERNETES_SERVICE_HOST", value: "1.2.3.4")
             ],
             image: "alpine",
             name: "c"
@@ -634,10 +642,12 @@ struct ResolverTests {
         )
         let pod = makePod(
             containers: [container],
-            volumes: [core.v1.Volume(
-                name: "storage",
-                persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "my-pvc")
-            )]
+            volumes: [
+                core.v1.Volume(
+                    name: "storage",
+                    persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "my-pvc")
+                )
+            ]
         )
         let resolver = makeResolver(pvcs: ["my-pvc": pvc], pvs: ["my-pv": pv], tmpDir: tmpDir)
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
@@ -678,11 +688,13 @@ struct ResolverTests {
         )
         let pod = makePod(
             containers: [container],
-            volumes: [core.v1.Volume(
-                name: "storage",
-                persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(
-                    claimName: "my-pvc", readOnly: true)
-            )]
+            volumes: [
+                core.v1.Volume(
+                    name: "storage",
+                    persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(
+                        claimName: "my-pvc", readOnly: true)
+                )
+            ]
         )
         let resolver = makeResolver(pvcs: ["my-pvc": pvc], pvs: ["my-pv": pv], tmpDir: tmpDir)
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
@@ -711,10 +723,12 @@ struct ResolverTests {
         )
         let pod = makePod(
             containers: [container],
-            volumes: [core.v1.Volume(
-                name: "storage",
-                persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "pending-pvc")
-            )]
+            volumes: [
+                core.v1.Volume(
+                    name: "storage",
+                    persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "pending-pvc")
+                )
+            ]
         )
         let resolver = makeResolver(pvcs: ["pending-pvc": pvc], tmpDir: tmpDir)
 
@@ -737,10 +751,12 @@ struct ResolverTests {
         )
         let pod = makePod(
             containers: [container],
-            volumes: [core.v1.Volume(
-                name: "storage",
-                persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "nonexistent-pvc")
-            )]
+            volumes: [
+                core.v1.Volume(
+                    name: "storage",
+                    persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "nonexistent-pvc")
+                )
+            ]
         )
         // pvcs is empty — PVC not found
         let resolver = makeResolver(tmpDir: tmpDir)
@@ -777,10 +793,12 @@ struct ResolverTests {
         )
         let pod = makePod(
             containers: [container],
-            volumes: [core.v1.Volume(
-                name: "storage",
-                persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "my-pvc")
-            )]
+            volumes: [
+                core.v1.Volume(
+                    name: "storage",
+                    persistentVolumeClaim: core.v1.PersistentVolumeClaimVolumeSource(claimName: "my-pvc")
+                )
+            ]
         )
         let resolver = makeResolver(pvcs: ["my-pvc": pvc], pvs: ["nfs-pv": pv], tmpDir: tmpDir)
 
@@ -814,10 +832,12 @@ struct ResolverTests {
         )
         let pod = makePod(
             containers: [container],
-            volumes: [core.v1.Volume(
-                configMap: core.v1.ConfigMapVolumeSource(name: "my-cm"),
-                name: "cfg"
-            )]
+            volumes: [
+                core.v1.Volume(
+                    configMap: core.v1.ConfigMapVolumeSource(name: "my-cm"),
+                    name: "cfg"
+                )
+            ]
         )
         let resolver = makeResolver(configMaps: ["my-cm": cm], tmpDir: tmpDir)
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
@@ -844,10 +864,12 @@ struct ResolverTests {
         )
         let pod = makePod(
             containers: [container],
-            volumes: [core.v1.Volume(
-                configMap: core.v1.ConfigMapVolumeSource(name: "my-cm"),
-                name: "cfg"
-            )]
+            volumes: [
+                core.v1.Volume(
+                    configMap: core.v1.ConfigMapVolumeSource(name: "my-cm"),
+                    name: "cfg"
+                )
+            ]
         )
         let resolver = makeResolver(configMaps: ["my-cm": cm], tmpDir: tmpDir)
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
@@ -878,8 +900,9 @@ struct ResolverTests {
 
         // 64 Mi + 128 Mi overhead = 192 Mi; also bounded by 512 MiB floor
         let expectedMin: Int64 = 512 * 1024 * 1024
-        #expect(spec.memoryBytes >= expectedMin,
-                "expected >= 512 MiB floor, got \(String(spec.memoryBytes))")
+        #expect(
+            spec.memoryBytes >= expectedMin,
+            "expected >= 512 MiB floor, got \(String(spec.memoryBytes))")
     }
 
     @Test("VM memory uses limits > requests when both set")
@@ -903,8 +926,9 @@ struct ResolverTests {
 
         // 2 GiB + 128 MiB overhead = 2176 MiB; must exceed 2 GiB
         let twoGi: Int64 = 2 * 1024 * 1024 * 1024
-        #expect(spec.memoryBytes > twoGi,
-                "expected > 2 GiB (limits took priority), got \(String(spec.memoryBytes))")
+        #expect(
+            spec.memoryBytes > twoGi,
+            "expected > 2 GiB (limits took priority), got \(String(spec.memoryBytes))")
     }
 
     @Test("VM memory falls back to 512 MiB floor when no resource fields set (regression)")
@@ -919,7 +943,8 @@ struct ResolverTests {
         let spec = try await resolver.resolve(pod: pod, podIP: "10.0.0.2")
 
         let floor: Int64 = 512 * 1024 * 1024
-        #expect(spec.memoryBytes == floor,
-                "expected exactly 512 MiB floor, got \(String(spec.memoryBytes))")
+        #expect(
+            spec.memoryBytes == floor,
+            "expected exactly 512 MiB floor, got \(String(spec.memoryBytes))")
     }
 }

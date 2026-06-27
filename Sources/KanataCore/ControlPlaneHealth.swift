@@ -267,7 +267,7 @@ private struct RawPodMeta: Decodable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        name        = try c.decode(String.self, forKey: .name)
+        name = try c.decode(String.self, forKey: .name)
         // annotations can be null or absent
         annotations = try c.decodeIfPresent([String: String].self, forKey: .annotations)
     }
@@ -285,8 +285,8 @@ private struct RawPodStatus: Decodable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        phase            = try c.decodeIfPresent(String.self, forKey: .phase)
-        conditions       = try c.decodeIfPresent([RawPodCondition].self, forKey: .conditions)
+        phase = try c.decodeIfPresent(String.self, forKey: .phase)
+        conditions = try c.decodeIfPresent([RawPodCondition].self, forKey: .conditions)
         containerStatuses = try c.decodeIfPresent([RawContainerStatus].self, forKey: .containerStatuses)
     }
 }

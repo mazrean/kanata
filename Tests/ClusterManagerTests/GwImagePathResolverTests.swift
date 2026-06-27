@@ -1,7 +1,8 @@
 // Tests/ClusterManagerTests/GwImagePathResolverTests.swift
 
-import Testing
 import Foundation
+import Testing
+
 @testable import ClusterManager
 
 @Suite("GwImagePathResolver")

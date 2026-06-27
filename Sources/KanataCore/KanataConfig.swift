@@ -73,7 +73,7 @@ extension KanataConfig {
         let resolvedKubeconfig =
             kubeconfigPath
             ?? FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".kube/config").path
+            .appendingPathComponent(".kube/config").path
         return KanataConfig(
             nodeName: resolvedName,
             kubeconfigPath: resolvedKubeconfig,
@@ -98,9 +98,9 @@ public func bootstrapLogging(logLevel: Logger.Level? = nil) {
         effectiveLevel = override
     } else {
         #if DEBUG
-        effectiveLevel = .debug
+            effectiveLevel = .debug
         #else
-        effectiveLevel = .info
+            effectiveLevel = .info
         #endif
     }
     LoggingSystem.bootstrap { label in

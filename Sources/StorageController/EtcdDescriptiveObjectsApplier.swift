@@ -252,7 +252,7 @@ public actor EtcdDescriptiveObjectsApplier {
         core.v1.PersistentVolume(
             metadata: meta.v1.ObjectMeta(
                 annotations: [
-                    "kanata.io/managed-by": "etcd-descriptive-objects-applier",
+                    "kanata.io/managed-by": "etcd-descriptive-objects-applier"
                 ],
                 name: Self.objectName
             ),
@@ -281,7 +281,7 @@ public actor EtcdDescriptiveObjectsApplier {
         core.v1.PersistentVolumeClaim(
             metadata: meta.v1.ObjectMeta(
                 annotations: [
-                    "kanata.io/managed-by": "etcd-descriptive-objects-applier",
+                    "kanata.io/managed-by": "etcd-descriptive-objects-applier"
                 ],
                 name: Self.objectName,
                 namespace: Self.namespace

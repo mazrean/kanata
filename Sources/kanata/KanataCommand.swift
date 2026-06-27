@@ -281,7 +281,8 @@ struct RunNode: AsyncParsableCommand {
         // podSubnet is pre-netd-alignment but PKI/kubeconfig generation only needs the IPs, so this is fine.
         // If cpApiserverIP/cpEtcdIP are explicitly set, those take precedence (preserving existing behavior).
         let subnetParts = podSubnet.components(separatedBy: ".")
-        let subnetPrefix = subnetParts.count == 4
+        let subnetPrefix =
+            subnetParts.count == 4
             ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2])"
             : "192.168.200"
         let apiserverIP = cpApiserverIP.isEmpty ? "\(subnetPrefix).2" : cpApiserverIP
@@ -345,10 +346,12 @@ struct RunNode: AsyncParsableCommand {
 
         // Hold kubeConfig in a variable to extract cluster CA bytes (for M11 mTLS DI).
         let kubeConfig = try KubeConfig.from(url: URL(fileURLWithPath: effectiveKubeconfigPath))
-        guard let kubeClient = KubernetesClient(
-            kubeConfig: kubeConfig,
-            contextName: kubeContext.isEmpty ? nil : kubeContext
-        ) else {
+        guard
+            let kubeClient = KubernetesClient(
+                kubeConfig: kubeConfig,
+                contextName: kubeContext.isEmpty ? nil : kubeContext
+            )
+        else {
             logger.error("KubernetesClient init failed")
             throw ExitCode(1)
         }
@@ -362,7 +365,7 @@ struct RunNode: AsyncParsableCommand {
         let clusterCAPEMBytes: [UInt8]? = {
             let targetContext = kubeContext.isEmpty ? kubeConfig.currentContext : kubeContext
             guard let ctx = kubeConfig.contexts?.first(where: { $0.name == targetContext })?.context,
-                  let cluster = kubeConfig.clusters?.first(where: { $0.name == ctx.cluster })?.cluster
+                let cluster = kubeConfig.clusters?.first(where: { $0.name == ctx.cluster })?.cluster
             else {
                 logger.warning("M11 mTLS: could not resolve cluster from kubeconfig context")
                 return nil
@@ -442,7 +445,13 @@ struct RunNode: AsyncParsableCommand {
         // If they differ, certificate IPs would be mismatched, so we fail fast (silent inconsistency is forbidden).
         guard let actualSubnet = await podRuntime.actualSubnet() else {
             logger.error(
-                "kanata: vmnet network creation failed — aborting startup. Root cause is a throw in VmnetNetworkOwner.create (see the preceding \"PodRuntime: vmnet network create failed\" log line for which vmnet API failed and its status_raw). Check: macOS 26 / vm.entitlements signing / vmnet reservation exhaustion."
+                """
+                kanata: vmnet network creation failed — aborting startup. \
+                Root cause is a throw in VmnetNetworkOwner.create \
+                (see the preceding "PodRuntime: vmnet network create failed" \
+                log line for which vmnet API failed and its status_raw). \
+                Check: macOS 26 / vm.entitlements signing / vmnet reservation exhaustion.
+                """
             )
             // vmnet network creation failed: the network was never established, so no release is needed.
             // throw ExitCode is converted to Darwin.exit, which does not guarantee ARC deinit.
@@ -498,7 +507,8 @@ struct RunNode: AsyncParsableCommand {
         // passed to GatewayVM construction (applyDNSZone destination) and ProxyReconciler (ServiceProxyController),
         // so they are computed here, outside the controlPlane block.
         let subnetPartsForDNS = podSubnet.components(separatedBy: ".")
-        let subnetPrefixForDNS = subnetPartsForDNS.count == 4
+        let subnetPrefixForDNS =
+            subnetPartsForDNS.count == 4
             ? "\(subnetPartsForDNS[0]).\(subnetPartsForDNS[1]).\(subnetPartsForDNS[2])"
             : "192.168.200"
         let coreDNSIP = cpDnsIP.isEmpty ? "\(subnetPrefixForDNS).4" : cpDnsIP
@@ -508,13 +518,15 @@ struct RunNode: AsyncParsableCommand {
         if !staticPodPath.isEmpty {
             // Use the explicitly specified path as-is
             effectiveStaticPodPath = staticPodPath
-            logger.info("kanata: static-pod-path explicitly specified — skipping embedded CP materialization",
-                        metadata: ["path": .string(staticPodPath)])
+            logger.info(
+                "kanata: static-pod-path explicitly specified — skipping embedded CP materialization",
+                metadata: ["path": .string(staticPodPath)])
         } else if controlPlane == "on" {
             // Derive .2/.3 from the first 3 octets of podSubnet.
             // Example: "192.168.200.0" → apiserver "192.168.200.2", etcd "192.168.200.3"
             let subnetParts = podSubnet.components(separatedBy: ".")
-            let subnetPrefix = subnetParts.count == 4
+            let subnetPrefix =
+                subnetParts.count == 4
                 ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2])"
                 : "192.168.200"
             let apiserverIP = cpApiserverIP.isEmpty ? "\(subnetPrefix).2" : cpApiserverIP
@@ -550,8 +562,9 @@ struct RunNode: AsyncParsableCommand {
                 )
                 effectiveStaticPodPath = cpManifestDir
             } catch {
-                logger.error("kanata: CP manifest materialization failed — disabling static pods and continuing",
-                             metadata: ["error": .string("\(error)")])
+                logger.error(
+                    "kanata: CP manifest materialization failed — disabling static pods and continuing",
+                    metadata: ["error": .string("\(error)")])
                 effectiveStaticPodPath = nil
             }
         } else {
@@ -623,8 +636,9 @@ struct RunNode: AsyncParsableCommand {
 
             for nodeDesc in desc.nodes {
                 let nodeTag = nodeDesc.name
-                logger.info("kanata: CSR bootstrap for node",
-                            metadata: ["node": .string(nodeTag)])
+                logger.info(
+                    "kanata: CSR bootstrap for node",
+                    metadata: ["node": .string(nodeTag)])
                 let holder = try CSRManager.makeHolder(ip: ip, additionalDNSNames: additionalDNSNames)
                 let mgr = CSRManager(
                     nodeName: nodeDesc.name,
@@ -635,8 +649,9 @@ struct RunNode: AsyncParsableCommand {
                     logger: Logger(label: "kanata.csrmanager.\(nodeTag)")
                 )
                 try await mgr.bootstrap()
-                logger.info("kanata: CSR bootstrap complete",
-                            metadata: ["node": .string(nodeTag)])
+                logger.info(
+                    "kanata: CSR bootstrap complete",
+                    metadata: ["node": .string(nodeTag)])
                 perNodeCSRMap[nodeDesc.name] = PerNodeCSR(holder: holder, manager: mgr)
             }
         } else {
@@ -648,11 +663,12 @@ struct RunNode: AsyncParsableCommand {
         // Resolve the gw-image OCI Layout. If the plist passes an absolute path via --gw-image-dir, use it;
         // if empty (e.g., direct invocation), auto-detect from the brew/dev layout.
         // Even if not found, the gateway can fall back to registry pull, so we do not fail fast.
-        let resolvedGwImageDir = (try? GwImagePathResolver.resolve(
-            explicit: gwImageDir,
-            kanataBinaryPath: resolvedKanataBin,
-            baseDir: FileManager.default.currentDirectoryPath
-        )) ?? ""
+        let resolvedGwImageDir =
+            (try? GwImagePathResolver.resolve(
+                explicit: gwImageDir,
+                kanataBinaryPath: resolvedKanataBin,
+                baseDir: FileManager.default.currentDirectoryPath
+            )) ?? ""
 
         // MARK: - Per-node stack construction (ADR-0023 D-4)
         //
@@ -721,7 +737,7 @@ struct RunNode: AsyncParsableCommand {
                 let cidr = desc.serviceCIDR  // e.g. "10.96.0.0/12"
                 let parts = cidr.split(separator: "/", maxSplits: 1)
                 guard parts.count == 2,
-                      let prefixLen = Int(parts[1]), prefixLen >= 0, prefixLen <= 32
+                    let prefixLen = Int(parts[1]), prefixLen >= 0, prefixLen <= 32
                 else { return "10.96.0.1" }
 
                 let ipStr = String(parts[0])
@@ -736,8 +752,8 @@ struct RunNode: AsyncParsableCommand {
 
                 let o0 = (firstHost >> 24) & 0xFF
                 let o1 = (firstHost >> 16) & 0xFF
-                let o2 = (firstHost >> 8)  & 0xFF
-                let o3 =  firstHost        & 0xFF
+                let o2 = (firstHost >> 8) & 0xFF
+                let o3 = firstHost & 0xFF
                 return "\(o0).\(o1).\(o2).\(o3)"
             }()
 
@@ -756,8 +772,9 @@ struct RunNode: AsyncParsableCommand {
             // effectiveStaticPodPath is determined by the CP materialize block above.
             let nodeSps: (any StaticPodEventSource)?
             if let spPath = nodeKanataConfig.staticPodPath {
-                logger.info("kanata: static pod path set",
-                            metadata: ["node": .string(nodeTag), "path": .string(spPath)])
+                logger.info(
+                    "kanata: static pod path set",
+                    metadata: ["node": .string(nodeTag), "path": .string(spPath)])
                 nodeSps = StaticPodSource(
                     manifestDir: spPath,
                     nodeName: nodeDesc.name,
@@ -766,8 +783,9 @@ struct RunNode: AsyncParsableCommand {
                 )
             } else {
                 nodeSps = nil
-                logger.info("kanata: static pod path not set — static pod feature disabled",
-                            metadata: ["node": .string(nodeTag)])
+                logger.info(
+                    "kanata: static pod path not set — static pod feature disabled",
+                    metadata: ["node": .string(nodeTag)])
             }
 
             // N-7 + N-5: Compute gatewayUID once and pass the same value to both
@@ -858,13 +876,14 @@ struct RunNode: AsyncParsableCommand {
                 )
             )
 
-            logger.info("kanata: per-node stack built",
-                        metadata: [
-                            "node": .string(nodeDesc.name),
-                            "role": .string(nodeDesc.role.rawValue),
-                            "kubeletPort": .string("\(nodeDesc.kubeletPort)"),
-                            "gatewayIP": .string(nodeDesc.gatewayIP),
-                        ])
+            logger.info(
+                "kanata: per-node stack built",
+                metadata: [
+                    "node": .string(nodeDesc.name),
+                    "role": .string(nodeDesc.role.rawValue),
+                    "kubeletPort": .string("\(nodeDesc.kubeletPort)"),
+                    "gatewayIP": .string(nodeDesc.gatewayIP),
+                ])
         }
 
         // MARK: - Start gateway VMs + ServiceProxyController in the background
@@ -886,8 +905,9 @@ struct RunNode: AsyncParsableCommand {
             Task {
                 do {
                     try await capturedGatewayVM.ensureRunning()
-                    capturedLogger.info("kanata: gateway VM ready",
-                                        metadata: ["node": .string(capturedNodeTag)])
+                    capturedLogger.info(
+                        "kanata: gateway VM ready",
+                        metadata: ["node": .string(capturedNodeTag)])
                 } catch {
                     capturedLogger.error(
                         "kanata: gateway VM boot failed — ClusterIP routing unavailable",
@@ -911,8 +931,9 @@ struct RunNode: AsyncParsableCommand {
                 coreDNSIP: capturedCoreDNSIP,
                 logger: Logger(label: "kanata.proxy")
             )
-            capturedLogger.info("kanata: ServiceProxyController started",
-                                metadata: ["nodes": .stringConvertible(allGatewayVMs.count)])
+            capturedLogger.info(
+                "kanata: ServiceProxyController started",
+                metadata: ["nodes": .stringConvertible(allGatewayVMs.count)])
             await serviceProxyController.run()
         }
 
@@ -921,9 +942,10 @@ struct RunNode: AsyncParsableCommand {
         // ServiceStatusReconciler watches Services to manage LoadBalancer VIPs cluster-wide.
         // onVIPsChanged triggers ip addr add on the control-plane gateway VM,
         // and ProxyReconciler automatically follows status changes to update nft DNAT (chained design).
-        let controlPlaneGateway: any GatewayControl = perNodeStacks.first(where: {
-            $0.nodeDescriptor.role == .controlPlane
-        })?.gatewayVM ?? NoopGatewayControl()
+        let controlPlaneGateway: any GatewayControl =
+            perNodeStacks.first(where: {
+                $0.nodeDescriptor.role == .controlPlane
+            })?.gatewayVM ?? NoopGatewayControl()
 
         let serviceStatusReconciler = ServiceStatusReconciler(
             serviceClient: kubeClient,
@@ -941,10 +963,13 @@ struct RunNode: AsyncParsableCommand {
         let serviceStatusTask = Task {
             await serviceStatusReconciler.run()
         }
-        logger.info("kanata: ServiceStatusReconciler started",
-                    metadata: ["subnet": .string(desc.subnet),
-                               "vipStart": .stringConvertible(desc.loadBalancerVIPStart),
-                               "vipEnd": .stringConvertible(desc.loadBalancerVIPEnd)])
+        logger.info(
+            "kanata: ServiceStatusReconciler started",
+            metadata: [
+                "subnet": .string(desc.subnet),
+                "vipStart": .stringConvertible(desc.loadBalancerVIPStart),
+                "vipEnd": .stringConvertible(desc.loadBalancerVIPEnd),
+            ])
 
         // HostPortProxy: aggregate extraPortMappings from all nodes; skip startup if empty.
         let allExtraPortMappings = desc.nodes.flatMap { $0.extraPortMappings }
@@ -967,8 +992,9 @@ struct RunNode: AsyncParsableCommand {
             Task {
                 await proxy.start()
             }
-            logger.info("kanata: HostPortProxy started",
-                        metadata: ["mappings": .stringConvertible(allExtraPortMappings.count)])
+            logger.info(
+                "kanata: HostPortProxy started",
+                metadata: ["mappings": .stringConvertible(allExtraPortMappings.count)])
         } else {
             hostPortProxy = nil
             logger.info("kanata: HostPortProxy skipped (no extraPortMappings)")
@@ -1137,7 +1163,7 @@ struct RunNode: AsyncParsableCommand {
                 // cont.resume() is called exactly once: the handler cancels both sources before
                 // calling resume(), so double invocation cannot happen.
                 let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
-                let sigintSource  = DispatchSource.makeSignalSource(signal: SIGINT,  queue: .global())
+                let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
                 await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                     let handler: () -> Void = {
                         sigtermSource.cancel()
@@ -1229,4 +1255,3 @@ private func prepareCoreDNSConfigDir(
 
     logger.debug("kanata: CoreDNS config dir prepared", metadata: ["dir": .string(configDir)])
 }
-

@@ -128,7 +128,8 @@ private struct NetworkSetup {
     static func createOne(subnet: String, mask: String) -> (ref: vmnet_network_ref?, status: vmnet_return_t) {
         var configStatus: vmnet_return_t = .VMNET_FAILURE
         guard let config = vmnet_network_configuration_create(.VMNET_SHARED_MODE, &configStatus),
-              configStatus == .VMNET_SUCCESS else {
+            configStatus == .VMNET_SUCCESS
+        else {
             return (nil, configStatus)
         }
         vmnet_network_configuration_disable_dhcp(config)
@@ -137,7 +138,8 @@ private struct NetworkSetup {
         var maskAddr = in_addr()
         let gatewayStr = subnetToGateway(subnet)
         guard inet_pton(AF_INET, gatewayStr, &gatewayAddr) == 1,
-              inet_pton(AF_INET, mask, &maskAddr) == 1 else {
+            inet_pton(AF_INET, mask, &maskAddr) == 1
+        else {
             return (nil, .VMNET_FAILURE)
         }
         let subnetResult = vmnet_network_configuration_set_ipv4_subnet(config, &gatewayAddr, &maskAddr)
@@ -176,7 +178,7 @@ private func u32ToIPString(_ value: UInt32) -> String {
     var buf = [UInt8](repeating: 0, count: Int(INET_ADDRSTRLEN))
     inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN))
     let end = buf.firstIndex(of: 0) ?? buf.endIndex
-    return String(decoding: buf[..<end], as: UTF8.self)
+    return String(bytes: buf[..<end], encoding: .utf8) ?? ""
 }
 
 /// Wrapper for passing a vmnet_network_ref across Sendable boundaries / sending parameters.
@@ -196,7 +198,8 @@ final class RefRegistry: @unchecked Sendable {
     private var released = false
 
     func add(_ ref: vmnet_network_ref) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         refs.append(ref)
     }
 
@@ -295,15 +298,16 @@ struct Cap: AsyncParsableCommand {
         }
 
         let hitMax = (created == max)
-        print("""
+        print(
+            """
 
-        === cap census results ===
-        Concurrent network reservations established: \(created)
-        Stopped at max limit:                        \(hitMax ? "YES (actual limit may be >= \(max))" : "NO")
-        First failure status:                        \(firstFailureStatus.map { "\($0)" } ?? "(none — stopped at max)")
-        =========================
-        Note: the \(created) acquired ref(s) will be CFReleased immediately after this.
-        """)
+            === cap census results ===
+            Concurrent network reservations established: \(created)
+            Stopped at max limit:                        \(hitMax ? "YES (actual limit may be >= \(max))" : "NO")
+            First failure status:                        \(firstFailureStatus.map { "\($0)" } ?? "(none — stopped at max)")
+            =========================
+            Note: the \(created) acquired ref(s) will be CFReleased immediately after this.
+            """)
 
         RefRegistry.shared.releaseAll(logger: log)
         log.info("=== cap census complete (refs released) ===")
@@ -386,7 +390,7 @@ struct OneRefMany: AsyncParsableCommand {
         var vmIPs: [String] = []
 
         for n in 0..<vms {
-            let ipLastOctet = 10 + n   // .10, .11, .12, ...
+            let ipLastOctet = 10 + n  // .10, .11, .12, ...
             let vmIP = "\(subnetBase).\(ipLastOctet)"
             let safeName = "m23-vm-\(n)"
 
@@ -429,10 +433,12 @@ struct OneRefMany: AsyncParsableCommand {
         log.info("=== Step 5: reachability check for each VM ===")
         var pingResults: [(ip: String, gwPing: Bool)] = []
         for (n, pod) in pods.enumerated() {
-            let ipRes = try? await runExecInPod(pod: pod, containerID: "app",
+            let ipRes = try? await runExecInPod(
+                pod: pod, containerID: "app",
                 args: ["ip", "addr", "show"], logger: log)
             log.info("[VM #\(n)] ip addr:\n\(ipRes?.stdout ?? "(failed to retrieve)")")
-            let ping = try? await runExecInPod(pod: pod, containerID: "app",
+            let ping = try? await runExecInPod(
+                pod: pod, containerID: "app",
                 args: ["ping", "-c", "3", "-W", "2", gatewayIP], logger: log)
             let gwPing = (ping?.exitCode == 0)
             log.info("[VM #\(n)] → gateway(\(gatewayIP)) ping: \(gwPing ? "PASS" : "FAIL")")
@@ -442,7 +448,8 @@ struct OneRefMany: AsyncParsableCommand {
         // Inter-VM ping (best-effort): VM#1 → VM#0
         var interVMPing: Bool? = nil
         if pods.count >= 2 {
-            let r = try? await runExecInPod(pod: pods[1], containerID: "app",
+            let r = try? await runExecInPod(
+                pod: pods[1], containerID: "app",
                 args: ["ping", "-c", "3", "-W", "2", vmIPs[0]], logger: log)
             interVMPing = (r?.exitCode == 0)
             log.info("VM#1 → VM#0 (\(vmIPs[0])) ping: \(interVMPing == true ? "PASS" : "FAIL")")
@@ -462,21 +469,22 @@ struct OneRefMany: AsyncParsableCommand {
         let allGwPing = pingResults.allSatisfy { $0.gwPing }
         let reservationUnchanged = (beforeFree == afterFree)
 
-        print("""
+        print(
+            """
 
-        === one-ref-many results (Plan A validation) ===
-        VMs booted:                     \(pods.count) / \(vms) \(allBooted ? "(all booted)" : "(some failed)")
-        Network reservations consumed:  1 (vmnet_network_create called only once)
-        Per-VM → gateway ping:          \(pingResults.map { "\($0.ip)=\($0.gwPing ? "OK" : "NG")" }.joined(separator: " "))
-        Inter-VM ping (VM1→VM0):        \(interVMPing.map { $0 ? "PASS" : "FAIL" } ?? "(not measured — fewer than 2 VMs)")
-        Remaining reservations before:  \(beforeFree)
-        Remaining reservations after:   \(afterFree)
-        Reservations unchanged (Plan A valid): \(reservationUnchanged ? "YES — reservation stays at 1 with \(vms) VMs booted" : "NO — reservation count appears to have increased")
-        ----
-        Plan A verdict: \(allBooted && allGwPing && reservationUnchanged ? "PASS — N VMs on the same ref with only 1 reservation" : "needs investigation (see details above)")
-        ================================================
-        Note: all acquired refs will be CFReleased immediately after this.
-        """)
+            === one-ref-many results (Plan A validation) ===
+            VMs booted:                     \(pods.count) / \(vms) \(allBooted ? "(all booted)" : "(some failed)")
+            Network reservations consumed:  1 (vmnet_network_create called only once)
+            Per-VM → gateway ping:          \(pingResults.map { "\($0.ip)=\($0.gwPing ? "OK" : "NG")" }.joined(separator: " "))
+            Inter-VM ping (VM1→VM0):        \(interVMPing.map { $0 ? "PASS" : "FAIL" } ?? "(not measured — fewer than 2 VMs)")
+            Remaining reservations before:  \(beforeFree)
+            Remaining reservations after:   \(afterFree)
+            Reservations unchanged (Plan A valid): \(reservationUnchanged ? "YES — reservation stays at 1 with \(vms) VMs booted" : "NO — reservation count appears to have increased")
+            ----
+            Plan A verdict: \(allBooted && allGwPing && reservationUnchanged ? "PASS — N VMs on the same ref with only 1 reservation" : "needs investigation (see details above)")
+            ================================================
+            Note: all acquired refs will be CFReleased immediately after this.
+            """)
 
         // Release the network ref after VMs are stopped (VM → network ordering required)
         RefRegistry.shared.releaseAll(logger: log)
@@ -495,11 +503,11 @@ struct Sustained: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "sustained",
         abstract: """
-        Call vmnet_network_create once → incrementally attach VMs to the same ref at timed intervals, \
-        then continuously measure mesh ping between all VMs over time. \
-        Detects (with timestamps) whether new attaches, time progression, or detach break \
-        existing VMs' shared vmnet connectivity (for reproducing the real-machine CP "collapse ~90s after Ready").
-        """
+            Call vmnet_network_create once → incrementally attach VMs to the same ref at timed intervals, \
+            then continuously measure mesh ping between all VMs over time. \
+            Detects (with timestamps) whether new attaches, time progression, or detach break \
+            existing VMs' shared vmnet connectivity (for reproducing the real-machine CP "collapse ~90s after Ready").
+            """
     )
 
     @Option(help: "Total number of VMs to boot")
@@ -629,7 +637,8 @@ struct Sustained: AsyncParsableCommand {
                 if mesh {
                     for j in pods.indices where j != i {
                         guard pods[j] != nil else { continue }
-                        let r = try? await runExecInPod(pod: pod, containerID: "app",
+                        let r = try? await runExecInPod(
+                            pod: pod, containerID: "app",
                             args: ["ping", "-c", "2", "-W", "2", vmIPs[j]], logger: log)
                         let ok = (r?.exitCode == 0)
                         results.append((from: i, to: j, ok: ok))
@@ -637,7 +646,8 @@ struct Sustained: AsyncParsableCommand {
                     }
                 } else {
                     // ping to gateway (to = -1 represents the gateway)
-                    let r = try? await runExecInPod(pod: pod, containerID: "app",
+                    let r = try? await runExecInPod(
+                        pod: pod, containerID: "app",
                         args: ["ping", "-c", "2", "-W", "2", gatewayIP], logger: log)
                     let ok = (r?.exitCode == 0)
                     results.append((from: i, to: -1, ok: ok))
@@ -733,28 +743,29 @@ struct Sustained: AsyncParsableCommand {
             return String(format: "[t=+%.0fs] phase=%@ FAIL: %@", s.tSec, s.phase, fails)
         }
 
-        print("""
+        print(
+            """
 
-        === sustained results (Plan A time-axis / incremental attach / detach regression) ===
-        Config:                         vms=\(vms) stagger=\(stagger)s hold=\(hold)s ping-interval=\(pingInterval)s detach-one=\(detachOne)
-        Network reservations consumed:  1 (vmnet_network_create called only once / all VMs share the same ref)
-        Ping observation samples:       \(samples.count) (incremental attach + sustained\(detachOne ? " + detach" : ""))
-        First sample all OK:            \(firstSampleAllOK ? "YES" : "NO")
-        ----
-        [1] incremental attach: \(attachBroke == nil ? "OK — new attaches did not disrupt existing VMs' connectivity" : "BROKE")
-        \(attachBroke.map { "    First disruption: \(describe($0))" } ?? "")
-        [2] sustained (over time): \(sustainedBroke == nil ? "OK — connectivity held throughout hold=\(hold)s" : "BROKE")
-        \(sustainedBroke.map { "    First drop: \(describe($0))" } ?? "")
-        ----
-        Connectivity maintained throughout: \(everFailed ? "NO — first FAIL at the time shown below" : "YES — all VMs maintained connectivity from first to last sample")
-        \(firstFailure.map { "First FAIL: \(describe($0))" } ?? "")
-        ----
-        Verdict: \(!everFailed && firstSampleAllOK
+            === sustained results (Plan A time-axis / incremental attach / detach regression) ===
+            Config:                         vms=\(vms) stagger=\(stagger)s hold=\(hold)s ping-interval=\(pingInterval)s detach-one=\(detachOne)
+            Network reservations consumed:  1 (vmnet_network_create called only once / all VMs share the same ref)
+            Ping observation samples:       \(samples.count) (incremental attach + sustained\(detachOne ? " + detach" : ""))
+            First sample all OK:            \(firstSampleAllOK ? "YES" : "NO")
+            ----
+            [1] incremental attach: \(attachBroke == nil ? "OK — new attaches did not disrupt existing VMs' connectivity" : "BROKE")
+            \(attachBroke.map { "    First disruption: \(describe($0))" } ?? "")
+            [2] sustained (over time): \(sustainedBroke == nil ? "OK — connectivity held throughout hold=\(hold)s" : "BROKE")
+            \(sustainedBroke.map { "    First drop: \(describe($0))" } ?? "")
+            ----
+            Connectivity maintained throughout: \(everFailed ? "NO — first FAIL at the time shown below" : "YES — all VMs maintained connectivity from first to last sample")
+            \(firstFailure.map { "First FAIL: \(describe($0))" } ?? "")
+            ----
+            Verdict: \(!everFailed && firstSampleAllOK
             ? "PASS — Plan A incremental attach / sustained did not break within this spike's scope"
             : "REGRESSION REPRODUCED — Plan A connectivity collapsed (correlate above timestamps/phases with real-machine CP collapse timing)")
-        ====================================================================================
-        Note: all acquired refs will be CFReleased immediately after this.
-        """)
+            ====================================================================================
+            Note: all acquired refs will be CFReleased immediately after this.
+            """)
 
         RefRegistry.shared.releaseAll(logger: log)
         log.info("[t=\(stamp())] === sustained complete (refs released) ===")
@@ -767,7 +778,8 @@ struct Sustained: AsyncParsableCommand {
 struct SerializationCost: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "serialization-cost",
-        abstract: "Deserializes 1 blob N times and measures remaining reservations each time (empirical in-process deserialize reservation cost, no VMs started)"
+        abstract:
+            "Deserializes 1 blob N times and measures remaining reservations each time (empirical in-process deserialize reservation cost, no VMs started)"
     )
 
     @Option(help: "Number of times to call vmnet_network_create_with_serialization")
@@ -805,7 +817,8 @@ struct SerializationCost: AsyncParsableCommand {
 
         var serStatus: vmnet_return_t = .VMNET_FAILURE
         guard let rawBlob = vmnet_network_copy_serialization(ownerRef, &serStatus),
-              serStatus == .VMNET_SUCCESS else {
+            serStatus == .VMNET_SUCCESS
+        else {
             log.error("vmnet_network_copy_serialization failed: \(serStatus)")
             throw ExitCode.failure
         }
@@ -819,13 +832,15 @@ struct SerializationCost: AsyncParsableCommand {
         for i in 0..<count {
             var deserStatus: vmnet_return_t = .VMNET_FAILURE
             guard let ref = vmnet_network_create_with_serialization(rawBlob, &deserStatus),
-                  deserStatus == .VMNET_SUCCESS else {
+                deserStatus == .VMNET_SUCCESS
+            else {
                 log.error("[ser] #\(i + 1) deserialize failed: \(deserStatus) → possible sign of reservation exhaustion")
                 steps.append((deser: i + 1, remaining: -1))
                 break
             }
             RefRegistry.shared.add(ref)
-            let remaining = probeRemaining(budget: probeBudget, baseSubnet: "192.168.181.0", mask: mask, log: log, phase: "after-deserialize#\(i + 1)")
+            let remaining = probeRemaining(
+                budget: probeBudget, baseSubnet: "192.168.181.0", mask: mask, log: log, phase: "after-deserialize#\(i + 1)")
             steps.append((deser: i + 1, remaining: remaining))
             log.info("[ser] remaining reservations (probe) after deserialize #\(i + 1): \(remaining)")
         }
@@ -851,50 +866,51 @@ struct SerializationCost: AsyncParsableCommand {
         let verdict: String
         if hadDeserFailure {
             verdict = """
-            Deserialization failed mid-run — probeBudget exhausted the reservation limit, \
-            or a separate anomaly occurred. Increase probeBudget or decrease count and re-measure.
-            """
+                Deserialization failed mid-run — probeBudget exhausted the reservation limit, \
+                or a separate anomaly occurred. Increase probeBudget or decrease count and re-measure.
+                """
         } else if strictlyDecreased && monotoneNonIncreasing {
             verdict = """
-            Remaining reservations strictly decreased with each deserialize — \
-            create_with_serialization is consuming reservations \
-            (baseline=\(baseline) → final=\(lastRemaining.map { "\($0)" } ?? "?")).
-            """
+                Remaining reservations strictly decreased with each deserialize — \
+                create_with_serialization is consuming reservations \
+                (baseline=\(baseline) → final=\(lastRemaining.map { "\($0)" } ?? "?")).
+                """
         } else if unchanged {
             verdict = """
-            Remaining reservations are completely unchanged (stays at baseline=\(baseline)) — \
-            repeated create_with_serialization of the same blob within the same process \
-            consumes 0 reservations. Reservations are tied to "process × distinct network", \
-            not to the number of deserializations.
-            """
+                Remaining reservations are completely unchanged (stays at baseline=\(baseline)) — \
+                repeated create_with_serialization of the same blob within the same process \
+                consumes 0 reservations. Reservations are tied to "process × distinct network", \
+                not to the number of deserializations.
+                """
         } else {
             verdict = "Remaining reservations are non-monotone (possible probe census noise) — judge by the trend in raw values."
         }
 
-        print("""
+        print(
+            """
 
-        === serialization-cost results ===
-        probeBudget:                          \(probeBudget) (must exceed the empirical vmnet limit of 32)
-        Remaining reservations before deserialization (probe): \(baseline)
-        \(steps.map { "Remaining reservations after deserialize #\($0.deser): \($0.remaining < 0 ? "FAILED" : "\($0.remaining)")" }.joined(separator: "\n        "))
-        ----
-        Findings: \(verdict)
-        ----
-        Implication (root cause of waste in the current model):
-          The waste in the current 1pod=1shim model is NOT deserialization via
-          create_with_serialization itself. In-process deserialization consumes 0 reservations
-          (empirically confirmed above). The real source of waste is "a separate process per pod"
-          — using a network from a different process increases reservations per
-          (process × network), hitting the vmnet limit (1001=VMNET_FAILURE / empirically 32).
-          (Cross-process reservation increase is not measured in this spike; evidence comes from
-          existing spike-two-shim and the vmnet 1001 symptom observed in production.)
-          → With Plan A (consolidate to 1 process per cluster), even with create_with_serialization
-            the reservation count stays at network_count = cluster_count
-            (proven by one-ref-many: 3 VMs = 1 reservation).
-        Note: probe census may fluctuate slightly; judge by the trend in values.
-        ==================================
-        Note: owner + all deserialized refs will be CFReleased immediately after this.
-        """)
+            === serialization-cost results ===
+            probeBudget:                          \(probeBudget) (must exceed the empirical vmnet limit of 32)
+            Remaining reservations before deserialization (probe): \(baseline)
+            \(steps.map { "Remaining reservations after deserialize #\($0.deser): \($0.remaining < 0 ? "FAILED" : "\($0.remaining)")" }.joined(separator: "\n        "))
+            ----
+            Findings: \(verdict)
+            ----
+            Implication (root cause of waste in the current model):
+              The waste in the current 1pod=1shim model is NOT deserialization via
+              create_with_serialization itself. In-process deserialization consumes 0 reservations
+              (empirically confirmed above). The real source of waste is "a separate process per pod"
+              — using a network from a different process increases reservations per
+              (process × network), hitting the vmnet limit (1001=VMNET_FAILURE / empirically 32).
+              (Cross-process reservation increase is not measured in this spike; evidence comes from
+              existing spike-two-shim and the vmnet 1001 symptom observed in production.)
+              → With Plan A (consolidate to 1 process per cluster), even with create_with_serialization
+                the reservation count stays at network_count = cluster_count
+                (proven by one-ref-many: 3 VMs = 1 reservation).
+            Note: probe census may fluctuate slightly; judge by the trend in values.
+            ==================================
+            Note: owner + all deserialized refs will be CFReleased immediately after this.
+            """)
 
         RefRegistry.shared.releaseAll(logger: log)
         log.info("=== serialization-cost complete (refs released) ===")
@@ -981,8 +997,16 @@ func runExecInPod(pod: LinuxPod, containerID: String, args: [String], logger: Lo
 final class DataAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private var _data = Data()
-    func append(_ d: Data) { lock.lock(); defer { lock.unlock() }; _data.append(d) }
-    var data: Data { lock.lock(); defer { lock.unlock() }; return _data }
+    func append(_ d: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        _data.append(d)
+    }
+    var data: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return _data
+    }
 }
 
 final class ClosureWriter: Writer, @unchecked Sendable {
@@ -991,9 +1015,14 @@ final class ClosureWriter: Writer, @unchecked Sendable {
     private var closed = false
     init(_ handler: @Sendable @escaping (Data) -> Void) { self.handler = handler }
     func write(_ data: Data) throws {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard !closed else { return }
         handler(data)
     }
-    func close() throws { lock.lock(); defer { lock.unlock() }; closed = true }
+    func close() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        closed = true
+    }
 }

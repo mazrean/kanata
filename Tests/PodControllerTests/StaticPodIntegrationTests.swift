@@ -163,8 +163,9 @@ struct StaticPodIntegrationTests {
         // Wait for reconcile to run
         try await Task.sleep(for: .milliseconds(300))
 
-        #expect(runtime.startedPods.contains("etcd-uid"),
-                "PodRuntime.startPod was not called for the upserted event")
+        #expect(
+            runtime.startedPods.contains("etcd-uid"),
+            "PodRuntime.startPod was not called for the upserted event")
     }
 
     @Test("removed event → PodRuntime.stopPod is called")
@@ -192,8 +193,9 @@ struct StaticPodIntegrationTests {
 
         try await Task.sleep(for: .milliseconds(300))
 
-        #expect(runtime.stoppedPods.contains("etcd-rm-uid"),
-                "PodRuntime.stopPod was not called for the removed event")
+        #expect(
+            runtime.stoppedPods.contains("etcd-rm-uid"),
+            "PodRuntime.stopPod was not called for the removed event")
     }
 
     @Test("static pod can start even without apiserver (mirror pod errors do not block)")
@@ -224,8 +226,9 @@ struct StaticPodIntegrationTests {
         try await Task.sleep(for: .milliseconds(500))
 
         // static pod should be running (mirror pod error should not block)
-        #expect(runtime.startedPods.contains("apiless-uid"),
-                "static pod should be startable even without an apiserver")
+        #expect(
+            runtime.startedPods.contains("apiless-uid"),
+            "static pod should be startable even without an apiserver")
     }
 
     @Test("consecutive upserted → removed events → stop is called after start")
@@ -253,10 +256,12 @@ struct StaticPodIntegrationTests {
         source.yield(.removed(uid: "seq-uid"))
         try await Task.sleep(for: .milliseconds(300))
 
-        #expect(runtime.startedPods.contains("seq-uid"),
-                "start was not called")
-        #expect(runtime.stoppedPods.contains("seq-uid"),
-                "stop was not called")
+        #expect(
+            runtime.startedPods.contains("seq-uid"),
+            "start was not called")
+        #expect(
+            runtime.stoppedPods.contains("seq-uid"),
+            "stop was not called")
     }
 
     @Test("mirror pod is POSTed on a best-effort basis")
@@ -284,12 +289,14 @@ struct StaticPodIntegrationTests {
         // Wait a bit longer since mirror pod creation runs in a background Task
         try await Task.sleep(for: .milliseconds(600))
 
-        #expect(!mirrorClient.createdPods.isEmpty,
-                "mirror pod was not POSTed")
+        #expect(
+            !mirrorClient.createdPods.isEmpty,
+            "mirror pod was not POSTed")
         // Verify the mirror pod name is in <static-pod-name>-<nodeName> format
         let mirrorName = mirrorClient.createdPods.first?.metadata?.name ?? ""
-        #expect(mirrorName == "etcd-kanata-test",
-                "mirror pod name is invalid: '\(mirrorName)'")
+        #expect(
+            mirrorName == "etcd-kanata-test",
+            "mirror pod name is invalid: '\(mirrorName)'")
     }
 
     // MARK: - Unit tests for the apiserverPodName helper
@@ -316,8 +323,9 @@ struct StaticPodIntegrationTests {
         let pod = makeStaticPod(uid: "etcd-uid", name: "etcd")
         let controller = makeControllerWithStaticPod(staticPodSource: FakeStaticPodSource())
         let resolved = await controller.apiserverPodNameForTest(pod)
-        #expect(resolved == "etcd-kanata-test",
-                "static pod should return mirror name <name>-<nodeName>: \(String(describing: resolved))")
+        #expect(
+            resolved == "etcd-kanata-test",
+            "static pod should return mirror name <name>-<nodeName>: \(String(describing: resolved))")
     }
 
     @Test("apiserverPodName: pod already has mirror name (suffix -<nodeName>) → returns it idempotently")
@@ -329,7 +337,7 @@ struct StaticPodIntegrationTests {
                     "kanata.io/static-pod": "true",
                     "kubernetes.io/config.mirror": "some-uid",
                 ],
-                name: "etcd-kanata-test",   // already the mirror name
+                name: "etcd-kanata-test",  // already the mirror name
                 namespace: "kube-system",
                 uid: "mirror-uid"
             ),
@@ -339,8 +347,9 @@ struct StaticPodIntegrationTests {
         )
         let controller = makeControllerWithStaticPod(staticPodSource: FakeStaticPodSource())
         let resolved = await controller.apiserverPodNameForTest(mirrorPod)
-        #expect(resolved == "etcd-kanata-test",
-                "when already a mirror name, should return it as-is without double-appending: \(String(describing: resolved))")
+        #expect(
+            resolved == "etcd-kanata-test",
+            "when already a mirror name, should return it as-is without double-appending: \(String(describing: resolved))")
     }
 
     // MARK: - Verify that updatePodStatus uses the mirror name PUT path
@@ -571,8 +580,9 @@ struct MirrorPodRetryTests {
         }
 
         // mirror pod should have been POSTed (got through failsRemaining=2 and succeeded)
-        #expect(!mirrorClient.createdPods.isEmpty,
-                "mirror pod was not POSTed after retries")
+        #expect(
+            !mirrorClient.createdPods.isEmpty,
+            "mirror pod was not POSTed after retries")
 
         // status PUT should have been sent to the mirror name path
         // updatePodStatus PUTs after getPod succeeds, so wait briefly for pathClient.putPaths to be updated
@@ -585,8 +595,9 @@ struct MirrorPodRetryTests {
         let statusPaths = pathClient.putPaths.filter { $0.hasSuffix("/status") }
         #expect(!statusPaths.isEmpty, "status PUT was not issued")
         let mirrorNamePath = statusPaths.first { $0.contains("/pods/etcd-kanata-test/status") }
-        #expect(mirrorNamePath != nil,
-                "status PUT is not using the mirror name path. actual paths: \(statusPaths)")
+        #expect(
+            mirrorNamePath != nil,
+            "status PUT is not using the mirror name path. actual paths: \(statusPaths)")
     }
 
     /// Scenario where createPod fails once and succeeds on the 2nd try.
@@ -620,7 +631,7 @@ struct MirrorPodRetryTests {
             podUID: "single-retry-uid", phase: "Running", podIP: "192.168.200.3"
         )
         let mirrorClient = FakeMirrorPodClient()
-        mirrorClient.failsRemaining = 1   // Only the first attempt fails
+        mirrorClient.failsRemaining = 1  // Only the first attempt fails
 
         let restClient = CountingRestClient()
 
@@ -664,8 +675,9 @@ struct MirrorPodRetryTests {
             try await Task.sleep(for: .milliseconds(100))
         }
 
-        #expect(!mirrorClient.createdPods.isEmpty,
-                "mirror pod was not POSTed on retry after 1 failure")
+        #expect(
+            !mirrorClient.createdPods.isEmpty,
+            "mirror pod was not POSTed on retry after 1 failure")
 
         // Confirm status PUT was sent to the mirror name path
         let putDeadline = ContinuousClock().now + .seconds(3)
@@ -676,7 +688,8 @@ struct MirrorPodRetryTests {
 
         #expect(restClient.statusPutCount > 0, "status PUT was not issued")
         let mirrorPath = restClient.putPaths.first { $0.contains("/pods/kube-scheduler-kanata-test/status") }
-        #expect(mirrorPath != nil,
-                "status PUT is not using the mirror name path. actual: \(restClient.putPaths)")
+        #expect(
+            mirrorPath != nil,
+            "status PUT is not using the mirror name path. actual: \(restClient.putPaths)")
     }
 }

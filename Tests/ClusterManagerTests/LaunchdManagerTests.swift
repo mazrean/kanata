@@ -1,7 +1,8 @@
 // Tests/ClusterManagerTests/LaunchdManagerTests.swift
 
-import Testing
 import Foundation
+import Testing
+
 @testable import ClusterManager
 
 // MARK: - Helpers

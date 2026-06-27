@@ -101,13 +101,14 @@ public final class KubernetesRawRestClient: RawRestClient {
         self.logger = logger
 
         var tlsConfig = TLSConfiguration.makeClientConfiguration()
-        tlsConfig.certificateVerification = config.insecureSkipTLSVerify
+        tlsConfig.certificateVerification =
+            config.insecureSkipTLSVerify
             ? .none
             : .fullVerification
         if let trustRoots = config.trustRoots {
             tlsConfig.trustRoots = trustRoots
         }
-        if case let .x509(cert, key) = config.authentication {
+        if case .x509(let cert, let key) = config.authentication {
             tlsConfig.certificateChain = [.certificate(cert)]
             tlsConfig.privateKey = .privateKey(key)
         }
@@ -156,11 +157,11 @@ public final class KubernetesRawRestClient: RawRestClient {
 
     private func authorizationHeaderValue() -> String? {
         switch authentication {
-        case let .basicAuth(username: u, password: p):
+        case .basicAuth(username: let u, password: let p):
             return HTTPClient.Authorization.basic(username: u, password: p).headerValue
-        case let .bearer(token: t):
+        case .bearer(token: let t):
             return HTTPClient.Authorization.bearer(tokens: t).headerValue
-        case let .tokenFile(source: src):
+        case .tokenFile(source: let src):
             guard let token = src.token() else { return nil }
             return HTTPClient.Authorization.bearer(tokens: token).headerValue
         case .x509:
@@ -176,7 +177,8 @@ public final class KubernetesRawRestClient: RawRestClient {
         extraHeaders: [(String, String)]
     ) throws -> HTTPClientRequest {
         let base = baseURL.absoluteString
-        let urlString = base.hasSuffix("/")
+        let urlString =
+            base.hasSuffix("/")
             ? base + path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             : base + path
         var req = HTTPClientRequest(url: urlString)

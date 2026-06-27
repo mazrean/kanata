@@ -25,7 +25,9 @@ struct CreateCluster: AsyncParsableCommand {
 
     /// kind-compatible YAML config file. If omitted, defaults to a single node (host control-plane only).
     /// ADR-0023 D-2: Accepts kind: Cluster / nodes[].role: control-plane|worker.
-    @Option(name: .customLong("config"), help: "Path to a kind-compatible cluster config YAML (optional). Omit for single-node (host control-plane only).")
+    @Option(
+        name: .customLong("config"), help: "Path to a kind-compatible cluster config YAML (optional). Omit for single-node (host control-plane only)."
+    )
     var configPath: String = ""
 
     /// Pod subnet. If omitted, SubnetAllocator auto-allocates from the 192.168.100.0–199.0 range.
@@ -74,8 +76,8 @@ struct CreateCluster: AsyncParsableCommand {
         if getuid() == 0 {
             throw ValidationError(
                 "create cluster must run as your normal user, not root. "
-                + "launchd's gui/<uid> domain and ~/.kanata require your login session. "
-                + "Run: `make install-dev` (with sudo) then `make create-cluster` (without sudo)."
+                    + "launchd's gui/<uid> domain and ~/.kanata require your login session. "
+                    + "Run: `make install-dev` (with sudo) then `make create-cluster` (without sudo)."
             )
         }
 
@@ -143,7 +145,7 @@ struct CreateCluster: AsyncParsableCommand {
                 guard KubeletPortAllocator.isPortAvailable(port) else {
                     throw ValidationError(
                         "kubelet port \(port) (base=\(kubeletPort) + offset \(offset)) is already in use. "
-                        + "Free it (see docs/user/troubleshooting.md) or choose a different --kubelet-port."
+                            + "Free it (see docs/user/troubleshooting.md) or choose a different --kubelet-port."
                     )
                 }
             }
@@ -185,24 +187,26 @@ struct CreateCluster: AsyncParsableCommand {
         }
 
         // control-plane node (nodePortMappings index 0)
-        nodeDescriptors.append(NodeDescriptor(
-            name: nodeName,
-            role: .controlPlane,
-            kubeletPort: resolvedKubeletPort,
-            gatewayIP: "\(subnetPrefix).5",
-            extraPortMappings: portMappings(at: 0)
-        ))
+        nodeDescriptors.append(
+            NodeDescriptor(
+                name: nodeName,
+                role: .controlPlane,
+                kubeletPort: resolvedKubeletPort,
+                gatewayIP: "\(subnetPrefix).5",
+                extraPortMappings: portMappings(at: 0)
+            ))
 
         // worker nodes (nodePortMappings index i, i=1,2,...)
         for i in 1...max(1, clusterConfig.workerCount) where i <= clusterConfig.workerCount {
             let workerName = i == 1 ? "\(name)-worker" : "\(name)-worker\(i)"
-            nodeDescriptors.append(NodeDescriptor(
-                name: workerName,
-                role: .worker,
-                kubeletPort: resolvedKubeletPort + i,
-                gatewayIP: "\(subnetPrefix).\(5 + i)",
-                extraPortMappings: portMappings(at: i)
-            ))
+            nodeDescriptors.append(
+                NodeDescriptor(
+                    name: workerName,
+                    role: .worker,
+                    kubeletPort: resolvedKubeletPort + i,
+                    gatewayIP: "\(subnetPrefix).\(5 + i)",
+                    extraPortMappings: portMappings(at: i)
+                ))
         }
 
         // 5c. Detect hostPort conflicts within the same cluster.
@@ -215,9 +219,9 @@ struct CreateCluster: AsyncParsableCommand {
                 if let conflict = seenHostPorts[key] {
                     throw ValidationError(
                         "extraPortMappings has a hostPort conflict: "
-                        + "\(mapping.listenAddress):\(mapping.hostPort) is specified in both "
-                        + "'\(conflict)' and '\(node.name)'. "
-                        + "The listenAddress:hostPort pair must be unique within a cluster."
+                            + "\(mapping.listenAddress):\(mapping.hostPort) is specified in both "
+                            + "'\(conflict)' and '\(node.name)'. "
+                            + "The listenAddress:hostPort pair must be unique within a cluster."
                     )
                 }
                 seenHostPorts[key] = node.name
@@ -292,11 +296,12 @@ struct CreateCluster: AsyncParsableCommand {
 
         // Resolve the gw-image OCI Layout. Even if not found, the gateway can fall back to registry pull,
         // so do not fail fast; pass an empty string (re-resolved on the run-node side).
-        let resolvedGwImageDir = (try? GwImagePathResolver.resolve(
-            explicit: gwImageDir,
-            kanataBinaryPath: kanataBinaryPath,
-            baseDir: FileManager.default.currentDirectoryPath
-        )) ?? ""
+        let resolvedGwImageDir =
+            (try? GwImagePathResolver.resolve(
+                explicit: gwImageDir,
+                kanataBinaryPath: kanataBinaryPath,
+                baseDir: FileManager.default.currentDirectoryPath
+            )) ?? ""
 
         // 8. Write node plist (ADR-0022: netd plist removed; only a single node job)
         let nodePlist = LaunchdManager.nodePlistContent(
@@ -499,7 +504,7 @@ private func waitForControlPlane(
                 case .componentReady(let component):
                     print("  ✓ \(component)")
                 case .progress(let ready, let total):
-                    _ = (ready, total) // Currently omitted because componentReady handles individual display
+                    _ = (ready, total)  // Currently omitted because componentReady handles individual display
                 case .serviceAccountWaiting(let attempt):
                     if attempt == 1 || attempt % 5 == 0 {
                         print("  Waiting for default ServiceAccount... (attempt \(attempt))")
@@ -518,7 +523,7 @@ private func waitForControlPlane(
         // Right after startup the pid may not exist yet / there is lag before the first crash,
         // so polling begins after a minimum initial grace period of 3 seconds.
         group.addTask {
-            let crashLoopThreshold = 3       // consecutive hasFailed count to declare a crash-loop
+            let crashLoopThreshold = 3  // consecutive hasFailed count to declare a crash-loop
             let pollIntervalNs: UInt64 = 3_000_000_000  // poll every 3 seconds
             let initialDelayNs: UInt64 = 3_000_000_000  // 3-second initial grace period after startup
 
@@ -600,7 +605,7 @@ private func waitForControlPlane(
     }
 
     // Timeout/failure: print details and exit with a non-zero code
-    let readyNames    = result.components.filter(\.isReady).map(\.component.rawValue)
+    let readyNames = result.components.filter(\.isReady).map(\.component.rawValue)
     let notReadyNames = result.notReady.map(\.rawValue)
 
     print("Error: control plane did not become ready within \(timeoutSeconds)s.")

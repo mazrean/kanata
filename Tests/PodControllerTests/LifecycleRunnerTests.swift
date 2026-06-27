@@ -415,7 +415,7 @@ struct LifecycleRunnerTests {
         let runner = LifecycleRunner(execRunner: execRunner, logger: logger)
 
         let pod = makePod(containers: [
-            core.v1.Container(image: "nginx:alpine", name: "nginx"),
+            core.v1.Container(image: "nginx:alpine", name: "nginx")
         ])
         let (failures, _) = await runner.runPreStop(
             pod: pod, podUID: "uid13", podIP: "10.2.0.2", budget: .seconds(30)

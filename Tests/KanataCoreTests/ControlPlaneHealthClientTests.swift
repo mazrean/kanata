@@ -189,104 +189,104 @@ struct ControlPlaneHealthClientListPodsTests {
 
     /// kube-system pods response containing 2 Running+Ready CP component pods.
     private static let runningReadyPodsJSON = """
-    {
-        "apiVersion": "v1",
-        "kind": "PodList",
-        "items": [
-            {
-                "metadata": {
-                    "name": "kube-apiserver-kanata-test",
-                    "namespace": "kube-system",
-                    "annotations": {
-                        "kubernetes.io/config.mirror": "abc123"
+        {
+            "apiVersion": "v1",
+            "kind": "PodList",
+            "items": [
+                {
+                    "metadata": {
+                        "name": "kube-apiserver-kanata-test",
+                        "namespace": "kube-system",
+                        "annotations": {
+                            "kubernetes.io/config.mirror": "abc123"
+                        }
+                    },
+                    "status": {
+                        "phase": "Running",
+                        "conditions": [
+                            {"type": "Ready", "status": "True"},
+                            {"type": "Initialized", "status": "True"}
+                        ],
+                        "containerStatuses": [
+                            {"ready": true}
+                        ]
                     }
                 },
-                "status": {
-                    "phase": "Running",
-                    "conditions": [
-                        {"type": "Ready", "status": "True"},
-                        {"type": "Initialized", "status": "True"}
-                    ],
-                    "containerStatuses": [
-                        {"ready": true}
-                    ]
-                }
-            },
-            {
-                "metadata": {
-                    "name": "etcd-kanata-test",
-                    "namespace": "kube-system",
-                    "annotations": {
-                        "kubernetes.io/config.mirror": "def456"
+                {
+                    "metadata": {
+                        "name": "etcd-kanata-test",
+                        "namespace": "kube-system",
+                        "annotations": {
+                            "kubernetes.io/config.mirror": "def456"
+                        }
+                    },
+                    "status": {
+                        "phase": "Running",
+                        "conditions": [
+                            {"type": "Ready", "status": "True"}
+                        ],
+                        "containerStatuses": [
+                            {"ready": true}
+                        ]
                     }
-                },
-                "status": {
-                    "phase": "Running",
-                    "conditions": [
-                        {"type": "Ready", "status": "True"}
-                    ],
-                    "containerStatuses": [
-                        {"ready": true}
-                    ]
                 }
-            }
-        ]
-    }
-    """.data(using: .utf8)!
+            ]
+        }
+        """.data(using: .utf8)!
 
     /// Response containing a Pending Pod (unscheduled / container not started).
     private static let pendingPodJSON = """
-    {
-        "apiVersion": "v1",
-        "kind": "PodList",
-        "items": [
-            {
-                "metadata": {
-                    "name": "kube-scheduler-kanata-test",
-                    "namespace": "kube-system"
-                },
-                "status": {
-                    "phase": "Pending"
+        {
+            "apiVersion": "v1",
+            "kind": "PodList",
+            "items": [
+                {
+                    "metadata": {
+                        "name": "kube-scheduler-kanata-test",
+                        "namespace": "kube-system"
+                    },
+                    "status": {
+                        "phase": "Pending"
+                    }
                 }
-            }
-        ]
-    }
-    """.data(using: .utf8)!
+            ]
+        }
+        """.data(using: .utf8)!
 
     /// Response with no pods (empty items array).
     private static let emptyPodsJSON = """
-    {
-        "apiVersion": "v1",
-        "kind": "PodList",
-        "items": []
-    }
-    """.data(using: .utf8)!
+        {
+            "apiVersion": "v1",
+            "kind": "PodList",
+            "items": []
+        }
+        """.data(using: .utf8)!
 
     /// Response where a pod has multiple containers but some are not Ready.
     private static let partiallyReadyJSON = """
-    {
-        "apiVersion": "v1",
-        "kind": "PodList",
-        "items": [
-            {
-                "metadata": {
-                    "name": "coredns-kanata-test",
-                    "namespace": "kube-system"
-                },
-                "status": {
-                    "phase": "Running",
-                    "conditions": [
-                        {"type": "Ready", "status": "True"}
-                    ],
-                    "containerStatuses": [
-                        {"ready": true},
-                        {"ready": false}
-                    ]
+        {
+            "apiVersion": "v1",
+            "kind": "PodList",
+            "items": [
+                {
+                    "metadata": {
+                        "name": "coredns-kanata-test",
+                        "namespace": "kube-system"
+                    },
+                    "status": {
+                        "phase": "Running",
+                        "conditions": [
+                            {"type": "Ready", "status": "True"}
+                        ],
+                        "containerStatuses": [
+                            {"ready": true},
+                            {"ready": false}
+                        ]
+                    }
                 }
-            }
-        ]
-    }
-    """.data(using: .utf8)!
+            ]
+        }
+        """.data(using: .utf8)!
 
     // MARK: Tests
 
@@ -406,8 +406,9 @@ struct ControlPlaneHealthClientListPodsTests {
         let pods = try await healthClient.listPods(namespace: "kube-system")
 
         let apiserver = try #require(pods.first { $0.name.hasPrefix("kube-apiserver") })
-        #expect(apiserver.annotations["kubernetes.io/config.mirror"] != nil,
-                "mirror annotation should be preserved")
+        #expect(
+            apiserver.annotations["kubernetes.io/config.mirror"] != nil,
+            "mirror annotation should be preserved")
     }
 
     @Test("pod without annotations → annotations is an empty dictionary")
@@ -432,25 +433,25 @@ struct ControlPlaneHealthClientGetPodTests {
 
     /// JSON for a single Running+Ready pod.
     private static let readyPodJSON = """
-    {
-        "metadata": {"name": "etcd-kanata-test", "namespace": "kube-system"},
-        "status": {
-            "phase": "Running",
-            "conditions": [{"type": "Ready", "status": "True"}],
-            "containerStatuses": [{"ready": true}]
+        {
+            "metadata": {"name": "etcd-kanata-test", "namespace": "kube-system"},
+            "status": {
+                "phase": "Running",
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "containerStatuses": [{"ready": true}]
+            }
         }
-    }
-    """.data(using: .utf8)!
+        """.data(using: .utf8)!
 
     /// JSON for a single Pending pod.
     private static let pendingPodJSON = """
-    {
-        "metadata": {"name": "kube-scheduler-kanata-test", "namespace": "kube-system"},
-        "status": {
-            "phase": "Pending"
+        {
+            "metadata": {"name": "kube-scheduler-kanata-test", "namespace": "kube-system"},
+            "status": {
+                "phase": "Pending"
+            }
         }
-    }
-    """.data(using: .utf8)!
+        """.data(using: .utf8)!
 
     @Test("2xx + Ready single pod → returns PodReadinessInfo(isReady=true)")
     func twoXXReadyPodReturnsInfo() async throws {

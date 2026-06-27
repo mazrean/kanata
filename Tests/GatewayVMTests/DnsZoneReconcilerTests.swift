@@ -153,7 +153,7 @@ struct DnsZoneReconcilerTests {
             ),
             addressType: "IPv4",
             endpoints: [
-                RawEndpoint(addresses: ["192.168.64.8"], conditions: nil),
+                RawEndpoint(addresses: ["192.168.64.8"], conditions: nil)
             ]
         )
         let zone = await reconciler.buildZoneData(
@@ -371,7 +371,7 @@ struct DnsZoneReconcilerTests {
             ),
             addressType: "IPv4",
             endpoints: [
-                RawEndpoint(addresses: ["192.168.64.20"], conditions: RawEndpointConditions(ready: true), hostname: nil),
+                RawEndpoint(addresses: ["192.168.64.20"], conditions: RawEndpointConditions(ready: true), hostname: nil)
             ]
         )
         let zone = await reconciler.buildZoneData(

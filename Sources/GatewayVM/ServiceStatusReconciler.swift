@@ -197,12 +197,13 @@ public actor ServiceStatusReconciler {
         if let existing = existingVIP(svc) {
             // Record as allocated so it can be tracked for release.
             uidToVIP[uid] = existing
-            logger.debug("ServiceStatusReconciler: detected pre-existing VIP, registering for tracking",
-                         metadata: [
-                             "namespace": .string(svc.metadata?.namespace ?? ""),
-                             "name": .string(svc.metadata?.name ?? ""),
-                             "vip": .string(existing),
-                         ])
+            logger.debug(
+                "ServiceStatusReconciler: detected pre-existing VIP, registering for tracking",
+                metadata: [
+                    "namespace": .string(svc.metadata?.namespace ?? ""),
+                    "name": .string(svc.metadata?.name ?? ""),
+                    "vip": .string(existing),
+                ])
             return
         }
 
@@ -217,11 +218,12 @@ public actor ServiceStatusReconciler {
             // Release the allocated VIP when the type is no longer LoadBalancer.
             if let vip = uidToVIP.removeValue(forKey: uid) {
                 vipAllocator.release(vip)
-                logger.info("ServiceStatusReconciler: VIP released due to type change",
-                            metadata: [
-                                "uid": .string(uid),
-                                "vip": .string(vip),
-                            ])
+                logger.info(
+                    "ServiceStatusReconciler: VIP released due to type change",
+                    metadata: [
+                        "uid": .string(uid),
+                        "vip": .string(vip),
+                    ])
                 // After VIP release: notify gateway of the change.
                 await notifyVIPsChanged()
             }
@@ -233,12 +235,13 @@ public actor ServiceStatusReconciler {
             // Idempotency skip if VIP is still present in status.
             if let current = existingVIP(svc), current == vip { return }
             // Re-write if status was cleared.
-            logger.info("ServiceStatusReconciler: status cleared, re-PATCHing",
-                        metadata: [
-                            "namespace": .string(svc.metadata?.namespace ?? ""),
-                            "name": .string(svc.metadata?.name ?? ""),
-                            "vip": .string(vip),
-                        ])
+            logger.info(
+                "ServiceStatusReconciler: status cleared, re-PATCHing",
+                metadata: [
+                    "namespace": .string(svc.metadata?.namespace ?? ""),
+                    "name": .string(svc.metadata?.name ?? ""),
+                    "vip": .string(vip),
+                ])
             await patchStatus(svc: svc, vip: vip)
             // The VIP set is unchanged, but notify idempotently to guarantee gateway convergence (M3).
             await notifyVIPsChanged()
@@ -258,13 +261,14 @@ public actor ServiceStatusReconciler {
         guard let uid = svc.metadata?.uid else { return }
         if let vip = uidToVIP.removeValue(forKey: uid) {
             vipAllocator.release(vip)
-            logger.info("ServiceStatusReconciler: VIP released",
-                        metadata: [
-                            "namespace": .string(svc.metadata?.namespace ?? ""),
-                            "name": .string(svc.metadata?.name ?? ""),
-                            "uid": .string(uid),
-                            "vip": .string(vip),
-                        ])
+            logger.info(
+                "ServiceStatusReconciler: VIP released",
+                metadata: [
+                    "namespace": .string(svc.metadata?.namespace ?? ""),
+                    "name": .string(svc.metadata?.name ?? ""),
+                    "uid": .string(uid),
+                    "vip": .string(vip),
+                ])
             // After VIP release: notify gateway of the VIP set change.
             // Replaced unstructured Task with a direct await inside structured concurrency.
             await notifyVIPsChanged()
@@ -279,17 +283,19 @@ public actor ServiceStatusReconciler {
         let name = svc.metadata?.name ?? ""
 
         guard let vip = vipAllocator.allocate() else {
-            logger.error("ServiceStatusReconciler: VIP pool exhausted",
-                         metadata: ["namespace": .string(ns), "name": .string(name)])
+            logger.error(
+                "ServiceStatusReconciler: VIP pool exhausted",
+                metadata: ["namespace": .string(ns), "name": .string(name)])
             return
         }
 
-        logger.info("ServiceStatusReconciler: VIP allocated",
-                    metadata: [
-                        "namespace": .string(ns),
-                        "name": .string(name),
-                        "vip": .string(vip),
-                    ])
+        logger.info(
+            "ServiceStatusReconciler: VIP allocated",
+            metadata: [
+                "namespace": .string(ns),
+                "name": .string(name),
+                "vip": .string(vip),
+            ])
 
         uidToVIP[uid] = vip
 
@@ -306,25 +312,26 @@ public actor ServiceStatusReconciler {
         let name = svc.metadata?.name ?? ""
         let uid = svc.metadata?.uid ?? ""
 
-        let getPath    = "/api/v1/namespaces/\(ns)/services/\(name)"
-        let patchPath  = "/api/v1/namespaces/\(ns)/services/\(name)/status"
+        let getPath = "/api/v1/namespaces/\(ns)/services/\(name)"
+        let patchPath = "/api/v1/namespaces/\(ns)/services/\(name)/status"
 
         for attempt in 1...Self.maxRetries {
             do {
                 // GET to obtain the latest resourceVersion.
                 let getResp = try await rawRestClient.get(path: getPath)
                 guard (200..<300).contains(getResp.statusCode),
-                      let body = getResp.body,
-                      let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-                      let meta = json["metadata"] as? [String: Any],
-                      let rv = meta["resourceVersion"] as? String
+                    let body = getResp.body,
+                    let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                    let meta = json["metadata"] as? [String: Any],
+                    let rv = meta["resourceVersion"] as? String
                 else {
-                    logger.warning("ServiceStatusReconciler: failed to obtain resourceVersion from GET",
-                                   metadata: [
-                                       "namespace": .string(ns),
-                                       "name": .string(name),
-                                       "attempt": .stringConvertible(attempt),
-                                   ])
+                    logger.warning(
+                        "ServiceStatusReconciler: failed to obtain resourceVersion from GET",
+                        metadata: [
+                            "namespace": .string(ns),
+                            "name": .string(name),
+                            "attempt": .stringConvertible(attempt),
+                        ])
                     // Do not retry (the Service may have been deleted).
                     // Release the allocated VIP and notify the gateway of the VIP set change.
                     vipAllocator.release(vip)
@@ -341,7 +348,7 @@ public actor ServiceStatusReconciler {
                         "loadBalancer": [
                             "ingress": [["ip": vip]]
                         ]
-                    ]
+                    ],
                 ]
                 let patchData = try JSONSerialization.data(withJSONObject: patchBody)
 
@@ -353,15 +360,17 @@ public actor ServiceStatusReconciler {
 
                 if patchResp.statusCode == 409 {
                     // Conflict: re-GET on the next attempt.
-                    logger.debug("ServiceStatusReconciler: PATCH 409 Conflict, retrying",
-                                 metadata: [
-                                     "namespace": .string(ns),
-                                     "name": .string(name),
-                                     "attempt": .stringConvertible(attempt),
-                                 ])
+                    logger.debug(
+                        "ServiceStatusReconciler: PATCH 409 Conflict, retrying",
+                        metadata: [
+                            "namespace": .string(ns),
+                            "name": .string(name),
+                            "attempt": .stringConvertible(attempt),
+                        ])
                     if attempt < Self.maxRetries { continue }
-                    logger.error("ServiceStatusReconciler: PATCH retry limit exceeded",
-                                 metadata: ["namespace": .string(ns), "name": .string(name)])
+                    logger.error(
+                        "ServiceStatusReconciler: PATCH retry limit exceeded",
+                        metadata: ["namespace": .string(ns), "name": .string(name)])
                     // VIP was allocated but could not be persisted; release it and notify the gateway.
                     vipAllocator.release(vip)
                     uidToVIP.removeValue(forKey: uid)
@@ -371,33 +380,36 @@ public actor ServiceStatusReconciler {
 
                 guard (200..<300).contains(patchResp.statusCode) else {
                     let bodyStr = patchResp.body.flatMap { String(data: $0, encoding: .utf8) } ?? "(empty)"
-                    logger.error("ServiceStatusReconciler: PATCH failed",
-                                 metadata: [
-                                     "namespace": .string(ns),
-                                     "name": .string(name),
-                                     "statusCode": .stringConvertible(patchResp.statusCode),
-                                     "body": .string(bodyStr),
-                                 ])
+                    logger.error(
+                        "ServiceStatusReconciler: PATCH failed",
+                        metadata: [
+                            "namespace": .string(ns),
+                            "name": .string(name),
+                            "statusCode": .stringConvertible(patchResp.statusCode),
+                            "body": .string(bodyStr),
+                        ])
                     return
                 }
 
-                logger.info("ServiceStatusReconciler: status.loadBalancer.ingress write-back succeeded",
-                            metadata: [
-                                "namespace": .string(ns),
-                                "name": .string(name),
-                                "vip": .string(vip),
-                                "attempt": .stringConvertible(attempt),
-                            ])
+                logger.info(
+                    "ServiceStatusReconciler: status.loadBalancer.ingress write-back succeeded",
+                    metadata: [
+                        "namespace": .string(ns),
+                        "name": .string(name),
+                        "vip": .string(vip),
+                        "attempt": .stringConvertible(attempt),
+                    ])
                 return
 
             } catch {
-                logger.error("ServiceStatusReconciler: error during PATCH",
-                             metadata: [
-                                 "namespace": .string(ns),
-                                 "name": .string(name),
-                                 "attempt": .stringConvertible(attempt),
-                                 "error": .string("\(error)"),
-                             ])
+                logger.error(
+                    "ServiceStatusReconciler: error during PATCH",
+                    metadata: [
+                        "namespace": .string(ns),
+                        "name": .string(name),
+                        "attempt": .stringConvertible(attempt),
+                        "error": .string("\(error)"),
+                    ])
                 return
             }
         }

@@ -129,32 +129,22 @@ public actor NodeController {
 
         // kanata always starts the CP (apiserver/etcd static pods) in the same process,
         // so all NodeControllers including workers must wait until the apiserver is ready.
-        let tolerant = true
-
-        let node: core.v1.Node
-        if tolerant {
-            node = try await retryUntilSucceeds(label: "ensureNode") { [self] in
-                try await self.ensureNode()
-            }
-        } else {
-            node = try await ensureNode()
+        let node = try await retryUntilSucceeds(label: "ensureNode") { [self] in
+            try await self.ensureNode()
         }
-        logger.info("Node ensured", metadata: [
-            "node": .string(config.nodeName),
-            "resourceVersion": .string(node.metadata?.resourceVersion ?? "?"),
-        ])
+        logger.info(
+            "Node ensured",
+            metadata: [
+                "node": .string(config.nodeName),
+                "resourceVersion": .string(node.metadata?.resourceVersion ?? "?"),
+            ])
 
         // NodeStatus raw PUT: use RawRestClient, not SwiftkubeClient, to always merge declaredFeatures.
-        if tolerant {
-            try await retryUntilSucceeds(label: "updateNodeStatus") { [self] in
-                try await self.updateNodeStatus()
-            }
-            try await retryUntilSucceeds(label: "ensureLease") { [self] in
-                try await self.ensureLease()
-            }
-        } else {
-            try await updateNodeStatus()
-            try await ensureLease()
+        try await retryUntilSucceeds(label: "updateNodeStatus") { [self] in
+            try await self.updateNodeStatus()
+        }
+        try await retryUntilSucceeds(label: "ensureLease") { [self] in
+            try await self.ensureLease()
         }
 
         logger.info("NodeController ready", metadata: ["node": .string(config.nodeName)])
@@ -267,7 +257,7 @@ public actor NodeController {
                 "labels": labels,
             ] as [String: Any],
             "spec": [
-                "taints": taints,
+                "taints": taints
             ] as [String: Any],
         ]
         return try JSONSerialization.data(withJSONObject: body)
@@ -299,12 +289,14 @@ public actor NodeController {
                 }
                 guard (200..<300).contains(resp.statusCode) else {
                     let bodyStr = resp.body.flatMap { String(data: $0, encoding: .utf8) } ?? "(empty)"
-                    logger.error("NodeStatus PUT failed", metadata: [
-                        "node": .string(config.nodeName),
-                        "statusCode": .stringConvertible(resp.statusCode),
-                        "attempt": .stringConvertible(attempt),
-                        "body": .string(bodyStr),
-                    ])
+                    logger.error(
+                        "NodeStatus PUT failed",
+                        metadata: [
+                            "node": .string(config.nodeName),
+                            "statusCode": .stringConvertible(resp.statusCode),
+                            "attempt": .stringConvertible(attempt),
+                            "body": .string(bodyStr),
+                        ])
                     throw NodeControllerError.nodeStatusPutFailed(statusCode: resp.statusCode)
                 }
                 logger.debug("NodeStatus updated", metadata: ["node": .string(config.nodeName), "attempt": .stringConvertible(attempt)])
@@ -313,7 +305,9 @@ public actor NodeController {
                 throw err
             } catch {
                 guard isConflict(error), attempt < maxRetries else {
-                    logger.error("NodeStatus update failed", metadata: ["node": .string(config.nodeName), "attempt": .stringConvertible(attempt), "error": .string("\(error)")])
+                    logger.error(
+                        "NodeStatus update failed",
+                        metadata: ["node": .string(config.nodeName), "attempt": .stringConvertible(attempt), "error": .string("\(error)")])
                     throw error
                 }
                 logger.debug("NodeStatus conflict (swiftkube); retrying", metadata: ["attempt": .stringConvertible(attempt)])
@@ -444,11 +438,12 @@ public actor NodeController {
         let allocatableCPUs = max(1, totalCPUs - config.reservedCPUs)
         let totalMemBytes = totalPhysicalMemoryBytes()
         let allocatableMemBytes = max(0, totalMemBytes - config.reservedMemoryBytes)
-        statusDict["allocatable"] = [
-            "cpu": "\(allocatableCPUs)",
-            "memory": "\(allocatableMemBytes / 1024)Ki",
-            "pods": "110",
-        ] as [String: String]
+        statusDict["allocatable"] =
+            [
+                "cpu": "\(allocatableCPUs)",
+                "memory": "\(allocatableMemBytes / 1024)Ki",
+                "pods": "110",
+            ] as [String: String]
 
         // Even PUT to the /status subresource overwrites metadata.labels with the body,
         // so include labels explicitly.
@@ -642,7 +637,7 @@ public actor NodeController {
         var size = buf.count
         let ret = sysctl(&name, 2, &buf, &size, nil, 0)
         if ret == 0 && size > 1 {
-            return String(decoding: buf.prefix(size - 1), as: UTF8.self)
+            return String(bytes: buf.prefix(size - 1), encoding: .utf8) ?? ""
         }
         return UUID().uuidString.lowercased()
     }
@@ -655,7 +650,7 @@ public actor NodeController {
             let len = rawPtr.count
             let slice = UnsafeBufferPointer(start: ptr, count: len)
             let end = slice.firstIndex(of: 0) ?? len
-            return String(decoding: slice.prefix(end), as: UTF8.self)
+            return String(bytes: slice.prefix(end), encoding: .utf8) ?? ""
         }
     }
 
@@ -666,7 +661,7 @@ public actor NodeController {
         var size = buf.count
         sysctl(&name, 2, &buf, &size, nil, 0)
         // A deterministic UUID seeded from the hostname would also work, but hostname-based is used here for environments where IOKit is unavailable
-        let hostnameStr = String(decoding: buf.prefix(size - 1), as: UTF8.self)
+        let hostnameStr = String(bytes: buf.prefix(size - 1), encoding: .utf8) ?? ""
         return UUID(uuidString: hostnameStr)?.uuidString ?? UUID().uuidString
     }
 

@@ -346,7 +346,9 @@ extension PodShim {
             serializer: some GRPCCore.MessageSerializer<ShimV1_CreatePodRequest>,
             deserializer: some GRPCCore.MessageDeserializer<ShimV1_CreatePodResponse>,
             options: GRPCCore.CallOptions = .defaults,
-            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_CreatePodResponse>) async throws -> Result = { try $0.message }
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_CreatePodResponse>) async throws -> Result = {
+                try $0.message
+            }
         ) async throws -> Result where Result: Sendable {
             try await self.client.unary(
                 request: request,
@@ -363,7 +365,9 @@ extension PodShim {
             serializer: some GRPCCore.MessageSerializer<ShimV1_StatusRequest>,
             deserializer: some GRPCCore.MessageDeserializer<ShimV1_StatusResponse>,
             options: GRPCCore.CallOptions = .defaults,
-            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StatusResponse>) async throws -> Result = { try $0.message }
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StatusResponse>) async throws -> Result = {
+                try $0.message
+            }
         ) async throws -> Result where Result: Sendable {
             try await self.client.unary(
                 request: request,
@@ -380,7 +384,9 @@ extension PodShim {
             serializer: some GRPCCore.MessageSerializer<ShimV1_StopPodRequest>,
             deserializer: some GRPCCore.MessageDeserializer<ShimV1_StopPodResponse>,
             options: GRPCCore.CallOptions = .defaults,
-            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StopPodResponse>) async throws -> Result = { try $0.message }
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StopPodResponse>) async throws -> Result = {
+                try $0.message
+            }
         ) async throws -> Result where Result: Sendable {
             try await self.client.unary(
                 request: request,
@@ -397,7 +403,9 @@ extension PodShim {
             serializer: some GRPCCore.MessageSerializer<ShimV1_StatisticsRequest>,
             deserializer: some GRPCCore.MessageDeserializer<ShimV1_StatisticsResponse>,
             options: GRPCCore.CallOptions = .defaults,
-            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StatisticsResponse>) async throws -> Result = { try $0.message }
+            onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StatisticsResponse>) async throws -> Result = {
+                try $0.message
+            }
         ) async throws -> Result where Result: Sendable {
             try await self.client.unary(
                 request: request,
@@ -508,7 +516,9 @@ extension PodShim.ClientProtocol {
     public func statistics<Result>(
         request: GRPCCore.ClientRequest<ShimV1_StatisticsRequest>,
         options: GRPCCore.CallOptions = .defaults,
-        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StatisticsResponse>) async throws -> Result = { try $0.message }
+        onResponse handleResponse: @Sendable @escaping (GRPCCore.ClientResponse<ShimV1_StatisticsResponse>) async throws -> Result = {
+            try $0.message
+        }
     ) async throws -> Result where Result: Sendable {
         try await self.statistics(
             request: request,

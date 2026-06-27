@@ -14,7 +14,7 @@ import Testing
 private func makeCert(cn: String, organizations: [String]) throws -> NIOSSLCertificate {
     let tmpDir = FileManager.default.temporaryDirectory
     let unique = UUID().uuidString
-    let keyPath  = tmpDir.appendingPathComponent("peer-cert-test-key-\(unique).pem").path
+    let keyPath = tmpDir.appendingPathComponent("peer-cert-test-key-\(unique).pem").path
     let certPath = tmpDir.appendingPathComponent("peer-cert-test-cert-\(unique).pem").path
     defer {
         try? FileManager.default.removeItem(atPath: keyPath)
@@ -36,7 +36,7 @@ private func makeCert(cn: String, organizations: [String]) throws -> NIOSSLCerti
         "-subj", subj,
     ]
     proc.standardOutput = FileHandle.nullDevice
-    proc.standardError  = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
     try proc.run()
     proc.waitUntilExit()
     guard proc.terminationStatus == 0 else {
@@ -134,7 +134,7 @@ struct PeerCertAuthTests {
         let reviewer = PCFakeTokenReviewer(authenticated: true)
         let accessReviewer = PCFakeAccessReviewer(allowed: true)
         let decision = await authorize(
-            headers: HTTPFields(),     // no token — use peer cert path
+            headers: HTTPFields(),  // no token — use peer cert path
             policy: .authorized(sampleAttrs),
             reviewer: reviewer,
             accessReviewer: accessReviewer,
@@ -142,7 +142,7 @@ struct PeerCertAuthTests {
         )
         #expect(decision == .allow)
         // Verify CN / O were passed to SAR
-        let passedUser   = await accessReviewer.lastUsername
+        let passedUser = await accessReviewer.lastUsername
         let passedGroups = await accessReviewer.lastGroups
         #expect(passedUser == "kube-apiserver-kubelet-client")
         #expect(passedGroups.contains("system:masters"))

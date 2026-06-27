@@ -84,16 +84,20 @@ struct PodRuntimeImplTests {
         )
 
         // .img files for the target UID should be deleted
-        #expect(!FileManager.default.fileExists(atPath: initfsPath),
-                "initfs .img was not deleted: \(initfsPath)")
-        #expect(!FileManager.default.fileExists(atPath: containerPath),
-                "container rootfs .img was not deleted: \(containerPath)")
+        #expect(
+            !FileManager.default.fileExists(atPath: initfsPath),
+            "initfs .img was not deleted: \(initfsPath)")
+        #expect(
+            !FileManager.default.fileExists(atPath: containerPath),
+            "container rootfs .img was not deleted: \(containerPath)")
 
         // .img files for other UIDs should remain
-        #expect(FileManager.default.fileExists(atPath: otherInitfsPath),
-                "initfs for another UID was incorrectly deleted: \(otherInitfsPath)")
-        #expect(FileManager.default.fileExists(atPath: otherContainerPath),
-                "rootfs for another UID was incorrectly deleted: \(otherContainerPath)")
+        #expect(
+            FileManager.default.fileExists(atPath: otherInitfsPath),
+            "initfs for another UID was incorrectly deleted: \(otherInitfsPath)")
+        #expect(
+            FileManager.default.fileExists(atPath: otherContainerPath),
+            "rootfs for another UID was incorrectly deleted: \(otherContainerPath)")
     }
 
     @Test("safeUID conversion: replaces '/' with '_'")

@@ -178,9 +178,9 @@ private func addressInSubnet(_ address: String, subnet: String) -> Bool {
     if let slashIdx = subnet.firstIndex(of: "/") {
         let base = String(subnet[..<slashIdx])
         guard let prefixLen = Int(subnet[subnet.index(after: slashIdx)...]),
-              prefixLen >= 0, prefixLen <= 32,
-              let addrInt = ipv4ToUInt32(address),
-              let baseInt = ipv4ToUInt32(base)
+            prefixLen >= 0, prefixLen <= 32,
+            let addrInt = ipv4ToUInt32(address),
+            let baseInt = ipv4ToUInt32(base)
         else {
             return false
         }
