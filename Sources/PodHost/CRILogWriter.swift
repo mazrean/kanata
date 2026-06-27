@@ -152,7 +152,7 @@ final class CRILogFile: @unchecked Sendable {
         if !fm.fileExists(atPath: path) { fm.createFile(atPath: path, contents: nil) }
         guard let fh = FileHandle(forWritingAtPath: path) else { return }
         // Seek to the end to append (continues writing across kanata restarts).
-        try? fh.seekToEnd()
+        _ = try? fh.seekToEnd()
         currentSize = (try? fh.offset()).map(Int.init) ?? 0
         fileHandle = fh
     }

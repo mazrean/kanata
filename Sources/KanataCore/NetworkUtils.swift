@@ -24,7 +24,7 @@ public func primaryIPv4Address() -> String? {
             &buf, socklen_t(buf.count),
             nil, 0, NI_NUMERICHOST
         ) == 0 else { continue }
-        let ip = String(cString: buf)
+        let ip = String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
         guard ip != "127.0.0.1" else { continue }
         byName[name] = ip
     }

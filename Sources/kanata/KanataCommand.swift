@@ -277,83 +277,71 @@ struct RunNode: AsyncParsableCommand {
         let logger = Logger(label: "kanata")
         logger.info("kanata \(KanataVersion.current) starting", metadata: ["node": .string(nodeName)])
 
-        // ADR-0022 (M23 Stage C): --cluster is required. Always self-host mode (ADR §G-4).
-        let isSelfHostMode = true
+        // Derive apiserverIP / etcdIP (same logic as the CP materialize block; no duplication).
+        // podSubnet is pre-netd-alignment but PKI/kubeconfig generation only needs the IPs, so this is fine.
+        // If cpApiserverIP/cpEtcdIP are explicitly set, those take precedence (preserving existing behavior).
+        let subnetParts = podSubnet.components(separatedBy: ".")
+        let subnetPrefix = subnetParts.count == 4
+            ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2])"
+            : "192.168.200"
+        let apiserverIP = cpApiserverIP.isEmpty ? "\(subnetPrefix).2" : cpApiserverIP
+        let etcdIP = cpEtcdIP.isEmpty ? "\(subnetPrefix).3" : cpEtcdIP
 
-        // M20: In self-host mode, generate PKI/kubeconfig before KubeConfig.from(...) and
-        // switch the kubeconfig path kanata reads to admin.kubeconfig.
-        // If --kubeconfig is explicitly specified, skip this block (regression guard).
-        let effectiveKubeconfigPath: String
-        if isSelfHostMode {
-            // Derive apiserverIP / etcdIP (same logic as the CP materialize block; no duplication).
-            // podSubnet is pre-netd-alignment but PKI/kubeconfig generation only needs the IPs, so this is fine.
-            // If cpApiserverIP/cpEtcdIP are explicitly set, those take precedence (preserving existing behavior).
-            let subnetParts = podSubnet.components(separatedBy: ".")
-            let subnetPrefix = subnetParts.count == 4
-                ? "\(subnetParts[0]).\(subnetParts[1]).\(subnetParts[2])"
-                : "192.168.200"
-            let apiserverIP = cpApiserverIP.isEmpty ? "\(subnetPrefix).2" : cpApiserverIP
-            let etcdIP = cpEtcdIP.isEmpty ? "\(subnetPrefix).3" : cpEtcdIP
+        logger.info(
+            "kanata: self-host mode — auto-generating PKI/kubeconfig",
+            metadata: ["apiserverIP": .string(apiserverIP), "etcdIP": .string(etcdIP)]
+        )
 
+        // PKI generation failure is fatal → log the error then throw to terminate the process.
+        // Without PKI/admin kubeconfig, neither the CP nor kanata's own connection can be established,
+        // so we exit immediately rather than falling back, to prevent an inconsistent state.
+        do {
+            try PKIBootstrapper.ensurePKI(
+                pkiDir: cpPkiDir,
+                apiserverIP: apiserverIP,
+                etcdIP: etcdIP,
+                logger: logger
+            )
+            logger.info("kanata: PKI generation complete", metadata: ["pkiDir": .string(cpPkiDir)])
+
+            try AdminKubeconfig.generate(
+                pkiDir: cpPkiDir,
+                outPath: effectiveAdminKubeconfigPath,
+                clusterName: effectiveKubeClusterName,
+                contextName: effectiveContextName,
+                userName: effectiveKubeUserName,
+                serverPort: desc.apiserverProxyPort,
+                logger: logger
+            )
             logger.info(
-                "kanata: self-host mode — auto-generating PKI/kubeconfig",
-                metadata: ["apiserverIP": .string(apiserverIP), "etcdIP": .string(etcdIP)]
+                "kanata: admin kubeconfig generation complete",
+                metadata: ["path": .string(effectiveAdminKubeconfigPath)]
             )
 
-            // PKI generation failure is fatal → log the error then throw to terminate the process.
-            // Without PKI/admin kubeconfig, neither the CP nor kanata's own connection can be established,
-            // so we exit immediately rather than falling back, to prevent an inconsistent state.
-            do {
-                try PKIBootstrapper.ensurePKI(
-                    pkiDir: cpPkiDir,
-                    apiserverIP: apiserverIP,
-                    etcdIP: etcdIP,
-                    logger: logger
-                )
-                logger.info("kanata: PKI generation complete", metadata: ["pkiDir": .string(cpPkiDir)])
-
-                try AdminKubeconfig.generate(
-                    pkiDir: cpPkiDir,
-                    outPath: effectiveAdminKubeconfigPath,
-                    clusterName: effectiveKubeClusterName,
-                    contextName: effectiveContextName,
-                    userName: effectiveKubeUserName,
-                    serverPort: desc.apiserverProxyPort,
-                    logger: logger
-                )
-                logger.info(
-                    "kanata: admin kubeconfig generation complete",
-                    metadata: ["path": .string(effectiveAdminKubeconfigPath)]
-                )
-
-                try KubeconfigMerger.mergeNonDestructive(
-                    adminKubeconfigPath: effectiveAdminKubeconfigPath,
-                    into: RunNode.defaultKubeconfigPath,
-                    logger: logger
-                )
-                logger.info(
-                    "kanata: kubeconfig non-destructive merge complete",
-                    metadata: ["merged_into": .string(RunNode.defaultKubeconfigPath)]
-                )
-            } catch {
-                logger.error(
-                    "kanata: self-host PKI/kubeconfig generation failed — aborting startup",
-                    metadata: ["error": .string("\(error)")]
-                )
-                throw error
-            }
-
-            // Switch the kubeconfig kanata uses for its own connection to admin.kubeconfig.
-            // `self.kubeconfig` is not modified; effectiveKubeconfigPath is managed as a local variable.
-            effectiveKubeconfigPath = effectiveAdminKubeconfigPath
-            logger.info(
-                "kanata: self-host mode — switching kubeconfig to admin.kubeconfig",
-                metadata: ["path": .string(effectiveKubeconfigPath)]
+            try KubeconfigMerger.mergeNonDestructive(
+                adminKubeconfigPath: effectiveAdminKubeconfigPath,
+                into: RunNode.defaultKubeconfigPath,
+                logger: logger
             )
-        } else {
-            // External cluster join mode: --kubeconfig explicitly specified or controlPlane=off. No generation.
-            effectiveKubeconfigPath = kubeconfig
+            logger.info(
+                "kanata: kubeconfig non-destructive merge complete",
+                metadata: ["merged_into": .string(RunNode.defaultKubeconfigPath)]
+            )
+        } catch {
+            logger.error(
+                "kanata: self-host PKI/kubeconfig generation failed — aborting startup",
+                metadata: ["error": .string("\(error)")]
+            )
+            throw error
         }
+
+        // Switch the kubeconfig kanata uses for its own connection to admin.kubeconfig.
+        // `self.kubeconfig` is not modified; effectiveKubeconfigPath is managed as a local variable.
+        let effectiveKubeconfigPath = effectiveAdminKubeconfigPath
+        logger.info(
+            "kanata: self-host mode — switching kubeconfig to admin.kubeconfig",
+            metadata: ["path": .string(effectiveKubeconfigPath)]
+        )
 
         // Hold kubeConfig in a variable to extract cluster CA bytes (for M11 mTLS DI).
         let kubeConfig = try KubeConfig.from(url: URL(fileURLWithPath: effectiveKubeconfigPath))
@@ -488,21 +476,19 @@ struct RunNode: AsyncParsableCommand {
         // asynchronously start a raw TCP proxy from 127.0.0.1:6443 → apiserverIP:6443.
         // This is meaningful only when controlPlane=on (self-host), but is harmless in off mode, so it always starts.
         // Bind failures are handled in APIServerProxy.run() with a warning only (non-fatal).
-        if isSelfHostMode {
-            let capturedPodRuntime = podRuntime
-            let proxy = APIServerProxy(
-                execRunner: podRuntime,
-                findApiserverPodUID: {
-                    await capturedPodRuntime.findPodUID(containerName: "kube-apiserver")
-                },
-                listenPort: Int32(desc.apiserverProxyPort),
-                logger: Logger(label: "kanata.apiproxy")
-            )
-            Task {
-                await proxy.run()
-            }
-            logger.info("kanata: APIServerProxy started (exec-based tunnel)")
+        let capturedPodRuntime = podRuntime
+        let proxy = APIServerProxy(
+            execRunner: podRuntime,
+            findApiserverPodUID: {
+                await capturedPodRuntime.findPodUID(containerName: "kube-apiserver")
+            },
+            listenPort: Int32(desc.apiserverProxyPort),
+            logger: Logger(label: "kanata.apiproxy")
+        )
+        Task {
+            await proxy.run()
         }
+        logger.info("kanata: APIServerProxy started (exec-based tunnel)")
 
         // M16 CP embedding: after podSubnet is finalized (netd aligned), materialize CP manifests
         // before StaticPodSource is initialized. IP derivation uses the finalized podSubnet, hence this position.
@@ -962,7 +948,6 @@ struct RunNode: AsyncParsableCommand {
 
         // HostPortProxy: aggregate extraPortMappings from all nodes; skip startup if empty.
         let allExtraPortMappings = desc.nodes.flatMap { $0.extraPortMappings }
-        let capturedPodRuntime = podRuntime
         let hostPortProxy: HostPortProxy?
         if !allExtraPortMappings.isEmpty {
             let proxy = HostPortProxy(
@@ -1011,96 +996,84 @@ struct RunNode: AsyncParsableCommand {
 
         // MARK: - Control-plane-only: StorageClass + PVCProvisioner + etcd descriptive objects
         //
-        // Gated to control-plane nodes (controlPlane == "on" / isSelfHostMode) only.
         // StorageClassApplier and EtcdDescriptiveObjectsApplier need the apiserver to be reachable;
         // they are called from a background Task that retries internally (EtcdDescriptiveObjectsApplier)
         // or is wrapped in a retry loop (StorageClassApplier) until the apiserver is available.
         // PVCProvisioner is a long-lived background Task that runs for the cluster lifetime.
-        if isSelfHostMode {
-            let capturedKubeClient = kubeClient
-            let capturedRawRestClient = rawRestClient
-            let capturedPaths = paths
-            let capturedLogger = logger
-            let capturedMetricsServerVersion = cpMetricsServerVersion
-            Task {
-                // 1. Apply the default "standard" StorageClass once the apiserver is reachable.
-                //    Retry with backoff until the apiserver responds.
-                var attempt = 0
-                while !Task.isCancelled {
-                    do {
-                        let applier = StorageClassApplier(
-                            client: capturedKubeClient,
-                            logger: Logger(label: "kanata.storageclass")
-                        )
-                        try await applier.apply()
-                        capturedLogger.info("kanata: StorageClassApplier: 'standard' StorageClass applied")
-                        break
-                    } catch {
-                        attempt += 1
-                        let delaySec = min(5 * attempt, 30)
-                        capturedLogger.warning(
-                            "kanata: StorageClassApplier failed, will retry",
-                            metadata: [
-                                "attempt": .stringConvertible(attempt),
-                                "delaySeconds": .stringConvertible(delaySec),
-                                "error": .string("\(error)"),
-                            ]
-                        )
-                        try? await Task.sleep(for: .seconds(delaySec))
-                    }
-                }
-
-                // 2. Start the PVCProvisioner long-lived control loop.
-                let provisioner = PVCProvisioner(
-                    pvcClient: capturedKubeClient,
-                    pvClient: capturedKubeClient,
-                    rawRestClient: capturedRawRestClient,
-                    hostPathResolver: { pvName in capturedPaths.dynamicPVDir(pvName: pvName) },
-                    logger: Logger(label: "kanata.pvc-provisioner")
-                )
-                capturedLogger.info("kanata: PVCProvisioner starting")
-                Task {
-                    await provisioner.run()
-                }
-
-                // 3. Apply etcd descriptive PV/PVC (retries internally until apiserver reachable).
+        let capturedKubeClient = kubeClient
+        let capturedRawRestClient = rawRestClient
+        let capturedPaths = paths
+        let capturedMetricsServerVersion = cpMetricsServerVersion
+        Task {
+            var attempt = 0
+            while !Task.isCancelled {
                 do {
-                    let etcdApplier = EtcdDescriptiveObjectsApplier(
-                        pvClient: capturedKubeClient,
-                        pvcClient: capturedKubeClient,
-                        etcdDataDir: capturedPaths.etcdDataDir,
-                        logger: Logger(label: "kanata.etcd-descriptive")
+                    let applier = StorageClassApplier(
+                        client: capturedKubeClient,
+                        logger: Logger(label: "kanata.storageclass")
                     )
-                    try await etcdApplier.apply()
-                    capturedLogger.info("kanata: EtcdDescriptiveObjectsApplier: etcd-data PV/PVC applied")
+                    try await applier.apply()
+                    capturedLogger.info("kanata: StorageClassApplier: 'standard' StorageClass applied")
+                    break
                 } catch {
+                    attempt += 1
+                    let delaySec = min(5 * attempt, 30)
                     capturedLogger.warning(
-                        "kanata: EtcdDescriptiveObjectsApplier failed — continuing without etcd descriptive objects",
-                        metadata: ["error": .string("\(error)")]
+                        "kanata: StorageClassApplier failed, will retry",
+                        metadata: [
+                            "attempt": .stringConvertible(attempt),
+                            "delaySeconds": .stringConvertible(delaySec),
+                            "error": .string("\(error)"),
+                        ]
                     )
-                }
-
-                // 4. Deploy metrics-server so that `kubectl top nodes` / `kubectl top pods` work.
-                //    The kubelet /metrics/resource endpoint is already implemented; metrics-server
-                //    scrapes it and registers the metrics.k8s.io/v1beta1 aggregated API.
-                //    Uses --kubelet-insecure-tls (kanata kubelet uses self-signed certs).
-                let msApplier = MetricsServerApplier(
-                    client: capturedKubeClient,
-                    version: capturedMetricsServerVersion,
-                    logger: Logger(label: "kanata.metrics-server")
-                )
-                do {
-                    try await msApplier.apply()
-                    capturedLogger.info("kanata: MetricsServerApplier: metrics-server applied")
-                } catch {
-                    capturedLogger.warning(
-                        "kanata: MetricsServerApplier failed — continuing without metrics-server",
-                        metadata: ["error": .string("\(error)")]
-                    )
+                    try? await Task.sleep(for: .seconds(delaySec))
                 }
             }
-            logger.info("kanata: storage controllers background task started (CP-only)")
+
+            let provisioner = PVCProvisioner(
+                pvcClient: capturedKubeClient,
+                pvClient: capturedKubeClient,
+                rawRestClient: capturedRawRestClient,
+                hostPathResolver: { pvName in capturedPaths.dynamicPVDir(pvName: pvName) },
+                logger: Logger(label: "kanata.pvc-provisioner")
+            )
+            capturedLogger.info("kanata: PVCProvisioner starting")
+            Task {
+                await provisioner.run()
+            }
+
+            do {
+                let etcdApplier = EtcdDescriptiveObjectsApplier(
+                    pvClient: capturedKubeClient,
+                    pvcClient: capturedKubeClient,
+                    etcdDataDir: capturedPaths.etcdDataDir,
+                    logger: Logger(label: "kanata.etcd-descriptive")
+                )
+                try await etcdApplier.apply()
+                capturedLogger.info("kanata: EtcdDescriptiveObjectsApplier: etcd-data PV/PVC applied")
+            } catch {
+                capturedLogger.warning(
+                    "kanata: EtcdDescriptiveObjectsApplier failed — continuing without etcd descriptive objects",
+                    metadata: ["error": .string("\(error)")]
+                )
+            }
+
+            let msApplier = MetricsServerApplier(
+                client: capturedKubeClient,
+                version: capturedMetricsServerVersion,
+                logger: Logger(label: "kanata.metrics-server")
+            )
+            do {
+                try await msApplier.apply()
+                capturedLogger.info("kanata: MetricsServerApplier: metrics-server applied")
+            } catch {
+                capturedLogger.warning(
+                    "kanata: MetricsServerApplier failed — continuing without metrics-server",
+                    metadata: ["error": .string("\(error)")]
+                )
+            }
         }
+        logger.info("kanata: storage controllers background task started (CP-only)")
 
         // MARK: - Per-node + shared: launch all components concurrently in a TaskGroup
 

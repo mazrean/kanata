@@ -49,10 +49,6 @@ let package = Package(
             from: "1.10.1"
         ),
         .package(
-            url: "https://github.com/apple/swift-metrics.git",
-            from: "2.7.1"
-        ),
-        .package(
             url: "https://github.com/apple/swift-argument-parser.git",
             from: "1.7.0"
         ),
@@ -221,7 +217,8 @@ let package = Package(
                 .product(name: "GRPCCore", package: "grpc-swift-2"),
                 .product(name: "GRPCProtobuf", package: "grpc-swift-protobuf"),
             ],
-            path: "Sources/KanataShimAPI"
+            path: "Sources/KanataShimAPI",
+            exclude: ["shim.proto"]
         ),
 
         // MARK: - StorageController (M26: default StorageClass + host-path dynamic provisioner)

@@ -29,10 +29,7 @@ final class MuxStream: Sendable {
     /// FIN/RST or when the tunnel process exits.
     let dataStream: AsyncStream<Data>
 
-    // The continuation is `nonisolated(unsafe)` because it is written exactly
-    // once at init time and thereafter only read — the AsyncStream runtime owns
-    // the actual synchronisation.
-    private nonisolated(unsafe) let continuation: AsyncStream<Data>.Continuation
+    private let continuation: AsyncStream<Data>.Continuation
 
     /// Closure that routes outbound frames back through the parent `MuxSession`.
     /// Kept as a closure (rather than a weak actor reference) so that

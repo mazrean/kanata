@@ -138,7 +138,7 @@ final class PeerCertCaptureHandler: ChannelInboundHandler, RemovableChannelHandl
     /// Removes the entry from the store when the channel closes, preventing memory leaks.
     func channelInactive(context: ChannelHandlerContext) {
         let key = storeKey(for: context.channel)
-        globalPeerCertStore.withLockedValue { $0.removeValue(forKey: key) }
+        _ = globalPeerCertStore.withLockedValue { $0.removeValue(forKey: key) }
         context.fireChannelInactive()
     }
 }
