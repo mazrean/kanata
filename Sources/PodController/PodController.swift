@@ -87,6 +87,24 @@ public actor PodController {
     /// ConfigMap volume references per pod UID. Used for periodic volume sync.
     private var configMapVolumes: [String: [ConfigMapVolumeRef]] = [:]
 
+    /// restartCount at which postStart last FAILED per pod UID.
+    /// Prevents overwriting the CrashLoopBackOff status PUT until the next restart cycle.
+    private var postStartFailedAt: [String: Int32] = [:]
+
+    /// Wall-clock time of first VM boot per pod UID. Stable across reconciles and restarts.
+    private var podStartTimes: [String: Date] = [:]
+
+    /// Wall-clock time when a pod was first scheduled (first startPod call) per pod UID.
+    /// Used for the PodScheduled condition's lastTransitionTime.
+    private var podScheduledTimes: [String: Date] = [:]
+
+    /// Sticky Initialized flag per pod UID. Once set to true it stays true across restarts.
+    private var podInitialized: [String: Bool] = [:]
+
+    /// Image pull backoff state per pod UID.
+    /// (retryCount, nextRetryAfter) — blocks reconcile from re-entering startPod during the backoff window.
+    private var imagePullBackoff: [String: (retryCount: Int, nextRetryAfter: Date)] = [:]
+
     /// Reference to the informer. Set after start() is called.
     /// Used by PodLogIndex.podUID to resolve (ns, name) → uid from the informer cache.
     var informer: PodInformer?
@@ -487,6 +505,8 @@ public actor PodController {
                 // against the generation recorded when postStart last ran.
                 let totalRestarts = status.containerStatuses.reduce(Int32(0)) { $0 + $1.restartCount }
                 if let lastGen = postStartGeneration[uid], lastGen != totalRestarts {
+                    // New restart cycle — clear the previous failure record.
+                    postStartFailedAt.removeValue(forKey: uid)
                     let podHasPostStart = hasAnyPostStart(pod)
                     if podHasPostStart, let runner = execRunner, let usablePodIP = status.podIP {
                         logger.info("PodController: re-running postStart hooks after restart",
@@ -497,8 +517,6 @@ public actor PodController {
                         let lc = LifecycleRunner(execRunner: runner, logger: logger)
                         // Set generation before the suspension point to prevent a concurrent
                         // reconcile from launching a second runPostStart for the same pod.
-                        // On failure paths below we update to totalRestarts too so the
-                        // restart-triggered reconcile does not re-fire an already-restarting hook.
                         postStartGeneration[uid] = totalRestarts
                         if let fail = await lc.runPostStart(pod: pod, podUID: uid, podIP: usablePodIP) {
                             try? await emitEvent(
@@ -507,7 +525,12 @@ public actor PodController {
                                 message: "Exec lifecycle hook for container \(fail.container) failed: \(fail.message)",
                                 eventType: "Warning"
                             )
-                            try? await updatePodStatus(pod: pod, runtimeStatus: status)
+                            // Record failure so the Running-path updatePodStatus is skipped until
+                            // the next restart cycle (prevents overwriting the CrashLoopBackOff status).
+                            postStartFailedAt[uid] = totalRestarts
+                            let backoffStatus = makePostStartBackoffStatus(
+                                pod: pod, failedContainer: fail.container, runtimeStatus: status)
+                            try? await updatePodStatus(pod: pod, runtimeStatus: backoffStatus)
                             let policy = pod.spec?.restartPolicy ?? "Always"
                             if policy == "Never" || restarter == nil {
                                 try await failPod(pod: pod, reason: "PostStartHookError")
@@ -517,6 +540,12 @@ public actor PodController {
                             return
                         }
                     }
+                }
+
+                // Fix 1: skip status PUT if postStart already failed this restart cycle to
+                // avoid overwriting the CrashLoopBackOff status we just PUT above.
+                if postStartFailedAt[uid] == totalRestarts {
+                    return
                 }
 
                 // Running — PUT status to refresh restartCount etc.
@@ -559,6 +588,11 @@ public actor PodController {
             default:
                 break
             }
+        }
+
+        // Fix 7: Don't enter startPod during an image pull backoff window.
+        if let backoff = imagePullBackoff[uid], backoff.nextRetryAfter > Date() {
+            return
         }
 
         // Start the Pod in a background Task so the reconcile loop can continue.
@@ -608,6 +642,11 @@ public actor PodController {
         configMapVolumes.removeValue(forKey: uid)
         tokenManagerTasks[uid]?.cancel()
         tokenManagerTasks.removeValue(forKey: uid)
+        postStartFailedAt.removeValue(forKey: uid)
+        podStartTimes.removeValue(forKey: uid)
+        podScheduledTimes.removeValue(forKey: uid)
+        podInitialized.removeValue(forKey: uid)
+        imagePullBackoff.removeValue(forKey: uid)
     }
 
     // MARK: - Pod lifecycle
@@ -616,6 +655,11 @@ public actor PodController {
         guard let uid = pod.metadata?.uid,
               let namespace = pod.metadata?.namespace,
               let name = pod.metadata?.name else { return }
+
+        // Fix 5: record scheduled time on the first startPod call for this pod.
+        if podScheduledTimes[uid] == nil {
+            podScheduledTimes[uid] = Date()
+        }
 
         // emitEvent is best-effort. Not awaited so apiserver absence does not block.
         Task { try? await self.emitEvent(pod: pod, reason: "Pulling", message: "Pulling images", eventType: "Normal") }
@@ -726,6 +770,15 @@ public actor PodController {
                                       "error": .string("\(err)")])
             try await emitEvent(pod: pod, reason: "FailedMount",
                                 message: "\(err)", eventType: "Warning")
+            // Fix 14: configMap/secret not found → CreateContainerConfigError (Pending, not terminal Failed)
+            switch err {
+            case .configMapNotFound, .secretNotFound:
+                try await failPod(pod: pod, reason: "CreateContainerConfigError: \(err)",
+                                  imagePullWaitingReason: "CreateContainerConfigError",
+                                  waitingMessage: "\(err)")
+            default:
+                break
+            }
             return
         } catch {
             await podRuntime.releasePodIP(ip: podIP)
@@ -753,20 +806,108 @@ public actor PodController {
                                  serviceCIDR: nodeNetworkContext.serviceCIDR,
                                  nodeName: nodeNetworkContext.nodeName)
             : nodeNetworkContext
-        let status: PodRuntimeStatus
+        var status: PodRuntimeStatus
         do {
             status = try await podRuntime.startPod(pod: spec, nodeContext: nodeContext)
         } catch {
+            // Fix 9: init container failure with restartPolicy=Never → Failed phase.
+            if let runtimeErr = error as? PodRuntimeError,
+               case .initContainerFailed(_, let containerName, let exitCode) = runtimeErr {
+                logger.error("PodController: init container failed (restartPolicy=Never)",
+                             metadata: ["namespace": .string(namespace), "name": .string(name),
+                                        "container": .string(containerName),
+                                        "exitCode": .stringConvertible(exitCode)])
+                try await failPod(pod: pod,
+                                  reason: "InitContainerFailed: \(containerName) exited \(exitCode)",
+                                  failedInitContainer: containerName)
+                return
+            }
             logger.error("PodController: startPod failed",
                          metadata: ["namespace": .string(namespace), "name": .string(name),
                                     "error": .string("\(error)")])
-            // Emit a Warning event so kubectl describe shows image pull failure context.
-            // "Failed" reason matches what the upstream kubelet emits for ErrImagePull.
             let images = spec.containers.map(\.image).joined(separator: ", ")
             Task { try? await self.emitEvent(pod: pod, reason: "Failed",
                                              message: "Failed to start pod (images: \(images)): \(error)",
                                              eventType: "Warning") }
-            try await failPod(pod: pod, reason: "StartFailed: \(error)", imagePullFailed: isImagePullError(error))
+            // Fix 7: image pull errors use exponential backoff (ErrImagePull → ImagePullBackOff cycle).
+            if isImagePullError(error) {
+                let existing = imagePullBackoff[uid]
+                let retryCount = (existing?.retryCount ?? 0) + 1
+                let waitingReason = retryCount <= 1 ? "ErrImagePull" : "ImagePullBackOff"
+                let backoffSeconds = min(10.0 * pow(2.0, Double(retryCount - 1)), 300.0)
+                imagePullBackoff[uid] = (retryCount: retryCount,
+                                         nextRetryAfter: Date().addingTimeInterval(backoffSeconds))
+                try await failPod(pod: pod, reason: "StartFailed: \(error)",
+                                  imagePullWaitingReason: waitingReason)
+                Task { [self] in
+                    try? await Task.sleep(for: .seconds(backoffSeconds))
+                    await self.triggerReconcileForUID(uid)
+                }
+            } else {
+                try await failPod(pod: pod, reason: "StartFailed: \(error)")
+            }
+            return
+        }
+
+        // Fix 7: clear image pull backoff on successful start.
+        imagePullBackoff.removeValue(forKey: uid)
+
+        // Fix 4: record first boot time (stable across restarts and reconciles).
+        if podStartTimes[uid] == nil {
+            podStartTimes[uid] = Date()
+        }
+
+        // Fix 3: initialise containerReadiness for containers with readiness OR startup probes
+        // before the first status PUT so the pod correctly shows NotReady until probes pass.
+        do {
+            let allContainers = pod.spec?.containers ?? []
+            var readinessInit = containerReadiness[uid] ?? [:]
+            for c in allContainers where c.readinessProbe != nil || c.startupProbe != nil {
+                if readinessInit[c.name] == nil {
+                    readinessInit[c.name] = false
+                }
+            }
+            if !readinessInit.isEmpty {
+                containerReadiness[uid] = readinessInit
+            }
+        }
+
+        // Fix 2: if any container has postStart hooks, mark all containers not-ready in the
+        // first PUT so the pod does not briefly flicker Ready before postStart completes.
+        if hasAnyPostStart(pod) {
+            status = PodRuntimeStatus(
+                podUID: status.podUID,
+                phase: status.phase,
+                podIP: status.podIP,
+                containerStatuses: status.containerStatuses.map { cs in
+                    ContainerRuntimeStatus(
+                        name: cs.name,
+                        ready: false,
+                        restartCount: cs.restartCount,
+                        image: cs.image,
+                        imageID: cs.imageID,
+                        containerID: cs.containerID,
+                        startedAt: cs.startedAt,
+                        lastExitCode: cs.lastExitCode,
+                        lastFinishedAt: cs.lastFinishedAt,
+                        lastStartedAt: cs.lastStartedAt,
+                        terminatedExitCode: cs.terminatedExitCode,
+                        terminatedReason: cs.terminatedReason,
+                        waitingReason: cs.waitingReason
+                    )
+                },
+                initContainerStatuses: status.initContainerStatuses,
+                startTime: status.startTime
+            )
+        }
+
+        // BUG-7 fix: when the runtime returns a backoff status (init container failed with
+        // OnFailure policy, restart scheduled), the pod VM is not alive. Skip ALL post-boot
+        // work (route injection, events, postStart, probes) — just PUT the status and return.
+        let isBackoffStatus = !status.containerStatuses.isEmpty &&
+            status.containerStatuses.allSatisfy { $0.startedAt == nil && $0.restartCount > 0 }
+        if isBackoffStatus {
+            try await updatePodStatus(pod: pod, runtimeStatus: status)
             return
         }
 
@@ -776,6 +917,14 @@ public actor PodController {
         // duration of post-boot setup (~10-30s) causes the deadline check to fire late.
         // A second PUT after postStart hooks (line below) will update container readiness etc.
         try await updatePodStatus(pod: pod, runtimeStatus: status)
+
+        // Fix 10: if the runtime returned a backoff status (all containers startedAt==nil, restartCount>0),
+        // the container is mid-restart — skip post-boot work (route injection, events, postStart, probes).
+        let backoffRestarts = status.containerStatuses.reduce(Int32(0)) { $0 + $1.restartCount }
+        let allStartedAtNil = status.containerStatuses.allSatisfy { $0.startedAt == nil }
+        if !status.containerStatuses.isEmpty && allStartedAtNil && backoffRestarts > 0 {
+            return
+        }
 
         // Inject a specific route for the service ClusterIP range into CP static pods.
         //
@@ -864,6 +1013,10 @@ public actor PodController {
                     message: "Exec lifecycle hook for container \(fail.container) failed: \(fail.message)",
                     eventType: "Warning"
                 )
+                // Fix 15: PUT CrashLoopBackOff status immediately so kubectl shows the failure.
+                let backoffStatus = makePostStartBackoffStatus(
+                    pod: pod, failedContainer: fail.container, runtimeStatus: status)
+                try? await updatePodStatus(pod: pod, runtimeStatus: backoffStatus)
                 let policy = pod.spec?.restartPolicy ?? "Always"
                 if policy == "Never" || restarter == nil {
                     try await failPod(pod: pod, reason: "PostStartHookError")
@@ -888,6 +1041,42 @@ public actor PodController {
             probeRestartGeneration[uid] = totalRestarts
             await startProbes(pod: pod, podUID: uid, podIP: usablePodIP, execRunner: runner)
         }
+    }
+
+    // MARK: - postStart backoff status helper
+
+    /// Returns a copy of runtimeStatus where the failed container shows CrashLoopBackOff waiting state.
+    /// PUT this immediately after a postStart hook failure so `kubectl get pods` reflects the failure
+    /// before the restart is triggered.
+    private func makePostStartBackoffStatus(
+        pod: core.v1.Pod,
+        failedContainer: String,
+        runtimeStatus: PodRuntimeStatus
+    ) -> PodRuntimeStatus {
+        let updatedStatuses = runtimeStatus.containerStatuses.map { cs -> ContainerRuntimeStatus in
+            guard cs.name == failedContainer else { return cs }
+            return ContainerRuntimeStatus(
+                name: cs.name,
+                ready: false,
+                restartCount: cs.restartCount,
+                image: cs.image,
+                imageID: cs.imageID,
+                containerID: cs.containerID,
+                startedAt: nil,
+                lastExitCode: cs.lastExitCode,
+                lastFinishedAt: cs.lastFinishedAt,
+                lastStartedAt: cs.lastStartedAt,
+                waitingReason: "CrashLoopBackOff"
+            )
+        }
+        return PodRuntimeStatus(
+            podUID: runtimeStatus.podUID,
+            phase: runtimeStatus.phase,
+            podIP: runtimeStatus.podIP,
+            containerStatuses: updatedStatuses,
+            initContainerStatuses: runtimeStatus.initContainerStatuses,
+            startTime: runtimeStatus.startTime
+        )
     }
 
     // MARK: - Probe management
@@ -1217,39 +1406,85 @@ public actor PodController {
         }
     }
 
-    /// Marks a Pod as Failed (or Pending for image pull failures) and PUTs the status.
-    /// - imagePullFailed: when true, phase is set to "Pending" (not "Failed") and
-    ///   containerStatuses carry state.waiting.reason="ErrImagePull"
-    ///   so that `kubectl describe pod` shows the image pull failure reason.
-    ///   This matches real kubelet behavior: image pull failures keep the pod in Pending
-    ///   with ErrImagePull / ImagePullBackOff waiting reasons, not terminal Failed.
-    private func failPod(pod: core.v1.Pod, reason: String, imagePullFailed: Bool = false) async throws {
+    /// Marks a Pod as Failed or Pending and PUTs the status.
+    ///
+    /// - imagePullFailed: legacy flag; sets waitingReason to "ErrImagePull" and phase to "Pending".
+    /// - imagePullWaitingReason: explicit waiting reason (e.g. "ErrImagePull", "ImagePullBackOff",
+    ///   "CreateContainerConfigError"). Overrides `imagePullFailed`. Phase stays "Pending".
+    /// - failedInitContainer: name of an init container that exited non-zero. That container is
+    ///   shown as terminated; the pod phase is "Failed" (restartPolicy=Never path).
+    /// - waitingMessage: optional informational message (used for events/logs; not propagated to
+    ///   container status currently since ContainerRuntimeStatus has no message field).
+    private func failPod(
+        pod: core.v1.Pod,
+        reason: String,
+        imagePullFailed: Bool = false,
+        imagePullWaitingReason: String? = nil,
+        failedInitContainer: String? = nil,
+        waitingMessage: String? = nil
+    ) async throws {
         let uid = pod.metadata?.uid ?? ""
         let containers = pod.spec?.containers ?? []
         let initContainers = pod.spec?.initContainers ?? []
-        let waitingReason = imagePullFailed ? "ErrImagePull" : nil
-        // M7: Image pull failures keep the pod in Pending (kubelet behavior).
-        // Other failures are terminal → Failed.
-        let phase = imagePullFailed ? "Pending" : "Failed"
 
-        func makeFailedStatus(_ c: core.v1.Container) -> ContainerRuntimeStatus {
+        // Effective waiting reason for container statuses.
+        let effectiveWaitingReason: String?
+        if let ipr = imagePullWaitingReason {
+            effectiveWaitingReason = ipr
+        } else if imagePullFailed {
+            effectiveWaitingReason = "ErrImagePull"
+        } else {
+            effectiveWaitingReason = nil
+        }
+
+        // Phase: image pull / config errors keep the pod in Pending (retriable).
+        // Init container failure (restartPolicy=Never) and other terminal errors → Failed.
+        let phase: String
+        if imagePullFailed || imagePullWaitingReason != nil {
+            phase = "Pending"
+        } else {
+            phase = "Failed"
+        }
+
+        func makeWaitingStatus(_ c: core.v1.Container) -> ContainerRuntimeStatus {
             ContainerRuntimeStatus(
                 name: c.name,
                 ready: false,
                 image: c.image ?? "",
                 imageID: "",
                 containerID: "",
-                waitingReason: waitingReason
+                waitingReason: effectiveWaitingReason
             )
+        }
+
+        // Build init container statuses: failed container → terminated, rest → waiting.
+        let initStatuses: [ContainerRuntimeStatus]
+        if let failedName = failedInitContainer {
+            initStatuses = initContainers.map { c in
+                if c.name == failedName {
+                    return ContainerRuntimeStatus(
+                        name: c.name,
+                        ready: false,
+                        image: c.image ?? "",
+                        imageID: "",
+                        containerID: "",
+                        terminatedExitCode: 1,
+                        terminatedReason: "Error"
+                    )
+                }
+                return makeWaitingStatus(c)
+            }
+        } else {
+            initStatuses = initContainers.map(makeWaitingStatus)
         }
 
         let failed = PodRuntimeStatus(
             podUID: uid,
             phase: phase,
             podIP: nil,
-            containerStatuses: containers.map(makeFailedStatus),
-            initContainerStatuses: initContainers.map(makeFailedStatus),
-            startTime: Date()
+            containerStatuses: containers.map(makeWaitingStatus),
+            initContainerStatuses: initStatuses,
+            startTime: podStartTimes[uid] ?? Date()
         )
         try await updatePodStatus(pod: pod, runtimeStatus: failed)
     }
@@ -1280,16 +1515,8 @@ public actor PodController {
             }
         }()
 
-        // H2: If any init container failed (non-zero exit or waiting), determine if init is still in progress
-        // vs definitively failed. "In progress" = at least one init container has no terminatedExitCode and no waitingReason.
-        let initFailed: Bool = {
-            let inits = runtimeStatus.initContainerStatuses
-            guard !inits.isEmpty else { return false }
-            return inits.contains { cs in
-                // Failed = terminated with non-zero exit, or stuck waiting (e.g. ErrImagePull)
-                (cs.terminatedExitCode != nil && cs.terminatedExitCode != 0) || cs.waitingReason != nil
-            }
-        }()
+        // (BUG-7 fix: initFailed removed — init container failure always corrects to "Pending" here,
+        //  not "Failed". The "Failed" phase is passed directly from failPod/runtimeStatus.phase.)
 
         func buildContainerStatusEntry(_ cs: ContainerRuntimeStatus, isInitContainer: Bool = false) -> [String: Any] {
             var stateDict: [String: Any] = [:]
@@ -1307,12 +1534,28 @@ public actor PodController {
             // This is especially important because once terminated is PUT,
             // the apiserver rejects transitions back to non-terminated (HTTP 422).
             else if let waitingReason = cs.waitingReason {
-                // Explicit waiting state (e.g. ErrImagePull from a failed image pull).
+                // Explicit waiting state — derive an appropriate message from the reason.
+                let waitMsg: String
+                switch waitingReason {
+                case "ErrImagePull", "ImagePullBackOff":
+                    waitMsg = "container image pull failed"
+                case "CrashLoopBackOff":
+                    waitMsg = "back-off restarting failed container"
+                case "CreateContainerConfigError":
+                    waitMsg = "failed to resolve container config (ConfigMap or Secret not found)"
+                default:
+                    waitMsg = waitingReason
+                }
                 stateDict["waiting"] = [
                     "reason": waitingReason,
-                    "message": "container image pull failed",
+                    "message": waitMsg,
                 ] as [String: Any]
-            } else if runtimeStatus.phase == "Running", let startedAt = cs.startedAt {
+            } else if (runtimeStatus.phase == "Running" || isInitContainer),
+                      cs.terminatedExitCode == nil,
+                      let startedAt = cs.startedAt {
+                // Fix 11: allow init containers to show as "running" when in-progress (terminatedExitCode==nil).
+                // When phase=="Running" and isInitContainer, they must have already completed, so
+                // terminatedExitCode==nil guard prevents erroneously showing a completed init as "running".
                 stateDict["running"] = ["startedAt": iso8601String(startedAt)] as [String: Any]
             } else if cs.lastExitCode != nil, cs.startedAt == nil {
                 // Between restarts (not yet started + previous exit info present) = waiting in CrashLoopBackOff
@@ -1360,7 +1603,11 @@ public actor PodController {
             // L2-fix: include startedAt so "kubectl describe" shows when the previous instance started.
             // terminatedReason is passed through as-is so "OOMKilled" from the shim side is preserved.
             if let exitCode = cs.lastExitCode {
-                var lastTerminated: [String: Any] = ["exitCode": Int(exitCode), "reason": "Error"]
+                var lastTerminated: [String: Any] = [
+                    "exitCode": Int(exitCode),
+                    "reason": "Error",
+                    "containerID": cs.containerID,  // Fix 12: include containerID in lastState
+                ]
                 if let finishedAt = cs.lastFinishedAt {
                     lastTerminated["finishedAt"] = iso8601String(finishedAt)
                 }
@@ -1375,11 +1622,11 @@ public actor PodController {
         let containerStatuses = runtimeStatus.containerStatuses.map { buildContainerStatusEntry($0, isInitContainer: false) }
         let initContainerStatuses = runtimeStatus.initContainerStatuses.map { buildContainerStatusEntry($0, isInitContainer: true) }
 
-        // H2: If init containers failed/incomplete and phase would be "Succeeded", correct to "Pending".
-        // A pod whose init containers haven't all completed cannot be Succeeded.
+        // H2/BUG-7: If init containers are incomplete and phase would be "Running"/"Succeeded",
+        // correct to "Pending". Terminal "Failed" from failPod passes through unchanged.
         let effectivePhase: String
         if !initContainersCompleted && (runtimeStatus.phase == "Succeeded" || runtimeStatus.phase == "Running") {
-            effectivePhase = initFailed ? "Failed" : "Pending"
+            effectivePhase = "Pending"
         } else {
             effectivePhase = runtimeStatus.phase
         }
@@ -1401,7 +1648,12 @@ public actor PodController {
         let hostIP = primaryIPv4Address() ?? "127.0.0.1"
         statusDict["hostIP"] = hostIP
         statusDict["hostIPs"] = [["ip": hostIP] as [String: Any]]
-        if let startTime = runtimeStatus.startTime {
+        let uid = runtimeStatus.podUID
+
+        // Fix 4: prefer the stable podStartTimes record over runtimeStatus.startTime (which
+        // may differ across reconcile calls due to restart backoff status rebuilds).
+        let effectiveStartTime = podStartTimes[uid] ?? runtimeStatus.startTime
+        if let startTime = effectiveStartTime {
             statusDict["startTime"] = iso8601String(startTime)
         }
 
@@ -1411,7 +1663,6 @@ public actor PodController {
         // When no probe is configured (containerReadiness[uid] == nil), fall back to cs.ready
         // (reported by PodRuntime — false during CrashLoopBackOff, true when actually running).
         // This fixes F-ready: CrashLoopBackOff pods (phase=Running, cs.ready=false) now show Ready=False.
-        let uid = runtimeStatus.podUID
         let isRunning = runtimeStatus.phase == "Running"
         let containersReady: Bool
         if let readiness = containerReadiness[uid] {
@@ -1421,14 +1672,20 @@ public actor PodController {
             // No readiness probes: use cs.ready from PodRuntime (false during CrashLoopBackOff).
             containersReady = isRunning && runtimeStatus.containerStatuses.allSatisfy { $0.ready }
         }
+        // Fix 6: Initialized is sticky — once true it stays true across restarts.
+        if initContainersCompleted { podInitialized[uid] = true }
+        let isInitialized = podInitialized[uid] == true
+        // Fix 5: use the stable scheduled time for the PodScheduled condition.
+        let scheduledTime = podScheduledTimes[uid].map { iso8601String($0) } ?? now
         statusDict["conditions"] = [
             ["type": "Ready", "status": containersReady ? "True" : "False",
              "lastTransitionTime": now] as [String: Any],
             ["type": "ContainersReady", "status": containersReady ? "True" : "False",
              "lastTransitionTime": now] as [String: Any],
-            ["type": "Initialized", "status": initContainersCompleted ? "True" : "False",
+            ["type": "Initialized", "status": isInitialized ? "True" : "False",
              "lastTransitionTime": now] as [String: Any],
-            ["type": "PodScheduled", "status": "True", "lastTransitionTime": now] as [String: Any],
+            ["type": "PodScheduled", "status": "True",
+             "lastTransitionTime": scheduledTime] as [String: Any],
         ]
 
         // Even a PUT to the /status subresource overwrites metadata labels/annotations
@@ -1623,27 +1880,39 @@ public actor PodController {
         }
     }
 
-    /// Materializes a ConfigMap to a host-side directory.
-    /// Mirrors Resolver.materializeConfigMap but without the file-permission step
-    /// (files are already created; only content needs updating).
+    /// Materializes a ConfigMap to a host-side directory using kubelet-style atomic symlink layout.
+    ///
+    /// Layout produced:
+    ///   <dir>/..data/          — current data directory (real files)
+    ///   <dir>/<key>            — symlink → [../]..data/<key>  (depth-relative)
+    ///
+    /// The update is atomic: data is written to `..data_tmp`, then renamed to `..data`.
     static func materializeConfigMap(
         _ cm: core.v1.ConfigMap,
         to dir: String,
         items: [core.v1.KeyToPath]?
     ) throws {
         let fm = FileManager.default
-        if let existing = try? fm.contentsOfDirectory(atPath: dir) {
-            for file in existing {
-                try? fm.removeItem(atPath: "\(dir)/\(file)")
-            }
-        }
-        let data = cm.data ?? [:]
+        let dataTmpDir = "\(dir)/..data_tmp"
+        let dataDir    = "\(dir)/..data"
+        let dataOldDir = "\(dir)/..data_old"
+
+        // Remove any leftover ..data_tmp from a previous interrupted run.
+        try? fm.removeItem(atPath: dataTmpDir)
+        try fm.createDirectory(atPath: dataTmpDir, withIntermediateDirectories: true)
+
+        let data       = cm.data ?? [:]
         let binaryData = cm.binaryData ?? [:]
+
+        // Collect the relative paths that will be exposed as symlinks.
+        var entryPaths: [String] = []
+
         if let items, !items.isEmpty {
             for item in items {
-                let dest = "\(dir)/\(item.path)"
+                entryPaths.append(item.path)
+                let dest    = "\(dataTmpDir)/\(item.path)"
                 let destDir = (dest as NSString).deletingLastPathComponent
-                try FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true)
+                try fm.createDirectory(atPath: destDir, withIntermediateDirectories: true)
                 if let value = data[item.key] {
                     try value.write(toFile: dest, atomically: true, encoding: .utf8)
                 } else if let b64 = binaryData[item.key],
@@ -1653,15 +1922,63 @@ public actor PodController {
             }
         } else {
             for (key, value) in data {
-                let dest = "\(dir)/\(key)"
+                entryPaths.append(key)
+                let dest = "\(dataTmpDir)/\(key)"
                 try value.write(toFile: dest, atomically: true, encoding: .utf8)
             }
             for (key, b64) in binaryData {
-                let dest = "\(dir)/\(key)"
+                entryPaths.append(key)
+                let dest = "\(dataTmpDir)/\(key)"
                 if let decoded = Data(base64Encoded: b64) {
                     try decoded.write(to: URL(fileURLWithPath: dest), options: .atomic)
                 }
             }
+        }
+
+        // Atomically replace ..data with ..data_tmp.
+        if fm.fileExists(atPath: dataDir) {
+            try? fm.moveItem(atPath: dataDir, toPath: dataOldDir)
+        }
+        try fm.moveItem(atPath: dataTmpDir, toPath: dataDir)
+        try? fm.removeItem(atPath: dataOldDir)
+
+        // Determine top-level names that should survive (real dirs or new symlinks).
+        let newTopLevel = Set(entryPaths.map { path -> String in
+            if let slashIdx = path.firstIndex(of: "/") {
+                return String(path[path.startIndex..<slashIdx])
+            }
+            return path
+        })
+        let specialNames: Set<String> = ["..data", "..data_old", "..data_tmp"]
+
+        // Remove stale top-level symlinks no longer present in the new data.
+        if let existing = try? fm.contentsOfDirectory(atPath: dir) {
+            for file in existing {
+                guard !specialNames.contains(file), !newTopLevel.contains(file) else { continue }
+                let filePath = "\(dir)/\(file)"
+                // Only remove if it is a symlink (leave real directories alone).
+                if (try? fm.destinationOfSymbolicLink(atPath: filePath)) != nil {
+                    try? fm.removeItem(atPath: filePath)
+                }
+            }
+        }
+
+        // Create/update per-path symlinks with the correct relative depth prefix.
+        for path in entryPaths {
+            let depth         = path.filter { $0 == "/" }.count
+            let prefix        = String(repeating: "../", count: depth)
+            let symlinkTarget = "\(prefix)..data/\(path)"
+            let symlinkPath   = "\(dir)/\(path)"
+
+            // Ensure parent directory exists for nested paths.
+            if depth > 0 {
+                let parentDir = (symlinkPath as NSString).deletingLastPathComponent
+                try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+            }
+
+            // Replace any existing entry then create the symlink.
+            try? fm.removeItem(atPath: symlinkPath)
+            try fm.createSymbolicLink(atPath: symlinkPath, withDestinationPath: symlinkTarget)
         }
     }
 
