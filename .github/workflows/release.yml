@@ -4,9 +4,10 @@
 #
 #   fetch-kernel ──────────────┐
 #   build-kanata-probe ────────┤
-#   build-nat-kernel ──────────┼──→ release (bundle + sign + publish)
-#   build-gw-image ────────────┤
+#   build-gw-image ────────────┼──→ release (bundle + sign + publish)
 #   build-swift ───────────────┘
+#
+# NAT kernel is pulled from GHCR (pre-built via build-nat-kernel.yml workflow).
 #
 # Secrets requirements:
 #   - GITHUB_TOKEN: used for creating GitHub Releases and uploading assets (provided automatically)
@@ -60,29 +61,6 @@ jobs:
         with:
           name: kanata-probe
           path: .build/kanata-probe/kanata-probe
-
-  build-nat-kernel:
-    runs-on: ubuntu-26.04-arm
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Checkout containerization kernel sources
-        uses: actions/checkout@v4
-        with:
-          repository: apple/containerization
-          ref: 0.33.4
-          path: .build/checkouts/containerization
-          sparse-checkout: kernel
-
-      - name: Build NAT kernel
-        run: make build-nat-kernel
-
-      - name: Upload NAT kernel
-        uses: actions/upload-artifact@v4
-        with:
-          name: nat-kernel
-          path: .artifacts/nat-kernel/vmlinux
 
   build-gw-image:
     runs-on: ubuntu-26.04-arm
@@ -142,7 +120,7 @@ jobs:
 
   release:
     runs-on: macos-26
-    needs: [fetch-kernel, build-kanata-probe, build-nat-kernel, build-gw-image, build-swift]
+    needs: [fetch-kernel, build-kanata-probe, build-gw-image, build-swift]
     environment: Release
 
     steps:
@@ -163,11 +141,17 @@ jobs:
           name: kernel
           path: .artifacts/kernel
 
-      - name: Download NAT kernel
-        uses: actions/download-artifact@v4
-        with:
-          name: nat-kernel
-          path: .artifacts/nat-kernel
+      - name: Setup oras
+        uses: oras-project/setup-oras@v1
+
+      - name: Pull NAT kernel from GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GH_TOKEN}" | oras login ghcr.io -u ${{ github.actor }} --password-stdin
+          mkdir -p .artifacts/nat-kernel
+          oras pull "ghcr.io/${{ github.repository }}/nat-kernel:$(make -s print-nat-kernel-version)" \
+            -o .artifacts/nat-kernel
 
       - name: Download gateway image
         uses: actions/download-artifact@v4

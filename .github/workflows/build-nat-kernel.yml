@@ -1,0 +1,54 @@
+# Build NAT kernel and push to GHCR as an OCI artifact.
+#
+# Triggered manually (workflow_dispatch) when the kernel version or config changes.
+# The release workflow pulls the pre-built artifact instead of rebuilding.
+#
+# Artifact: ghcr.io/mazrean/kanata/nat-kernel:<kernel_version>
+
+name: Build NAT Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "Linux kernel version (e.g. 6.18.5)"
+        required: true
+        default: "6.18.5"
+      containerization_ref:
+        description: "apple/containerization ref for config-arm64"
+        required: true
+        default: "0.33.4"
+
+permissions:
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout containerization kernel sources
+        uses: actions/checkout@v4
+        with:
+          repository: apple/containerization
+          ref: ${{ inputs.containerization_ref }}
+          path: .build/checkouts/containerization
+          sparse-checkout: kernel
+
+      - name: Build NAT kernel
+        run: make build-nat-kernel
+
+      - name: Setup oras
+        uses: oras-project/setup-oras@v1
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Push to GHCR
+        run: |
+          cd .artifacts/nat-kernel
+          oras push "ghcr.io/${{ github.repository }}/nat-kernel:${{ inputs.kernel_version }}" \
+            --artifact-type application/vnd.kanata.kernel.vmlinux.v1 \
+            vmlinux

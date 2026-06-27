@@ -1,5 +1,6 @@
 .PHONY: check-toolchain bootstrap fetch-kernel build sign \
-        build-nat-kernel fetch-nat-kernel-source \
+        build-nat-kernel fetch-nat-kernel-source fetch-nat-kernel \
+        print-nat-kernel-version \
         build-gw-image \
         build-kanata-probe \
         build-probe-test-image \
@@ -33,12 +34,14 @@ KERNEL_INNER     := ./opt/kata/share/kata-containers/vmlinux.container
 
 # NAT kernel (linux-6.18.5, based on containerization's config-arm64 + Dockerfile)
 # build-nat-kernel requires Docker; fetch-nat-kernel-source does not.
+# fetch-nat-kernel pulls a pre-built artifact from GHCR (built via build-nat-kernel.yml).
 NAT_KERNEL_VERSION  := 6.18.5
 NAT_KERNEL_ARCHIVE  := $(ARTIFACTS_DIR)/linux-$(NAT_KERNEL_VERSION).tar.xz
 NAT_KERNEL_URL      := https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$(NAT_KERNEL_VERSION).tar.xz
 NAT_KERNEL_SHA256   := 189d1f409cef8d0d234210e04595172df392f8cb297e14b447ed95720e2fd940
 NAT_KERNEL_DIR      := $(ARTIFACTS_DIR)/nat-kernel
 NAT_KERNEL_DEST     := $(NAT_KERNEL_DIR)/vmlinux
+NAT_KERNEL_OCI      := ghcr.io/mazrean/kanata/nat-kernel:$(NAT_KERNEL_VERSION)
 # Kernel build resources from the containerization checkout
 CTRZ_KERNEL_DIR     := .build/checkouts/containerization/kernel
 # Docker image name (used by build-nat-kernel)
@@ -251,6 +254,17 @@ $(NAT_KERNEL_DEST): $(NAT_KERNEL_ARCHIVE)
 	@cp $(CTRZ_KERNEL_DIR)/vmlinux $(NAT_KERNEL_DEST)
 	@rm -f $(CTRZ_KERNEL_DIR)/source.tar.xz $(CTRZ_KERNEL_DIR)/vmlinux
 	@echo "==> NAT kernel built: $(NAT_KERNEL_DEST)"
+
+# Step 3 (alternative): Pull pre-built NAT kernel from GHCR (requires oras CLI)
+fetch-nat-kernel:
+	@echo "==> Pulling NAT kernel from $(NAT_KERNEL_OCI)"
+	@mkdir -p $(NAT_KERNEL_DIR)
+	oras pull "$(NAT_KERNEL_OCI)" -o $(NAT_KERNEL_DIR)
+	@echo "==> NAT kernel fetched: $(NAT_KERNEL_DEST)"
+
+# Helper: print NAT_KERNEL_VERSION (used by CI to resolve the OCI tag)
+print-nat-kernel-version:
+	@echo $(NAT_KERNEL_VERSION)
 
 # ---------------------------------------------------------------------------
 # build-gw-image: build the gateway container image and output it as an OCI Layout to .artifacts/gw-image/
@@ -526,7 +540,7 @@ gc-artifacts:
 #
 # Dependencies:
 #   build-kanata-probe  — .build/kanata-probe/kanata-probe
-#   build-nat-kernel    — .artifacts/nat-kernel/vmlinux (requires Docker)
+#   fetch-nat-kernel    — .artifacts/nat-kernel/vmlinux (pulled from GHCR via oras)
 #   build-gw-image      — .artifacts/gw-image/ (requires Docker)
 #   fetch-kernel        — .artifacts/kernel/vmlinux
 #   sign-release        — ad-hoc signing of RELEASE_DIR binaries
@@ -535,7 +549,7 @@ gc-artifacts:
 # Version string: CI env var > git tag > fallback
 KANATA_VERSION ?= $(shell git describe --tags --match 'v*' --abbrev=0 2>/dev/null || echo v0.0.0-dev)
 
-release: build-kanata-probe build-nat-kernel build-gw-image fetch-kernel
+release: build-kanata-probe fetch-nat-kernel build-gw-image fetch-kernel
 	@echo "==> Building release binaries (swift build -c release)"
 	swift build -c release
 	@$(MAKE) sign-release
