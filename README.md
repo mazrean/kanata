@@ -1,8 +1,6 @@
 # kanata
 
-Kubernetes that disappears when you don't need it.
-
-**Requires macOS 26 (Tahoe) or later on Apple Silicon.** No Intel, no earlier macOS.
+Real Kubernetes on your Mac, without an always-on VM.
 
 ---
 
