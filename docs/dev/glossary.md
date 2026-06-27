@@ -48,7 +48,20 @@ Files are stored at `<run-dir>/pods/<uid>/logs/<container>.log` — by default `
 
 ---
 
+**CoreDNSCorefile**
+Generates the CoreDNS `Corefile` configuration with two server blocks: a `cluster.local` authoritative zone (serving cluster-internal DNS with no fallthrough) and a `.` forwarding zone that relays external queries to host DNS servers discovered by `HostDNSResolver`.
+The `loop` plugin is intentionally omitted to avoid false-positive loop detection with forwarding.
+See `Sources/KanataCore/CoreDNSCorefile.swift`.
+
+---
+
 **CSR** — see *Bootstrap CSR / node identity* (client CSR) and `KubeletServer` (serving CSR).
+
+---
+
+**EndpointPortResolver**
+A helper in the `GatewayVM` module (`Sources/GatewayVM/EndpointPortResolver.swift`) that resolves named ports in EndpointSlice entries to numeric port numbers. When a Service uses a named `targetPort` (e.g. `"http"`), this resolver maps it to the corresponding numeric port from the EndpointSlice's `ports` array. Used by `ProxyReconciler` to generate correct nft DNAT rules.
+See also: *NamedPortResolver* (the PodController equivalent for container ports).
 
 ---
 
@@ -69,7 +82,27 @@ The single Linux container running inside the GatewayVM.
 
 ---
 
-**HostPortProxy** — see *NodePort proxy*.
+**HostDNSResolver**
+Discovers the macOS host's DNS server addresses at runtime using `SCDynamicStore` (via `scutil`).
+Filters out loopback addresses, IPv6 addresses, and addresses within the cluster's pod/service subnets to produce a clean list of upstream resolvers.
+Falls back to public resolvers (`1.1.1.1`, `8.8.8.8`) when no host DNS servers are found.
+Used by `CoreDNSCorefile` to configure the external forwarding zone.
+See `Sources/KanataCore/HostDNSResolver.swift`.
+
+---
+
+**HostPortProxy**
+The kind-compatible `extraPortMappings` TCP relay (`Sources/kanata/Proxy/HostPortProxy.swift`).
+Listens on a configured `listenAddress:hostPort` on the macOS host and relays each accepted connection
+into a pod VM via a per-connection `kanata-probe portforward` exec tunnel. Configured in `cluster.yaml`
+under `nodes[].extraPortMappings`. Unlike `NodePortProxy` (which automatically discovers all NodePort
+Services), `HostPortProxy` only proxies explicitly mapped ports.
+See also: *NodePortProxy*.
+
+---
+
+**kanata-probe**
+A static ARM64 Linux binary (`tools/kanata-probe/`, built with `make build-kanata-probe`) injected into every pod VM via virtiofs at `/run/kanata/bin/kanata-probe`. It replaces in-container tool dependencies (curl, wget, etc.) for liveness/readiness probes, exec-based port-forwarding, and the persistent tcp-proxy tunnel used by `APIServerProxy`. Subcommands include `httpget`, `tcpsocket`, `portforward`, `tcp-proxy`, and `route`.
 
 ---
 
@@ -97,11 +130,39 @@ Details: [../adr/0003-k8s-1.36-websocket-exec-only.md](../adr/0003-k8s-1.36-webs
 
 ---
 
+**LifecycleRunner**
+Handles `postStart` and `preStop` container lifecycle hooks inside `PodController`.
+Executes lifecycle hooks after container start (postStart) or before container stop (preStop), supporting `exec` and `httpGet` handler types.
+See `Sources/PodController/`.
+
+---
+
 **LinuxPod**
 The Apple Containerization framework type (`Containerization.LinuxPod`) that represents one lightweight Linux VM.
 Each Kubernetes Pod maps to exactly one `LinuxPod` instance owned by `PodShimService`.
 Because `LinuxPod` has no per-container restart API, the entire VM is restarted when any container exits — matching Kubernetes semantics for `rootfs` reset on restart.
 Details: [../adr/0006-linuxpod-as-pod-substrate.md](../adr/0006-linuxpod-as-pod-substrate.md)
+
+---
+
+**metrics-server**
+A standard Kubernetes component that provides resource metrics (CPU and memory usage) for nodes and pods.
+In kanata, it is deployed automatically by `StorageController/MetricsServerApplier` as part of cluster bootstrap.
+Enables `kubectl top nodes` and `kubectl top pods` commands.
+
+---
+
+**MuxSession / persistent tunnel**
+The multiplexed tunnel architecture used by `APIServerProxy` to relay traffic to the apiserver VM.
+Replaces the original per-connection `exec` portforward design (which exhausted VM process limits) with a single persistent connection using `kanata-probe tcp-proxy` inside the VM.
+`MuxFrame` handles length-prefixed framing on the wire; `MuxStream` represents an individual logical stream within the tunnel.
+See `Sources/kanata/Proxy/`.
+
+---
+
+**NamedPortResolver**
+A PodController component (`Sources/PodController/NamedPortResolver.swift`) that resolves named container port references (string names like `"http"`) to numeric port numbers. Looks up ports from the `container.ports[]` array in the Pod spec. Used by `ProbeRunner` and `LifecycleRunner` when probe or hook definitions reference ports by name rather than number.
+See also: *EndpointPortResolver* (the GatewayVM equivalent for EndpointSlice ports).
 
 ---
 
@@ -113,10 +174,17 @@ See `Sources/ClusterManager/ClusterDescriptor.swift`.
 
 ---
 
-**NodePort proxy (HostPortProxy)**
-The mechanism that makes Kubernetes `NodePort` Services reachable from the macOS host.
-kanata uses nftables rules on the GatewayVM with `fib daddr type local` matching (equivalent to kube-proxy LOCAL mode) so that traffic to `nodePort` from outside the pod network hits the GatewayVM DNAT rules without being intercepted by pod-local listeners.
+**NodePort (GatewayVM nftables)**
+The in-cluster mechanism that makes `NodePort` Services work within the pod network.
+kanata uses nftables rules on the GatewayVM with `fib daddr type local` matching (equivalent to kube-proxy LOCAL mode) so that traffic to `nodePort` from within the pod network hits the GatewayVM DNAT rules without being intercepted by pod-local listeners.
+For host-to-NodePort reachability from macOS, see *NodePortProxy* and *HostPortProxy*.
 Details: [../adr/0024-ingress.md](../adr/0024-ingress.md)
+
+---
+
+**NodePortProxy**
+A host-side TCP proxy (`Sources/kanata/Proxy/NodePortProxy.swift`) that makes Kubernetes `NodePort` Services directly reachable from the macOS host by listening on `0.0.0.0:<nodePort>`.
+Complements `HostPortProxy` (which uses exec relay through the GatewayVM) by providing a more direct path for host-to-NodePort traffic.
 
 ---
 
@@ -167,10 +235,27 @@ See `Sources/StaticPodSource/`.
 
 ---
 
+**StorageController**
+The module (`Sources/StorageController/`) that manages cluster-level storage and metrics infrastructure.
+It creates the `standard` default `StorageClass` (host-path provisioner, in-process), handles dynamic PVC provisioning, deploys `metrics-server` via `MetricsServerApplier`, and creates descriptive PV/PVC objects for etcd's hostPath volume.
+Details: [../adr/0025-host-path-storageclass-and-etcd-persistence.md](../adr/0025-host-path-storageclass-and-etcd-persistence.md)
+
+---
+
 **VIP / LoadBalancer**
 A virtual IP within the `podSubnet` (range `podSubnet.200`–`.250`) assigned to `type=LoadBalancer` Services by `ServiceStatusReconciler`.
 The GatewayVM adds the VIP to its network interface (`ip addr add`) and answers ARP for it, making the VIP reachable from pods on any node via the existing nftables DNAT fan-out.
 Details: [../adr/0024-ingress.md](../adr/0024-ingress.md)
+
+---
+
+**virtiofs**
+A file-system sharing mechanism provided by the Apple Virtualization framework (`VZVirtioFileSystemDeviceConfiguration`) that allows the macOS host to expose directories into a Linux VM without network overhead. kanata uses virtiofs to inject `kanata-probe` into pod VMs (`/run/kanata/bin/`), share CoreDNS configuration from the host to the CoreDNS static pod VM, and mount hostPath/PVC-backed volumes into pod VMs. The virtiofs mount does not set `noexec`, so injected binaries like `kanata-probe` can be executed directly.
+
+---
+
+**vminitd**
+The init process inside each Apple Containerization Linux VM. Part of the Apple Containerization framework (not kanata code). It manages the container lifecycle within the VM: starting `LinuxContainer` processes, handling `CreateProcess` requests (exec), and managing pty/pipes. When kanata runs `execInContainer`, the request reaches `vminitd` which creates the process inside the VM's root namespace. This is the lowest level of the exec chain: kubectl → KubeletServer → PodRuntime → shim gRPC → vminitd.
 
 ---
 

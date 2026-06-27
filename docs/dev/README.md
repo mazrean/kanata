@@ -14,7 +14,7 @@ The host OS never executes container workloads directly; VM-level isolation is a
 2. **[architecture.md](architecture.md)** — System overview: component diagram, Pod lifecycle, GatewayVM, kubelet API data flow, static pods, and multi-node topology. Read this once you have a running cluster.
 3. **[modules.md](modules.md)** — Per-module responsibility map for all `Sources/` targets. Reference this when you need to find where a behaviour lives.
 4. **[build-and-test.md](build-and-test.md)** — Build commands, unit tests, kind clusters, and e2e scripts. Return here whenever you need to run something.
-5. **[contributing.md](contributing.md)** — ADR process, spike conventions, branch/commit style, and CI notes. Read before opening a PR.
+5. **[contributing.md](contributing.md)** — ADR process, spike conventions, branch/commit style, and toolchain notes. Read before opening a PR.
 6. **[glossary.md](glossary.md)** — Project-specific terms (GatewayVM, PodHost, vmnet, run-node, …). Look things up here as you go.
 
 ---

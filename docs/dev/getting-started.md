@@ -98,7 +98,7 @@ make install-dev
 
 This builds kanata (if not already built), builds kanata-probe, applies the VM entitlement signature, and installs `kanata` to `/usr/local/bin` and `kanata-probe` to `/usr/local/share/kanata/probe/`.
 
-Do not run `install-dev` with `sudo`. The `create cluster` subcommand uses your user's launchd GUI session (`gui/<uid>`) and explicitly rejects `uid 0`.
+Running `install-dev` with `sudo` is fine if `/usr/local/bin` requires root access. However, `create cluster` must not run as root — it uses your user's launchd GUI session (`gui/<uid>`) and explicitly rejects `uid 0`. The Makefile's `create-cluster` target drops privileges automatically when invoked under `sudo`.
 
 ```bash
 make create-cluster
@@ -211,7 +211,7 @@ Common cause: a stale `io.kanata.kanata` singleton from a previous version is ho
 
 **`kanata create cluster` exits immediately with "must run as your normal user"**
 
-You ran `make create-cluster` under `sudo`. Drop the `sudo` prefix.
+You ran `kanata create cluster` directly as root, or ran `make create-cluster` as bare root (e.g. via `su` without `SUDO_USER` set). Run the command as your normal user. Note that `sudo make create-cluster` is handled safely by the Makefile — it drops to `SUDO_USER` before invoking the binary.
 
 **`make build-nat-kernel` fails with "Docker daemon is not running"**
 

@@ -26,8 +26,10 @@ Kubernetes control plane — with no separate helper daemons.
   |  |  ControlPlane   -- manifest materialize                     |   |
   |  |  StaticPodSource-- fs watch                                 |   |
   |  |  VmnetSupport   -- VmnetNetwork ownership (in-process)      |   |
-  |  |  APIServerProxy -- 127.0.0.1:6443 exec tunnel               |   |
+  |  |  StorageController- PVC provisioner + StorageClass + metrics  |   |
+  |  |  APIServerProxy -- 127.0.0.1:6443 persistent mux tunnel     |   |
   |  |  HostPortProxy  -- host port → NodePort exec relay          |   |
+  |  |  NodePortProxy  -- 0.0.0.0:<nodePort> dynamic exec relay    |   |
   |  |                                                              |   |
   |  |  +----------------------------------------------------------+   |
   |  |  |  PodHost (in-process)                                    |   |
@@ -63,6 +65,8 @@ Multiple logical nodes can be hosted inside a single cluster process using one v
   |
   +- [shared] VmnetNetworkOwner ------- 1 vmnet network (1 reservation)
   +- [shared] PodRuntimeImpl ---------- all node pod/gateway VMs in a shared IP pool
+  +- [shared] StorageController ------- PVC provisioner, StorageClass, metrics-server
+  +- [shared] NodePortProxy ----------- host→NodePort direct proxy
   +- [shared] APIServerProxy ---------- 127.0.0.1:6443 --> apiserver
   +- [shared] ControlPlaneStaticPods + StaticPodSource -- CP manifests (host node only)
   +- [shared] PKI / CSR / kubeconfig
@@ -193,6 +197,12 @@ PodController.workQueue
               StopPod RPC --> VM stopped
 ```
 
+Container lifecycle hooks are handled by `LifecycleRunner` (`Sources/PodController/LifecycleRunner.swift`).
+It executes `postStart` hooks immediately after container start (and again after restart when
+`restartCount` changes) and `preStop` hooks during graceful pod stop. Hook handlers (exec/httpGet/
+tcpSocket/sleep) are resolved via `NamedPortResolver` and dispatched into the container's VM netns
+via `ExecRunner`. PostStart failure either fails the pod (restartPolicy=Never) or triggers a restart.
+
 Events from `StaticPodSource` (static Pods) flow into the same `PodController` work queue.
 Static Pods are identified by the `kanata.io/static-pod: "true"` annotation and receive a
 fixed IP via the `kanata.io/static-pod-ip` annotation.
@@ -204,7 +214,7 @@ See: [../adr/0014-static-pods-and-self-hosted-control-plane.md](../adr/0014-stat
 ### Logs
 
 Container stdout and stderr are written to a CRI log file on the host at startup time by
-`CRILogFile` (`Sources/PodHost/CRILogWriter.swift`). The Apple Containerization
+`CRILogWriter` (`Sources/PodHost/CRILogWriter.swift`). The Apple Containerization
 `LinuxContainer` process configuration accepts `Writer` objects for stdout and stderr;
 `CRIStreamWriter` adapters are set there. Each write call formats an entry in the standard
 CRI log line format (`<RFC3339Nano> <stream> <tag> <message>`) and appends it to the file.
@@ -243,8 +253,9 @@ KubeletServer
         --> vminitd CreateProcess in VM --> pty / pipes
 ```
 
-kanata implements only WebSocket `v5.channel.k8s.io`. SPDY is not supported.
-Requires Kubernetes 1.36+ (KEP-4006 Phase 2).
+exec and attach use WebSocket `v5.channel.k8s.io` only (SPDY is not supported for these).
+Port-forward uses SPDY/3.1 (`SPDYFramer`), which is the protocol `kubectl port-forward` speaks.
+Requires Kubernetes 1.36+ (KEP-4006 Phase 2) for exec/attach.
 
 See: [../adr/0003-k8s-1.36-websocket-exec-only.md](../adr/0003-k8s-1.36-websocket-exec-only.md)
 
@@ -270,6 +281,8 @@ Each GatewayVM:
   +- ProxyReconciler
   |     builds nft ruleset --> applyNftRuleset()
   |     --> shim Exec RPC --> gw container --> nft -f - --> VM root netns
+  |     (EndpointPortResolver resolves named targetPort in Service/EndpointSlice entries,
+  |      enabling named ports in Service definitions)
   |
   +- DnsZoneReconciler  (host-node GatewayVM only)
         generates hosts file --> applyDNSZone()
@@ -280,6 +293,15 @@ Each GatewayVM:
 The gateway VM container (`gw`) shares the VM root network namespace (Apple Containerization
 `LinuxContainer` does not isolate the network namespace), so `execInContainer` can apply nft
 rules directly.
+
+**Named port resolution** is handled by two separate resolvers at different layers:
+
+- `EndpointPortResolver` (`Sources/GatewayVM/EndpointPortResolver.swift`) resolves a Service's
+  `targetPort` to a concrete port using EndpointSlice port entries written by kube-controller-manager.
+  Used by `ProxyReconciler` (nft rules) and `HostPortProxy`/`NodePortProxy` (host port-forwarding).
+- `NamedPortResolver` (`Sources/PodController/NamedPortResolver.swift`) resolves `IntOrString`
+  port references against a container's declared `containerPort` list. Used by `ProbeRunner`
+  and `LifecycleRunner` for probe and lifecycle hook port resolution.
 
 GatewayVM UID is `"kanata-gateway"` in single-node mode and `"kanata-gateway-<nodeName>"` in
 multi-node mode. If a GatewayVM stops, pod networking on that node ceases to function (an
@@ -380,12 +402,32 @@ nodes:
         listenAddress: 127.0.0.1
 ```
 
+### NodePortProxy
+
+`NodePortProxy` (`Sources/kanata/Proxy/NodePortProxy.swift`) dynamically polls Kubernetes Services
+every 5 seconds and binds a listen socket on `0.0.0.0:<nodePort>` for each NodePort/LoadBalancer
+Service. Each accepted connection is relayed to a Ready endpoint pod via a per-connection
+`kanata-probe portforward` exec tunnel. This is necessary because traffic originating on macOS
+never transits the gateway VM's nft DNAT rules.
+
 ### APIServerProxy
 
 `APIServerProxy` (`Sources/kanata/Proxy/APIServerProxy.swift`) listens on `127.0.0.1:6443` and
-tunnels kubectl traffic to kube-apiserver using the same exec-based relay pattern. Because vmnet
-SHARED mode does not assign an IP to `vmenet0` on the macOS host, a direct TCP connect to
+tunnels kubectl traffic to kube-apiserver through a **persistent multiplexed exec tunnel**. Because
+vmnet SHARED mode does not assign an IP to `vmenet0` on the macOS host, a direct TCP connect to
 the apiserver VM IP fails with `EHOSTUNREACH`; the exec tunnel bypasses that.
+
+Unlike HostPortProxy and NodePortProxy which spawn one exec process per TCP connection,
+APIServerProxy maintains a single `kanata-probe tcp-proxy` process managed by `TunnelManager`
+(exponential-backoff reconnection). All connections are multiplexed over this one exec session
+via `MuxSession`/`MuxStream`/`MuxFrame`:
+
+- `MuxFrame` defines the 9-byte-header wire protocol (stream_id + flags + length + payload).
+- `MuxSession` (actor) owns the exec session and dispatches frames to per-stream `MuxStream` objects.
+- `MuxStream` gives each logical connection its own `AsyncStream<Data>` for reading and `send()`/`sendFin()` for writing.
+- Client-originated stream IDs are odd (starting at 1); `ConnectionGate` (semaphore, limit=64) bounds concurrency.
+
+This replaced the old per-connection exec architecture that saturated vminitd under concurrent load.
 
 See: [../adr/0024-ingress.md](../adr/0024-ingress.md)
 
@@ -425,6 +467,63 @@ the binary and written to disk at startup.
 
 See: [../adr/0014-static-pods-and-self-hosted-control-plane.md](../adr/0014-static-pods-and-self-hosted-control-plane.md),
 [../adr/0016-coredns-static-pod.md](../adr/0016-coredns-static-pod.md)
+
+---
+
+## Storage and PVC Provisioning
+
+The `StorageController` module (`Sources/StorageController/`) provides dynamic PVC provisioning,
+etcd persistence, and metrics-server deployment.
+
+```
+kanata startup
+  |
+  +- StorageClassApplier
+  |     creates default StorageClass "standard"
+  |     (provisioner: kanata.io/host-path, reclaimPolicy: Delete,
+  |      volumeBindingMode: Immediate, annotated as cluster default)
+  |
+  +- PVCProvisioner
+  |     PVCInformer (list+watch all namespaces, 5-min resync)
+  |       |
+  |       +- Pending PVC with storageClassName "standard"
+  |            --> create host directory under <stateDir>/storage
+  |            --> create pre-bound PV (hostPath)
+  |            --> PATCH PVC status to Bound
+  |       +- Deleted PVC
+  |            --> Delete reclaimPolicy: PV + host directory removed
+  |            --> Retain reclaimPolicy: PV preserved
+  |
+  +- EtcdDescriptiveObjectsApplier
+  |     creates observability-only PV + PVC ("etcd-data" in kube-system)
+  |     so etcd's hostPath volume appears in `kubectl get pv,pvc -A` as Bound
+  |     (does not drive actual mounts; etcd uses a direct hostPath mount)
+  |
+  +- MetricsServerApplier
+        deploys upstream metrics-server (v0.7.2) into kube-system
+        (ServiceAccount, ClusterRole, ClusterRoleBindings, RoleBinding,
+         Service, Deployment, APIService v1beta1.metrics.k8s.io)
+        --> enables `kubectl top nodes/pods`
+```
+
+All appliers are idempotent: 409 Conflict on creation is treated as success, and existing
+objects are not overwritten.
+
+---
+
+## DNS Resolution
+
+CoreDNS configuration is generated at cluster start from host DNS discovery.
+
+`HostDNSResolver` (`Sources/KanataCore/HostDNSResolver.swift`) discovers macOS upstream DNS
+servers via `SCDynamicStore` (primary) or `scutil --dns` (fallback), then filters them:
+drops IPv6, loopback, link-local, cluster DNS IP, and addresses inside pod/service subnets
+(bit-precise CIDR matching). Public fallbacks (`1.1.1.1`, `8.8.8.8`) are appended.
+
+`buildCoreDNSCorefile` (`Sources/KanataCore/CoreDNSCorefile.swift`) produces a two-block Corefile:
+an authoritative `cluster.local` zone (hosts plugin, no fallthrough -- critical for musl-libc
+NXDOMAIN vs SERVFAIL) and a catch-all `.` zone forwarding to the filtered upstreams with
+`policy sequential`. The `loop` plugin is intentionally omitted (safety guaranteed by filtering).
 
 ---
 

@@ -4,7 +4,7 @@ Lists the responsibilities, key types, and dependencies of each module under `So
 The authoritative source for module structure is the target definitions in `Package.swift`.
 
 **Exported products** (importable by external packages): `KanataCore`, `VmnetSupport`, `PodHost`.
-All other targets — `NodeController`, `PodController`, `PodRuntime`, `KubeletServer`, `GatewayVM`, `StaticPodSource`, `ControlPlane`, `ClusterManager`, `KanataShimAPI` — are internal targets consumed only within this package.
+All other targets — `NodeController`, `PodController`, `PodRuntime`, `KubeletServer`, `GatewayVM`, `StaticPodSource`, `ControlPlane`, `ClusterManager`, `StorageController`, `KanataShimAPI` — are internal targets consumed only within this package.
 
 ---
 
@@ -20,7 +20,13 @@ Quick pointer for common changes. Look up what you want to change, then go to th
 | Fix `kubectl logs` | `KubeletServer/LogReader.swift` (read path) + `PodHost/CRILogWriter.swift` (write path) + `KanataCore/PodLogIndex.swift` (index) |
 | Service / ClusterIP routing (nftables) | `GatewayVM/ServiceProxyController.swift` + `GatewayVM/ProxyReconciler.swift` |
 | LoadBalancer external IP assignment | `GatewayVM/ServiceStatusReconciler.swift` + `GatewayVM/VIPAllocator.swift` |
-| Host→cluster reachability / NodePort | `Sources/kanata/Proxy/HostPortProxy.swift` |
+| Host→cluster reachability / NodePort | `Sources/kanata/Proxy/HostPortProxy.swift` + `Sources/kanata/Proxy/NodePortProxy.swift` |
+| PVC / StorageClass / dynamic provisioning | `StorageController/PVCProvisioner.swift` + `StorageController/StorageClassApplier.swift` |
+| Metrics (kubectl top) | `KubeletServer/ResourceMetrics.swift` + `StorageController/MetricsServerApplier.swift` |
+| postStart / preStop lifecycle hooks | `PodController/LifecycleRunner.swift` |
+| Named port resolution (probes, hooks) | `PodController/NamedPortResolver.swift` (pod spec level) + `GatewayVM/EndpointPortResolver.swift` (Service/EndpointSlice level) |
+| External DNS / host DNS resolver | `KanataCore/HostDNSResolver.swift` + `KanataCore/CoreDNSCorefile.swift` |
+| Pod IPv6 address derivation | `KanataCore/IPv6Deriver.swift` |
 | DNS inside pods | `GatewayVM/DnsZoneReconciler.swift` + CoreDNS static pod in `ControlPlane/Resources/` |
 | Control-plane static pod manifests | `Sources/ControlPlane/` |
 | Per-cluster paths / ports / subnets | `ClusterManager/ClusterRegistry.swift` + `ClusterManager/ClusterPaths.swift` |
@@ -44,10 +50,14 @@ Quick pointer for common changes. Look up what you want to change, then go to th
 | `Commands/DeleteCluster.swift` | `kanata delete` — cluster deletion and launchd deregistration |
 | `Commands/GetClusters.swift` | `kanata get` — list clusters with their status |
 | `Commands/Kubeconfig.swift` | `kanata kubeconfig` — print or non-destructively merge kubeconfig into `~/.kube/config` |
-| `Proxy/APIServerProxy.swift` | `APIServerProxy` — TCP relay from a host port to the in-cluster apiserver, so that `kubectl` can reach the cluster |
-| `Proxy/HostPortProxy.swift` | `HostPortProxy` — TCP relay from host `hostPort` entries and NodePort services into pod VMs via exec tunnel |
+| `Proxy/APIServerProxy.swift` | `APIServerProxy` — TCP relay from a host port to the in-cluster apiserver via a persistent multiplexed exec tunnel (`MuxSession`), so that `kubectl` can reach the cluster. Also contains `TunnelManager` (reconnection/lifecycle) and `ConnectionGate` (concurrency limiter) |
+| `Proxy/HostPortProxy.swift` | `HostPortProxy` — TCP relay from host `hostPort` entries (kind-compatible `extraPortMappings`) into pod VMs via per-connection exec tunnel |
+| `Proxy/NodePortProxy.swift` | `NodePortProxy` — direct NodePort service proxy from macOS host; discovers Services/EndpointSlices and opens host-side listen sockets per nodePort |
+| `Proxy/MuxSession.swift` | `MuxSession` — persistent multiplexed tunnel session used by `APIServerProxy`; replaces per-connection exec |
+| `Proxy/MuxFrame.swift` | `MuxFrame` — binary frame encoding/decoding for the mux tunnel protocol |
+| `Proxy/MuxStream.swift` | `MuxStream` — individual bidirectional stream within a `MuxSession` |
 
-**Dependent modules**: `KanataCore`, `NodeController`, `PodController`, `PodRuntime`, `KubeletServer`, `GatewayVM`, `StaticPodSource`, `ControlPlane`, `ClusterManager`
+**Dependent modules**: `KanataCore`, `NodeController`, `PodController`, `PodRuntime`, `KubeletServer`, `GatewayVM`, `StaticPodSource`, `ControlPlane`, `ClusterManager`, `StorageController`
 
 ---
 
@@ -72,6 +82,9 @@ Quick pointer for common changes. Look up what you want to change, then go to th
 | `ControlPlaneReadiness` | Polls each control-plane component endpoint and reports structured `ReadinessResult` |
 | `ExecRunner` / `ExecSession` | Protocol abstractions for streaming exec into a pod VM |
 | `MetricsProvider` | Protocol for supplying `PodContainerMetrics` / `NodeMetricsSnapshot` to `KubeletServer` |
+| `HostDNSResolver` | Discovers macOS host DNS servers via SCDynamicStore; filters loopback/IPv6/cluster-internal addresses; adds public fallback (1.1.1.1, 8.8.8.8) |
+| `CoreDNSCorefile` | Generates CoreDNS Corefile content: cluster.local authoritative zone + external forward zone |
+| `IPv6Deriver` | Derives IPv6 ULA addresses for pod VMs from their IPv4 addresses |
 | `bootstrapLogging()` | swift-log initialization |
 
 **Dependencies**: `Containerization`, `AsyncHTTPClient`, `SwiftkubeClient`, `Logging`
@@ -154,6 +167,10 @@ NodeStatus raw JSON PUT is performed via `RawRestClient` (because SwiftkubeModel
 | `PodController` | Main actor. Executes reconcile driven by a work queue |
 | `PodInformer` | Wraps the apiserver Pod watch stream and supplies `ADDED/MODIFIED/DELETED` events |
 | `ProbeRunner` | Executes liveness / readiness / startup probes |
+| `LifecycleRunner` | Executes postStart and preStop container lifecycle hooks (exec and httpGet types) |
+| `NamedPortResolver` | Resolves named containerPort references (string names like "http") to numeric port numbers for probes and lifecycle hooks |
+| `PodController+LogIndex` | Extension: log file index management for CRI log paths |
+| `PodController+Testing` | Extension: test helper utilities for PodController |
 | `Resolver` | Pod DNS resolution (resolv.conf generation) |
 | `TokenManager` | ServiceAccount token rotation management |
 
@@ -201,7 +218,7 @@ On startup, also detects and cleans up orphaned socket/PID files. `recoverPods` 
 | `TokenAuthenticator` | Bearer token authentication (TokenReview API) |
 | `AttachBridge` / `PortForwardBridge` | WebSocket ↔ shim connection bridge for attach / portforward |
 | `WebSocketCodec` | `v5.channel.k8s.io` WebSocket codec |
-| `SPDYFramer` | SPDY stub (rejects connections; SPDY is not supported) |
+| `SPDYFramer` | SPDY/3.1 framer for `kubectl port-forward` (SYN_STREAM, SYN_REPLY, DATA frames, zlib header decompression) |
 | `LogReader` | CRI log file reader (supports follow mode) |
 | `CRILogParser` | Parses CRI log format lines into `CRILogEntry` values; also defines `ContainerLogsQuery` / `ContainerLogsFilter` used by `LogReader` |
 | `ResourceMetrics` | Collects resource usage metrics for nodes and pods (used by the metrics endpoint) |
@@ -227,6 +244,7 @@ On startup, also detects and cleans up orphaned socket/PID files. `recoverPods` 
 | `DnsZoneReconciler` | Generates a hosts-file-format DNS zone and applies it via `GatewayControl.applyDNSZone` |
 | `ServiceStatusReconciler` | Allocates a LoadBalancer VIP from `VIPAllocator` and PATCHes `service.status.loadBalancer.ingress` on the apiserver |
 | `VIPAllocator` | Manages the VIP pool (`vipStart`–`vipEnd`); tracks allocated VIPs; held inside `ServiceStatusReconciler`'s actor isolation |
+| `EndpointPortResolver` | Resolves named ports in EndpointSlice to numeric ports; used by ProxyReconciler for service routing with named targetPort |
 | `RawEndpointSlice` | Parses EndpointSlice fields not present in SwiftkubeModel from raw JSON |
 
 The gateway pseudo-Pod UID is `"kanata-gateway"` in single-node mode, and `"kanata-gateway-<nodeName>"` in multi-node mode. Pod IPs are assigned per node as `podSubnet.5` / `.6` / `.7` / …. The gateway VM's own default route points to `podSubnet.1` (vmnet host bridge). Regular pods' default routes point to their node's GatewayVM IP; the GatewayVM handles masquerade to the internet.
@@ -265,7 +283,7 @@ Generates a stable UID from the manifest SHA-256. Accepts a fixed IP via the `ka
 | `ControlPlaneStaticPods.Parameters` | `apiserverIP`, `etcdIP`, `pkiDir`, `k8sVersion`, `etcdVersion`, `coreDNSIP`, `coreDNSConfigDir`, `coreDNSVersion` |
 | `render(template:parameters:)` | Pure function for `{{TOKEN}}` substitution. Testable |
 
-Embedded resources: `Sources/ControlPlane/Resources/control-plane/*.yaml` (etcd / kube-apiserver / kube-controller-manager / kube-scheduler).
+Embedded resources: `Sources/ControlPlane/Resources/control-plane/*.yaml` (etcd / kube-apiserver / kube-controller-manager / kube-scheduler / CoreDNS).
 
 Details: [../adr/0014-static-pods-and-self-hosted-control-plane.md](../adr/0014-static-pods-and-self-hosted-control-plane.md)
 
@@ -302,6 +320,24 @@ Details: [../adr/0014-static-pods-and-self-hosted-control-plane.md](../adr/0014-
 `ClusterDescriptor` supports backward-compatible decoding: old JSON without the `nodes` field is auto-completed with a single host-node `NodeDescriptor`.
 
 **Dependencies**: `ControlPlane`, `KanataCore`, `Logging`, `Yams`
+
+---
+
+### `StorageController`
+
+**Role**: Manages Kubernetes storage infrastructure: default StorageClass creation, dynamic PVC provisioning via host-path, metrics-server Deployment application, and etcd descriptive PV/PVC objects. Runs as a shared component across all nodes in a cluster.
+
+**Key Types**
+
+| Type | Description |
+|---|---|
+| `StorageClassApplier` | Creates the default `standard` StorageClass with provisioner `kanata.io/host-path` |
+| `PVCProvisioner` | Watches PVC events and dynamically provisions host-path PersistentVolumes under `<stateDir>/storage/` |
+| `PVCInformer` | Informer that watches PersistentVolumeClaim events from the apiserver |
+| `MetricsServerApplier` | Deploys the metrics-server Deployment and related RBAC into the cluster |
+| `EtcdDescriptiveObjectsApplier` | Creates display-purpose PV/PVC objects for etcd's hostPath volume (etcd uses direct hostPath, not PVC, to avoid circular dependency) |
+
+**Dependencies**: `KanataCore`, `SwiftkubeClient`, `SwiftkubeModel`, `Logging`
 
 ---
 

@@ -19,7 +19,8 @@ For the onboarding happy path, see [getting-started.md](getting-started.md).
 
 ### Xcode vs Command Line Tools
 
-The reference toolchain is **Xcode 26** (Swift 6.2+, macOS 26 SDK, Testing.framework).
+The reference toolchain is **Xcode 26.5** (Swift 6.3, macOS 26 SDK, Testing.framework).
+The enforced minimum is **Swift 6.2** (`make check-toolchain` validates this).
 
 CLT-only environments (Xcode not installed) also work when `DEVELOPER_DIR` is set:
 
@@ -29,7 +30,7 @@ export DEVELOPER_DIR=/Library/Developer/CommandLineTools
 
 In CLT mode, `swift test` requires extra Testing.framework search paths. The Makefile `test` target detects `DEVELOPER_DIR` and passes the correct `-Xswiftc`/`-Xlinker` flags automatically — no manual intervention needed.
 
-**Swift version requirement: 6.2 or later.** The Makefile enforces this. The old documentation that stated 6.3 was incorrect.
+**Swift version requirement: 6.2 or later.** The Makefile enforces this via `check-toolchain`.
 
 To switch between Xcode and CLT:
 
@@ -124,6 +125,8 @@ See the [e2e catalog](#e2e-catalog) section below.
 | `e2e-m23` | Runs `e2e/e2e-m23-multicluster-vmnet.sh` with `KANATA_E2E_HARDWARE=1`. |
 | `e2e-m23-census` | Builds the vmnet census spike, then runs `e2e-m23` with `CENSUS_BIN` set. |
 | `e2e-multinode` | Runs `e2e/e2e-multinode.sh` with `KANATA_E2E_HARDWARE=1`. |
+| `e2e-storage` | Runs `e2e/e2e-storage.sh` with `KANATA_E2E_HARDWARE=1`. |
+| `e2e-metrics` | Runs `e2e/e2e-metrics.sh` with `KANATA_E2E_HARDWARE=1`. |
 
 ### Spikes
 
@@ -204,11 +207,15 @@ When e2e manifests schedule Pods onto a kind cluster that also has a kanata virt
 | `e2e/e2e-m23-multicluster-vmnet.sh` | `make e2e-m23` | M23: vmnet reservation model — dual-cluster concurrency, no-reboot regression, vmnet headroom assertion |
 | `e2e/e2e-multinode.sh` | `make e2e-multinode` | ADR-0023 multi-node: 3-node cluster, cross-node pod communication, ClusterIP DNS, backward-compat single-node |
 | `e2e/e2e-ingress.sh` | (no make target) | Ingress: Traefik + whoami, LoadBalancer EXTERNAL-IP, HostPortProxy exec relay |
+| `e2e/e2e-storage.sh` | `make e2e-storage` | M26: host-path default StorageClass, dynamic PVC provisioning, etcd persistence across run-node restart |
+| `e2e/e2e-metrics.sh` | `make e2e-metrics` | metrics-server APIService availability, `kubectl top` nodes/pods, namespace deletion not stuck Terminating |
+| `e2e/e2e-pod-lifecycle.sh` | (no make target) | Pod lifecycle: restart policies (Never/OnFailure/Always), exit codes, multi-container readiness, events, Pod IP, cross-pod networking |
 
-> `e2e-ingress.sh` has no `make` target yet. Run directly:
+> `e2e-ingress.sh` and `e2e-pod-lifecycle.sh` have no `make` target. Run directly:
 >
 > ```bash
 > KANATA_E2E_HARDWARE=1 bash e2e/e2e-ingress.sh
+> KANATA_E2E_HARDWARE=1 bash e2e/e2e-pod-lifecycle.sh
 > ```
 
 Helper scripts:
@@ -302,6 +309,124 @@ make e2e-multinode
 ```bash
 make build
 KANATA_E2E_HARDWARE=1 bash e2e/e2e-ingress.sh
+```
+
+### e2e-storage: StorageClass + PVC + etcd persistence acceptance test
+
+**Test gates:**
+
+- T0: prerequisites check, stale cluster cleanup, kubeconfig backup, single-node cluster creation, wait for 1 node Ready
+- T1: default StorageClass `standard` exists with annotation `storageclass.kubernetes.io/is-default-class=true`
+- T2: dynamic PVC provisioning -- PVC with no `storageClassName` defaults to `standard`, becomes Bound, PV auto-created with hostPath backing, host directory exists
+- T3: writer Pod (pinned to virtual-kubelet, restartPolicy=Never) mounts PVC, writes `/data/marker`, reaches Succeeded; marker file verified on host
+- T4: data persists across Pod lifecycles -- delete writer Pod, PVC stays Bound, reader Pod on same PVC finds marker (`MARKER_OK` in logs)
+- T5: PVC deletion cascades to PV deletion (reclaimPolicy=Delete); PV disappears, host directory cleaned up
+- T6: etcd persistence across run-node restart via `launchctl kickstart -k`
+  - T6-a: create ConfigMap `etcd-persistence-probe`
+  - T6-b: kube-system/etcd-data PVC is Bound
+  - T6-c: restart run-node, wait for apiserver recovery
+  - T6-d: ConfigMap survives restart
+  - T6-e: etcd-data PVC still Bound after restart
+- Tn: cleanup (EXIT trap) -- delete cluster, restore kubeconfig
+
+**Prerequisites:** `make build` completed, kanata signed, real macOS hardware (vmnet + launchd).
+
+**Environment variables:**
+
+| Variable | Default | Description |
+|---|---|---|
+| `KANATA_E2E_HARDWARE` | -- | Must be `1` to run |
+| `KANATA_BIN` | `.build/<arch>/debug/kanata` | kanata binary path |
+| `CLUSTER_NAME` | `storage-e2e` | Test cluster name |
+| `KUBE_CONFIG` | `~/.kube/config` | Kubeconfig merge target |
+| `CP_BOOT_TIMEOUT` | 300 | Seconds for `create cluster --timeout` |
+| `POD_READY_TIMEOUT` | 180 | Seconds to wait for Pod Running/Succeeded |
+| `PVC_BIND_TIMEOUT` | 60 | Seconds to wait for PVC Bound |
+| `PV_DELETE_TIMEOUT` | 60 | Seconds to wait for PV to disappear after PVC deletion |
+| `NODE_RESTART_TIMEOUT` | 300 | Seconds to wait for apiserver after run-node restart |
+| `NO_CLEANUP` | unset | Set to `1` to leave cluster running for manual probing |
+
+**Run:**
+
+```bash
+make e2e-storage
+```
+
+### e2e-metrics: metrics-server + namespace deletion acceptance test
+
+Guards the fix that adds a static route inside the kube-apiserver microVM for Service ClusterIP reachability. Before the fix, the metrics-server aggregated APIService was permanently `Available=False`, blocking both `kubectl top` and namespace deletion (namespace controller discovery fails on unavailable aggregated APIs, leaving namespaces stuck Terminating).
+
+**Test gates:**
+
+- T0: prerequisites check, stale cluster cleanup, kubeconfig backup, single-node cluster creation, wait for 1 node Ready
+- T1: metrics APIService `v1beta1.metrics.k8s.io` `Available=True` -- polls until the condition flips (bounded timeout); direct indicator of apiserver-to-metrics-server ClusterIP reachability
+- T2: `kubectl top nodes` returns at least one node row with CPU (e.g. `123m`) and memory (e.g. `456Mi`) data; bounded retry (metrics-server needs ~60 s scrape interval)
+- T3: `kubectl top pods -A` returns at least one pod row with CPU/memory data; same bounded retry as T2
+- T4: namespace deletion completes -- create namespace `e2e-nsdel` with a ConfigMap, delete it, poll until gone; regression gate for namespace-controller discovery bug (same root cause as T1)
+- Tn: cleanup (EXIT trap) -- delete throwaway namespace, delete cluster, restore kubeconfig
+
+**Prerequisites:** `make build` completed, kanata signed, metrics-server deployed as static pod/addon by kanata, real macOS hardware (vmnet + launchd).
+
+**Environment variables:**
+
+| Variable | Default | Description |
+|---|---|---|
+| `KANATA_E2E_HARDWARE` | -- | Must be `1` to run |
+| `KANATA_BIN` | `.build/<arch>/debug/kanata` | kanata binary path |
+| `CLUSTER_NAME` | `metrics-e2e` | Test cluster name |
+| `KUBE_CONFIG` | `~/.kube/config` | Kubeconfig merge target |
+| `CP_BOOT_TIMEOUT` | 300 | Seconds for `create cluster --timeout` |
+| `METRICS_API_TIMEOUT` | 180 | Seconds to wait for APIService `Available=True` |
+| `TOP_TIMEOUT` | 180 | Seconds to wait for `top nodes`/`top pods` to return data |
+| `NS_DELETE_TIMEOUT` | 120 | Seconds to wait for namespace to disappear |
+| `NO_CLEANUP` | unset | Set to `1` to leave cluster running |
+
+**Run:**
+
+```bash
+make e2e-metrics
+```
+
+### e2e-pod-lifecycle: pod lifecycle QA
+
+Tests pod lifecycle correctness across restart policies, exit codes, multi-container readiness, events, Pod IP verification, and cross-pod networking. Uses a PASS/FAIL/WARN tally model (not hard-fail-on-first-error) and prints a summary table at the end; exits 1 if any FAIL occurred.
+
+**Test gates:**
+
+- T0: prerequisites check, stale cluster cleanup, kubeconfig backup, cluster creation, namespace `qa-pod` created
+- T1: `restartPolicy=Never`, exit 0 -- phase=Succeeded
+- T2: `restartPolicy=Never`, exit 1 -- phase=Failed, exitCode=1
+- T3: `restartPolicy=OnFailure`, exit 0 -- phase=Succeeded
+- T4: `restartPolicy=OnFailure`, exit 1 -- CrashLoopBackOff (restartCount >= 1)
+- T5: `restartPolicy=Always`, exit 0 -- restartCount >= 1
+- T6: multi-container pod -- READY 2/2
+- T7: Pod events: Scheduled + Started present
+- T8: Pod IP in `.status.podIP` matches `ip addr` inside the pod
+- T9: cross-pod wget (pod-a wget pod-b on port 8080, busybox httpd)
+- Tn: cleanup (EXIT trap) -- delete namespace, delete cluster, restore kubeconfig
+
+**Prerequisites:** kanata binary built and entitlement-signed, kubectl on PATH, real macOS hardware.
+
+**Environment variables:**
+
+| Variable | Default | Description |
+|---|---|---|
+| `KANATA_E2E_HARDWARE` | -- | Must be `1` to run |
+| `KANATA_BIN` | `.build/<arch>/debug/kanata` | kanata binary path |
+| `CLUSTER_NAME` | `pod-lifecycle-qa` | Test cluster name |
+| `NS` | `qa-pod` | Test namespace |
+| `KUBE_CONFIG` | `~/.kube/config` | Kubeconfig merge target |
+| `CP_BOOT_TIMEOUT` | 300 | Seconds for `create cluster --timeout` |
+| `POD_TIMEOUT` | 120 | Seconds to wait for Pod terminal/ready state |
+| `CLBO_TIMEOUT` | 120 | Seconds to wait for CrashLoopBackOff |
+| `RESTART_TIMEOUT` | 120 | Seconds to wait for restartCount >= 1 in Always policy |
+| `NO_CLEANUP` | unset | Set to `1` to leave cluster for manual inspection |
+
+**Run:**
+
+```bash
+make build
+KANATA_E2E_HARDWARE=1 bash e2e/e2e-pod-lifecycle.sh
 ```
 
 ---

@@ -29,11 +29,11 @@ Run `make test` rather than `swift test` directly — the Makefile handles the `
 Recent commits in this repo follow [Conventional Commits](https://www.conventionalcommits.org/) style. Verified from `git log`:
 
 ```
-docs(user): rewrite README and user guide as user-facing docs
-i18n(test): translate test comments and display names to English
-i18n(src): translate source comments and string literals to English
-fix(launchd): suppress launchctl bootout output on cluster create
-cleanup: remove legacy shim/netd paths and dead code
+docs: rewrite user documentation for clarity and accuracy
+fix(poststart): ensure restartCount reaches apiserver and restart is not skipped
+fix(qa): StatefulSet DNS, postStart re-run, ConfigMap volume sync
+fix(metrics): filter collectMetrics by node to prevent duplicate pod points
+fix(proxy): replace per-connection exec tunnel with persistent mux session
 ```
 
 Format: `<type>(<scope>): <short description>`
@@ -62,9 +62,9 @@ Full setup instructions are in [Build and Test](./build-and-test.md). The quick 
 
 ### Xcode / CLT
 
-- **Reference toolchain:** Xcode 26 with Swift 6.2+
+- **Reference toolchain:** Xcode 26.5 with Swift 6.3 (minimum floor: Swift 6.2)
   - The Makefile enforces Swift 6.2+ (`check-toolchain` target will error if the requirement is not met)
-  - The comment at the top of `Makefile` reads "Xcode 26.5 (Swift 6.3 + macOS 26 SDK)" but the enforced floor is 6.2
+  - The comment at the top of `Makefile` reads "Xcode 26.5 (Swift 6.3 + macOS 26 SDK + Testing.framework)"
 - **CLT-only alternative:** CLT 26.5 works; pass `DEVELOPER_DIR=/Library/Developer/CommandLineTools` as an environment variable. `make test` handles the `Testing.framework` search path automatically when `DEVELOPER_DIR` is set.
 - In environments with multiple Xcode installs, select explicitly:
 
@@ -128,7 +128,7 @@ Effects, trade-offs, and future constraints introduced by this decision.
 
 ### Numbering
 
-Number sequentially after the highest existing ADR. **Note:** ADR numbers 0018, 0019, and 0020 were never assigned — the sequence jumps directly from 0017 to 0021. This is intentional; do not create files for 0018–0020.
+Number sequentially after the highest existing ADR (currently **ADR-0027**). **Note:** ADR numbers 0018, 0019, and 0020 were never assigned — the sequence jumps directly from 0017 to 0021. This is intentional; do not create files for 0018–0020.
 
 File name format: `NNNN-<kebab-case-title>.md`
 
@@ -149,7 +149,7 @@ Spikes are short-lived experiments that inform an ADR decision. This process is 
 
 - Spike executable targets live under `Sources/spikes/<name>/`
 - Utilities shared across spikes go in `Sources/spikes/SpikeSupport/`; each spike target may depend on it
-- `Package.swift` target names follow the format `spike-s<N>-<slug>` (e.g., `spike-s3-exec-server`)
+- `Package.swift` target names follow the format `spike-<identifier>` (e.g., `spike-two-shim`, `spike-m23-vmnet-census`)
 - `SpikeSupport` must not depend on production code (no reverse dependency from production targets into spikes)
 - Spike code is deleted after its governing ADR is Accepted; the deletion PR must reference the ADR number
 
@@ -166,7 +166,7 @@ Only record what was actually executed. Label unexecuted items, estimates, or "p
 
 ### Makefile Target
 
-Each spike exposes a `make spike-s<N>` target. Exit code 0 signals GO; non-zero signals NO-GO.
+Each spike exposes a dedicated `make` target (e.g., `make spike-m23-census-build`). Exit code 0 signals GO; non-zero signals NO-GO.
 
 ---
 
