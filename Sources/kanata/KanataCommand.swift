@@ -989,6 +989,26 @@ struct RunNode: AsyncParsableCommand {
             logger.info("kanata: HostPortProxy skipped (no extraPortMappings)")
         }
 
+        // NodePortProxy: bind 0.0.0.0:<nodePort> for each NodePort / LoadBalancer Service on the host.
+        // Polls listServices() every 5 s and dynamically opens/closes listen sockets.
+        let capturedPodRuntime2 = podRuntime
+        let nodePortProxy = NodePortProxy(
+            serviceClient: kubeClient,
+            endpointSliceClient: RawEndpointSliceClient(rawRestClient: rawRestClient),
+            execRunner: podRuntime,
+            findPodUID: { ip in
+                await capturedPodRuntime2.findPodUIDByIP(ip)
+            },
+            findContainerName: { ip in
+                await capturedPodRuntime2.findPodContainerNameByIP(ip)
+            },
+            logger: Logger(label: "kanata.nodeport-proxy")
+        )
+        Task {
+            await nodePortProxy.run()
+        }
+        logger.info("kanata: NodePortProxy started")
+
         // MARK: - Control-plane-only: StorageClass + PVCProvisioner + etcd descriptive objects
         //
         // Gated to control-plane nodes (controlPlane == "on" / isSelfHostMode) only.
@@ -1170,9 +1190,11 @@ struct RunNode: AsyncParsableCommand {
         // Graceful shutdown: stop cluster-level components first.
         // HostPortProxy is cancelled immediately (terminates the accept loop + closes in-flight relays).
         hostPortProxy?.stop()
+        // NodePortProxy is stopped to cancel all dynamic nodePort listeners and in-flight relays.
+        nodePortProxy.stop()
         // Cancel the ServiceStatusReconciler Task to terminate the reconcile loop.
         serviceStatusTask.cancel()
-        logger.info("kanata: ServiceStatusReconciler / HostPortProxy stopped")
+        logger.info("kanata: ServiceStatusReconciler / HostPortProxy / NodePortProxy stopped")
 
         // Graceful shutdown: stop all pod VMs before exiting.
         // Use gracePeriodSeconds=30 to complete within launchd's ExitTimeout

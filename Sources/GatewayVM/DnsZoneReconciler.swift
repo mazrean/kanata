@@ -19,7 +19,7 @@ import SwiftkubeModel
 /// Out of scope (deferred): SRV records / PTR records / ExternalName.
 ///
 /// Output format: /etc/hosts-compatible format read by the CoreDNS `hosts` plugin (full replace, idempotent).
-/// The CoreDNS Corefile side accepts it with: `hosts /etc/coredns/cluster.hosts { ttl 30; reload 5s; fallthrough }`.
+/// The CoreDNS Corefile side accepts it with: `hosts /etc/coredns/cluster.hosts { ttl 30; reload 5s }` (no fallthrough).
 /// ```
 /// 10.96.1.1 my-svc.default.svc.cluster.local
 /// 10.96.1.2 other-svc.kube-system.svc.cluster.local

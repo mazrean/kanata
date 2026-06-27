@@ -34,12 +34,18 @@ public func buildCoreDNSCorefile(upstreams: [String]) -> String {
     // guarantees this by always appending public fallbacks.
     precondition(!upstreams.isEmpty, "buildCoreDNSCorefile requires at least one upstream")
     let upstreamList = upstreams.joined(separator: " ")
+    // Note: `fallthrough` is intentionally ABSENT from the `hosts` block.
+    // musl libc (used in Alpine / distroless images) treats a SERVFAIL returned by a CoreDNS
+    // block as fatal and stops search-domain traversal entirely.  When `fallthrough` is present,
+    // names not found in cluster.hosts fall through to an inner catch-all that has no authority
+    // and returns SERVFAIL, breaking all external DNS resolution for musl-based Pods.
+    // Without `fallthrough`, an absent name produces an immediate NXDOMAIN, which musl handles
+    // correctly and which causes the resolver to try the next search domain / catch-all block.
     return """
     cluster.local in-addr.arpa ip6.arpa {
         hosts /etc/coredns/cluster.hosts {
             ttl 30
             reload 5s
-            fallthrough
         }
         cache 30
         errors

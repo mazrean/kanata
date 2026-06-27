@@ -411,10 +411,12 @@ struct BuildCoreDNSCorefileTests {
         #expect(corefile.contains("hosts /etc/coredns/cluster.hosts"))
     }
 
-    @Test("hosts block contains fallthrough")
+    @Test("hosts block does NOT contain fallthrough")
     func hostsFallthrough() {
         let corefile = buildCoreDNSCorefile(upstreams: ["1.1.1.1", "8.8.8.8"])
-        #expect(corefile.contains("fallthrough"))
+        // fallthrough is intentionally omitted: musl libc treats SERVFAIL from a fallthrough
+        // lookup as fatal and stops search domain traversal, breaking external DNS for Alpine/distroless pods.
+        #expect(!corefile.contains("fallthrough"))
     }
 
     @Test("single upstream works")
