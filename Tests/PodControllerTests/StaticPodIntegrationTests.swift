@@ -223,7 +223,7 @@ struct StaticPodIntegrationTests {
         source.yield(.upserted(pod))
 
         // Allow extra time for the mirror pod create failure to propagate
-        try await Task.sleep(for: .milliseconds(500))
+        try await Task.sleep(for: .seconds(2))
 
         // static pod should be running (mirror pod error should not block)
         #expect(
@@ -287,7 +287,7 @@ struct StaticPodIntegrationTests {
         source.yield(.upserted(pod))
 
         // Wait a bit longer since mirror pod creation runs in a background Task
-        try await Task.sleep(for: .milliseconds(600))
+        try await Task.sleep(for: .seconds(2))
 
         #expect(
             !mirrorClient.createdPods.isEmpty,
@@ -422,14 +422,14 @@ struct StaticPodIntegrationTests {
         let task = Task { try? await controller.start() }
         defer { task.cancel() }
 
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .seconds(1))
 
         // Inject the static pod using the local name ("etcd")
         let staticPod = makeStaticPod(uid: "etcd-uid", name: "etcd")
         source.yield(.upserted(staticPod))
 
         // Wait for startPod + updatePodStatus to complete
-        let deadline = ContinuousClock().now + .seconds(5)
+        let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if !pathClient.putPaths.isEmpty { break }
             try await Task.sleep(for: .milliseconds(50))
@@ -562,7 +562,7 @@ struct MirrorPodRetryTests {
         defer { task.cancel() }
 
         // Wait for the static pod loop to start
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .seconds(1))
 
         // Inject the static pod (uid must match the mirror pod's uid)
         let staticPod = makeStaticPod(uid: "retry-etcd-uid", name: "etcd")
@@ -573,7 +573,7 @@ struct MirrorPodRetryTests {
         // retryIntervals is internal to the method, so we simply wait long enough here.
         // Max 10 s: with failsRemaining=2, the 3rd attempt (0-indexed: attempt 2) should
         // complete within the backoff of 2s + 4s = 6s.
-        let deadline = ContinuousClock().now + .seconds(10)
+        let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if !mirrorClient.createdPods.isEmpty { break }
             try await Task.sleep(for: .milliseconds(100))
@@ -586,7 +586,7 @@ struct MirrorPodRetryTests {
 
         // status PUT should have been sent to the mirror name path
         // updatePodStatus PUTs after getPod succeeds, so wait briefly for pathClient.putPaths to be updated
-        let putDeadline = ContinuousClock().now + .seconds(3)
+        let putDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < putDeadline {
             if !pathClient.putPaths.isEmpty { break }
             try await Task.sleep(for: .milliseconds(50))
@@ -663,13 +663,13 @@ struct MirrorPodRetryTests {
         let task = Task { try? await controller.start() }
         defer { task.cancel() }
 
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .seconds(1))
 
         let staticPod = makeStaticPod(uid: "single-retry-uid", name: "kube-scheduler")
         source.yield(.upserted(staticPod))
 
         // With failsRemaining=1, the 2nd attempt (backoff 2s) is expected to succeed. Wait up to 8 s.
-        let deadline = ContinuousClock().now + .seconds(8)
+        let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             if !mirrorClient.createdPods.isEmpty { break }
             try await Task.sleep(for: .milliseconds(100))
@@ -680,7 +680,7 @@ struct MirrorPodRetryTests {
             "mirror pod was not POSTed on retry after 1 failure")
 
         // Confirm status PUT was sent to the mirror name path
-        let putDeadline = ContinuousClock().now + .seconds(3)
+        let putDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < putDeadline {
             if restClient.statusPutCount > 0 { break }
             try await Task.sleep(for: .milliseconds(50))

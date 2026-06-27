@@ -180,8 +180,12 @@ private final class ControlledFakeK8sServiceClient: K8sServiceClient, @unchecked
     let initialServices: [core.v1.Service]
     var resourceVersion: String
 
-    // Continuation for injecting additional events into the watch stream after list completes
-    var watchContinuation: AsyncThrowingStream<ServiceClientWatchEvent, Error>.Continuation?
+    private let _continuationLock = NSLock()
+    private var _watchContinuation: AsyncThrowingStream<ServiceClientWatchEvent, Error>.Continuation?
+    var watchContinuation: AsyncThrowingStream<ServiceClientWatchEvent, Error>.Continuation? {
+        get { _continuationLock.withLock { _watchContinuation } }
+        set { _continuationLock.withLock { _watchContinuation = newValue } }
+    }
 
     init(services: [core.v1.Service] = [], resourceVersion: String = "1") {
         self.initialServices = services
@@ -195,11 +199,9 @@ private final class ControlledFakeK8sServiceClient: K8sServiceClient, @unchecked
     func watchServices(resourceVersion: String) async throws -> AsyncThrowingStream<ServiceClientWatchEvent, Error> {
         AsyncThrowingStream { continuation in
             self.watchContinuation = continuation
-            // Do not finish: the test terminates it explicitly
         }
     }
 
-    /// Inject an event into the watch stream.
     func sendWatchEvent(_ event: ServiceClientWatchEvent) {
         watchContinuation?.yield(event)
     }
@@ -243,12 +245,14 @@ struct ServiceStatusReconcilerTests {
             logger: logger
         )
 
-        // Run run() with a timeout; cancel after relist completes
         let task = Task {
             await reconciler.run()
         }
-        // Wait briefly for relist to complete
-        try await Task.sleep(for: .milliseconds(200))
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if fakeRest.patchCalls.count >= 1 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
 
         // Verify PATCH was called once
@@ -331,7 +335,11 @@ struct ServiceStatusReconcilerTests {
         )
 
         let task = Task { await reconciler.run() }
-        try await Task.sleep(for: .milliseconds(300))
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if fakeRest.patchCalls.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
 
         #expect(fakeRest.patchCalls.count == 2)
@@ -369,7 +377,11 @@ struct ServiceStatusReconcilerTests {
         )
 
         let task = Task { await reconciler.run() }
-        try await Task.sleep(for: .milliseconds(300))
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if !recorder.calls.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
 
         // Callback must be invoked at least once after allocation and must contain the new VIP
@@ -399,14 +411,19 @@ struct ServiceStatusReconcilerTests {
 
         let task = Task { await reconciler.run() }
 
-        // Wait for relist + PATCH to complete
-        try await Task.sleep(for: .milliseconds(300))
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if recorder.calls.count >= 1 && fakeClient.watchContinuation != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
 
         // Send a deletion event via watch
         fakeClient.sendWatchEvent(.deleted(svc))
 
-        // Wait for deletion notification to be processed
-        try await Task.sleep(for: .milliseconds(200))
+        while ContinuousClock().now < deadline {
+            if recorder.calls.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
 
         // Allocation callback + deletion callback must have been called at least twice
@@ -437,14 +454,20 @@ struct ServiceStatusReconcilerTests {
 
         let task = Task { await reconciler.run() }
 
-        // Wait for relist + PATCH to complete
-        try await Task.sleep(for: .milliseconds(300))
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if recorder.calls.count >= 1 && fakeClient.watchContinuation != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
 
         // Send a modified event via watch with type changed to ClusterIP
         let clusterIPSvc = makeService(name: "lb-type", uid: "uid-type", type: "ClusterIP")
         fakeClient.sendWatchEvent(.modified(clusterIPSvc))
 
-        try await Task.sleep(for: .milliseconds(200))
+        while ContinuousClock().now < deadline {
+            if recorder.calls.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
 
         // The callback after the type change should have an empty VIP set
@@ -476,8 +499,11 @@ struct ServiceStatusReconcilerTests {
         )
 
         let task = Task { await reconciler.run() }
-        // Allow enough time to perform GET+PATCH maxRetries(5) times
-        try await Task.sleep(for: .milliseconds(500))
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if !recorder.calls.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
 
         // After retry limit exhaustion, onVIPsChanged must be called with an empty VIP set (released)

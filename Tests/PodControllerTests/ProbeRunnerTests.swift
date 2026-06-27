@@ -199,7 +199,7 @@ struct ProbeRunnerTests {
         )
 
         // Confirm that readiness was not called after a short wait (2 s to be safe: tolerates high load during parallel test execution)
-        try await Task.sleep(for: .seconds(2))
+        try await Task.sleep(for: .seconds(10))
         await runner.stop()
 
         // When startup has failed, readiness should not run

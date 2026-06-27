@@ -209,8 +209,11 @@ struct PVCProvisionerReconcileTests {
 
         // Run provisioner; it will relist (seeing the PVC), provision, then stop when the watch ends.
         let task = Task { await provisioner.run() }
-        // Give the async loop time to complete the relist cycle.
-        try await Task.sleep(for: .milliseconds(200))
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if pvClient.createdPVs.count >= 1 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
 
         #expect(pvClient.createdPVs.count == 1)
@@ -243,7 +246,7 @@ struct PVCProvisionerReconcileTests {
         )
 
         let task = Task { await provisioner.run() }
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .seconds(5))
         task.cancel()
 
         #expect(pvClient.createdPVs.isEmpty)
@@ -263,7 +266,7 @@ struct PVCProvisionerReconcileTests {
         )
 
         let task = Task { await provisioner.run() }
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .seconds(5))
         task.cancel()
 
         #expect(pvClient.createdPVs.isEmpty)
@@ -283,7 +286,7 @@ struct PVCProvisionerReconcileTests {
         )
 
         let task = Task { await provisioner.run() }
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .seconds(5))
         task.cancel()
 
         #expect(pvClient.createdPVs.isEmpty)
@@ -309,7 +312,7 @@ struct PVCProvisionerReconcileTests {
         )
 
         let task = Task { await provisioner.run() }
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .seconds(5))
         task.cancel()
 
         // createPV should not have been called (PV already exists).
@@ -338,7 +341,11 @@ struct PVCProvisionerReconcileTests {
         )
 
         let task = Task { await provisioner.run() }
-        try await Task.sleep(for: .milliseconds(200))
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if pvClient.createdPVs.count >= 1 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
 
         #expect(pvClient.createdPVs.count == 1)
@@ -367,7 +374,11 @@ struct PVCProvisionerReconcileTests {
         )
 
         let task = Task { await provisioner.run() }
-        try await Task.sleep(for: .milliseconds(200))
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if pvClient.createdPVs.count >= 1 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
 
         #expect(pvClient.createdPVs.count == 1)

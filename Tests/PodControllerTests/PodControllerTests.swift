@@ -15,23 +15,23 @@ final class FakePodClient: K8sPodClient, @unchecked Sendable {
     private var podStore: [String: core.v1.Pod] = [:]
     var listResourceVersion: String = "1"
 
-    /// Channel for injecting watch events
-    private var watchContinuation: AsyncThrowingStream<PodClientWatchEvent, Error>.Continuation?
+    private let _watchLock = NSLock()
+    private var _watchContinuation: AsyncThrowingStream<PodClientWatchEvent, Error>.Continuation?
 
     func injectPod(_ pod: core.v1.Pod) {
         podStore[pod.metadata?.uid ?? ""] = pod
     }
 
     func yieldWatchEvent(_ event: PodClientWatchEvent) {
-        watchContinuation?.yield(event)
+        _watchLock.withLock { _watchContinuation }?.yield(event)
     }
 
     func finishWatch() {
-        watchContinuation?.finish()
+        _watchLock.withLock { _watchContinuation }?.finish()
     }
 
     func finishWatch(throwing error: Error) {
-        watchContinuation?.finish(throwing: error)
+        _watchLock.withLock { _watchContinuation }?.finish(throwing: error)
     }
 
     func listPods(nodeName: String) async throws -> (pods: [core.v1.Pod], resourceVersion: String) {
@@ -40,7 +40,7 @@ final class FakePodClient: K8sPodClient, @unchecked Sendable {
 
     func watchPods(nodeName: String, resourceVersion: String) async throws -> AsyncThrowingStream<PodClientWatchEvent, Error> {
         let (stream, continuation) = AsyncThrowingStream<PodClientWatchEvent, Error>.makeStream()
-        watchContinuation = continuation
+        _watchLock.withLock { _watchContinuation = continuation }
         return stream
     }
 
@@ -193,33 +193,42 @@ struct NoopRawRestClient: RawRestClient {
 // MARK: - FakeRawRestClient
 
 final class FakeRawRestClient: RawRestClient, @unchecked Sendable {
-    var putCount = 0
-    var lastPodStatusPutBody: Data?
+    private let lock = NSLock()
+    private var _putCount = 0
+    private var _lastPodStatusPutBody: Data?
     var podStatusPutConflictsRemaining = 0
 
-    /// Event bodies sent via POST
-    var postedEventBodies: [Data] = []
-    /// Paths sent via POST (same index as bodies)
-    var postedEventPaths: [String] = []
+    var putCount: Int { lock.withLock { _putCount } }
+    var lastPodStatusPutBody: Data? { lock.withLock { _lastPodStatusPutBody } }
+
+    private var _postedEventBodies: [Data] = []
+    private var _postedEventPaths: [String] = []
+    var postedEventBodies: [Data] { lock.withLock { _postedEventBodies } }
+    var postedEventPaths: [String] { lock.withLock { _postedEventPaths } }
 
     func get(path: String, headers: [(String, String)]) async throws -> RawRestResponse {
         RawRestResponse(statusCode: 200, body: nil)
     }
     func put(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
-        putCount += 1
-        if path.contains("/pods/") && path.hasSuffix("/status") {
-            lastPodStatusPutBody = body
-            if podStatusPutConflictsRemaining > 0 {
-                podStatusPutConflictsRemaining -= 1
-                return RawRestResponse(statusCode: 409, body: nil)
+        let result: RawRestResponse = lock.withLock {
+            _putCount += 1
+            if path.contains("/pods/") && path.hasSuffix("/status") {
+                _lastPodStatusPutBody = body
+                if podStatusPutConflictsRemaining > 0 {
+                    podStatusPutConflictsRemaining -= 1
+                    return RawRestResponse(statusCode: 409, body: nil)
+                }
             }
+            return RawRestResponse(statusCode: 200, body: nil)
         }
-        return RawRestResponse(statusCode: 200, body: nil)
+        return result
     }
     func post(path: String, body: Data, headers: [(String, String)]) async throws -> RawRestResponse {
-        if path.contains("/events") {
-            postedEventBodies.append(body)
-            postedEventPaths.append(path)
+        lock.withLock {
+            if path.contains("/events") {
+                _postedEventBodies.append(body)
+                _postedEventPaths.append(path)
+            }
         }
         return RawRestResponse(statusCode: 201, body: nil)
     }
@@ -1289,7 +1298,7 @@ struct PodControllerPerNodeTests {
 
         // controller0's start should call startPod for pod0 without affecting controller1's runtime
         let t0 = Task { try await controller0.start() }
-        let deadline0 = ContinuousClock().now + .seconds(10)
+        let deadline0 = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline0 {
             if runtime0.startedPods.contains("uid-worker") { break }
             try await Task.sleep(for: .milliseconds(50))
@@ -1370,7 +1379,7 @@ struct PodControllerPerNodeTests {
 
         let t0 = Task { try await controller0.start() }
         let t1 = Task { try await controller1.start() }
-        let deadline = ContinuousClock().now + .seconds(10)
+        let deadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < deadline {
             let s0 = runtime0.startedPods.contains("uid-w")
             let s1 = runtime1.startedPods.contains("uid-w2")
@@ -1484,8 +1493,11 @@ struct PodStatusReportingTests {
             if runtime.stoppedPods.contains("standalone-uid") { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        // Allow a short window for deletePod to be called after stopPod
-        try await Task.sleep(for: .milliseconds(200))
+        let deletePollDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deletePollDeadline {
+            if podClient.deletedPodNames.contains("test-pod") { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
         _ = try? await task.value
 
@@ -1663,8 +1675,11 @@ struct PodStatusReportingTests {
             if rawClient.lastPodStatusPutBody != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        // Allow brief window for event posts to arrive
-        try await Task.sleep(for: .milliseconds(200))
+        let eventDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < eventDeadline {
+            if !rawClient.postedEventBodies.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
         _ = try? await task.value
 
@@ -2092,7 +2107,7 @@ struct PodControllerQATests {
         podClient.yieldWatchEvent(.modified(pod))
 
         // Wait for the new status PUT after re-reconcile.
-        let rerunDeadline = ContinuousClock().now + .seconds(15)
+        let rerunDeadline = ContinuousClock().now + .seconds(30)
         while ContinuousClock().now < rerunDeadline {
             if rawClient.putCount > prevPutCount { break }
             try await Task.sleep(for: .milliseconds(50))

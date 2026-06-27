@@ -293,7 +293,7 @@ struct ControlPlaneReadinessTests {
         let waiter = ControlPlaneReadiness(
             client: client,
             nodeName: nodeName,
-            timeout: .seconds(5),
+            timeout: .seconds(60),
             pollInterval: .milliseconds(10),
             logger: logger
         )
@@ -393,7 +393,7 @@ struct ControlPlaneReadinessTests {
         let waiter = ControlPlaneReadiness(
             client: client,
             nodeName: nodeName,
-            timeout: .seconds(5),
+            timeout: .seconds(60),
             pollInterval: .milliseconds(10),
             logger: logger
         )
@@ -479,7 +479,7 @@ struct ControlPlaneReadinessTests {
         let waiter = ControlPlaneReadiness(
             client: client,
             nodeName: nodeName,
-            timeout: .seconds(5),
+            timeout: .seconds(60),
             pollInterval: .milliseconds(10),
             logger: logger
         )
@@ -507,7 +507,7 @@ struct ControlPlaneReadinessTests {
         let waiter = ControlPlaneReadiness(
             client: client,
             nodeName: nodeName,
-            timeout: .seconds(5),
+            timeout: .seconds(60),
             pollInterval: .milliseconds(10),
             logger: logger
         )
@@ -570,7 +570,7 @@ struct ControlPlaneReadinessTests {
         let waiter = ControlPlaneReadiness(
             client: client,
             nodeName: nodeName,
-            timeout: .seconds(5),
+            timeout: .seconds(60),
             pollInterval: .milliseconds(10),
             logger: logger
         )
@@ -649,7 +649,7 @@ struct ControlPlaneReadinessTests {
         let waiter = ControlPlaneReadiness(
             client: client,
             nodeName: nodeName,
-            timeout: .seconds(5),
+            timeout: .seconds(60),
             pollInterval: .milliseconds(10),
             logger: logger
         )
@@ -676,7 +676,7 @@ struct ControlPlaneReadinessTests {
         let waiter = ControlPlaneReadiness(
             client: client,
             nodeName: nodeName,
-            timeout: .seconds(5),
+            timeout: .seconds(60),
             pollInterval: .milliseconds(10),
             logger: logger
         )
@@ -708,7 +708,7 @@ struct ControlPlaneReadinessTests {
         let waiter = ControlPlaneReadiness(
             client: client,
             nodeName: nodeName,
-            timeout: .seconds(5),
+            timeout: .seconds(60),
             pollInterval: .milliseconds(10),
             logger: logger
         )

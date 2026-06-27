@@ -69,8 +69,11 @@ struct TokenManagerTests {
         )
 
         let task = Task { await manager.run { _ in } }
-        // Wait for the first issuance
-        try await Task.sleep(for: .milliseconds(100))
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if !rc.tokenRequestPaths.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
 
         #expect(rc.tokenRequestPaths.first == "/api/v1/namespaces/mynamespace/serviceaccounts/mysa/token")
@@ -91,7 +94,11 @@ struct TokenManagerTests {
         )
 
         let task = Task { await manager.run { _ in } }
-        try await Task.sleep(for: .milliseconds(100))
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if !rc.tokenRequestBodies.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         task.cancel()
 
         // Validate the first request body (for audience: "kubernetes.io")
@@ -162,7 +169,7 @@ struct TokenManagerTests {
 
         let task = Task { await manager.run { _ in } }
         // Wait briefly (retry after error sleeps 30s, so only 1 attempt is made first)
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .seconds(5))
         task.cancel()
 
         // Token should remain empty due to error
