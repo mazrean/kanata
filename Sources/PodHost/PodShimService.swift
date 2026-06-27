@@ -796,6 +796,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         try? await pod.stop()
         let repExitCode: Int32 = lock.withLock {
             vmState = .stopped
+            vmPod = nil
+            vmnetRef = nil
             for key in containerStatuses.keys {
                 if containerStatuses[key]?.state == "running" {
                     containerStatuses[key]?.state = "terminated"
@@ -934,7 +936,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     logger.info("image not in local store, pulling", metadata: ["ref": .string(imageRef)])
                     do {
                         image = try await store.pull(reference: imageRef, platform: armPlatform)
-                    } catch where isImagePullFailure(error) {
+                    } catch {
                         throw ImagePullError(image: imageRef, cause: error)
                     }
                 }
@@ -990,8 +992,8 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     image, for: armPlatform, at: rootfsPath
                 )
                 // k8s command overrides the image ENTRYPOINT; args overrides image CMD.
-                // When command is empty, always prepend the image ENTRYPOINT; args replaces image Cmd
-                // (Docker/k8s semantics). When command is set, the image config is not needed.
+                // ociConfig is always fetched so that image ENV is available for env resolution below.
+                let ociConfig = try await image.config(for: armPlatform)
                 let finalArgs: [String]
                 if !spec.command.isEmpty {
                     // command is set → fully overrides ENTRYPOINT. args are appended if present (image Cmd discarded).
@@ -1002,16 +1004,33 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 } else {
                     // command not set → prepend the image ENTRYPOINT.
                     // If args are set, replace image Cmd with args; otherwise use image Cmd as-is.
-                    let ociConfig = try await image.config(for: armPlatform)
                     finalArgs = Self.resolveArgv(
                         command: spec.command, args: spec.args,
                         imageEntrypoint: ociConfig.config?.entrypoint ?? [],
                         imageCmd: ociConfig.config?.cmd ?? []
                     )
                 }
-                // env: use the env from K8s if provided; otherwise guarantee at least PATH.
+                // env precedence: K8s spec env > image ENV > default PATH fallback.
                 let baseEnv = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
-                let cenv: [String] = spec.env.isEmpty ? baseEnv : spec.env
+                let imageEnv: [String] = ociConfig.config?.env ?? []
+                let effectiveBase: [String] = imageEnv.isEmpty ? baseEnv : imageEnv
+                let cenv: [String]
+                if spec.env.isEmpty {
+                    cenv = effectiveBase
+                } else {
+                    var envDict: [String: String] = [:]
+                    for entry in effectiveBase {
+                        if let eq = entry.firstIndex(of: "=") {
+                            envDict[String(entry[entry.startIndex..<eq])] = String(entry[entry.index(after: eq)...])
+                        }
+                    }
+                    for entry in spec.env {
+                        if let eq = entry.firstIndex(of: "=") {
+                            envDict[String(entry[entry.startIndex..<eq])] = String(entry[entry.index(after: eq)...])
+                        }
+                    }
+                    cenv = envDict.map { "\($0.key)=\($0.value)" }
+                }
 
                 // Use a copy of the spec with finalArgs/env written in.
                 var patchedSpec = spec
@@ -1137,6 +1156,26 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 )
             ]
 
+        // resolv.conf virtiofs mount: write content to a host file and share it into every container
+        // as /etc/resolv.conf, so DNS is available from PID 1 without requiring a post-start exec.
+        // Falls back to exec-injection (injectResolvConf) when runDir is empty (backward compat / tests).
+        let resolvConfContent = buildResolvConf(dns: request.dnsConfig, namespace: request.namespace)
+        logger.info("resolv.conf generated",
+                    metadata: ["policy": .string(request.dnsConfig.policy), "len": "\(resolvConfContent.count)"])
+        let resolvConfMounts: [Containerization.Mount]
+        if !resolvConfContent.isEmpty && !request.runDir.isEmpty {
+            let podRunDir = "\(request.runDir)/pods/\(request.podUID)"
+            try FileManager.default.createDirectory(atPath: podRunDir, withIntermediateDirectories: true)
+            let resolvHostPath = "\(podRunDir)/resolv.conf"
+            try resolvConfContent.write(toFile: resolvHostPath, atomically: true, encoding: .utf8)
+            resolvConfMounts = [
+                Mount.share(source: resolvHostPath, destination: "/etc/resolv.conf")
+            ]
+            logger.info("resolv.conf host file written", metadata: ["path": .string(resolvHostPath)])
+        } else {
+            resolvConfMounts = []
+        }
+
         for asset in assets {
             let spec = asset.spec
             let volumeMounts = buildVolumeMounts(
@@ -1168,6 +1207,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 config.useInit = true
                 config.mounts += volumeMounts
                 config.mounts += kanataProbeMounts
+                config.mounts += resolvConfMounts
                 if let criLog {
                     config.process.stdout = criLog.stdoutWriter
                     config.process.stderr = criLog.stderrWriter
@@ -1176,11 +1216,6 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         }
 
         try await pod.create()
-
-        // Generate the resolv.conf content.
-        let resolvConfContent = buildResolvConf(dns: request.dnsConfig, namespace: request.namespace)
-        logger.info("resolv.conf generated",
-                    metadata: ["policy": .string(request.dnsConfig.policy), "len": "\(resolvConfContent.count)"])
 
         // Run initContainers sequentially: do not proceed until each init exits with code 0.
         for asset in assets where asset.isInit {
@@ -1198,7 +1233,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 containerStatuses[cid] = ContainerStatusEntry(
                     state: "terminated",
                     exitCode: status.exitCode,
-                    reason: ""
+                    reason: status.exitCode == 0 ? "Completed" : "Error"
                 )
             }
             logger.info("initContainer exited", metadata: [
@@ -1249,7 +1284,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                         self.containerStatuses[cid] = ContainerStatusEntry(
                             state: "terminated",
                             exitCode: status.exitCode,
-                            reason: ""
+                            reason: status.exitCode == 0 ? "Completed" : "Error"
                         )
                     }
                     self.logger.info("container exited", metadata: [
