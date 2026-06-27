@@ -1,6 +1,6 @@
 # kanata Troubleshooting
 
-Common failure patterns, how to address them, and frequently asked questions.
+Common failure patterns and how to address them.
 
 ---
 
@@ -16,10 +16,30 @@ tail -50 /tmp/kanata-dev.log
 
 **Common causes**:
 
-- **vmnet permission not granted**: On first launch macOS may show a permission prompt for network access. If you dismissed it, open System Settings → Privacy & Security and grant the permission to kanata. No `sudo` is required — kanata runs as a user-domain launchd agent.
+- **vmnet permission not granted**: On first launch macOS may show a permission prompt for network access. If you dismissed it, open System Settings → Privacy & Security and grant the permission to kanata. No `sudo` is required.
 - **Port conflict**: Another process is using the kubelet port. Check the log for `bind: address already in use`. Use `--kubelet-port` on `kanata create cluster` to pick a different port, or stop the conflicting process.
 
-After granting the vmnet permission, restart the service — see [Operations Guide → Restart](operations.md#restart).
+After granting the vmnet permission, restart the service — see [Operations Guide → Managing the background service](operations.md#managing-the-background-service).
+
+---
+
+## kubectl cannot connect
+
+**Symptom**: `kubectl --context kanata-dev` reports "connection refused" or "unable to connect to the server."
+
+**Check the cluster is running:**
+
+```bash
+kanata get clusters
+```
+
+If the cluster shows a non-running status, restart it — see [Operations](operations.md#managing-the-background-service).
+
+**Re-merge kubeconfig if it was manually edited:**
+
+```bash
+kanata kubeconfig <name> --merge
+```
 
 ---
 
@@ -27,7 +47,7 @@ After granting the vmnet permission, restart the service — see [Operations Gui
 
 ### Node stays `NotReady`
 
-The control plane VMs (kube-apiserver, etcd, kube-controller-manager, kube-scheduler) take **1–2 minutes** to start after the service launches. This is normal. Wait and then recheck:
+The control plane VMs take **1–2 minutes** to start after the service launches. This is normal. Wait and then recheck:
 
 ```bash
 kubectl --context kanata-dev get nodes
@@ -40,19 +60,17 @@ If the node is still `NotReady` after a few minutes:
    tail -f /tmp/kanata-dev.log
    ```
 
-2. Verify the apiserver is reachable — the response should be `ok`:
+2. Verify the apiserver is reachable:
    ```bash
-   curl -sk $(kubectl --context kanata-dev config view --minify \
-     -o jsonpath='{.clusters[0].cluster.server}')/healthz
+   kubectl --context kanata-dev cluster-info
    ```
-   An `ok` response confirms the apiserver is up and accepting requests. Any other output or a connection error means the control plane has not started yet.
 
-3. Check whether CoreDNS and the other control plane pods are running:
+3. Check whether control plane pods are running:
    ```bash
    kubectl --context kanata-dev get pods -A
    ```
 
-If the PKI or kubeconfig appears corrupted or missing, the simplest fix is to delete and recreate the cluster. `kanata create cluster` generates all certificates and kubeconfig automatically — there is no manual PKI step.
+If anything looks corrupted, delete and recreate the cluster:
 
 ```bash
 kanata delete cluster dev
@@ -61,61 +79,43 @@ kanata create cluster dev
 
 ### Node becomes `Unknown`
 
-The kanata process stopped updating the node Lease. Check for a crash:
+The kanata process stopped updating the node Lease. Check for a crash and restart if needed:
 
 ```bash
 tail -f /tmp/kanata-dev.log
 launchctl print gui/$(id -u)/io.kanata.kanata.dev
 ```
 
-If the process has exited, restart the service — see [Operations Guide → Restart](operations.md#restart).
+See [Operations Guide → Managing the background service](operations.md#managing-the-background-service) to restart.
 
 ---
 
-## Pod stuck in Pending
+## Pod not running
 
-**Symptom**: A Pod stays in `Pending` and never transitions to `Running`.
-
-**What to check**:
+**What to check** for any Pod not transitioning to `Running`:
 
 ```bash
 kubectl --context kanata-dev describe pod <pod-name>
+kubectl --context kanata-dev get events --field-selector involvedObject.name=<pod-name>
 ```
 
-**Common causes**:
+**Pod stuck in Pending**: The scheduler cannot place the Pod. Common causes: `nodeSelector` or taints/tolerations that do not match any node; a large image still pulling (check the log for pull progress). kanata nodes do not carry special taints — standard Pods schedule without extra tolerations.
 
-- **Unsupported fields**: If the Pod spec uses a field that kanata does not support (see "Out-of-scope features" below), it will enter `Failed`, not `Pending`. But if the scheduler cannot place the Pod at all, it stays `Pending`. Check Events in the `describe` output.
-- **No matching node**: If you used `nodeSelector` or taints/tolerations that do not match any node, the Pod will remain unscheduled. kanata nodes do not carry special taints — standard Pods should schedule without extra tolerations.
-- **Image pull taking a long time**: The first pull of a large image can take a while. Check the log for pull progress:
-  ```bash
-  tail -f /tmp/kanata-dev.log
-  ```
-
----
-
-## Pod in CrashLoopBackOff
-
-**Symptom**: A Pod keeps restarting and `kubectl get pod` shows `CrashLoopBackOff`.
-
-**What to check**:
-
-```bash
-kubectl --context kanata-dev describe pod <pod-name>
-```
-
-Look at the `Last State` and `Events` sections for exit codes and failure reasons. To read the logs from the previous (crashed) container:
+**Pod in CrashLoopBackOff**: The container starts but exits. Check the previous container's logs:
 
 ```bash
 kubectl --context kanata-dev logs <pod-name> --previous
 ```
 
-Common causes are a missing entrypoint, a configuration error the container exits on, or a failing liveness probe. Fix the Pod spec or container image, then redeploy.
+Common causes: missing entrypoint, configuration error on startup, failing liveness probe. Fix the Pod spec or image, then redeploy.
+
+> **Note**: `kubectl attach -i` is accepted but stdin input is silently ignored. Use `kubectl exec -it` for interactive sessions.
 
 ---
 
 ## Pod stuck or becomes Failed
 
-### Out-of-scope features cause Pod to fail
+### Unsupported fields
 
 The following fields are not supported. Specifying them causes the Pod to enter `Failed` state and records a Warning Event:
 
@@ -127,83 +127,43 @@ The following fields are not supported. Specifying them causes the Pod to enter 
 - `seLinuxOptions` (Pod-level and container-level)
 - `hostPath` volumes in user Pod specs
 
-To find out which field is causing the failure:
+Check Events to find the offending field:
 
 ```bash
-kubectl --context kanata-dev describe pod <pod-name>
 kubectl --context kanata-dev get events --field-selector involvedObject.name=<pod-name>
 ```
 
 Remove or replace the unsupported field and redeploy.
 
-**Note on NetworkPolicy**: NetworkPolicy objects can be created but are **accepted but not enforced — no traffic is filtered** between Pods.
+**Note on NetworkPolicy**: NetworkPolicy objects can be created but are not enforced — no traffic is filtered between Pods.
 
-**Note on PersistentVolumeClaims**: kanata includes a built-in `standard` StorageClass (provisioner `kanata.io/host-path`). PVCs that reference the `standard` StorageClass (or use no StorageClass, since `standard` is the annotated default) are provisioned automatically. No CSI driver installation is needed. If a PVC stays `Pending`, check that its `storageClassName` is either `standard` or empty, and that the provisioner is running on the control-plane node. Note: `hostPath` volumes in user Pod specs are not supported — use a PVC instead.
+**Note on PersistentVolumeClaims**: kanata includes a built-in `standard` StorageClass. PVCs that reference `standard` or use no StorageClass are provisioned automatically — no CSI driver needed. If a PVC stays `Pending`, check that `storageClassName` is `standard` or empty. Note: `hostPath` volumes in user Pod specs are not supported — use a PVC instead.
 
 ---
 
 ## Can't reach a Service from the host
 
-Pod IPs are only reachable within the cluster's virtual network. To reach a workload from your Mac, use `kubectl port-forward` or declare an `extraPortMappings` entry at cluster-create time. For a full explanation of both options see [Networking → Reaching services from your Mac](networking.md#reaching-services-from-your-mac).
-
-- `LoadBalancer` Services receive a VIP automatically, but that VIP is only reachable within the cluster. From the host, use `kubectl port-forward` or `extraPortMappings`.
+Pod IPs are not directly reachable from the macOS host. NodePort and LoadBalancer Services are automatically reachable at `localhost:<nodePort>` — check `kubectl get svc` for the assigned port. For ClusterIP Services or a custom local port, use `kubectl port-forward`. See [Networking](networking.md) for all options.
 
 ---
 
 ## DNS not resolving
 
-### In-cluster names
+First check that CoreDNS is running — it starts after the apiserver and etcd and may be temporarily unavailable for 1–2 minutes after cluster creation:
 
-`<service>.<namespace>.svc.cluster.local` (and short forms like `<service>` within the same namespace) should resolve from inside Pods. If they do not:
+```bash
+kubectl --context kanata-dev get pods -A | grep coredns
+kubectl --context kanata-dev logs -n kube-system <coredns-pod-name>
+```
 
-1. Check whether CoreDNS is running:
-   ```bash
-   kubectl --context kanata-dev get pods -A | grep coredns
-   ```
+Pods normally recover via retry once CoreDNS is up. External names (e.g. `example.com`) are forwarded to the Mac's DNS resolvers, with `1.1.1.1` and `8.8.8.8` as fallbacks.
 
-2. CoreDNS starts after the apiserver and etcd. During the first 1–2 minutes after cluster creation it may be temporarily unavailable. Pods normally recover via retry.
-
-3. If CoreDNS is in an error state, check its logs:
-   ```bash
-   kubectl --context kanata-dev logs -n kube-system <coredns-pod-name>
-   ```
-
-### External names not resolving (split-horizon DNS)
-
-External domain names (e.g. `google.com`) should resolve from within Pods. CoreDNS forwards external queries to the Mac's DNS resolvers, with `1.1.1.1` and `8.8.8.8` as fallbacks. Under normal conditions, Pods can reach external hosts by hostname without any extra configuration.
-
-If external names are still failing, the most likely cause is a **split-horizon VPN** whose DNS resolver returns `REFUSED` for public names. CoreDNS treats `REFUSED` as a final answer and does not retry against the public fallbacks, so names that your VPN's resolver refuses will not resolve from inside Pods.
-
-**Workarounds**:
-- Disconnect the VPN, or configure it to allow external DNS queries.
-- Pass values as IP literals, environment variables, or ConfigMaps so Pods do not need to resolve hostnames at all.
-
-First confirm CoreDNS is running — if it is not, in-cluster DNS (including external forwarding) will not work regardless of VPN. See the [In-cluster names](#in-cluster-names) steps above.
-
----
-
-## Frequently asked questions
-
-### Does kanata run on Intel Macs?
-
-No. Apple Silicon (arm64) is required. Intel Macs are not supported.
-
-### Why does kanata require Kubernetes 1.36 or later?
-
-kanata's kubelet uses only the WebSocket streaming protocol (`v5.channel.k8s.io`), which is the default since Kubernetes 1.36. See [Installation](installation.md) for details.
-
-### Can Pods connect to the external internet?
-
-Outbound connections from Pods go through a NAT gateway. Pods can reach the internet by both IP and hostname — CoreDNS forwards external queries to the Mac's DNS resolvers with a `1.1.1.1`/`8.8.8.8` fallback. Known limit: on a split-horizon VPN whose DNS returns `REFUSED` for public names, external hostname resolution can fail from inside Pods (see [External names not resolving](#external-names-not-resolving-split-horizon-dns)).
-
-### Is etcd data persisted across restarts?
-
-Yes — see [Operations Guide → Pod state after a service restart](operations.md#pod-state-after-a-service-restart) for the full explanation.
+If external names fail, the most likely cause is a split-horizon VPN — see [Networking](networking.md#cluster-dns) for details and workarounds.
 
 ---
 
 ## Related documents
 
-- [Operations Guide](operations.md) — launchd control, logs, image cache
+- [Operations](operations.md) — launchd control, logs, image cache
 - [Networking](networking.md) — Services, LoadBalancer, extraPortMappings, DNS
 - [Configuration Reference](configuration.md) — CLI flags and cluster config YAML

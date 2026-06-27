@@ -17,52 +17,28 @@ tail -f /tmp/kanata-dev.log
 |---|---|
 | `/tmp/kanata-<name>.log` | kanata log for cluster `<name>` |
 
-The log level is `debug` in development builds and `info` in release (Homebrew) builds. All kanata output goes to this file.
+All kanata output goes to this file.
 
 ---
 
 ## Managing the background service
 
-kanata runs each cluster as a macOS background service managed by launchd. `kanata create cluster` registers and starts the service automatically — you do not need to run `launchctl bootstrap` yourself after creating a cluster. The commands below let you stop, start, or re-register the service manually.
+kanata runs each cluster as a macOS background service managed by launchd. `kanata create cluster` registers and starts the service automatically. Use `launchctl` to control it manually.
 
-`gui/$(id -u)` refers to the GUI domain of the current login user — this is why these commands do not require `sudo`.
+| Action | Command |
+|---|---|
+| Stop | `launchctl bootout gui/$(id -u) ~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist` |
+| Start | `launchctl bootstrap gui/$(id -u) ~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist` |
+| Restart | Stop, then Start. |
 
-**There are no `kanata start` / `kanata stop` subcommands.** `launchctl` is the supported way to control a running cluster because launchd manages the full service lifecycle: it restarts the cluster automatically on reboot (`RunAtLoad: true`) and handles crash recovery without extra tooling.
-
-The launchd plist lives at `~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist`. Set a shell variable once per session to avoid repeating the path:
-
-```bash
-# set once per shell session (replace dev with your cluster name)
-KANATA_PLIST=~/.kanata/clusters/dev/io.kanata.kanata.dev.plist
-```
-
-### Stop
-
-```bash
-launchctl bootout gui/$(id -u) "$KANATA_PLIST"
-```
-
-### Start (re-register after a manual bootout)
-
-Manual `bootstrap` is only needed if you have stopped the service with `bootout` and want to start it again without deleting and recreating the cluster.
-
-```bash
-launchctl bootstrap gui/$(id -u) "$KANATA_PLIST"
-```
-
-### Restart
-
-```bash
-launchctl bootout gui/$(id -u) "$KANATA_PLIST"
-launchctl bootstrap gui/$(id -u) "$KANATA_PLIST"
-```
+Replace `<name>` with your cluster name.
 
 ---
 
 ## Checking service status
 
 ```bash
-launchctl print gui/$(id -u)/io.kanata.kanata.dev
+launchctl print gui/$(id -u)/io.kanata.kanata.<name>
 ```
 
 Look at the `state` field. `running` means the process is alive. A non-zero `last exit code` indicates a crash — check the log.
@@ -81,38 +57,45 @@ There is **no automatic image garbage collection**. To free disk space, stop the
 
 ```bash
 # stop the cluster before touching the cache
-launchctl bootout gui/$(id -u) "$KANATA_PLIST"
+launchctl bootout gui/$(id -u) ~/.kanata/clusters/<name>/io.kanata.kanata.<name>.plist
 
 # inspect cache size
-du -sh ~/.kanata/clusters/dev/artifacts/images/
+du -sh ~/.kanata/clusters/<name>/artifacts/images/
 
 # remove specific image directories as needed
-rm -rf ~/.kanata/clusters/dev/artifacts/images/<image-to-remove>
+rm -rf ~/.kanata/clusters/<name>/artifacts/images/<image-to-remove>
 ```
+
+Image caches are per-cluster and are not shared between clusters.
 
 ---
 
 ## Pod state after a service restart
 
-Pod VMs share the lifetime of the kanata process. When the kanata service stops — whether via `launchctl bootout`, a host reboot, or a crash — all Pod VMs stop with it, including the control-plane VMs (apiserver, etcd, scheduler, controller-manager, CoreDNS).
+Pod VMs share the lifetime of the kanata process. When the service stops — whether via `launchctl bootout`, a host reboot, or a crash — all Pod VMs stop with it.
 
-**etcd data is persisted across restarts.** etcd's data directory is backed by a host-path volume at `~/.kanata/clusters/<name>/storage/etcd-data/`. When launchd restarts the kanata service (automatically on reboot via `RunAtLoad: true`, or manually via `launchctl bootstrap`), etcd reads from the same directory and restores its previous state. Kubernetes objects that existed before the restart — Deployments, Services, ConfigMaps, Secrets, and so on — are recovered automatically.
+**etcd data is persisted.** etcd's data directory is backed by a host-path volume at `~/.kanata/clusters/<name>/storage/etcd-data/`. When launchd restarts the service, etcd reads from the same directory and restores its previous state. Kubernetes objects — Deployments, Services, ConfigMaps, Secrets, and so on — are recovered automatically.
 
-PVC-backed volumes are also persistent. The data directories under `~/.kanata/clusters/<name>/storage/pv/` are not removed on service restart; Pods that mount PVCs will find their data intact after the cluster comes back up.
+**PVC-backed volumes are also persistent.** Data directories under `~/.kanata/clusters/<name>/storage/pv/` are not removed on service restart.
 
-**What is lost on restart**: the running Pod VMs themselves are stopped and must be recreated by the respective controllers. Once the cluster is back up, Deployments and StatefulSets reschedule their Pods automatically. Pods that were created directly (`kubectl run`, bare Pod objects) must be recreated manually.
+**What is lost on restart**: the running Pod VMs themselves. Once the cluster is back up, Deployments and StatefulSets reschedule their Pods automatically. Pods created directly (`kubectl run`, bare Pod objects) must be recreated manually.
 
-**On hard resets**: if you delete and recreate the cluster with `kanata delete cluster` followed by `kanata create cluster`, the state directory (including `storage/`) is removed and all data is lost permanently.
+**On hard resets**: deleting and recreating the cluster removes the state directory (including `storage/`) — all data is lost permanently.
+
+```bash
+kanata delete cluster dev   # removes all state
+kanata create cluster dev   # fresh cluster
+```
 
 ---
 
 ## Resource footprint
 
-A single-node cluster at idle uses roughly **0.5–0.7 GB of RAM** (varies with uptime and workload). The control plane runs as 5 microVMs; each additional worker node adds one gateway microVM (~20 MB); each running Pod adds one more microVM. The control-plane microVMs run continuously and use a few percent of CPU at idle for normal Kubernetes housekeeping; gateway and idle-Pod microVMs sit near 0% until they handle traffic.
+A running single-node cluster uses roughly **1–2 GB of RAM**, comparable to kind, minikube, and colima while running. The control plane runs as several microVMs; each running Pod adds one more. When no cluster exists, kanata uses **zero resources** — no background process runs.
 
 ---
 
 ## Related documents
 
 - [Configuration Reference](configuration.md) — CLI flags and cluster configuration
-- [Troubleshooting](troubleshooting.md) — common failures and FAQ
+- [Troubleshooting](troubleshooting.md) — common failures

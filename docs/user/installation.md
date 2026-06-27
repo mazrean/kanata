@@ -1,53 +1,45 @@
-# Installation
+# Installation Reference
 
-## Prerequisites
+## Requirements
 
-| Item | Requirement |
-|---|---|
-| OS | macOS 26 (Tahoe) or later |
-| Architecture | Apple Silicon (arm64) required. Intel Macs are not supported |
-| Kubernetes | 1.36 or later (kanata's kubelet uses only the WebSocket streaming protocol `v5.channel.k8s.io`, which became the default in 1.36) |
+- macOS 26 (Tahoe) or later, Apple Silicon (arm64)
+- `kubectl` installed (e.g. `brew install kubectl`)
 
-## Installing via Homebrew
-
-Add the mazrean/tap and install kanata.
+## Install
 
 ```bash
 brew tap mazrean/tap
 brew install mazrean/tap/kanata
 ```
 
-> After `brew install` completes, no service or daemon is started. Create a cluster explicitly with `kanata create cluster`.
-
-### What gets installed
-
-Homebrew installs the `kanata` binary plus the bundled Linux kernel images used by Pod and gateway VMs.
+`brew install` installs the `kanata` binary. No service is started until you create a cluster.
 
 ## Cluster lifecycle
 
-### Create a cluster
+### Create
 
 ```bash
-kanata create cluster dev
+kanata create cluster <name>
 ```
 
-Cluster names may use `[a-z0-9-]` (lowercase alphanumeric and hyphens, up to 63 characters).
+Creates the cluster, adds a `kanata-<name>` context to `~/.kube/config` (non-destructive), and starts it as a background launchd service that survives reboots.
 
-Running `kanata create cluster` automatically performs the following steps.
+**Cluster name rules:** `[a-z0-9-]`, up to 63 characters.
 
-| Step | Outcome |
-|---|---|
-| Allocate a subnet and kubelet port | The cluster gets a unique `/24` subnet and a dedicated port; no conflicts across multiple clusters |
-| Generate the cluster PKI and admin kubeconfig | mTLS certificates and a ready-to-use admin kubeconfig are created |
-| Merge a `kanata-dev` context into `~/.kube/config` | Non-destructive: your existing contexts and `current-context` are untouched |
-| Register and start the cluster as a background launchd service | The cluster starts automatically and survives reboots |
+**Key flags:**
 
-> On first launch, macOS may prompt for system permissions (the vmnet framework).
-> Grant permission under System Settings -> Privacy & Security.
+| Flag | Default | Description |
+|---|---|---|
+| `--config <file>` | — | kind-compatible cluster config YAML |
+| `--pod-subnet <CIDR>` | auto-allocated | Pod IP address range |
+| `--kubelet-port <port>` | auto-allocated (range 10250–10349) | Kubelet API port |
+| `--node-name <name>` | machine hostname | Node name for the control-plane node |
+| `--wait / --no-wait` | `--wait` | Wait for control plane to be ready before returning |
+| `--timeout <seconds>` | `300` | Override the ready-wait timeout |
 
-The command waits until the control plane (kube-apiserver, etcd, CoreDNS) is ready before returning.
+> On first launch, macOS may prompt for system permissions. Grant permission under **System Settings → Privacy & Security**.
 
-### List clusters
+### List
 
 ```bash
 kanata get clusters
@@ -61,45 +53,57 @@ dev         running   10250         192.168.100.0    1      kanata-dev
 staging     running   10251         192.168.101.0    1      kanata-staging
 ```
 
-Use `--json` to get machine-readable output.
+Use `--json` for machine-readable output.
 
-### Delete a cluster
+### Delete
 
 ```bash
-kanata delete cluster dev
+kanata delete cluster <name>
 ```
 
-Deletion automatically stops the launchd service, removes the context from `~/.kube/config`, and deletes the state directory `~/.kanata/clusters/dev/`.
+Stops the background service, removes the context from `~/.kube/config`, and deletes the cluster state directory. Use `--force` to skip the confirmation prompt.
 
-Use the `--force` flag to skip the confirmation prompt.
+### Kubeconfig
 
-### Re-merge kubeconfig
-
-To re-append contexts for all clusters (e.g., after manually editing `~/.kube/config`):
+Re-merge all clusters into `~/.kube/config` (e.g. after manually editing it):
 
 ```bash
 kanata kubeconfig
 ```
 
-To print the admin kubeconfig for a specific cluster to stdout:
+Merge one cluster's kubeconfig into `~/.kube/config` (non-destructive):
 
 ```bash
-kanata kubeconfig dev
+kanata kubeconfig <name> --merge
 ```
 
-## Logs and startup state
+Print a cluster's admin kubeconfig to stdout (pipe it or redirect to a file):
 
-See [operations.md](./operations.md) for how to view cluster logs and check service status. If the cluster fails to start, see [troubleshooting.md](./troubleshooting.md).
+```bash
+kanata kubeconfig <name>
+```
+
+## Where cluster data lives
+
+| Path | Content |
+|---|---|
+| `~/.kanata/clusters/<name>/` | All cluster state |
+| `~/.kanata/clusters/<name>/storage/etcd-data/` | etcd data (persists across restarts) |
+| `~/.kanata/clusters/<name>/storage/pv/<pvName>/` | PVC backing directories |
+| `~/.kanata/clusters/<name>/artifacts/images/` | Pulled container images |
+| `/tmp/kanata-<name>.log` | Cluster log (current session) |
+
+`kanata delete cluster` removes the entire state directory. Deleting the cluster permanently deletes all PVC data.
 
 ## Uninstall
 
-Delete all clusters before uninstalling. `brew uninstall` removes the binary but does not automatically deregister launchd services.
+Delete all clusters before uninstalling. `brew uninstall` removes the binary but does not deregister background services automatically.
 
 ```bash
 # List clusters
 kanata get clusters
 
-# Delete each cluster (example: dev)
+# Delete each cluster
 kanata delete cluster dev
 
 # Uninstall the binary
@@ -108,7 +112,4 @@ brew uninstall mazrean/tap/kanata
 
 ---
 
-## Related
-
-- [Getting Started](./getting-started.md) — from post-install startup to verifying a sample Pod
-- [Configuration](./configuration.md) — changing the kubeconfig path, ports, subnets, and more
+See [Operations](operations.md) for logs and service status. See [Troubleshooting](troubleshooting.md) if the cluster fails to start.
