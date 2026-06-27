@@ -1139,7 +1139,7 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
             {
                 initCode = failCode
                 initReason = failCode == 137 ? "OOMKilled" : (failCode == 0 ? "Completed" : "Error")
-            } else if lastInitContainerName != nil {
+            } else {
                 // Not the failed container — completed successfully (or never ran; show Completed).
                 initCode = 0
                 initReason = "Completed"
