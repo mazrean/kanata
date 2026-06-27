@@ -22,7 +22,8 @@
 # Layout per ADR-0015 §Decision-1:
 #   kanata-<version>/
 #   ├── bin/
-#   │   └── kanata
+#   │   ├── kanata
+#   │   └── kanata_ControlPlane.bundle/  (SwiftPM resource bundle)
 #   ├── kernel/
 #   │   └── vmlinux
 #   ├── nat-kernel/
@@ -88,6 +89,7 @@ check_dir() {
 }
 
 check_file "${RELEASE_DIR}/kanata"
+check_dir  "${RELEASE_DIR}/kanata_ControlPlane.bundle"
 check_file "${KERNEL_DEST}"
 check_file "${NAT_KERNEL_DEST}"
 check_dir  "${GW_IMAGE_DIR}"
@@ -128,6 +130,9 @@ cp "${RELEASE_DIR}/kanata" "${STAGE}/bin/kanata"
 
 # Ensure execute bit is set
 chmod 755 "${STAGE}/bin/kanata"
+
+# SwiftPM resource bundle (must sit next to the binary for Bundle.module to find it)
+cp -R "${RELEASE_DIR}/kanata_ControlPlane.bundle" "${STAGE}/bin/kanata_ControlPlane.bundle"
 
 # Standard kernel
 cp "${KERNEL_DEST}" "${STAGE}/kernel/vmlinux"

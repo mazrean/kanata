@@ -112,11 +112,13 @@ jobs:
       - name: Sign release
         run: make sign-release
 
-      - name: Upload signed binary
+      - name: Upload signed binary and resource bundle
         uses: actions/upload-artifact@v4
         with:
           name: swift-binary
-          path: .build/arm64-apple-macosx/release/kanata
+          path: |
+            .build/arm64-apple-macosx/release/kanata
+            .build/arm64-apple-macosx/release/kanata_ControlPlane.bundle
 
   # ---------------------------------------------------------------------------
   # Release: assemble + publish (waits for all build jobs)
