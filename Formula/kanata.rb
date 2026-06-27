@@ -12,12 +12,10 @@ class Kanata < Formula
     # Does not run on Intel
     odie "kanata requires Apple Silicon. It does not run on Intel Macs." unless Hardware::CPU.arm?
 
-    # Install binary and SwiftPM resource bundle to bin/
     bin.install "bin/kanata"
-    bin.install "bin/kanata_ControlPlane.bundle"
-    # Homebrew does not auto-link directories in bin/, but Bundle.main.bundleURL
-    # returns the symlink directory (/opt/homebrew/bin/), so we link it manually.
-    ln_s bin/"kanata_ControlPlane.bundle", HOMEBREW_PREFIX/"bin/kanata_ControlPlane.bundle"
+
+    # SwiftPM resource bundle — stored under share/, symlinked in post_install
+    (share/"kanata").install "bin/kanata_ControlPlane.bundle"
 
     # Place runtime dependencies under share/kanata/
     # Tarball layout (ADR §Decision-1): vm.entitlements is bundled as share/kanata/vm.entitlements
@@ -46,10 +44,14 @@ class Kanata < Formula
   end
 
   def post_install
-    # Create working directories under var/kanata/ (preserve any existing content)
-    # plist generation and launchd registration are handled by `kanata create cluster <name>` (ADR-0021 §D-3)
     (var/"kanata/artifacts").mkpath
     (var/"kanata/run").mkpath
+
+    # Bundle.main.bundleURL returns /opt/homebrew/bin/ (does not resolve symlinks),
+    # so the resource bundle must be visible there. post_install runs unsandboxed.
+    target = HOMEBREW_PREFIX/"bin/kanata_ControlPlane.bundle"
+    target.unlink if target.exist? || target.symlink?
+    ln_s share/"kanata/kanata_ControlPlane.bundle", target
   end
 
   # The `service do` block is intentionally omitted.
