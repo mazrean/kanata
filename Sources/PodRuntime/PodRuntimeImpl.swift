@@ -383,9 +383,11 @@ public actor PodRuntimeImpl: PodRuntime, ContainerRestarter {
                 return makeBackoffStatus(entry: updated)
             }
 
-            // restartPolicy=Never: throw so PodController marks it as Failed.
+            // restartPolicy=Never: throw initContainerFailed so PodController marks it as Failed
+            // with the correct container name and exit code (not shimLaunchFailed, which loses the exit code).
             releaseIP(ip)
-            throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "in-process boot: \(initErr)")
+            throw PodRuntimeError.initContainerFailed(
+                uid: pod.uid, containerName: initErr.containerName, exitCode: initErr.exitCode)
         } catch {
             releaseIP(ip)
             throw PodRuntimeError.shimLaunchFailed(uid: pod.uid, reason: "in-process boot: \(error)")

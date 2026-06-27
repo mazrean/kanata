@@ -1009,7 +1009,8 @@ public actor PodController {
                 ])
             try await failPod(
                 pod: pod, reason: "InitContainerFailed: \(containerName) exited \(exitCode)",
-                failedInitContainer: containerName)
+                failedInitContainer: containerName,
+                failedInitContainerExitCode: exitCode)
             return
         }
         logger.error(
@@ -1565,6 +1566,7 @@ public actor PodController {
         imagePullFailed: Bool = false,
         imagePullWaitingReason: String? = nil,
         failedInitContainer: String? = nil,
+        failedInitContainerExitCode: Int32? = nil,
         waitingMessage: String? = nil
     ) async throws {
         let uid = pod.metadata?.uid ?? ""
@@ -1604,6 +1606,9 @@ public actor PodController {
         // Build init container statuses: failed container → terminated, rest → waiting.
         let initStatuses: [ContainerRuntimeStatus]
         if let failedName = failedInitContainer {
+            // Use the actual exit code when provided; fall back to 1 (generic failure) otherwise.
+            let initExitCode = failedInitContainerExitCode ?? 1
+            let initTerminatedReason = initExitCode == 137 ? "OOMKilled" : (initExitCode == 0 ? "Completed" : "Error")
             initStatuses = initContainers.map { container in
                 if container.name == failedName {
                     return ContainerRuntimeStatus(
@@ -1612,8 +1617,8 @@ public actor PodController {
                         image: container.image ?? "",
                         imageID: "",
                         containerID: "",
-                        terminatedExitCode: 1,
-                        terminatedReason: "Error"
+                        terminatedExitCode: initExitCode,
+                        terminatedReason: initTerminatedReason
                     )
                 }
                 return makeWaitingStatus(container)

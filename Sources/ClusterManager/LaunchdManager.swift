@@ -113,6 +113,7 @@ public struct LaunchdManager: Sendable {
     public static func bootstrapNode(paths: ClusterPaths, userID: uid_t) throws {
         let domain = "gui/\(userID)"
         try launchctlBootout(domain: domain, plistPath: paths.nodePlistPath)
+        try installLaunchAgentSymlink(plistPath: paths.nodePlistPath)
         try launchctlBootstrap(domain: domain, plistPath: paths.nodePlistPath)
     }
 
@@ -124,6 +125,33 @@ public struct LaunchdManager: Sendable {
     /// - Throws: `LaunchdError` if `launchctl bootout` fails for a reason other than the plist not being registered.
     public static func bootoutNode(paths: ClusterPaths, userID: uid_t) throws {
         try launchctlBootout(domain: "gui/\(userID)", plistPath: paths.nodePlistPath)
+        removeLaunchAgentSymlink(plistPath: paths.nodePlistPath)
+    }
+
+    // MARK: - LaunchAgents symlink
+
+    /// ~/Library/LaunchAgents/ path for the plist symlink.
+    /// launchd loads plist files from this directory at login, so placing a symlink here
+    /// ensures the cluster node survives macOS reboots without manual re-bootstrap.
+    private static func launchAgentSymlinkPath(plistPath: String) -> String {
+        let filename = (plistPath as NSString).lastPathComponent
+        let launchAgentsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents").path
+        return "\(launchAgentsDir)/\(filename)"
+    }
+
+    private static func installLaunchAgentSymlink(plistPath: String) throws {
+        let fm = FileManager.default
+        let link = launchAgentSymlinkPath(plistPath: plistPath)
+        let dir = (link as NSString).deletingLastPathComponent
+        try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? fm.removeItem(atPath: link)
+        try fm.createSymbolicLink(atPath: link, withDestinationPath: plistPath)
+    }
+
+    private static func removeLaunchAgentSymlink(plistPath: String) {
+        let link = launchAgentSymlinkPath(plistPath: plistPath)
+        try? FileManager.default.removeItem(atPath: link)
     }
 
     // MARK: - Private helpers
