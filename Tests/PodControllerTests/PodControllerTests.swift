@@ -1845,3 +1845,477 @@ struct PodStatusReportingTests {
                 "Normally Running pod (cs.ready=true) must have Ready=True")
     }
 }
+
+// MARK: - QA regression: deletion / init-container / postStart / readiness
+
+@Suite("PodController: QA regression – deletion, init-container, postStart, readiness")
+struct PodControllerQATests {
+
+    // MARK: Deletion when VM is already stopped
+
+    @Test("standalone pod (VM already stopped) with deletionTimestamp → deletePod IS called")
+    func testStandalonePodVMAlreadyStoppedDeletedOnDeletionTimestamp() async throws {
+        let podClient = FakePodClient()
+        let runtime = FakePodRuntime()
+        // Pod has deletionTimestamp and no ownerReferences (standalone).
+        // Runtime has NO status → VM is already stopped.
+        let pod = makePod(uid: "vm-stopped-uid", name: "vm-stopped-pod", deletionTimestamp: Date())
+        podClient.injectPod(pod)
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: NoopRawRestClient(),
+            podRuntime: runtime
+        )
+        let t = Task { try await controller.start() }
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if podClient.deletedPodNames.contains("vm-stopped-pod") { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        t.cancel()
+        _ = try? await t.value
+
+        #expect(
+            podClient.deletedPodNames.contains("vm-stopped-pod"),
+            "deletePod must be called for a standalone pod with deletionTimestamp even when VM is already stopped"
+        )
+    }
+
+    @Test("Job pod with terminal phase (VM already stopped) → deletePod is NOT called")
+    func testJobPodVMAlreadyStoppedTerminalPhaseNotDeleted() async throws {
+        let podClient = FakePodClient()
+        let runtime = FakePodRuntime()
+
+        let ownerRef = meta.v1.OwnerReference(
+            apiVersion: "batch/v1",
+            kind: "Job",
+            name: "my-job",
+            uid: "job-uid-term"
+        )
+        let pod = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(
+                deletionTimestamp: Date(),
+                name: "job-term-pod",
+                namespace: "default",
+                ownerReferences: [ownerRef],
+                resourceVersion: "1",
+                uid: "job-term-uid"
+            ),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(image: "busybox", name: "worker")],
+                nodeName: "kanata-test",
+                restartPolicy: "Never"
+            )
+        )
+        podClient.injectPod(pod)
+        // Runtime has NO status → VM is already stopped (job completed).
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: NoopRawRestClient(),
+            podRuntime: runtime
+        )
+        let t = Task { try await controller.start() }
+        // Give the controller enough time to reconcile.
+        try await Task.sleep(for: .seconds(3))
+        t.cancel()
+        _ = try? await t.value
+
+        #expect(
+            !podClient.deletedPodNames.contains("job-term-pod"),
+            "deletePod must NOT be called for a Job-owned pod even when VM is already stopped"
+        )
+    }
+
+    // MARK: Init container failure: status propagation
+
+    @Test("initContainerFailed (exitCode=5, restartPolicy=Never) → initContainerStatus shows failure")
+    func testInitContainerFailedExitCodeNeverPolicy() async throws {
+        let uid = "init-fail-uid"
+        let podClient = FakePodClient()
+        let rawClient = FakeRawRestClient()
+        let runtime = FakePodRuntime()
+
+        runtime.startError = PodRuntimeError.initContainerFailed(
+            uid: uid, containerName: "init-container", exitCode: 5
+        )
+
+        let pod = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(
+                name: "init-fail-pod", namespace: "default", resourceVersion: "1", uid: uid
+            ),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(image: "app:latest", name: "app")],
+                initContainers: [core.v1.Container(image: "init:latest", name: "init-container")],
+                nodeName: "kanata-test",
+                restartPolicy: "Never"
+            )
+        )
+        podClient.injectPod(pod)
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: rawClient,
+            podRuntime: runtime
+        )
+
+        let t = Task { try await controller.start() }
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if rawClient.lastPodStatusPutBody != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        t.cancel()
+        _ = try? await t.value
+
+        let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let status = try #require(json["status"] as? [String: Any])
+        #expect(status["phase"] as? String == "Failed",
+                "phase must be Failed for initContainerFailed")
+
+        let initStatuses = try #require(
+            status["initContainerStatuses"] as? [[String: Any]],
+            "initContainerStatuses must be present in status PUT"
+        )
+        let initSt = try #require(initStatuses.first, "initContainerStatuses must not be empty")
+        let state = try #require(initSt["state"] as? [String: Any])
+        let terminated = try #require(
+            state["terminated"] as? [String: Any],
+            "init container state.terminated must be present (container failed)"
+        )
+        let exitCode = try #require(terminated["exitCode"] as? Int, "terminated.exitCode missing")
+        #expect(exitCode > 0, "init container exitCode must be non-zero for a failed init container")
+        let reason = try #require(terminated["reason"] as? String, "terminated.reason missing")
+        #expect(reason == "Error", "init container terminated.reason must be 'Error' for non-zero exit")
+    }
+
+    // MARK: postStart re-run: Ready=False while restart pending
+
+    @Test("postStart re-run after container restart (cs.ready=false) → status PUT shows Ready=False")
+    func testPostStartRerunFailureNotReady() async throws {
+        let uid = "poststart-rerun-uid"
+        let podClient = FakePodClient()
+        let rawClient = FakeRawRestClient()
+        let runtime = FakePodRuntime()
+
+        // Pod has a postStart lifecycle hook.
+        let handler = core.v1.LifecycleHandler(exec: core.v1.ExecAction(command: ["echo", "started"]))
+        let lifecycle = core.v1.Lifecycle(postStart: handler)
+        let pod = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(
+                name: "poststart-rerun", namespace: "default", resourceVersion: "1", uid: uid
+            ),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(
+                    image: "nginx:alpine",
+                    lifecycle: lifecycle,
+                    name: "nginx"
+                )],
+                nodeName: "kanata-test"
+            )
+        )
+        podClient.injectPod(pod)
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: rawClient,
+            podRuntime: runtime
+        )
+
+        let t = Task { try await controller.start() }
+
+        // Wait for the initial startPod + first status PUTs (at least one PUT must have occurred,
+        // which means postStartGeneration[uid] has been set).
+        let startDeadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < startDeadline {
+            if rawClient.putCount >= 2 { break }   // both startPod PUTs completed
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        // Simulate container restart: restartCount=1, cs.ready=false (between restarts).
+        let prevPutCount = rawClient.putCount
+        runtime.statuses[uid] = PodRuntimeStatus(
+            podUID: uid,
+            phase: "Running",
+            podIP: "10.100.0.2",
+            containerStatuses: [
+                ContainerRuntimeStatus(
+                    name: "nginx",
+                    ready: false,
+                    restartCount: 1,
+                    image: "nginx:alpine",
+                    imageID: "nginx:alpine@sha256:fakehash",
+                    containerID: "kanata://\(uid)/nginx",
+                    startedAt: Date(),
+                    lastExitCode: 1
+                )
+            ],
+            startTime: Date()
+        )
+        // Trigger re-reconcile via watch modified event.
+        podClient.yieldWatchEvent(.modified(pod))
+
+        // Wait for the new status PUT after re-reconcile.
+        let rerunDeadline = ContinuousClock().now + .seconds(15)
+        while ContinuousClock().now < rerunDeadline {
+            if rawClient.putCount > prevPutCount { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        t.cancel()
+        _ = try? await t.value
+
+        let body = try #require(rawClient.lastPodStatusPutBody, "no status PUT after re-reconcile")
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let status = try #require(json["status"] as? [String: Any])
+        let conditions = try #require(status["conditions"] as? [[String: Any]])
+        let readyCondition = try #require(
+            conditions.first(where: { $0["type"] as? String == "Ready" }),
+            "Ready condition not present"
+        )
+        let readyStatus = try #require(readyCondition["status"] as? String)
+        #expect(readyStatus == "False",
+                "Ready must be False when container is restarting (cs.ready=false) during postStart re-run")
+    }
+
+    // MARK: Readiness probe: initial Ready=False
+
+    @Test("readiness probe present → initial Ready=False (probe not yet evaluated)")
+    func testReadinessProbePreventsEarlyReady() async throws {
+        let uid = "readiness-uid"
+        let podClient = FakePodClient()
+        let rawClient = FakeRawRestClient()
+        let runtime = FakePodRuntime()
+
+        let port: IntOrString = 8080
+        let readinessProbe = core.v1.Probe(
+            httpGet: core.v1.HTTPGetAction(path: "/healthz", port: port)
+        )
+        let pod = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(
+                name: "readiness-pod", namespace: "default", resourceVersion: "1", uid: uid
+            ),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(
+                    image: "nginx:alpine",
+                    name: "nginx",
+                    readinessProbe: readinessProbe
+                )],
+                nodeName: "kanata-test"
+            )
+        )
+        podClient.injectPod(pod)
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: rawClient,
+            podRuntime: runtime
+        )
+
+        let t = Task { try await controller.start() }
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if rawClient.lastPodStatusPutBody != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        t.cancel()
+        _ = try? await t.value
+
+        let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let status = try #require(json["status"] as? [String: Any])
+        let conditions = try #require(status["conditions"] as? [[String: Any]])
+        let readyCondition = try #require(
+            conditions.first(where: { $0["type"] as? String == "Ready" }),
+            "Ready condition not present"
+        )
+        let readyStatus = try #require(readyCondition["status"] as? String)
+        #expect(readyStatus == "False",
+                "Pod with readiness probe must show Ready=False before probe is evaluated (Fix 3: containerReadiness initialized before first PUT)")
+    }
+
+    // MARK: CrashLoopBackOff backoff: no double start
+
+    @Test("CrashLoopBackOff backoff (phase=Pending) → startPod not called a second time")
+    func testCrashLoopBackOffBackoffNoDoubleStart() async throws {
+        let uid = "backoff-uid"
+        let podClient = FakePodClient()
+        let runtime = FakePodRuntime()
+
+        // Pre-seed runtime with Pending status (backoff or VM re-spawn in progress).
+        runtime.statuses[uid] = PodRuntimeStatus(
+            podUID: uid,
+            phase: "Pending",
+            podIP: nil
+        )
+
+        let pod = makePod(uid: uid, name: "backoff-pod")
+        podClient.injectPod(pod)
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: NoopRawRestClient(),
+            podRuntime: runtime
+        )
+
+        let t = Task { try await controller.start() }
+        // Give enough time for reconcile to run.
+        try await Task.sleep(for: .seconds(3))
+        t.cancel()
+        _ = try? await t.value
+
+        #expect(
+            !runtime.startedPods.contains(uid),
+            "startPod must NOT be called when pod is already in Pending (backoff) state"
+        )
+    }
+
+    // MARK: Init success + app crash: init exit code preserved
+
+    @Test("init container success (exitCode=0) + app crash → initContainerStatus shows exitCode=0, reason=Completed")
+    func testInitSuccessAppCrashInitExitCodeZero() async throws {
+        let uid = "init-success-uid"
+        let initCS = ContainerRuntimeStatus(
+            name: "init-container",
+            ready: false,
+            image: "init:latest",
+            imageID: "init:latest@sha256:fakehash",
+            containerID: "kanata://\(uid)/init-container",
+            startedAt: Date(timeIntervalSinceNow: -10),
+            terminatedExitCode: 0,
+            terminatedReason: "Completed"
+        )
+        let appCS = ContainerRuntimeStatus(
+            name: "app",
+            ready: false,
+            image: "app:latest",
+            imageID: "app:latest@sha256:fakehash",
+            containerID: "kanata://\(uid)/app",
+            startedAt: Date(timeIntervalSinceNow: -5),
+            terminatedExitCode: 1,
+            terminatedReason: "Error"
+        )
+        let runtimeStatus = PodRuntimeStatus(
+            podUID: uid,
+            phase: "Failed",
+            podIP: nil,
+            containerStatuses: [appCS],
+            initContainerStatuses: [initCS],
+            startTime: Date(timeIntervalSinceNow: -15)
+        )
+
+        let podClient = FakePodClient()
+        let rawClient = FakeRawRestClient()
+        let pod = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(
+                name: "init-success-pod", namespace: "default", resourceVersion: "1", uid: uid
+            ),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(image: "app:latest", name: "app")],
+                initContainers: [core.v1.Container(image: "init:latest", name: "init-container")],
+                nodeName: "kanata-test"
+            )
+        )
+        podClient.injectPod(pod)
+        let runtime = FakePodRuntime()
+        runtime.statuses[uid] = runtimeStatus
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: rawClient,
+            podRuntime: runtime
+        )
+
+        let t = Task { try await controller.start() }
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if rawClient.lastPodStatusPutBody != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        t.cancel()
+        _ = try? await t.value
+
+        let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let status = try #require(json["status"] as? [String: Any])
+
+        let initStatuses = try #require(
+            status["initContainerStatuses"] as? [[String: Any]],
+            "initContainerStatuses must be present"
+        )
+        let initSt = try #require(initStatuses.first, "initContainerStatuses is empty")
+        let state = try #require(initSt["state"] as? [String: Any])
+        let terminated = try #require(
+            state["terminated"] as? [String: Any],
+            "init container state must be terminated (completed before app crash)"
+        )
+        let exitCode = try #require(terminated["exitCode"] as? Int)
+        #expect(exitCode == 0, "init container exitCode must be 0 (init succeeded before app crash)")
+        let reason = try #require(terminated["reason"] as? String)
+        #expect(reason == "Completed", "init container reason must be Completed after successful init")
+    }
+
+    // MARK: postStart: container not ready before hooks complete
+
+    @Test("pod with postStart hook → Ready=False before hooks complete (Fix 2: postStart not-ready)")
+    func testPostStartContainerNotReadyBeforeHooksRun() async throws {
+        let uid = "poststart-notready-uid"
+        let podClient = FakePodClient()
+        let rawClient = FakeRawRestClient()
+        let runtime = FakePodRuntime()
+
+        // Pod with a postStart lifecycle hook (no execRunner in makeController).
+        let handler = core.v1.LifecycleHandler(exec: core.v1.ExecAction(command: ["echo", "started"]))
+        let lifecycle = core.v1.Lifecycle(postStart: handler)
+        let pod = core.v1.Pod(
+            metadata: meta.v1.ObjectMeta(
+                name: "poststart-notready", namespace: "default", resourceVersion: "1", uid: uid
+            ),
+            spec: core.v1.PodSpec(
+                containers: [core.v1.Container(
+                    image: "nginx:alpine",
+                    lifecycle: lifecycle,
+                    name: "nginx"
+                )],
+                nodeName: "kanata-test"
+            )
+        )
+        podClient.injectPod(pod)
+
+        let controller = makeController(
+            podClient: podClient,
+            eventClient: FakeEventClient(),
+            rawRestClient: rawClient,
+            podRuntime: runtime
+        )
+
+        let t = Task { try await controller.start() }
+        let deadline = ContinuousClock().now + .seconds(30)
+        while ContinuousClock().now < deadline {
+            if rawClient.lastPodStatusPutBody != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        t.cancel()
+        _ = try? await t.value
+
+        let body = try #require(rawClient.lastPodStatusPutBody, "status PUT was not issued")
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let status = try #require(json["status"] as? [String: Any])
+        let conditions = try #require(status["conditions"] as? [[String: Any]])
+        let readyCondition = try #require(
+            conditions.first(where: { $0["type"] as? String == "Ready" }),
+            "Ready condition not present"
+        )
+        let readyStatus = try #require(readyCondition["status"] as? String)
+        #expect(readyStatus == "False",
+                "Pod with postStart hook must show Ready=False before hooks complete (Fix 2)")
+    }
+}
