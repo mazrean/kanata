@@ -107,6 +107,15 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Cache SPM dependencies
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: ${{ runner.os }}-spm-release-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-release-
+            ${{ runner.os }}-spm-
+
       - name: Resolve version
         run: |
           KANATA_VERSION=$(git describe --tags --match 'v*' --abbrev=0)
