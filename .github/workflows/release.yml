@@ -225,20 +225,20 @@ jobs:
         run: |
           TARBALL="kanata-${KANATA_VERSION}-arm64-macos.tar.gz"
           SHA256=$(awk '{print $1}' "${TARBALL}.sha256")
+          RELEASE_URL="https://github.com/mazrean/kanata/releases/download/${KANATA_VERSION}/${TARBALL}"
 
           gh repo clone mazrean/homebrew-tap /tmp/homebrew-tap -- --depth=1
 
-          cd /tmp/homebrew-tap
-
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/mazrean/homebrew-tap.git"
-
-          RELEASE_URL="https://github.com/mazrean/kanata/releases/download/${KANATA_VERSION}/${TARBALL}"
+          # Copy formula from this repo and substitute release values
+          cp Formula/kanata.rb /tmp/homebrew-tap/Formula/kanata.rb
           sed -i '' \
             -e "s|url \".*\"|url \"${RELEASE_URL}\"|" \
             -e "s|sha256 \".*\"|sha256 \"${SHA256}\"|" \
             -e "s|version \".*\"|version \"${KANATA_VERSION#v}\"|" \
-            Formula/kanata.rb
+            /tmp/homebrew-tap/Formula/kanata.rb
 
+          cd /tmp/homebrew-tap
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/mazrean/homebrew-tap.git"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Formula/kanata.rb
