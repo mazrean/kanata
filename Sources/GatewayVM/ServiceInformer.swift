@@ -154,12 +154,16 @@ actor ServiceInformer {
             return (uid, svc)
         })
 
-        for (uid, old) in cache where newCache[uid] == nil {
+        let oldCache = cache
+        cache = newCache
+        resourceVersion = rv
+
+        for (uid, old) in oldCache where newCache[uid] == nil {
             logger.debug("ServiceInformer: deleted(relist)", metadata: ["uid": .string(uid)])
             eventContinuation.yield(.deleted(old))
         }
         for (uid, new) in newCache {
-            if let old = cache[uid] {
+            if let old = oldCache[uid] {
                 if (old.metadata?.resourceVersion ?? "") != (new.metadata?.resourceVersion ?? "") {
                     eventContinuation.yield(.modified(new))
                 }
@@ -168,8 +172,6 @@ actor ServiceInformer {
             }
         }
 
-        cache = newCache
-        resourceVersion = rv
         logger.debug("ServiceInformer: relist done",
                      metadata: ["count": .stringConvertible(cache.count), "rv": .string(rv)])
     }

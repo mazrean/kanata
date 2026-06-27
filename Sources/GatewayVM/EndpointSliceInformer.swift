@@ -123,8 +123,11 @@ actor EndpointSliceInformer {
             }
         )
 
+        let oldCache = cache
+        cache = newCache
+
         // Detect deletions.
-        for (uid, old) in cache where newCache[uid] == nil {
+        for (uid, old) in oldCache where newCache[uid] == nil {
             logger.debug("EndpointSliceInformer: deleted", metadata: ["uid": .string(uid)])
             eventContinuation.yield(.deleted(old))
         }
@@ -133,7 +136,7 @@ actor EndpointSliceInformer {
         // resourceVersion may be null or absent, so Equatable comparison over the full content is used.
         // This reliably detects endpoint count changes (0→N).
         for (uid, new) in newCache {
-            if let old = cache[uid] {
+            if let old = oldCache[uid] {
                 if old != new {
                     let epCount = new.endpoints.count
                     logger.debug("EndpointSliceInformer: modified",
@@ -147,7 +150,6 @@ actor EndpointSliceInformer {
             }
         }
 
-        cache = newCache
         logger.debug("EndpointSliceInformer: poll done",
                      metadata: ["count": .stringConvertible(cache.count)])
     }
