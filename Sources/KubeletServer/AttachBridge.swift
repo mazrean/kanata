@@ -59,7 +59,7 @@ func runAttachBridge(
         "attach bridge started",
         metadata: [
             "uid": .string(uid), "container": .string(containerName),
-            "stdout": .stringConvertible(stdout), "stderr": .stringConvertible(stderr)
+            "stdout": .stringConvertible(stdout), "stderr": .stringConvertible(stderr),
         ])
 
     // Tail CRI logs with follow=true

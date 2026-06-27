@@ -98,7 +98,7 @@ public actor MetricsServerApplier {
                         "MetricsServerApplier: apiserver not reachable, will retry",
                         metadata: [
                             "attempt": .stringConvertible(failures),
-                            "delaySeconds": .stringConvertible(Int(delay))
+                            "delaySeconds": .stringConvertible(Int(delay)),
                         ]
                     )
                     try? await Task.sleep(for: .seconds(Int(delay)))
@@ -171,7 +171,7 @@ public actor MetricsServerApplier {
                     apiGroups: [""],
                     resources: ["nodes/stats"],
                     verbs: ["get"]
-                )
+                ),
             ]
         )
         do {
@@ -343,7 +343,7 @@ public actor MetricsServerApplier {
             "--kubelet-preferred-address-types=InternalIP",
             "--kubelet-use-node-status-port",
             "--kubelet-insecure-tls",
-            "--metric-resolution=15s"
+            "--metric-resolution=15s",
         ]
         let port4443: IntOrString = 4443
         let livenessProbe = core.v1.Probe(

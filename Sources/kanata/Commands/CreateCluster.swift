@@ -247,7 +247,7 @@ struct CreateCluster: AsyncParsableCommand {
         let fm = FileManager.default
         for dir in [
             paths.stateDir, paths.runDir, paths.pkiDir, paths.staticPodsDir, paths.coreDNSConfigDir,
-            paths.storageDir, paths.etcdDataDir, "\(paths.storageDir)/pv"
+            paths.storageDir, paths.etcdDataDir, "\(paths.storageDir)/pv",
         ] {
             try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
         }
@@ -542,7 +542,7 @@ private func waitForControlPlane(
                             "waitForControlPlane: node job hasFailed",
                             metadata: [
                                 "consecutiveFailures": .string("\(consecutiveFailures)"),
-                                "lastExitCode": .string("\(lastObservedExitCode)")
+                                "lastExitCode": .string("\(lastObservedExitCode)"),
                             ]
                         )
                         if consecutiveFailures >= crashLoopThreshold {

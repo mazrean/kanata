@@ -315,7 +315,7 @@ struct ClusterDescriptorBackwardCompatTests {
                     gatewayIP: "192.168.200.5",
                     extraPortMappings: [
                         ExtraPortMapping(containerPort: 80, hostPort: 8080),
-                        ExtraPortMapping(containerPort: 443, hostPort: 8443, protocol: "TCP", listenAddress: "0.0.0.0")
+                        ExtraPortMapping(containerPort: 443, hostPort: 8443, protocol: "TCP", listenAddress: "0.0.0.0"),
                     ]
                 )
             ]

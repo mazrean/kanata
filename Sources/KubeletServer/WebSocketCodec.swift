@@ -64,7 +64,7 @@ public enum ExecStatus: Sendable {
                         "causes": [
                             ["reason": "ExitCode", "message": "\(code)"]
                         ]
-                    ] as [String: Any]
+                    ] as [String: Any],
                 ]
                 return try JSONSerialization.data(withJSONObject: obj)
             case .unauthorized:
@@ -74,7 +74,7 @@ public enum ExecStatus: Sendable {
                     "status": "Failure",
                     "message": "Unauthorized",
                     "reason": "Unauthorized",
-                    "code": 401
+                    "code": 401,
                 ]
                 return try JSONSerialization.data(withJSONObject: obj)
             case .forbidden:
@@ -84,7 +84,7 @@ public enum ExecStatus: Sendable {
                     "status": "Failure",
                     "message": "Forbidden",
                     "reason": "Forbidden",
-                    "code": 403
+                    "code": 403,
                 ]
                 return try JSONSerialization.data(withJSONObject: obj)
             }

@@ -240,7 +240,7 @@ final class SPDYFrameParser: @unchecked Sendable {
                     metadata: [
                         "error": .string("\(error)"),
                         "frameLen": .stringConvertible(totalLength),
-                        "firstBytes": .string(frameData.prefix(12).map { String(format: "%02x", $0) }.joined())
+                        "firstBytes": .string(frameData.prefix(12).map { String(format: "%02x", $0) }.joined()),
                     ])
             }
         }
@@ -718,5 +718,5 @@ let spdyHeaderDictionary = Data([
     0x68, 0x61, 0x72, 0x73, 0x65, 0x74, 0x3d, 0x69,
     0x73, 0x6f, 0x2d, 0x38, 0x38, 0x35, 0x39, 0x2d,
     0x31, 0x2c, 0x75, 0x74, 0x66, 0x2d, 0x2c, 0x2a,
-    0x2c, 0x65, 0x6e, 0x71, 0x3d, 0x30, 0x2e
+    0x2c, 0x65, 0x6e, 0x71, 0x3d, 0x30, 0x2e,
 ])

@@ -91,7 +91,7 @@ public actor TokenManager {
                     metadata: [
                         "ns": .string(namespace),
                         "sa": .string(serviceAccountName),
-                        "error": .string("\(error)")
+                        "error": .string("\(error)"),
                     ])
                 try? await Task.sleep(for: .seconds(30))
             }
@@ -151,8 +151,8 @@ public actor TokenManager {
                 "apiVersion": "v1",
                 "kind": "Pod",
                 "name": podName,
-                "uid": podUID
-            ] as [String: Any]
+                "uid": podUID,
+            ] as [String: Any],
         ]
         if !audience.isEmpty {
             spec["audiences"] = [audience]
@@ -161,7 +161,7 @@ public actor TokenManager {
         let body: [String: Any] = [
             "apiVersion": "authentication.k8s.io/v1",
             "kind": "TokenRequest",
-            "spec": spec
+            "spec": spec,
         ]
 
         let bodyData = try JSONSerialization.data(withJSONObject: body)
@@ -183,7 +183,7 @@ public actor TokenManager {
                 "ns": .string(namespace),
                 "sa": .string(serviceAccountName),
                 "audience": .string(audience.isEmpty ? "(default)" : audience),
-                "expires": .string(decoded.status.expirationTimestamp)
+                "expires": .string(decoded.status.expirationTimestamp),
             ])
         return decoded.status.token
     }

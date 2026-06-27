@@ -104,7 +104,7 @@ struct ResolverTests {
         let container = core.v1.Container(
             env: [
                 core.v1.EnvVar(name: "FOO", value: "bar"),
-                core.v1.EnvVar(name: "NUM", value: "42")
+                core.v1.EnvVar(name: "NUM", value: "42"),
             ],
             image: "alpine",
             name: "c"
@@ -259,7 +259,7 @@ struct ResolverTests {
                     valueFrom: core.v1.EnvVarSource(
                         fieldRef: core.v1.ObjectFieldSelector(fieldPath: "spec.nodeName")
                     )
-                )
+                ),
             ],
             image: "alpine",
             name: "c"
@@ -464,7 +464,7 @@ struct ResolverTests {
                         core.v1.DownwardAPIVolumeFile(
                             fieldRef: core.v1.ObjectFieldSelector(fieldPath: "metadata.namespace"),
                             path: "namespace"
-                        )
+                        ),
                     ]),
                     name: "podinfo"
                 )

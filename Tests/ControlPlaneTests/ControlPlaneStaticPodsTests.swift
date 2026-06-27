@@ -174,7 +174,7 @@ struct MaterializeTests {
 
         let expectedNames = [
             "etcd.yaml", "kube-apiserver.yaml", "kube-controller-manager.yaml",
-            "kube-scheduler.yaml", "coredns.yaml"
+            "kube-scheduler.yaml", "coredns.yaml",
         ]
         for name in expectedNames {
             let path = (dir as NSString).appendingPathComponent(name)
@@ -277,7 +277,7 @@ struct MaterializeTests {
 
         for name in [
             "etcd.yaml", "kube-apiserver.yaml", "kube-controller-manager.yaml",
-            "kube-scheduler.yaml", "coredns.yaml"
+            "kube-scheduler.yaml", "coredns.yaml",
         ] {
             let path = (dir as NSString).appendingPathComponent(name)
             let content = try String(contentsOfFile: path, encoding: .utf8)
@@ -347,7 +347,7 @@ struct ManifestValidityTests {
         ("kube-apiserver.yaml", "kube-apiserver"),
         ("kube-controller-manager.yaml", "kube-controller-manager"),
         ("kube-scheduler.yaml", "kube-scheduler"),
-        ("coredns.yaml", "coredns")
+        ("coredns.yaml", "coredns"),
     ]
 
     @Test("etcd.yaml is parsed into core.v1.Pod by StaticPodManifestParser.parse")

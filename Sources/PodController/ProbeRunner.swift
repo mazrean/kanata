@@ -251,7 +251,7 @@ actor ProbeRunner {
                     "probe success",
                     metadata: [
                         "pod": .string(podUID), "container": .string(containerName),
-                        "type": .string("\(type)"), "successCount": .stringConvertible(state.successCount)
+                        "type": .string("\(type)"), "successCount": .stringConvertible(state.successCount),
                     ])
 
                 if state.successCount >= config.successThreshold {
@@ -268,7 +268,7 @@ actor ProbeRunner {
                     "probe failure",
                     metadata: [
                         "pod": .string(podUID), "container": .string(containerName),
-                        "type": .string("\(type)"), "failureCount": .stringConvertible(state.failureCount)
+                        "type": .string("\(type)"), "failureCount": .stringConvertible(state.failureCount),
                     ])
 
                 if state.failureCount >= config.failureThreshold {
@@ -318,7 +318,7 @@ actor ProbeRunner {
                 "probe: startup failed (failureThreshold reached), triggering restart",
                 metadata: [
                     "pod": .string(podUID), "container": .string(containerName),
-                    "failureThreshold": .stringConvertible(config.failureThreshold)
+                    "failureThreshold": .stringConvertible(config.failureThreshold),
                 ])
             // M4: Emit Unhealthy event for startup probe failure
             await eventCallback(
@@ -335,7 +335,7 @@ actor ProbeRunner {
                 "probe: liveness failed (failureThreshold reached), triggering restart",
                 metadata: [
                     "pod": .string(podUID), "container": .string(containerName),
-                    "failureThreshold": .stringConvertible(config.failureThreshold)
+                    "failureThreshold": .stringConvertible(config.failureThreshold),
                 ])
             // M4: Emit Unhealthy event for liveness probe failure
             await eventCallback(
@@ -352,7 +352,7 @@ actor ProbeRunner {
                 "probe: readiness not ready",
                 metadata: [
                     "pod": .string(podUID), "container": .string(containerName),
-                    "failureThreshold": .stringConvertible(config.failureThreshold)
+                    "failureThreshold": .stringConvertible(config.failureThreshold),
                 ])
             // M4: Emit Unhealthy event for readiness probe failure
             await eventCallback(
@@ -410,7 +410,7 @@ actor ProbeRunner {
                 "probe exec: startExec error",
                 metadata: [
                     "pod": .string(podUID), "container": .string(containerName),
-                    "error": .string("\(error)")
+                    "error": .string("\(error)"),
                 ])
             return false
         }
@@ -540,17 +540,20 @@ actor PodProbeController {
             var readinessDef: (ProbeSpec, ProbeConfig)?
 
             if let probe = container.startupProbe,
-                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
+                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger)
+            {
                 startupDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }
             if let probe = container.livenessProbe,
-                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
+                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger)
+            {
                 livenessDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }
             if let probe = container.readinessProbe,
-                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger) {
+                let spec = ProbeSpec.from(probe, podIP: podIP, containerPorts: containerPorts, logger: logger)
+            {
                 readinessDef = (spec, ProbeConfig.from(probe))
                 hasAnyProbe = true
             }

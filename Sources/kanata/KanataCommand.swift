@@ -51,7 +51,7 @@ struct Kanata: AsyncParsableCommand {
             Delete.self,
             Get.self,
             Kubeconfig.self,
-            RunNode.self
+            RunNode.self,
         ]
     )
 }
@@ -413,7 +413,7 @@ struct RunNode: AsyncParsableCommand {
                 "kanata: vmnet read-back subnet does not match assigned subnet — aborting because PKI certificate IPs would be mismatched",
                 metadata: [
                     "assigned": .string(podSubnet),
-                    "actual": .string(actualSubnet)
+                    "actual": .string(actualSubnet),
                 ]
             )
             // The vmnet network was created (actualSubnet is non-nil), so it must be released (CFRelease).
@@ -808,7 +808,7 @@ struct RunNode: AsyncParsableCommand {
                     "node": .string(nodeDesc.name),
                     "role": .string(nodeDesc.role.rawValue),
                     "kubeletPort": .string("\(nodeDesc.kubeletPort)"),
-                    "gatewayIP": .string(nodeDesc.gatewayIP)
+                    "gatewayIP": .string(nodeDesc.gatewayIP),
                 ])
         }
 
@@ -839,7 +839,7 @@ struct RunNode: AsyncParsableCommand {
                         "kanata: gateway VM boot failed — ClusterIP routing unavailable",
                         metadata: [
                             "node": .string(capturedNodeTag),
-                            "error": .string("\(error)")
+                            "error": .string("\(error)"),
                         ]
                     )
                 }
@@ -894,7 +894,7 @@ struct RunNode: AsyncParsableCommand {
             metadata: [
                 "subnet": .string(desc.subnet),
                 "vipStart": .stringConvertible(desc.loadBalancerVIPStart),
-                "vipEnd": .stringConvertible(desc.loadBalancerVIPEnd)
+                "vipEnd": .stringConvertible(desc.loadBalancerVIPEnd),
             ])
 
         // HostPortProxy: aggregate extraPortMappings from all nodes; skip startup if empty.
@@ -975,7 +975,7 @@ struct RunNode: AsyncParsableCommand {
                         metadata: [
                             "attempt": .stringConvertible(attempt),
                             "delaySeconds": .stringConvertible(delaySec),
-                            "error": .string("\(error)")
+                            "error": .string("\(error)"),
                         ]
                     )
                     try? await Task.sleep(for: .seconds(delaySec))

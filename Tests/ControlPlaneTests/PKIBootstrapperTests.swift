@@ -51,7 +51,7 @@ struct PKIBootstrapperFileTests {
         "apiserver-etcd-client.crt", "apiserver-etcd-client.key",
         "controller-manager.crt", "controller-manager.key",
         "scheduler.crt", "scheduler.key",
-        "admin.crt", "admin.key"
+        "admin.crt", "admin.key",
     ]
 
     @Test("ensurePKI: all required files are generated")

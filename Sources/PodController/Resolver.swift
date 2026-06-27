@@ -549,7 +549,8 @@ public struct Resolver: Sendable {
                 if let value = data[item.key] {
                     try value.write(toFile: dataDest, atomically: true, encoding: .utf8)
                 } else if let b64 = binaryData[item.key],
-                    let decoded = Data(base64Encoded: b64) {
+                    let decoded = Data(base64Encoded: b64)
+                {
                     try decoded.write(to: URL(fileURLWithPath: dataDest), options: .atomic)
                 }
                 try setFilePermissions(path: dataDest, mode: item.mode ?? 0o644, readOnly: true)
@@ -798,7 +799,8 @@ public struct Resolver: Sendable {
                     let cm = try await fetchConfigMap(cmName)
                     try materializeConfigMap(cm, to: volDir, items: cmVol.items)
                 } catch ResolveError.configMapNotFound where cmVol.optional == true {
-                    logger.debug("Resolver: optional ConfigMap volume not found, using empty dir",
+                    logger.debug(
+                        "Resolver: optional ConfigMap volume not found, using empty dir",
                         metadata: ["name": .string(cmName)])
                 }
                 resolvedVolumes[vol.name] = ResolvedVolumeSource(name: vol.name, hostPath: volDir, readOnly: true)
@@ -808,22 +810,26 @@ public struct Resolver: Sendable {
                     let secret = try await fetchSecret(secretName)
                     try materializeSecret(secret, to: volDir, items: secretVol.items)
                 } catch ResolveError.secretNotFound where secretVol.optional == true {
-                    logger.debug("Resolver: optional Secret volume not found, using empty dir",
+                    logger.debug(
+                        "Resolver: optional Secret volume not found, using empty dir",
                         metadata: ["name": .string(secretName)])
                 }
                 resolvedVolumes[vol.name] = ResolvedVolumeSource(name: vol.name, hostPath: volDir, readOnly: true)
             } else if let daVol = vol.downwardAPI {
-                try materializeDownwardAPI(daVol, to: volDir, pod: pod, podIP: podIP,
+                try materializeDownwardAPI(
+                    daVol, to: volDir, pod: pod, podIP: podIP,
                     nodeName: nodeName, resolveFieldRef: resolveFieldRef)
                 resolvedVolumes[vol.name] = ResolvedVolumeSource(name: vol.name, hostPath: volDir, readOnly: true)
             } else if let projVol = vol.projected {
-                try await materializeProjected(projVol, to: volDir, pod: pod, podIP: podIP,
+                try await materializeProjected(
+                    projVol, to: volDir, pod: pod, podIP: podIP,
                     saTokens: saTokens, fetchConfigMap: fetchConfigMap, fetchSecret: fetchSecret,
                     resolveFieldRef: resolveFieldRef)
                 resolvedVolumes[vol.name] = ResolvedVolumeSource(name: vol.name, hostPath: volDir, readOnly: true)
             } else if let pvcVol = vol.persistentVolumeClaim {
                 if let resolved = try await resolvePVCVolumeSource(
-                    pvcVol: pvcVol, volName: vol.name, namespace: namespace) {
+                    pvcVol: pvcVol, volName: vol.name, namespace: namespace)
+                {
                     resolvedVolumes[vol.name] = resolved
                 }
             } else if let hpVol = vol.hostPath {
@@ -832,7 +838,8 @@ public struct Resolver: Sendable {
                 if isStaticPod {
                     let hp = hpVol.path
                     resolvedVolumes[vol.name] = ResolvedVolumeSource(name: vol.name, hostPath: hp, readOnly: false)
-                    logger.debug("Resolver: hostPath pass-through for static pod",
+                    logger.debug(
+                        "Resolver: hostPath pass-through for static pod",
                         metadata: ["volume": .string(vol.name), "path": .string(hp)])
                 }
             }
@@ -874,9 +881,12 @@ public struct Resolver: Sendable {
             throw ResolveError.pvNotHostPath(pvName: pvName)
         }
         let readOnly = pvcVol.readOnly == true
-        logger.debug("Resolver: PVC resolved to PV hostPath",
-            metadata: ["volume": .string(volName), "pvc": .string(claimName),
-                       "pv": .string(pvName), "path": .string(hp)])
+        logger.debug(
+            "Resolver: PVC resolved to PV hostPath",
+            metadata: [
+                "volume": .string(volName), "pvc": .string(claimName),
+                "pv": .string(pvName), "path": .string(hp),
+            ])
         return ResolvedVolumeSource(name: volName, hostPath: hp, readOnly: readOnly)
     }
 
@@ -892,13 +902,15 @@ public struct Resolver: Sendable {
             if let cpuStr = container.resources?.requests?["cpu"]?.description {
                 cpus = max(cpus, parseCPU(cpuStr))
             }
-            let memStr = container.resources?.limits?["memory"]?.description
+            let memStr =
+                container.resources?.limits?["memory"]?.description
                 ?? container.resources?.requests?["memory"]?.description
             if let memStr {
                 containerMemoryBytes = max(containerMemoryBytes, parseMemory(memStr))
             }
         }
-        let memoryBytes: Int64 = containerMemoryBytes > 0
+        let memoryBytes: Int64 =
+            containerMemoryBytes > 0
             ? max(memoryFloorBytes, containerMemoryBytes + memoryOverheadBytes)
             : memoryFloorBytes
         return (cpus: cpus, memoryBytes: memoryBytes)
@@ -947,7 +959,7 @@ public struct Resolver: Sendable {
     private func parseMemory(_ memString: String) -> Int64 {
         let suffixes: [(String, Int64)] = [
             ("Ki", 1024), ("Mi", 1024 * 1024), ("Gi", 1024 * 1024 * 1024),
-            ("K", 1000), ("M", 1000 * 1000), ("G", 1000 * 1000 * 1000)
+            ("K", 1000), ("M", 1000 * 1000), ("G", 1000 * 1000 * 1000),
         ]
         for (suffix, mult) in suffixes {
             if memString.hasSuffix(suffix), let rawValue = Int64(memString.dropLast(suffix.count)) {

@@ -111,7 +111,7 @@ struct ArtifactPathsTests {
         // not present in cwd (/base); only present under the brew layout
         fm.readableFiles = [
             "/opt/kanata/share/kanata/kernel/vmlinux",
-            "/opt/kanata/share/kanata/nat-kernel/vmlinux"
+            "/opt/kanata/share/kanata/nat-kernel/vmlinux",
         ]
         fm.directories = ["/base/artifacts"]
 
@@ -135,7 +135,7 @@ struct ArtifactPathsTests {
             "/base/.artifacts/kernel/vmlinux",
             "/base/.artifacts/nat-kernel/vmlinux",
             "/opt/kanata/share/kanata/kernel/vmlinux",
-            "/opt/kanata/share/kanata/nat-kernel/vmlinux"
+            "/opt/kanata/share/kanata/nat-kernel/vmlinux",
         ]
         fm.directories = ["/base/artifacts"]
 

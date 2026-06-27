@@ -215,28 +215,30 @@ private enum PodFixtures {
 
     /// JSON for a single pod that is Running+Ready.
     static func readyPodJSON(name: String) -> Data {
-        Data("""
-        {
-            "metadata": {"name": "\(name)", "namespace": "kube-system"},
-            "status": {
-                "phase": "Running",
-                "conditions": [{"type": "Ready", "status": "True"}],
-                "containerStatuses": [{"ready": true}]
+        Data(
+            """
+            {
+                "metadata": {"name": "\(name)", "namespace": "kube-system"},
+                "status": {
+                    "phase": "Running",
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "containerStatuses": [{"ready": true}]
+                }
             }
-        }
-        """.utf8)
+            """.utf8)
     }
 
     /// JSON for a single pod that is Pending.
     static func pendingPodJSON(name: String) -> Data {
-        Data("""
-        {
-            "metadata": {"name": "\(name)", "namespace": "kube-system"},
-            "status": {
-                "phase": "Pending"
+        Data(
+            """
+            {
+                "metadata": {"name": "\(name)", "namespace": "kube-system"},
+                "status": {
+                    "phase": "Pending"
+                }
             }
-        }
-        """.utf8)
+            """.utf8)
     }
 
     /// Generates a podResponders table where per-pod GET returns Ready for all components.
@@ -284,7 +286,7 @@ struct ControlPlaneReadinessTests {
             healthResponses: [
                 .error("connection refused"),  // /readyz attempt 1
                 .http(statusCode: 503, body: nil),  // /readyz attempt 2
-                .http(statusCode: 200, body: nil)  // /readyz attempt 3 → Phase A complete
+                .http(statusCode: 200, body: nil),  // /readyz attempt 3 → Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -369,7 +371,7 @@ struct ControlPlaneReadinessTests {
         let apiName = "kube-apiserver-\(nodeName)"
         podResponders[apiName] = [
             .http(statusCode: 200, body: PodFixtures.pendingPodJSON(name: apiName)),
-            .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: apiName))
+            .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: apiName)),
         ]
 
         // remaining components: Pending on attempts 1 and 2 → Ready from attempt 3
@@ -378,7 +380,7 @@ struct ControlPlaneReadinessTests {
             podResponders[name] = [
                 .http(statusCode: 200, body: PodFixtures.pendingPodJSON(name: name)),
                 .http(statusCode: 200, body: PodFixtures.pendingPodJSON(name: name)),
-                .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: name))
+                .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: name)),
             ]
         }
 
@@ -497,7 +499,7 @@ struct ControlPlaneReadinessTests {
         let client = PathRoutedHealthClient(
             healthResponses: [
                 .error("not yet"),  // /readyz attempt 1 → unreachable
-                .http(statusCode: 200, body: nil)  // /readyz attempt 2 → Phase A complete
+                .http(statusCode: 200, body: nil),  // /readyz attempt 2 → Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -560,7 +562,7 @@ struct ControlPlaneReadinessTests {
                 .error("refused"),
                 .http(statusCode: 503, body: nil),
                 .error("refused again"),
-                .http(statusCode: 200, body: nil)  // Phase A complete
+                .http(statusCode: 200, body: nil),  // Phase A complete
             ],
             podResponders: PodFixtures.allReadyResponders(nodeName: nodeName)
         )
@@ -637,7 +639,7 @@ struct ControlPlaneReadinessTests {
             let name = "\(component.staticPodName)-\(nodeName)"
             podResponders[name] = [
                 .error("transient error"),
-                .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: name))
+                .http(statusCode: 200, body: PodFixtures.readyPodJSON(name: name)),
             ]
         }
 
@@ -700,7 +702,7 @@ struct ControlPlaneReadinessTests {
             serviceAccountResponses: [
                 .http(statusCode: 404, body: nil),  // attempt 1: not yet created
                 .http(statusCode: 404, body: nil),  // attempt 2: not yet created
-                .http(statusCode: 200, body: nil)  // attempt 3: created
+                .http(statusCode: 200, body: nil),  // attempt 3: created
             ]
         )
 

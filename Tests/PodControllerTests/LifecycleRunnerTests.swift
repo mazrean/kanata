@@ -361,7 +361,7 @@ struct LifecycleRunnerTests {
         let pod = makePod(containers: [
             containerWithPostStartExec(name: "app", command: ["app-init"]),
             containerWithPostStartExec(name: "sidecar", command: ["sidecar-init"]),
-            containerWithPostStartExec(name: "proxy", command: ["proxy-init"])
+            containerWithPostStartExec(name: "proxy", command: ["proxy-init"]),
         ])
         let result = await runner.runPostStart(pod: pod, podUID: "uid10", podIP: "10.1.0.1")
 
@@ -379,7 +379,7 @@ struct LifecycleRunnerTests {
 
         let pod = makePod(containers: [
             containerWithPostStartExec(name: "first", command: ["fail"]),
-            containerWithPostStartExec(name: "second", command: ["also-fail"])
+            containerWithPostStartExec(name: "second", command: ["also-fail"]),
         ])
         let result = await runner.runPostStart(pod: pod, podUID: "uid11", podIP: "10.1.0.2")
 
@@ -399,7 +399,7 @@ struct LifecycleRunnerTests {
 
         let pod = makePod(containers: [
             core.v1.Container(image: "nginx:alpine", name: "nginx"),
-            core.v1.Container(image: "busybox", name: "sidecar")
+            core.v1.Container(image: "busybox", name: "sidecar"),
         ])
         let result = await runner.runPostStart(pod: pod, podUID: "uid12", podIP: "10.2.0.1")
 

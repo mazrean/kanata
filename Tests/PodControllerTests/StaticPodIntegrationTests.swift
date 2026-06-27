@@ -89,7 +89,7 @@ private func makeStaticPod(
         metadata: meta.v1.ObjectMeta(
             annotations: [
                 "kanata.io/static-pod": "true",
-                "kanata.io/static-pod-ip": "192.168.200.2"
+                "kanata.io/static-pod-ip": "192.168.200.2",
             ],
             name: name,
             namespace: namespace,
@@ -335,7 +335,7 @@ struct StaticPodIntegrationTests {
             metadata: meta.v1.ObjectMeta(
                 annotations: [
                     "kanata.io/static-pod": "true",
-                    "kubernetes.io/config.mirror": "some-uid"
+                    "kubernetes.io/config.mirror": "some-uid",
                 ],
                 name: "etcd-kanata-test",  // already the mirror name
                 namespace: "kube-system",
@@ -385,7 +385,7 @@ struct StaticPodIntegrationTests {
                 annotations: [
                     "kanata.io/static-pod": "true",
                     "kanata.io/static-pod-ip": "192.168.200.2",
-                    "kubernetes.io/config.mirror": "etcd-stable-uid"
+                    "kubernetes.io/config.mirror": "etcd-stable-uid",
                 ],
                 name: "etcd-kanata-test",
                 namespace: "kube-system",

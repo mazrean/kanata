@@ -145,7 +145,7 @@ public actor ProxyReconciler {
                 "ProxyReconciler: nft ruleset applied to all gateways",
                 metadata: [
                     "gateways": .stringConvertible(gatewayControls.count),
-                    "rules": .stringConvertible(ruleCount)
+                    "rules": .stringConvertible(ruleCount),
                 ])
         }
     }
@@ -241,7 +241,7 @@ public actor ProxyReconciler {
                         "ProxyReconciler: skipping port with unsupported protocol",
                         metadata: [
                             "proto": .string(protoStr),
-                            "port": .stringConvertible(svcPort.port)
+                            "port": .stringConvertible(svcPort.port),
                         ])
                     continue
                 }
@@ -273,7 +273,8 @@ public actor ProxyReconciler {
                 //    daddr is not pinned to a specific gateway IP to preserve the all-gateways-same-ruleset invariant.
                 //    The nodePort range (30000-32767) never conflicts with clusterIP ports.
                 if svcType == "NodePort" || svcType == "LoadBalancer",
-                    let nodePort = svcPort.nodePort, nodePort > 0 {
+                    let nodePort = svcPort.nodePort, nodePort > 0
+                {
                     let nodePortRules = buildNodePortDNATRule(
                         proto: protoStr,
                         nodePort: nodePort,
@@ -340,7 +341,7 @@ public actor ProxyReconciler {
             metadata: [
                 "svcPortName": .string(svcPortName ?? "(nil)"),
                 "svcTargetPort": .string(svcTargetPort.map { "\($0)" } ?? "(nil)"),
-                "proto": .string(proto)
+                "proto": .string(proto),
             ])
         return nil
     }

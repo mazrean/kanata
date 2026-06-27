@@ -77,7 +77,7 @@ public struct KubeletRequestContext: RequestContext, WebSocketRequestContext {
             "KubeletRequestContext: peerCertLookup",
             metadata: [
                 "remoteAddr": .string(remoteAddr),
-                "storeState": .string(storeState)
+                "storeState": .string(storeState),
             ]
         )
         self.peerCertificate = result ?? nil

@@ -85,7 +85,7 @@ func runPortForwardBridge(
                 "portforward: sending SYN_REPLY",
                 metadata: [
                     "streamID": .stringConvertible(streamID),
-                    "compressedHeaderBytes": .stringConvertible(compressed.count)
+                    "compressedHeaderBytes": .stringConvertible(compressed.count),
                 ])
             let frame = SPDYFrameSerializer.synReply(streamID: streamID, compressedHeaders: compressed)
             do {
@@ -94,14 +94,14 @@ func runPortForwardBridge(
                     "portforward: SYN_REPLY sent ok",
                     metadata: [
                         "streamID": .stringConvertible(streamID),
-                        "totalFrameBytes": .stringConvertible(frame.count)
+                        "totalFrameBytes": .stringConvertible(frame.count),
                     ])
             } catch {
                 logger.warning(
                     "portforward: SYN_REPLY write error",
                     metadata: [
                         "streamID": .stringConvertible(streamID),
-                        "error": .string("\(error)")
+                        "error": .string("\(error)"),
                     ])
             }
         } catch {
@@ -109,7 +109,7 @@ func runPortForwardBridge(
                 "portforward: SYN_REPLY encode error",
                 metadata: [
                     "streamID": .stringConvertible(streamID),
-                    "error": .string("\(error)")
+                    "error": .string("\(error)"),
                 ])
         }
     }
@@ -138,7 +138,7 @@ func runPortForwardBridge(
                     "streamID": .stringConvertible(streamID),
                     "type": .string(streamType),
                     "port": .stringConvertible(port),
-                    "requestID": .string(requestID)
+                    "requestID": .string(requestID),
                 ])
 
             let stream = PortForwardStream(streamID: streamID, port: port, streamType: streamType)
@@ -216,7 +216,7 @@ func runPortForwardBridge(
                 "portforward: inbound msg",
                 metadata: [
                     "opcode": .string("\(msg.opcode)"),
-                    "bytes": .stringConvertible(msg.data.readableBytes)
+                    "bytes": .stringConvertible(msg.data.readableBytes),
                 ])
             guard msg.opcode == .binary else { continue }
             let raw = Data(buffer: msg.data)
@@ -284,7 +284,7 @@ func runPortForwardBridgeViaExec(
                 "portforward: sending SYN_REPLY",
                 metadata: [
                     "streamID": .stringConvertible(streamID),
-                    "compressedHeaderBytes": .stringConvertible(compressed.count)
+                    "compressedHeaderBytes": .stringConvertible(compressed.count),
                 ])
             let frame = SPDYFrameSerializer.synReply(streamID: streamID, compressedHeaders: compressed)
             do {
@@ -293,14 +293,14 @@ func runPortForwardBridgeViaExec(
                     "portforward: SYN_REPLY sent ok",
                     metadata: [
                         "streamID": .stringConvertible(streamID),
-                        "totalFrameBytes": .stringConvertible(frame.count)
+                        "totalFrameBytes": .stringConvertible(frame.count),
                     ])
             } catch {
                 logger.warning(
                     "portforward: SYN_REPLY write error",
                     metadata: [
                         "streamID": .stringConvertible(streamID),
-                        "error": .string("\(error)")
+                        "error": .string("\(error)"),
                     ])
             }
         } catch {
@@ -308,7 +308,7 @@ func runPortForwardBridgeViaExec(
                 "portforward: SYN_REPLY encode error",
                 metadata: [
                     "streamID": .stringConvertible(streamID),
-                    "error": .string("\(error)")
+                    "error": .string("\(error)"),
                 ])
         }
     }
@@ -340,7 +340,7 @@ func runPortForwardBridgeViaExec(
             "portforward: SYN_STREAM received",
             metadata: [
                 "streamID": .stringConvertible(streamID), "type": .string(streamType),
-                "port": .stringConvertible(port), "requestID": .string(requestID)
+                "port": .stringConvertible(port), "requestID": .string(requestID),
             ])
 
         let stream = PortForwardStream(streamID: streamID, port: port, streamType: streamType)
@@ -449,7 +449,7 @@ func runPortForwardBridgeViaExec(
                 "portforward: inbound msg",
                 metadata: [
                     "opcode": .string("\(msg.opcode)"),
-                    "bytes": .stringConvertible(msg.data.readableBytes)
+                    "bytes": .stringConvertible(msg.data.readableBytes),
                 ])
             guard msg.opcode == .binary else { continue }
             let raw = Data(buffer: msg.data)

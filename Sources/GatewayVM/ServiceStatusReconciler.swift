@@ -202,7 +202,7 @@ public actor ServiceStatusReconciler {
                 metadata: [
                     "namespace": .string(svc.metadata?.namespace ?? ""),
                     "name": .string(svc.metadata?.name ?? ""),
-                    "vip": .string(existing)
+                    "vip": .string(existing),
                 ])
             return
         }
@@ -222,7 +222,7 @@ public actor ServiceStatusReconciler {
                     "ServiceStatusReconciler: VIP released due to type change",
                     metadata: [
                         "uid": .string(uid),
-                        "vip": .string(vip)
+                        "vip": .string(vip),
                     ])
                 // After VIP release: notify gateway of the change.
                 await notifyVIPsChanged()
@@ -240,7 +240,7 @@ public actor ServiceStatusReconciler {
                 metadata: [
                     "namespace": .string(svc.metadata?.namespace ?? ""),
                     "name": .string(svc.metadata?.name ?? ""),
-                    "vip": .string(vip)
+                    "vip": .string(vip),
                 ])
             await patchStatus(svc: svc, vip: vip)
             // The VIP set is unchanged, but notify idempotently to guarantee gateway convergence (M3).
@@ -267,7 +267,7 @@ public actor ServiceStatusReconciler {
                     "namespace": .string(svc.metadata?.namespace ?? ""),
                     "name": .string(svc.metadata?.name ?? ""),
                     "uid": .string(uid),
-                    "vip": .string(vip)
+                    "vip": .string(vip),
                 ])
             // After VIP release: notify gateway of the VIP set change.
             // Replaced unstructured Task with a direct await inside structured concurrency.
@@ -294,7 +294,7 @@ public actor ServiceStatusReconciler {
             metadata: [
                 "namespace": .string(ns),
                 "name": .string(name),
-                "vip": .string(vip)
+                "vip": .string(vip),
             ])
 
         uidToVIP[uid] = vip
@@ -330,7 +330,7 @@ public actor ServiceStatusReconciler {
                         metadata: [
                             "namespace": .string(ns),
                             "name": .string(name),
-                            "attempt": .stringConvertible(attempt)
+                            "attempt": .stringConvertible(attempt),
                         ])
                     // Do not retry (the Service may have been deleted).
                     // Release the allocated VIP and notify the gateway of the VIP set change.
@@ -348,7 +348,7 @@ public actor ServiceStatusReconciler {
                         "loadBalancer": [
                             "ingress": [["ip": vip]]
                         ]
-                    ]
+                    ],
                 ]
                 let patchData = try JSONSerialization.data(withJSONObject: patchBody)
 
@@ -365,7 +365,7 @@ public actor ServiceStatusReconciler {
                         metadata: [
                             "namespace": .string(ns),
                             "name": .string(name),
-                            "attempt": .stringConvertible(attempt)
+                            "attempt": .stringConvertible(attempt),
                         ])
                     if attempt < Self.maxRetries { continue }
                     logger.error(
@@ -386,7 +386,7 @@ public actor ServiceStatusReconciler {
                             "namespace": .string(ns),
                             "name": .string(name),
                             "statusCode": .stringConvertible(patchResp.statusCode),
-                            "body": .string(bodyStr)
+                            "body": .string(bodyStr),
                         ])
                     return
                 }
@@ -397,7 +397,7 @@ public actor ServiceStatusReconciler {
                         "namespace": .string(ns),
                         "name": .string(name),
                         "vip": .string(vip),
-                        "attempt": .stringConvertible(attempt)
+                        "attempt": .stringConvertible(attempt),
                     ])
                 return
 
@@ -408,7 +408,7 @@ public actor ServiceStatusReconciler {
                         "namespace": .string(ns),
                         "name": .string(name),
                         "attempt": .stringConvertible(attempt),
-                        "error": .string("\(error)")
+                        "error": .string("\(error)"),
                     ])
                 return
             }

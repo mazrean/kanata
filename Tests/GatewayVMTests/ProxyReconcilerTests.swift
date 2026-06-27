@@ -237,7 +237,7 @@ struct ProxyReconcilerTests {
         // Only 1 of 2 endpoints is ready
         let endpoints = [
             RawEndpoint(addresses: ["10.0.0.2"], conditions: RawEndpointConditions(ready: true)),
-            RawEndpoint(addresses: ["10.0.0.3"], conditions: RawEndpointConditions(ready: false))
+            RawEndpoint(addresses: ["10.0.0.3"], conditions: RawEndpointConditions(ready: false)),
         ]
         let slice = RawEndpointSlice(
             metadata: RawEndpointSliceMeta(
@@ -374,7 +374,7 @@ struct ProxyReconcilerTests {
             clusterIP: "10.96.1.7",
             ports: [
                 ServicePortSpec(name: "http", port: 80, targetPort: 8080, proto: "TCP", nodePort: nil),
-                ServicePortSpec(name: "metrics", port: 9090, targetPort: 9090, proto: "TCP", nodePort: nil)
+                ServicePortSpec(name: "metrics", port: 9090, targetPort: 9090, proto: "TCP", nodePort: nil),
             ]
         )
         let slice = makeEndpointSlice(
@@ -384,7 +384,7 @@ struct ProxyReconcilerTests {
             addresses: [["10.0.0.2"]],
             ports: [
                 (name: "http", port: 8080, proto: "TCP"),
-                (name: "metrics", port: 9090, proto: "TCP")
+                (name: "metrics", port: 9090, proto: "TCP"),
             ]
         )
 
@@ -696,7 +696,7 @@ struct ProxyReconcilerTests {
             clusterIP: "10.96.0.10",
             ports: [
                 ServicePortSpec(name: "dns", port: 53, targetPort: 53, proto: "UDP", nodePort: nil),
-                ServicePortSpec(name: "dns-tcp", port: 53, targetPort: 53, proto: "TCP", nodePort: nil)
+                ServicePortSpec(name: "dns-tcp", port: 53, targetPort: 53, proto: "TCP", nodePort: nil),
             ]
         )
         // kind-side CoreDNS EndpointSlice (not reachable via vmnet; verify it is not used)
@@ -775,7 +775,7 @@ struct ProxyReconcilerTests {
             ports: [
                 ServicePortSpec(name: "dns", port: 53, targetPort: 53, proto: "UDP", nodePort: nil),
                 ServicePortSpec(name: "dns-tcp", port: 53, targetPort: 53, proto: "TCP", nodePort: nil),
-                ServicePortSpec(name: "metrics", port: 9153, targetPort: 9153, proto: "TCP", nodePort: nil)
+                ServicePortSpec(name: "metrics", port: 9153, targetPort: 9153, proto: "TCP", nodePort: nil),
             ]
         )
 
@@ -799,7 +799,8 @@ struct ProxyReconcilerTests {
 
     @Test("RawEndpointSlice: can decode JSON with endpoints=null (treated as empty array)")
     func testDecodeEndpointsNull() throws {
-        let json = Data("""
+        let json = Data(
+            """
             {
                 "metadata": {"namespace": "default", "uid": "uid-1"},
                 "addressType": "IPv4",
@@ -813,7 +814,8 @@ struct ProxyReconcilerTests {
 
     @Test("RawEndpointSlice: can decode JSON with endpoints field omitted (treated as empty array)")
     func testDecodeEndpointsMissing() throws {
-        let json = Data("""
+        let json = Data(
+            """
             {
                 "metadata": {"namespace": "default", "uid": "uid-2"},
                 "addressType": "IPv4"
@@ -825,7 +827,8 @@ struct ProxyReconcilerTests {
 
     @Test("RawEndpointSlice: can decode a list containing an endpoint with addresses=null")
     func testDecodeAddressesNull() throws {
-        let json = Data("""
+        let json = Data(
+            """
             {
                 "metadata": {"namespace": "default", "uid": "uid-3"},
                 "addressType": "IPv4",
@@ -883,7 +886,7 @@ struct ProxyReconcilerTests {
             services: ["svc-uid-null": svc],
             endpointSlices: [
                 "slice-uid-empty": emptySlice,
-                "slice-uid-normal": normalSlice
+                "slice-uid-normal": normalSlice,
             ]
         )
 

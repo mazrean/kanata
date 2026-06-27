@@ -281,7 +281,7 @@ struct NodeControllerTests {
             ("DiskPressure", "False"),
             ("PIDPressure", "False"),
             ("NetworkUnavailable", "False"),
-            ("Ready", "True")
+            ("Ready", "True"),
         ]
 
         for req in required {
@@ -358,7 +358,7 @@ struct NodeControllerTests {
         node.spec = core.v1.NodeSpec(
             taints: [
                 core.v1.Taint(effect: "NoSchedule", key: "virtual-kubelet.io/provider", value: "kanata"),
-                core.v1.Taint(effect: "NoExecute", key: "node.kubernetes.io/not-ready")
+                core.v1.Taint(effect: "NoExecute", key: "node.kubernetes.io/not-ready"),
             ]
         )
         _ = try await nodeClient.createNode(node)

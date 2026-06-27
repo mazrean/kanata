@@ -37,7 +37,7 @@ struct LogReaderTests {
     func readAllBasic() throws {
         let path = try writeTempLog([
             makeCRILine(offsetSecs: 0, body: "line1"),
-            makeCRILine(offsetSecs: 1, body: "line2")
+            makeCRILine(offsetSecs: 1, body: "line2"),
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
         let result = try reader.readAll(query: ContainerLogsQuery())
@@ -50,7 +50,7 @@ struct LogReaderTests {
     func readAllSkipsNonCRILines() throws {
         let path = try writeTempLog([
             "this is not CRI format",
-            makeCRILine(offsetSecs: 0, body: "valid")
+            makeCRILine(offsetSecs: 0, body: "valid"),
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
         let result = try reader.readAll(query: ContainerLogsQuery())
@@ -66,7 +66,7 @@ struct LogReaderTests {
             makeCRILine(offsetSecs: 0, body: "a"),
             makeCRILine(offsetSecs: 1, body: "b"),
             makeCRILine(offsetSecs: 2, body: "c"),
-            makeCRILine(offsetSecs: 3, body: "d")
+            makeCRILine(offsetSecs: 3, body: "d"),
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
         let result = try reader.readAll(query: ContainerLogsQuery(tailLines: 2))
@@ -82,7 +82,7 @@ struct LogReaderTests {
         let now = Date(timeIntervalSince1970: 1_750_000_100)
         let path = try writeTempLog([
             makeCRILine(offsetSecs: 0, body: "very-old"),  // ts=1_750_000_000, now - 100s
-            makeCRILine(offsetSecs: 10, body: "old")  // ts=1_750_000_010, now - 90s
+            makeCRILine(offsetSecs: 10, body: "old"),  // ts=1_750_000_010, now - 90s
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
         // sinceSeconds=80 → sinceDate = now - 80 = 1_750_000_020
@@ -97,7 +97,7 @@ struct LogReaderTests {
         let now = Date(timeIntervalSince1970: 1_750_000_100)
         let path = try writeTempLog([
             makeCRILine(offsetSecs: 30, body: "old"),  // 1_750_000_030 < sinceDate(1_750_000_070)
-            makeCRILine(offsetSecs: 80, body: "new")  // 1_750_000_080 >= sinceDate → passes
+            makeCRILine(offsetSecs: 80, body: "new"),  // 1_750_000_080 >= sinceDate → passes
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
         let result = try reader.readAll(query: ContainerLogsQuery(sinceSeconds: 30), now: now)
@@ -125,7 +125,7 @@ struct LogReaderTests {
     func readAllLimitBytes() throws {
         let path = try writeTempLog([
             makeCRILine(offsetSecs: 0, body: "abc"),  // "abc\n" = 4B
-            makeCRILine(offsetSecs: 1, body: "def")  // "def\n" = 4B
+            makeCRILine(offsetSecs: 1, body: "def"),  // "def\n" = 4B
         ])
         let reader = LogReader(logFilePath: path, logger: testLogger)
         // limitBytes=6: line 1 (4B) is OK; line 2 (4B) brings cumulative total to 8B > 6B → excluded

@@ -88,7 +88,7 @@ struct DnsZoneReconcilerTests {
             addressType: "IPv4",
             endpoints: [
                 RawEndpoint(addresses: ["192.168.64.5"], conditions: RawEndpointConditions(ready: true)),
-                RawEndpoint(addresses: ["192.168.64.6"], conditions: RawEndpointConditions(ready: true))
+                RawEndpoint(addresses: ["192.168.64.6"], conditions: RawEndpointConditions(ready: true)),
             ]
         )
         let zone = await reconciler.buildZoneData(
@@ -121,7 +121,7 @@ struct DnsZoneReconcilerTests {
             addressType: "IPv4",
             endpoints: [
                 RawEndpoint(addresses: ["192.168.64.5"], conditions: RawEndpointConditions(ready: true)),
-                RawEndpoint(addresses: ["192.168.64.7"], conditions: RawEndpointConditions(ready: false))
+                RawEndpoint(addresses: ["192.168.64.7"], conditions: RawEndpointConditions(ready: false)),
             ]
         )
         let zone = await reconciler.buildZoneData(
@@ -195,7 +195,7 @@ struct DnsZoneReconcilerTests {
         let zone = await reconciler.buildZoneData(services: [
             "uid-a": svcA,
             "uid-b": svcB,
-            "uid-c": svcC
+            "uid-c": svcC,
         ])
 
         // All 3 records must be present
@@ -296,7 +296,7 @@ struct DnsZoneReconcilerTests {
         let services: [String: core.v1.Service] = [
             "uid-z": makeSvc(namespace: "default", name: "zoo", uid: "uid-z", clusterIP: "10.96.1.3"),
             "uid-a": makeSvc(namespace: "default", name: "alpha", uid: "uid-a", clusterIP: "10.96.1.1"),
-            "uid-m": makeSvc(namespace: "default", name: "mid", uid: "uid-m", clusterIP: "10.96.1.2")
+            "uid-m": makeSvc(namespace: "default", name: "mid", uid: "uid-m", clusterIP: "10.96.1.2"),
         ]
 
         let zone1 = await reconciler.buildZoneData(services: services)
@@ -332,7 +332,7 @@ struct DnsZoneReconcilerTests {
             addressType: "IPv4",
             endpoints: [
                 RawEndpoint(addresses: ["192.168.64.10"], conditions: RawEndpointConditions(ready: true), hostname: "web-0"),
-                RawEndpoint(addresses: ["192.168.64.11"], conditions: RawEndpointConditions(ready: true), hostname: "web-1")
+                RawEndpoint(addresses: ["192.168.64.11"], conditions: RawEndpointConditions(ready: true), hostname: "web-1"),
             ]
         )
         let zone = await reconciler.buildZoneData(

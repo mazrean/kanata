@@ -108,7 +108,8 @@ struct LifecycleRunner: Sendable {
     /// or nil if all hooks succeeded / none defined.
     /// Each hook is bounded by a 120s defensive ceiling (D-timeout(postStart)).
     func runPostStart(pod: core.v1.Pod, podUID: String, podIP: String)
-        async -> (container: String, message: String)? {
+        async -> (container: String, message: String)?
+    {
         for container in pod.spec?.containers ?? [] {
             guard let handler = container.lifecycle?.postStart else { continue }
             guard
@@ -151,7 +152,8 @@ struct LifecycleRunner: Sendable {
     /// Returns (failures, elapsed) so the caller can compute remaining stopPod budget.
     /// Never throws.
     func runPreStop(pod: core.v1.Pod, podUID: String, podIP: String, budget: Duration)
-        async -> (failures: [(container: String, message: String)], elapsed: Duration) {
+        async -> (failures: [(container: String, message: String)], elapsed: Duration)
+    {
         let clock = ContinuousClock()
         let start = clock.now
 
@@ -230,7 +232,8 @@ struct LifecycleRunner: Sendable {
     /// group.cancelAll() and await session.cancel() are called on EVERY exit path
     /// (success, failure, timeout). A leaked session fd previously wedged entire clusters.
     func executeHook(_ hook: LifecycleHook, podUID: String, containerName: String, timeout: Duration?)
-        async -> Bool {
+        async -> Bool
+    {
         switch hook {
         case .sleep(let seconds):
             let sleepDuration: Duration
@@ -307,7 +310,7 @@ struct LifecycleRunner: Sendable {
                 "lifecycle exec: startExec error",
                 metadata: [
                     "pod": .string(podUID), "container": .string(containerName),
-                    "error": .string("\(error)")
+                    "error": .string("\(error)"),
                 ])
             return false
         }

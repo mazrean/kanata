@@ -208,7 +208,8 @@ public final class APIServerProxy: Sendable {
         for _ in 1...60 {
             if Task.isCancelled { return }
             if let session = await tunnelManager.currentSession(),
-                let openedStream = await session.openStream() {
+                let openedStream = await session.openStream()
+            {
                 openedSession = session
                 stream = openedStream
                 break
@@ -301,7 +302,8 @@ public final class APIServerProxy: Sendable {
                         if written > 0 {
                             offset += written
                         } else if written < 0
-                            && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                            && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                        {
                             if errno != EINTR {
                                 usleep(1000)  // 1ms backoff on EAGAIN/EWOULDBLOCK
                             }
@@ -386,7 +388,7 @@ actor TunnelManager {
                             command: [
                                 "/run/kanata/bin/kanata-probe",
                                 "tcp-proxy",
-                                "--upstream", "127.0.0.1:6443"
+                                "--upstream", "127.0.0.1:6443",
                             ],
                             tty: false,
                             stdin: true,

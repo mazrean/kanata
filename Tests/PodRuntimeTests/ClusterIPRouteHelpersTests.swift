@@ -21,7 +21,7 @@ struct ClusterIPRouteArgsTests {
                 "via",
                 "192.168.200.5",
                 "dev",
-                "eth0"
+                "eth0",
             ])
     }
 
@@ -37,7 +37,7 @@ struct ClusterIPRouteArgsTests {
                 "via",
                 "192.168.100.5",
                 "dev",
-                "eth0"
+                "eth0",
             ])
     }
 
@@ -54,7 +54,7 @@ struct ClusterIPRouteArgsTests {
                 "via",
                 "fd12:3456:789a::5",
                 "dev",
-                "eth0"
+                "eth0",
             ])
     }
 

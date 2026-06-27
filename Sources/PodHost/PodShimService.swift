@@ -169,7 +169,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "kernel": .string(request.kernelPath),
                 "init_containers": "\(request.initContainers.count)",
                 "containers": "\(request.containers.count)",
-                "volumes": "\(request.volumes.count)"
+                "volumes": "\(request.volumes.count)",
             ])
 
         let allContainerIDs = request.initContainers.map(\.id) + request.containers.map(\.id)
@@ -346,7 +346,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "container": .string(setup.containerID),
                 "process_id": .string(setup.processID),
                 "command": "\(setup.command)",
-                "tty": "\(setup.tty)"
+                "tty": "\(setup.tty)",
             ])
 
         // --- Bridge connecting stdout/stderr to the gRPC stream ---
@@ -384,7 +384,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     "tty_rows": "\(setup.ttyRows)",
                     "tty_cols": "\(setup.ttyCols)",
                     "working_dir": .string(setup.workingDir.isEmpty ? "(default)" : setup.workingDir),
-                    "env_count": "\(setup.env.count)"
+                    "env_count": "\(setup.env.count)",
                 ])
             let process = try await pod.execInContainer(
                 setup.containerID,
@@ -409,7 +409,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 metadata: [
                     "container": .string(setup.containerID),
                     "process_id": .string(processID),
-                    "tty": "\(setup.tty)"
+                    "tty": "\(setup.tty)",
                 ])
 
             // --- StartProcess ---
@@ -418,7 +418,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "exec: process started (vminitd StartProcess OK)",
                 metadata: [
                     "container": .string(setup.containerID),
-                    "process_id": .string(processID)
+                    "process_id": .string(processID),
                 ])
 
             // --- Initial resize (TTY only) ---
@@ -494,10 +494,12 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     // and is awaited within structured concurrency (no detached fan-out, H2).
                     do {
                         while let msg = try await unsafeIter.next() {
-                            guard await self.handleExecStdinMessage(
-                                msg, stdinCont: stdinCont, process: process,
-                                containerID: setup.containerID, processID: processID
-                            ) else { break }
+                            guard
+                                await self.handleExecStdinMessage(
+                                    msg, stdinCont: stdinCont, process: process,
+                                    containerID: setup.containerID, processID: processID
+                                )
+                            else { break }
                         }
                     } catch {
                         self.logger.debug(
@@ -505,7 +507,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                             metadata: [
                                 "container": .string(setup.containerID),
                                 "process_id": .string(processID),
-                                "error": "\(error)"
+                                "error": "\(error)",
                             ])
                     }
                     // Inline synchronous stdin EOF delivery: makes network-driven processes
@@ -541,7 +543,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                         metadata: [
                             "container": .string(setup.containerID),
                             "process_id": .string(processID),
-                            "exit_code": "\(status.exitCode)"
+                            "exit_code": "\(status.exitCode)",
                         ])
                     var msg = ShimV1_ExecServerMessage()
                     msg.exitCode = status.exitCode
@@ -561,7 +563,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 // A and C are done. Cancel the (possibly still-blocked) stdin relay and drain it.
                 // Task B always returns .stdin (never throws), so try? safely drains without masking errors.
                 group.cancelAll()
-                while (try? await group.next()) != nil { }
+                while (try? await group.next()) != nil {}
             }
 
             // Normal teardown. closeStdin() is idempotent (Task B already sent EOF).
@@ -676,7 +678,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     "exec: SIGKILL failed",
                     metadata: meta().merging([
                         "attempt": "\(killAttempts)",
-                        "error": "\(error)"
+                        "error": "\(error)",
                     ]) { _, new in new })
             }
             logger.info(
@@ -725,7 +727,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     metadata: [
                         "container": .string(containerID),
                         "process_id": .string(processID),
-                        "cols": "\(cols)", "rows": "\(rows)"
+                        "cols": "\(cols)", "rows": "\(rows)",
                     ])
                 return true
             }
@@ -735,7 +737,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     "container": .string(containerID),
                     "process_id": .string(processID),
                     "cols": "\(cols)",
-                    "rows": "\(rows)"
+                    "rows": "\(rows)",
                 ])
             try? await process.resize(to: Terminal.Size(width: cols, height: rows))
             return true
@@ -763,7 +765,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "container": .string(containerID),
                 "process_id": .string(processID),
                 "cols": "\(cols)",
-                "rows": "\(rows)"
+                "rows": "\(rows)",
             ])
         try? await process.resize(to: Terminal.Size(width: cols, height: rows))
     }
@@ -894,14 +896,14 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "graceful stop: exit file written",
                 metadata: [
                     "path": .string(exitFilePath), "container_exit_code": "\(code)",
-                    "context": .string(context)
+                    "context": .string(context),
                 ])
         } catch {
             logger.error(
                 "graceful stop: failed to write exit file",
                 metadata: [
                     "path": .string(exitFilePath), "error": "\(error)",
-                    "context": .string(context)
+                    "context": .string(context),
                 ])
         }
     }
@@ -968,7 +970,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     "ref": .string(imageRef),
                     "container": .string(spec.id),
                     "fallbackDigest": .string(digest),
-                    "error": .string("\(error)")
+                    "error": .string("\(error)"),
                 ])
         }
         let repoRef = imageRef.split(separator: "@", maxSplits: 1).first.map(String.init) ?? imageRef
@@ -979,7 +981,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "ref": .string(imageRef),
                 "container": .string(spec.id),
                 "digest": .string(digest),
-                "imageID": .string(imageID)
+                "imageID": .string(imageID),
             ])
         lock.withLock { containerImageIDs[spec.id] = imageID }
 
@@ -1134,7 +1136,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 metadata: [
                     "subnet": .string(subnet),
                     "gateway": .string(gateway),
-                    "ipv6_gateway": .string(ipv6Gw ?? "nil")
+                    "ipv6_gateway": .string(ipv6Gw ?? "nil"),
                 ])
             refBox = injectedRef
             resolvedSubnet = subnet.isEmpty ? nil : subnet
@@ -1197,7 +1199,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     "assignedIP does not match netd subnet — verify subnet alignment on the kanata side",
                     metadata: [
                         "assigned_ip": .string(ipStr),
-                        "netd_subnet": .string(netdSubnet)
+                        "netd_subnet": .string(netdSubnet),
                     ])
             }
         } else {
@@ -1362,7 +1364,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                 "initContainer exited",
                 metadata: [
                     "id": .string(cid),
-                    "exit_code": "\(status.exitCode)"
+                    "exit_code": "\(status.exitCode)",
                 ])
             guard status.exitCode == 0 else {
                 throw InitContainerFailedError(containerName: cid, exitCode: status.exitCode)
@@ -1393,7 +1395,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
             metadata: [
                 "vm": .string(vmName),
                 "ip": .string(ipStr),
-                "boot_time": "\(now)"
+                "boot_time": "\(now)",
             ])
 
         // Monitor PID 1 exit for each main container via waitContainer.
@@ -1524,7 +1526,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
                     "injectResolvConf: exec failed",
                     metadata: [
                         "container": .string(containerID), "exit": "\(status.exitCode)",
-                        "stderr": .string(stderr.prefix(200).description)
+                        "stderr": .string(stderr.prefix(200).description),
                     ])
             } else {
                 logger.debug(
@@ -1600,7 +1602,7 @@ public final class PodShimService: PodShim.SimpleServiceProtocol, @unchecked Sen
         [
             "\(namespace).svc.\(clusterDomain)",
             "svc.\(clusterDomain)",
-            clusterDomain
+            clusterDomain,
         ]
     }
 
@@ -1679,7 +1681,8 @@ public struct ImagePullError: Error, CustomStringConvertible {
 /// Extracted as a free function so it can be unit-tested without network I/O.
 public func isImagePullFailure(_ error: any Error) -> Bool {
     if let registryError = error as? RegistryClient.Error,
-        case .invalidStatus(_, let status, _) = registryError {
+        case .invalidStatus(_, let status, _) = registryError
+    {
         return status.code >= 400 && status.code < 500
     }
     if let containerizationError = error as? ContainerizationError, containerizationError.code == .notFound {

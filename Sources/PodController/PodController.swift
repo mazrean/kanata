@@ -318,7 +318,8 @@ public actor PodController {
             if mirrorExists {
                 // Push the current runtime status before breaking.
                 if let status = try? await podRuntime.getPodStatus(uid: uid),
-                    status.phase == "Running" || status.phase == "Succeeded" || status.phase == "Failed" {
+                    status.phase == "Running" || status.phase == "Succeeded" || status.phase == "Failed"
+                {
                     try? await updatePodStatus(pod: pod, runtimeStatus: status)
                 }
                 logger.info(
@@ -505,7 +506,7 @@ public actor PodController {
                     "PodController: background startPod failed",
                     metadata: [
                         "namespace": .string(namespace), "name": .string(name),
-                        "uid": .string(uid), "error": .string("\(error)")
+                        "uid": .string(uid), "error": .string("\(error)"),
                     ])
             }
         }
@@ -595,7 +596,7 @@ public actor PodController {
                     "PodController: background stopPodGracefully failed",
                     metadata: [
                         "namespace": .string(namespace), "name": .string(name),
-                        "uid": .string(uid), "error": .string("\(error)")
+                        "uid": .string(uid), "error": .string("\(error)"),
                     ])
             }
         }
@@ -657,7 +658,7 @@ public actor PodController {
                         "namespace": .string(namespace), "name": .string(name),
                         "uid": .string(uid),
                         "previous_generation": .stringConvertible(lastGen),
-                        "current_restarts": .stringConvertible(totalRestarts)
+                        "current_restarts": .stringConvertible(totalRestarts),
                     ])
                 let lc = LifecycleRunner(execRunner: runner, logger: logger)
                 // Set generation before the suspension point to prevent a concurrent
@@ -718,7 +719,7 @@ public actor PodController {
                         "namespace": .string(namespace), "name": .string(name),
                         "uid": .string(uid),
                         "previous_generation": .stringConvertible(probeLastGen ?? -1),
-                        "current_restarts": .stringConvertible(totalRestarts)
+                        "current_restarts": .stringConvertible(totalRestarts),
                     ])
                 probeRestartGeneration[uid] = totalRestarts
                 await startProbes(pod: pod, podUID: uid, podIP: usablePodIP, execRunner: runner)
@@ -754,7 +755,7 @@ public actor PodController {
                 "PodController: using static pod fixed IP",
                 metadata: [
                     "namespace": .string(namespace), "name": .string(name),
-                    "ip": .string(fixedIP)
+                    "ip": .string(fixedIP),
                 ])
         } else {
             do {
@@ -764,7 +765,7 @@ public actor PodController {
                     "PodController: IP allocation failed",
                     metadata: [
                         "namespace": .string(namespace), "name": .string(name),
-                        "error": .string("\(error)")
+                        "error": .string("\(error)"),
                     ])
                 try await failPod(pod: pod, reason: "IPAllocationFailed: \(error)")
                 return
@@ -837,7 +838,7 @@ public actor PodController {
                 "PodController: resolve failed, keeping pod Pending",
                 metadata: [
                     "namespace": .string(namespace), "name": .string(name),
-                    "error": .string("\(err)")
+                    "error": .string("\(err)"),
                 ])
             try await emitEvent(
                 pod: pod, reason: "FailedMount",
@@ -861,7 +862,7 @@ public actor PodController {
                 "PodController: resolve error",
                 metadata: [
                     "namespace": .string(namespace), "name": .string(name),
-                    "error": .string("\(error)")
+                    "error": .string("\(error)"),
                 ])
             try await failPod(pod: pod, reason: "ResolveFailed: \(error)")
             return
@@ -1000,12 +1001,13 @@ public actor PodController {
     ) async throws {
         // Fix 9: init container failure with restartPolicy=Never → Failed phase.
         if let runtimeErr = error as? PodRuntimeError,
-            case .initContainerFailed(_, let containerName, let exitCode) = runtimeErr {
+            case .initContainerFailed(_, let containerName, let exitCode) = runtimeErr
+        {
             logger.error(
                 "PodController: init container failed (restartPolicy=Never)",
                 metadata: [
                     "namespace": .string(namespace), "name": .string(name),
-                    "container": .string(containerName), "exitCode": .stringConvertible(exitCode)
+                    "container": .string(containerName), "exitCode": .stringConvertible(exitCode),
                 ])
             try await failPod(
                 pod: pod, reason: "InitContainerFailed: \(containerName) exited \(exitCode)",
@@ -1018,7 +1020,8 @@ public actor PodController {
             metadata: ["namespace": .string(namespace), "name": .string(name), "error": .string("\(error)")])
         let images = spec.containers.map(\.image).joined(separator: ", ")
         Task {
-            try? await self.emitEvent(pod: pod, reason: "Failed",
+            try? await self.emitEvent(
+                pod: pod, reason: "Failed",
                 message: "Failed to start pod (images: \(images)): \(error)", eventType: "Warning")
         }
         // Fix 7: image pull errors use exponential backoff (ErrImagePull → ImagePullBackOff cycle).
@@ -1088,7 +1091,8 @@ public actor PodController {
         if let runner = execRunner, let usablePodIP = status.podIP {
             let lc = LifecycleRunner(execRunner: runner, logger: logger)
             if let fail = await lc.runPostStart(pod: pod, podUID: uid, podIP: usablePodIP) {
-                try? await emitEvent(pod: pod, reason: "FailedPostStartHook",
+                try? await emitEvent(
+                    pod: pod, reason: "FailedPostStartHook",
                     message: "Exec lifecycle hook for container \(fail.container) failed: \(fail.message)",
                     eventType: "Warning")
                 let backoffStatus = makePostStartBackoffStatus(
@@ -1108,7 +1112,7 @@ public actor PodController {
                 metadata: [
                     "namespace": .string(namespace), "name": .string(name), "uid": .string(uid),
                     "hasExecRunner": .stringConvertible(execRunner != nil),
-                    "hasPodIP": .stringConvertible(status.podIP != nil)
+                    "hasPodIP": .stringConvertible(status.podIP != nil),
                 ])
         }
 
@@ -1130,35 +1134,48 @@ public actor PodController {
         name: String,
         nodeContext: NodeNetworkContext
     ) async {
-        guard needsClusterIPRoute(
-            useHostGateway: nodeContext.useHostGateway,
-            isGatewayPod: false,
-            serviceCIDR: nodeContext.serviceCIDR
-        ) else { return }
+        guard
+            needsClusterIPRoute(
+                useHostGateway: nodeContext.useHostGateway,
+                isGatewayPod: false,
+                serviceCIDR: nodeContext.serviceCIDR
+            )
+        else { return }
         guard let firstContainer = spec.containers.first else { return }
         let routeArgs = clusterIPRouteArgs(serviceCIDR: nodeContext.serviceCIDR, gatewayIP: nodeContext.gatewayIP)
         do {
             if let result = try await podRuntime.execInPod(
-                uid: uid, containerID: firstContainer.name, args: routeArgs) {
+                uid: uid, containerID: firstContainer.name, args: routeArgs)
+            {
                 if result.exitCode == 0 {
-                    logger.info("PodController: ClusterIP route injected",
-                        metadata: ["namespace": .string(namespace), "name": .string(name),
-                                   "serviceCIDR": .string(nodeContext.serviceCIDR),
-                                   "via": .string(nodeContext.gatewayIP)])
+                    logger.info(
+                        "PodController: ClusterIP route injected",
+                        metadata: [
+                            "namespace": .string(namespace), "name": .string(name),
+                            "serviceCIDR": .string(nodeContext.serviceCIDR),
+                            "via": .string(nodeContext.gatewayIP),
+                        ])
                 } else {
-                    logger.warning("PodController: ClusterIP route injection failed (non-zero exit)",
-                        metadata: ["namespace": .string(namespace), "name": .string(name),
-                                   "exit": .stringConvertible(result.exitCode),
-                                   "stderr": .string(result.stderr.prefix(200).description)])
+                    logger.warning(
+                        "PodController: ClusterIP route injection failed (non-zero exit)",
+                        metadata: [
+                            "namespace": .string(namespace), "name": .string(name),
+                            "exit": .stringConvertible(result.exitCode),
+                            "stderr": .string(result.stderr.prefix(200).description),
+                        ])
                 }
             } else {
-                logger.warning("PodController: ClusterIP route injection skipped (shim not found)",
+                logger.warning(
+                    "PodController: ClusterIP route injection skipped (shim not found)",
                     metadata: ["namespace": .string(namespace), "name": .string(name)])
             }
         } catch {
-            logger.warning("PodController: ClusterIP route injection error (best-effort, continuing)",
-                metadata: ["namespace": .string(namespace), "name": .string(name),
-                           "error": .string("\(error)")])
+            logger.warning(
+                "PodController: ClusterIP route injection error (best-effort, continuing)",
+                metadata: [
+                    "namespace": .string(namespace), "name": .string(name),
+                    "error": .string("\(error)"),
+                ])
         }
     }
 
@@ -1254,7 +1271,7 @@ public actor PodController {
             "PodController: readiness changed",
             metadata: [
                 "uid": .string(podUID), "container": .string(containerName),
-                "ready": .stringConvertible(ready), "allReady": .stringConvertible(allReady)
+                "ready": .stringConvertible(ready), "allReady": .stringConvertible(allReady),
             ])
 
         // Update Pod status to reflect the Ready condition
@@ -1413,7 +1430,7 @@ public actor PodController {
                     "PodController: preStop hooks skipped (no execRunner)",
                     metadata: [
                         "namespace": .string(namespace), "name": .string(name),
-                        "uid": .string(uid)
+                        "uid": .string(uid),
                     ])
             }
         }
@@ -1487,7 +1504,7 @@ public actor PodController {
                             metadata: [
                                 "namespace": .string(namespace), "name": .string(name),
                                 "attempt": .stringConvertible(attempt),
-                                "error": .string("\(error)")
+                                "error": .string("\(error)"),
                             ])
                         try? await Task.sleep(nanoseconds: 200_000_000 * UInt64(attempt))
                         continue
@@ -1496,7 +1513,7 @@ public actor PodController {
                         "PodController: pod delete from apiserver failed after retries",
                         metadata: [
                             "namespace": .string(namespace), "name": .string(name),
-                            "error": .string("\(error)")
+                            "error": .string("\(error)"),
                         ])
                 }
             }
@@ -1537,7 +1554,7 @@ public actor PodController {
                     "PodController: Pod status PUT failed",
                     metadata: [
                         "statusCode": .stringConvertible(resp.statusCode),
-                        "body": .string(bodyStr)
+                        "body": .string(bodyStr),
                     ])
                 throw PodControllerError.podStatusPutFailed(statusCode: resp.statusCode)
             }
@@ -1545,7 +1562,7 @@ public actor PodController {
                 "PodController: Pod status updated",
                 metadata: [
                     "namespace": .string(namespace), "name": .string(apiserverName),
-                    "phase": .string(runtimeStatus.phase)
+                    "phase": .string(runtimeStatus.phase),
                 ])
             return
         }
@@ -1699,11 +1716,12 @@ public actor PodController {
                 stateDict["waiting"] =
                     [
                         "reason": waitingReason,
-                        "message": waitMsg
+                        "message": waitMsg,
                     ] as [String: Any]
             } else if runtimeStatus.phase == "Running" || isInitContainer,
                 cs.terminatedExitCode == nil,
-                let startedAt = cs.startedAt {
+                let startedAt = cs.startedAt
+            {
                 // Fix 11: allow init containers to show as "running" when in-progress (terminatedExitCode==nil).
                 // When phase=="Running" and isInitContainer, they must have already completed, so
                 // terminatedExitCode==nil guard prevents erroneously showing a completed init as "running".
@@ -1713,7 +1731,7 @@ public actor PodController {
                 stateDict["waiting"] =
                     [
                         "reason": "CrashLoopBackOff",
-                        "message": "back-off restarting failed container"
+                        "message": "back-off restarting failed container",
                     ] as [String: Any]
             } else {
                 // Terminal state: use the actual exit code and reason carried by ContainerRuntimeStatus.
@@ -1728,7 +1746,7 @@ public actor PodController {
                 var terminatedDict: [String: Any] = [
                     "exitCode": Int(exitCode),
                     "reason": reason,
-                    "finishedAt": now
+                    "finishedAt": now,
                 ]
                 if let startedAt = cs.startedAt {
                     terminatedDict["startedAt"] = iso8601String(startedAt)
@@ -1749,7 +1767,7 @@ public actor PodController {
                 "imageID": cs.imageID,
                 "containerID": cs.containerID,
                 "state": stateDict,
-                "started": started
+                "started": started,
             ]
             // lastState.terminated: attach previous instance's exit info only after a restart.
             // L2-fix: include startedAt so "kubectl describe" shows when the previous instance started.
@@ -1758,7 +1776,7 @@ public actor PodController {
                 var lastTerminated: [String: Any] = [
                     "exitCode": Int(exitCode),
                     "reason": "Error",
-                    "containerID": cs.containerID  // Fix 12: include containerID in lastState
+                    "containerID": cs.containerID,  // Fix 12: include containerID in lastState
                 ]
                 if let finishedAt = cs.lastFinishedAt {
                     lastTerminated["finishedAt"] = iso8601String(finishedAt)
@@ -1785,7 +1803,7 @@ public actor PodController {
 
         var statusDict: [String: Any] = [
             "phase": effectivePhase,
-            "containerStatuses": containerStatuses
+            "containerStatuses": containerStatuses,
         ]
         if !initContainerStatuses.isEmpty {
             statusDict["initContainerStatuses"] = initContainerStatuses
@@ -1832,20 +1850,20 @@ public actor PodController {
         statusDict["conditions"] = [
             [
                 "type": "Ready", "status": containersReady ? "True" : "False",
-                "lastTransitionTime": now
+                "lastTransitionTime": now,
             ] as [String: Any],
             [
                 "type": "ContainersReady", "status": containersReady ? "True" : "False",
-                "lastTransitionTime": now
+                "lastTransitionTime": now,
             ] as [String: Any],
             [
                 "type": "Initialized", "status": isInitialized ? "True" : "False",
-                "lastTransitionTime": now
+                "lastTransitionTime": now,
             ] as [String: Any],
             [
                 "type": "PodScheduled", "status": "True",
-                "lastTransitionTime": scheduledTime
-            ] as [String: Any]
+                "lastTransitionTime": scheduledTime,
+            ] as [String: Any],
         ]
 
         // Even a PUT to the /status subresource overwrites metadata labels/annotations
@@ -1855,7 +1873,7 @@ public actor PodController {
         var metadata: [String: Any] = [
             "name": name,
             "namespace": namespace,
-            "resourceVersion": resourceVersion
+            "resourceVersion": resourceVersion,
         ]
         if let labels = pod.metadata?.labels, !labels.isEmpty {
             metadata["labels"] = labels as [String: String]
@@ -1879,7 +1897,7 @@ public actor PodController {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": metadata,
-            "status": statusDict
+            "status": statusDict,
         ]
         return try JSONSerialization.data(withJSONObject: body)
     }
@@ -1914,7 +1932,7 @@ public actor PodController {
             "kind": "Event",
             "metadata": [
                 "name": eventName,
-                "namespace": namespace
+                "namespace": namespace,
             ] as [String: Any],
             "action": reason,
             "count": 1,
@@ -1924,7 +1942,7 @@ public actor PodController {
                 "kind": "Pod",
                 "name": podName,
                 "namespace": namespace,
-                "uid": uid
+                "uid": uid,
             ] as [String: Any],
             "lastTimestamp": nowStr,
             "message": message,
@@ -1933,9 +1951,9 @@ public actor PodController {
             "reportingInstance": config.nodeName,
             "source": [
                 "component": "kanata",
-                "host": config.nodeName
+                "host": config.nodeName,
             ] as [String: Any],
-            "type": eventType
+            "type": eventType,
         ]
 
         do {
@@ -1949,7 +1967,7 @@ public actor PodController {
                     metadata: [
                         "reason": .string(reason),
                         "statusCode": .stringConvertible(resp.statusCode),
-                        "body": .string(bodyStr)
+                        "body": .string(bodyStr),
                     ])
                 return
             }
@@ -2016,7 +2034,8 @@ public actor PodController {
         // Per-container unsupported fields
         for container in spec.containers + (spec.initContainers ?? []) {
             if let reason = validateContainerSpec(
-                container, isStaticPod: isStaticPod, volumes: spec.volumes ?? []) {
+                container, isStaticPod: isStaticPod, volumes: spec.volumes ?? [])
+            {
                 return reason
             }
         }
@@ -2048,7 +2067,7 @@ public actor PodController {
                             metadata: [
                                 "uid": .string(uid),
                                 "configMap": .string(ref.configMapName),
-                                "error": .string("\(error)")
+                                "error": .string("\(error)"),
                             ])
                     } else {
                         logger.debug(
@@ -2056,7 +2075,7 @@ public actor PodController {
                             metadata: [
                                 "uid": .string(uid),
                                 "configMap": .string(ref.configMapName),
-                                "error": .string("\(error)")
+                                "error": .string("\(error)"),
                             ])
                     }
                 }
@@ -2100,7 +2119,8 @@ public actor PodController {
                 if let value = data[item.key] {
                     try value.write(toFile: dest, atomically: true, encoding: .utf8)
                 } else if let b64 = binaryData[item.key],
-                    let decoded = Data(base64Encoded: b64) {
+                    let decoded = Data(base64Encoded: b64)
+                {
                     try decoded.write(to: URL(fileURLWithPath: dest), options: .atomic)
                 }
             }

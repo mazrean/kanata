@@ -213,7 +213,7 @@ public actor ServiceProxyController {
             "ServiceProxyController: running reconcile",
             metadata: [
                 "services": .stringConvertible(services.count),
-                "slices": .stringConvertible(slices.count)
+                "slices": .stringConvertible(slices.count),
             ])
         await proxyReconciler.reconcile(services: services, endpointSlices: slices)
         await dnsZoneReconciler.reconcile(services: services, endpointSlices: slices)

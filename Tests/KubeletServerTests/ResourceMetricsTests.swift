@@ -36,7 +36,7 @@ struct ResourceMetricsTests {
                     cpuUsageSeconds: 0.123_456_789,
                     memoryWorkingSetBytes: 67_108_864,
                     startTime: start2
-                )
+                ),
             ]
         )
     }

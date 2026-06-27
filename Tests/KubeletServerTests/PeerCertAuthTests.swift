@@ -33,7 +33,7 @@ private func makeCert(cn: String, organizations: [String]) throws -> NIOSSLCerti
         "req", "-x509", "-newkey", "rsa:2048",
         "-keyout", keyPath, "-out", certPath,
         "-days", "1", "-nodes",
-        "-subj", subj
+        "-subj", subj,
     ]
     proc.standardOutput = FileHandle.nullDevice
     proc.standardError = FileHandle.nullDevice

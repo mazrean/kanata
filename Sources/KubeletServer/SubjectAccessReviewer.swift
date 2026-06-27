@@ -148,7 +148,7 @@ public actor KubeSubjectAccessReviewer: AccessReviewer {
 
         var resourceAttributes: [String: Any] = [
             "verb": attributes.verb,
-            "resource": attributes.resource
+            "resource": attributes.resource,
         ]
         if !attributes.subresource.isEmpty {
             resourceAttributes["subresource"] = attributes.subresource
@@ -166,8 +166,8 @@ public actor KubeSubjectAccessReviewer: AccessReviewer {
             "spec": [
                 "user": username,
                 "groups": groups,
-                "resourceAttributes": resourceAttributes
-            ] as [String: Any]
+                "resourceAttributes": resourceAttributes,
+            ] as [String: Any],
         ]
 
         let bodyData: Data
@@ -198,7 +198,7 @@ public actor KubeSubjectAccessReviewer: AccessReviewer {
                 "SubjectAccessReviewer: API returned non-2xx",
                 metadata: [
                     "statusCode": .stringConvertible(response.statusCode),
-                    "body": .string(bodyStr)
+                    "body": .string(bodyStr),
                 ]
             )
             return false
@@ -227,7 +227,7 @@ public actor KubeSubjectAccessReviewer: AccessReviewer {
             "SubjectAccessReviewer: SAR result",
             metadata: [
                 "username": .string(username),
-                "allowed": .stringConvertible(allowed)
+                "allowed": .stringConvertible(allowed),
             ]
         )
 

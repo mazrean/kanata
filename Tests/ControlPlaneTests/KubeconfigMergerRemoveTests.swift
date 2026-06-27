@@ -46,7 +46,7 @@ private func rmMakeKubeconfig(
         "clusters": clusters,
         "users": users,
         "contexts": contexts,
-        "preferences": [String: Any]()
+        "preferences": [String: Any](),
     ]
     if let cc = currentContext {
         obj["current-context"] = cc
@@ -83,15 +83,15 @@ struct KubeconfigMergerRemoveTests {
         let initial = rmMakeKubeconfig(
             clusters: [
                 rmClusterEntry(name: "kind", server: "https://127.0.0.1:6443"),
-                rmClusterEntry(name: "kanata-dev", server: "https://192.168.100.2:6443")
+                rmClusterEntry(name: "kanata-dev", server: "https://192.168.100.2:6443"),
             ],
             users: [
                 rmUserEntry(name: "kind-admin"),
-                rmUserEntry(name: "kanata-dev-admin")
+                rmUserEntry(name: "kanata-dev-admin"),
             ],
             contexts: [
                 rmContextEntry(name: "kind-kind", cluster: "kind", user: "kind-admin"),
-                rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin")
+                rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin"),
             ],
             currentContext: "kind-kind"
         )
@@ -157,15 +157,15 @@ struct KubeconfigMergerRemoveTests {
         let initial = rmMakeKubeconfig(
             clusters: [
                 rmClusterEntry(name: "kind", server: "https://127.0.0.1:6443"),
-                rmClusterEntry(name: "kanata-dev", server: "https://192.168.100.2:6443")
+                rmClusterEntry(name: "kanata-dev", server: "https://192.168.100.2:6443"),
             ],
             users: [
                 rmUserEntry(name: "kind-admin"),
-                rmUserEntry(name: "kanata-dev-admin")
+                rmUserEntry(name: "kanata-dev-admin"),
             ],
             contexts: [
                 rmContextEntry(name: "kind-kind", cluster: "kind", user: "kind-admin"),
-                rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin")
+                rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin"),
             ],
             currentContext: "kind-kind"  // does not match the removed entry
         )
@@ -233,15 +233,15 @@ struct KubeconfigMergerRemoveTests {
         let initial = rmMakeKubeconfig(
             clusters: [
                 rmClusterEntry(name: "kind", server: "https://127.0.0.1:6443"),
-                rmClusterEntry(name: "kanata-dev", server: "https://192.168.100.2:6443")
+                rmClusterEntry(name: "kanata-dev", server: "https://192.168.100.2:6443"),
             ],
             users: [
                 rmUserEntry(name: "kind-admin"),
-                rmUserEntry(name: "kanata-dev-admin")
+                rmUserEntry(name: "kanata-dev-admin"),
             ],
             contexts: [
                 rmContextEntry(name: "kind-kind", cluster: "kind", user: "kind-admin"),
-                rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin")
+                rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin"),
             ],
             currentContext: "kind-kind"
         )
@@ -306,15 +306,15 @@ struct KubeconfigMergerRemoveTests {
         let initial = rmMakeKubeconfig(
             clusters: [
                 rmClusterEntry(name: "kind", server: "https://127.0.0.1:6443"),
-                rmClusterEntry(name: "kanata-dev", server: "https://192.168.100.2:6443")
+                rmClusterEntry(name: "kanata-dev", server: "https://192.168.100.2:6443"),
             ],
             users: [
                 rmUserEntry(name: "kind-admin"),
-                rmUserEntry(name: "kanata-dev-admin")
+                rmUserEntry(name: "kanata-dev-admin"),
             ],
             contexts: [
                 rmContextEntry(name: "kind-kind", cluster: "kind", user: "kind-admin"),
-                rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin")
+                rmContextEntry(name: "kanata-dev", cluster: "kanata-dev", user: "kanata-dev-admin"),
             ],
             currentContext: "kind-kind"
         )

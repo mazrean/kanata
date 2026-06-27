@@ -159,7 +159,7 @@ public final class HostPortProxy: Sendable {
             "HostPortProxy: listening",
             metadata: [
                 "address": .string("\(listenAddr):\(hostPort)"),
-                "nodePort": .string("\(nodePort)")
+                "nodePort": .string("\(nodePort)"),
             ]
         )
 
@@ -183,7 +183,7 @@ public final class HostPortProxy: Sendable {
                         "HostPortProxy: accept failed",
                         metadata: [
                             "address": .string("\(listenAddr):\(hostPort)"),
-                            "errno": .string("\(errno)")
+                            "errno": .string("\(errno)"),
                         ]
                     )
                     try? await Task.sleep(for: .milliseconds(100))
@@ -351,7 +351,7 @@ public final class HostPortProxy: Sendable {
                             "/run/kanata/bin/kanata-probe",
                             "portforward",
                             "--host", "127.0.0.1",
-                            "--port", "\(targetPort)"
+                            "--port", "\(targetPort)",
                         ],
                         tty: false,
                         stdin: true,
@@ -373,7 +373,7 @@ public final class HostPortProxy: Sendable {
                 metadata: [
                     "podUID": .string(podUID),
                     "nodePort": .string("\(nodePort)"),
-                    "error": .string("\(error)")
+                    "error": .string("\(error)"),
                 ]
             )
             return
@@ -485,7 +485,7 @@ public final class HostPortProxy: Sendable {
                 "HostPortProxy: named targetPort unresolved — falling back to svcPort",
                 metadata: [
                     "service": .string(svcKey),
-                    "svcPort": .string("\(targetSvcPort.port)")
+                    "svcPort": .string("\(targetSvcPort.port)"),
                 ]
             )
         }
@@ -517,7 +517,7 @@ public final class HostPortProxy: Sendable {
                         "service": .string(svcKey),
                         "podIP": .string(podIP),
                         "podUID": .string(uid),
-                        "targetPort": .string("\(targetPort)")
+                        "targetPort": .string("\(targetPort)"),
                     ]
                 )
                 return (podUID: uid, podIP: podIP, targetPort: targetPort)
@@ -528,7 +528,7 @@ public final class HostPortProxy: Sendable {
             "HostPortProxy: Ready endpoints exist but pod UID could not be resolved",
             metadata: [
                 "service": .string(svcKey),
-                "addresses": .string(readyAddresses.joined(separator: ","))
+                "addresses": .string(readyAddresses.joined(separator: ",")),
             ]
         )
         return nil
@@ -666,7 +666,8 @@ public final class HostPortProxy: Sendable {
                             if written > 0 {
                                 offset += written
                             } else if written < 0
-                                && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                                && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                            {
                                 continue
                             } else {
                                 return received

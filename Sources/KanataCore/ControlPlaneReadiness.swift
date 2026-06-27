@@ -273,7 +273,7 @@ public struct ControlPlaneReadiness: Sendable {
                             "ControlPlaneReadiness: component Ready",
                             metadata: [
                                 "component": .string(component.rawValue),
-                                "pod": .string(mirrorName)
+                                "pod": .string(mirrorName),
                             ]
                         )
                     }
@@ -283,7 +283,7 @@ public struct ControlPlaneReadiness: Sendable {
                         "ControlPlaneReadiness: getPod error (keep waiting)",
                         metadata: [
                             "component": .string(component.rawValue),
-                            "error": .string("\(error)")
+                            "error": .string("\(error)"),
                         ]
                     )
                 }
@@ -332,7 +332,7 @@ public struct ControlPlaneReadiness: Sendable {
                     finalStatuses.filter { !$0.isReady }
                         .map { $0.component.rawValue }
                         .joined(separator: ", ")
-                )
+                ),
             ]
         )
         return ReadinessResult(success: false, components: finalStatuses, elapsed: elapsed)
@@ -397,17 +397,17 @@ public struct ControlPlaneReadiness: Sendable {
             "kind": "Service",
             "metadata": [
                 "name": "kube-dns",
-                "namespace": "kube-system"
+                "namespace": "kube-system",
             ],
             "spec": [
                 "clusterIP": clusterDNS,
                 "ports": [
                     ["name": "dns", "port": 53, "protocol": "UDP"],
                     ["name": "dns-tcp", "port": 53, "protocol": "TCP"],
-                    ["name": "metrics", "port": 9153, "protocol": "TCP"]
+                    ["name": "metrics", "port": 9153, "protocol": "TCP"],
                 ],
-                "type": "ClusterIP"
-            ]
+                "type": "ClusterIP",
+            ],
         ]
 
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
@@ -437,7 +437,7 @@ public struct ControlPlaneReadiness: Sendable {
                     "ControlPlaneReadiness: unexpected response creating kube-dns Service",
                     metadata: [
                         "statusCode": .stringConvertible(response.statusCode),
-                        "body": .string(String(bodyStr.prefix(300)))
+                        "body": .string(String(bodyStr.prefix(300))),
                     ]
                 )
             }

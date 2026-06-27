@@ -158,7 +158,7 @@ public actor KubeletServer {
                 "KubeletServer TLS cert generated (self-signed)",
                 metadata: [
                     "ip": .string(ip),
-                    "additionalDNSNames": .string(config.additionalDNSNames.joined(separator: ","))
+                    "additionalDNSNames": .string(config.additionalDNSNames.joined(separator: ",")),
                 ]
             )
             tlsConfig = TLSConfiguration.makeServerConfiguration(
@@ -237,7 +237,7 @@ public actor KubeletServer {
             "KubeletServer starting",
             metadata: [
                 "host": .string(config.host),
-                "port": .stringConvertible(config.port)
+                "port": .stringConvertible(config.port),
             ]
         )
         try await app.runService()
@@ -303,15 +303,16 @@ public actor KubeletServer {
         router.ws("/exec/{namespace}/{pod}/{container}", shouldUpgrade: shouldUpgradeExec, onUpgrade: onUpgradeExec)
 
         // M5: /attach — stdout/stderr via CRI log tail; stdin not supported (ADR-M5-attach).
-        let onUpgradeAttach: @Sendable (WebSocketInboundStream, WebSocketOutboundWriter, WebSocketRouterContext<KubeletRequestContext>) async -> Void =
-            { inbound, outbound, context in
-                await handleAttachUpgrade(
-                    inbound: inbound, outbound: outbound, context: context,
-                    podLogIndex: podLogIndex, logsBaseDir: logsBaseDir,
-                    tokenReviewer: tokenReviewer, accessReviewer: accessReviewer,
-                    nodeName: capturedNodeName
-                )
-            }
+        let onUpgradeAttach:
+            @Sendable (WebSocketInboundStream, WebSocketOutboundWriter, WebSocketRouterContext<KubeletRequestContext>) async -> Void =
+                { inbound, outbound, context in
+                    await handleAttachUpgrade(
+                        inbound: inbound, outbound: outbound, context: context,
+                        podLogIndex: podLogIndex, logsBaseDir: logsBaseDir,
+                        tokenReviewer: tokenReviewer, accessReviewer: accessReviewer,
+                        nodeName: capturedNodeName
+                    )
+                }
 
         router.ws("/attach/{namespace}/{pod}/{container}", shouldUpgrade: shouldUpgradeExec, onUpgrade: onUpgradeAttach)
 
@@ -411,7 +412,7 @@ private func handleContainerLogsRequest(
             "ns": .string(ns), "pod": .string(podName),
             "container": .string(containerName),
             "follow": .stringConvertible(query.follow),
-            "tailLines": .string(query.tailLines.map { "\($0)" } ?? "nil")
+            "tailLines": .string(query.tailLines.map { "\($0)" } ?? "nil"),
         ]
     )
 
@@ -872,7 +873,7 @@ private func runExecBridge(
         metadata: [
             "uid": .string(uid),
             "cmd": .string(params.command.joined(separator: " ")),
-            "tty": .stringConvertible(params.tty)
+            "tty": .stringConvertible(params.tty),
         ]
     )
 
@@ -969,7 +970,7 @@ func generateSelfSignedCert(
         "-keyout", keyPath, "-out", certPath,
         "-days", "\(validDays)", "-nodes",
         "-subj", "/CN=kanata-kubelet",
-        "-addext", "subjectAltName=\(san)"
+        "-addext", "subjectAltName=\(san)",
     ]
     proc.standardOutput = FileHandle.nullDevice
     proc.standardError = FileHandle.nullDevice

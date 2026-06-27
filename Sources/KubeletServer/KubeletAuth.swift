@@ -87,7 +87,7 @@ func authorize(
                 "present": .string("\(present)"),
                 "cn": .string(cn),
                 "orgs": .string(orgs.joined(separator: ",")),
-                "hasToken": .string("\(extractBearerToken(from: headers) != nil)")
+                "hasToken": .string("\(extractBearerToken(from: headers) != nil)"),
             ]
         )
     }
@@ -106,7 +106,8 @@ func authorize(
         // If CN is non-empty, peer cert authentication succeeds → .allow.
         if let cert = peerCertificate,
             let cn = cert.subjectCN,
-            !cn.isEmpty {
+            !cn.isEmpty
+        {
             return .allow
         }
 
@@ -127,7 +128,8 @@ func authorize(
         // Use the peer cert path if CN is non-empty.
         if let cert = peerCertificate,
             let cn = cert.subjectCN,
-            !cn.isEmpty {
+            !cn.isEmpty
+        {
             // accessReviewer nil = enforce mode → allow with authenticated check only (m9 compatible)
             guard let accessReviewer else {
                 return .allow

@@ -87,7 +87,8 @@ public enum EndpointPortResolver {
         //    IntOrString is a Codable struct; extract the integer value via JSON round-trip.
         if let targetPort = svcTargetPort,
             let data = try? JSONEncoder().encode(targetPort),
-            let intVal = try? JSONDecoder().decode(Int32.self, from: data) {
+            let intVal = try? JSONDecoder().decode(Int32.self, from: data)
+        {
             return intVal
         }
 

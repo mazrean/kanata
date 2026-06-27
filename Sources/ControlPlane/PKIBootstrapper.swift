@@ -68,7 +68,7 @@ public enum PKIBootstrapper {
             .dnsName("kubernetes"),
             .dnsName("kubernetes.default"),
             .dnsName("kubernetes.default.svc"),
-            .dnsName("kubernetes.default.svc.cluster.local")
+            .dnsName("kubernetes.default.svc.cluster.local"),
         ]
         try ensureCert(
             caKey: clusterCAKey, caCert: clusterCACert,
@@ -106,7 +106,7 @@ public enum PKIBootstrapper {
         let etcdSAN: [GeneralName] = [
             .ipAddress(try ipOctetString(etcdIP)),
             .ipAddress(try ipOctetString("127.0.0.1")),
-            .dnsName("localhost")
+            .dnsName("localhost"),
         ]
         try ensureCert(
             caKey: etcdCAKey, caCert: etcdCACert,

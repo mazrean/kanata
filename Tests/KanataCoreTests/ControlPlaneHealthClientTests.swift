@@ -188,7 +188,8 @@ struct ControlPlaneHealthClientListPodsTests {
     // MARK: Fixtures
 
     /// kube-system pods response containing 2 Running+Ready CP component pods.
-    private static let runningReadyPodsJSON = Data("""
+    private static let runningReadyPodsJSON = Data(
+        """
         {
             "apiVersion": "v1",
             "kind": "PodList",
@@ -235,7 +236,8 @@ struct ControlPlaneHealthClientListPodsTests {
         """.utf8)
 
     /// Response containing a Pending Pod (unscheduled / container not started).
-    private static let pendingPodJSON = Data("""
+    private static let pendingPodJSON = Data(
+        """
         {
             "apiVersion": "v1",
             "kind": "PodList",
@@ -254,7 +256,8 @@ struct ControlPlaneHealthClientListPodsTests {
         """.utf8)
 
     /// Response with no pods (empty items array).
-    private static let emptyPodsJSON = Data("""
+    private static let emptyPodsJSON = Data(
+        """
         {
             "apiVersion": "v1",
             "kind": "PodList",
@@ -263,7 +266,8 @@ struct ControlPlaneHealthClientListPodsTests {
         """.utf8)
 
     /// Response where a pod has multiple containers but some are not Ready.
-    private static let partiallyReadyJSON = Data("""
+    private static let partiallyReadyJSON = Data(
+        """
         {
             "apiVersion": "v1",
             "kind": "PodList",
@@ -432,7 +436,8 @@ struct ControlPlaneHealthClientGetPodTests {
     private let logger = Logger(label: "test.health.getpod")
 
     /// JSON for a single Running+Ready pod.
-    private static let readyPodJSON = Data("""
+    private static let readyPodJSON = Data(
+        """
         {
             "metadata": {"name": "etcd-kanata-test", "namespace": "kube-system"},
             "status": {
@@ -444,7 +449,8 @@ struct ControlPlaneHealthClientGetPodTests {
         """.utf8)
 
     /// JSON for a single Pending pod.
-    private static let pendingPodJSON = Data("""
+    private static let pendingPodJSON = Data(
+        """
         {
             "metadata": {"name": "kube-scheduler-kanata-test", "namespace": "kube-system"},
             "status": {

@@ -106,7 +106,7 @@ public struct ClusterConfigParser {
             for (index, node) in nodes.enumerated() {
                 // Warn about unknown node keys
                 let knownNodeKeys: Set<String> = [
-                    "role", "labels", "kubeadmConfigPatches", "extraMounts", "extraPortMappings"
+                    "role", "labels", "kubeadmConfigPatches", "extraMounts", "extraPortMappings",
                 ]
                 for key in node.keys where !knownNodeKeys.contains(key) {
                     logger.warning(

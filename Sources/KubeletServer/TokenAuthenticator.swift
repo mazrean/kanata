@@ -111,7 +111,7 @@ public actor KubeTokenReviewer: TokenReviewer {
             "kind": "TokenReview",
             "spec": [
                 "token": token
-            ] as [String: Any]
+            ] as [String: Any],
         ]
 
         let bodyData: Data
@@ -136,7 +136,7 @@ public actor KubeTokenReviewer: TokenReviewer {
                 "TokenReviewer: API returned non-2xx",
                 metadata: [
                     "statusCode": .stringConvertible(response.statusCode),
-                    "body": .string(bodyStr)
+                    "body": .string(bodyStr),
                 ]
             )
             return TokenReviewResult(authenticated: false, username: nil)
@@ -176,7 +176,7 @@ public actor KubeTokenReviewer: TokenReviewer {
             metadata: [
                 "authenticated": .stringConvertible(authenticated),
                 "username": .string(username ?? "(none)"),
-                "groups": .string(groups.joined(separator: ","))
+                "groups": .string(groups.joined(separator: ",")),
             ]
         )
 

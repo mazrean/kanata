@@ -74,7 +74,7 @@ public enum KubeconfigMerger {
                 "clusters": [[String: Any]](),
                 "contexts": [[String: Any]](),
                 "users": [[String: Any]](),
-                "preferences": [String: Any]()
+                "preferences": [String: Any](),
             ]
         }
 
@@ -162,7 +162,7 @@ public enum KubeconfigMerger {
             "KubeconfigMerger: merge complete",
             metadata: [
                 "admin": "\(adminKubeconfigPath)",
-                "dest": "\(userKubeconfigPath)"
+                "dest": "\(userKubeconfigPath)",
             ]
         )
     }
@@ -217,7 +217,8 @@ public enum KubeconfigMerger {
 
         // --- 4. Clear current-context if it matches the removed context ---
         if let currentContext = yaml["current-context"] as? String,
-            currentContext == contextName {
+            currentContext == contextName
+        {
             yaml["current-context"] = ""
         }
 
@@ -275,7 +276,7 @@ public enum KubeconfigMerger {
                 "context": "\(contextName)",
                 "cluster": "\(clusterName)",
                 "user": "\(userName)",
-                "path": "\(kubeconfigPath)"
+                "path": "\(kubeconfigPath)",
             ]
         )
     }

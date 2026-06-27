@@ -48,7 +48,7 @@ private func makeKubeconfig(
         "clusters": clusters,
         "users": users,
         "contexts": contexts,
-        "preferences": [String: Any]()
+        "preferences": [String: Any](),
     ]
     if let cc = currentContext {
         obj["current-context"] = cc

@@ -214,7 +214,7 @@ public final class NodePortProxy: Sendable {
             "NodePortProxy: listening",
             metadata: [
                 "address": .string("0.0.0.0:\(nodePort)"),
-                "nodePort": .string("\(nodePort)")
+                "nodePort": .string("\(nodePort)"),
             ]
         )
 
@@ -232,7 +232,7 @@ public final class NodePortProxy: Sendable {
                         "NodePortProxy: accept failed",
                         metadata: [
                             "nodePort": .string("\(nodePort)"),
-                            "errno": .string("\(errno)")
+                            "errno": .string("\(errno)"),
                         ]
                     )
                     try? await Task.sleep(for: .milliseconds(100))
@@ -295,7 +295,7 @@ public final class NodePortProxy: Sendable {
                 "NodePortProxy: bind failed — continuing without proxy for this nodePort",
                 metadata: [
                     "address": .string("\(address):\(port)"),
-                    "errno": .string("\(errno)")
+                    "errno": .string("\(errno)"),
                 ]
             )
             Darwin.close(fd)
@@ -374,7 +374,7 @@ public final class NodePortProxy: Sendable {
                             "/run/kanata/bin/kanata-probe",
                             "portforward",
                             "--host", "127.0.0.1",
-                            "--port", "\(targetPort)"
+                            "--port", "\(targetPort)",
                         ],
                         tty: false,
                         stdin: true,
@@ -396,7 +396,7 @@ public final class NodePortProxy: Sendable {
                 metadata: [
                     "podUID": .string(podUID),
                     "nodePort": .string("\(nodePort)"),
-                    "error": .string("\(error)")
+                    "error": .string("\(error)"),
                 ]
             )
             return
@@ -477,7 +477,7 @@ public final class NodePortProxy: Sendable {
                 "NodePortProxy: named targetPort unresolved — falling back to svcPort",
                 metadata: [
                     "service": .string(svcKey),
-                    "svcPort": .string("\(targetSvcPort.port)")
+                    "svcPort": .string("\(targetSvcPort.port)"),
                 ]
             )
         }
@@ -507,7 +507,7 @@ public final class NodePortProxy: Sendable {
                         "service": .string(svcKey),
                         "podIP": .string(podIP),
                         "podUID": .string(uid),
-                        "targetPort": .string("\(targetPort)")
+                        "targetPort": .string("\(targetPort)"),
                     ]
                 )
                 return (podUID: uid, podIP: podIP, targetPort: targetPort)
@@ -518,7 +518,7 @@ public final class NodePortProxy: Sendable {
             "NodePortProxy: Ready endpoints exist but pod UID could not be resolved",
             metadata: [
                 "service": .string(svcKey),
-                "addresses": .string(readyAddresses.joined(separator: ","))
+                "addresses": .string(readyAddresses.joined(separator: ",")),
             ]
         )
         return nil
@@ -608,7 +608,8 @@ public final class NodePortProxy: Sendable {
                             if written > 0 {
                                 offset += written
                             } else if written < 0
-                                && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                                && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                            {
                                 continue
                             } else {
                                 return received

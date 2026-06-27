@@ -238,7 +238,7 @@ public actor PVCProvisioner {
                 "PVCProvisioner: PVC has no UID, skipping",
                 metadata: [
                     "namespace": .string(pvc.metadata?.namespace ?? ""),
-                    "name": .string(pvc.metadata?.name ?? "")
+                    "name": .string(pvc.metadata?.name ?? ""),
                 ])
             return
         }
@@ -252,7 +252,7 @@ public actor PVCProvisioner {
             metadata: [
                 "pvName": .string(pvName),
                 "pvcNamespace": .string(ns),
-                "pvcName": .string(name)
+                "pvcName": .string(name),
             ])
 
         // Idempotency: skip if the PV already exists.
@@ -321,7 +321,7 @@ public actor PVCProvisioner {
                     "pvName": .string(pvName),
                     "hostDir": .string(hostDir),
                     "capacity": .string(capacity),
-                    "reclaimPolicy": .string(reclaimPolicy)
+                    "reclaimPolicy": .string(reclaimPolicy),
                 ])
         } catch {
             logger.error(
