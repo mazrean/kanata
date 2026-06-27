@@ -8,19 +8,10 @@ on:
 
 jobs:
   lint:
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Select Xcode 26
-        run: |
-          if [ -d /Applications/Xcode26.app ]; then
-            sudo xcode-select -s /Applications/Xcode26.app
-          elif [ -d /Applications/Xcode_26.app ]; then
-            sudo xcode-select -s /Applications/Xcode_26.app
-          fi
-          swift --version
 
       - name: Install mise
         uses: jdx/mise-action@v2
@@ -29,55 +20,28 @@ jobs:
         run: swiftlint lint
 
   format:
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Select Xcode 26
-        run: |
-          if [ -d /Applications/Xcode26.app ]; then
-            sudo xcode-select -s /Applications/Xcode26.app
-          elif [ -d /Applications/Xcode_26.app ]; then
-            sudo xcode-select -s /Applications/Xcode_26.app
-          fi
-          swift --version
 
       - name: Format check
         run: xcrun swift-format lint --strict -r Sources/ Tests/
 
   build:
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Select Xcode 26
-        run: |
-          if [ -d /Applications/Xcode26.app ]; then
-            sudo xcode-select -s /Applications/Xcode26.app
-          elif [ -d /Applications/Xcode_26.app ]; then
-            sudo xcode-select -s /Applications/Xcode_26.app
-          fi
-          swift --version
 
       - name: Build
         run: swift build
 
   test:
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Select Xcode 26
-        run: |
-          if [ -d /Applications/Xcode26.app ]; then
-            sudo xcode-select -s /Applications/Xcode26.app
-          elif [ -d /Applications/Xcode_26.app ]; then
-            sudo xcode-select -s /Applications/Xcode_26.app
-          fi
-          swift --version
 
       - name: Test
         run: make test

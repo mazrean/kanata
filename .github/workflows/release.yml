@@ -1,12 +1,12 @@
 # kanata tag-driven release workflow
 #
-# Runner prerequisites: self-hosted macOS 26 ARM64 + Docker Desktop
-#   GitHub-hosted runners do not provide macOS 26 arm64, so a self-hosted runner is required.
-#   The runner must have the following pre-installed:
-#     - Xcode 26 (/Applications/Xcode26.app)
-#     - Docker Desktop (build-nat-kernel / build-gw-image depend on Docker)
-#     - Swift 6.2+ (bundled with Xcode 26)
-#     - GitHub CLI (gh) — used for release create
+# All build jobs run in parallel, then the release job assembles and publishes:
+#
+#   fetch-kernel ──────────────┐
+#   build-kanata-probe ────────┤
+#   build-nat-kernel ──────────┼──→ release (bundle + sign + publish)
+#   build-gw-image ────────────┤
+#   build-swift ───────────────┘
 #
 # Secrets requirements:
 #   - GITHUB_TOKEN: used for creating GitHub Releases and uploading assets (provided automatically)
@@ -22,71 +22,165 @@ on:
   workflow_dispatch:
 
 jobs:
-  release:
-    # macOS 26 + Apple Silicon + Docker are required, so a self-hosted runner is used.
-    # GitHub-hosted macos-15 equivalents do not support macOS 26 or Docker even on arm64.
-    runs-on: [self-hosted, macOS, ARM64]
-    environment: Release
+  # ---------------------------------------------------------------------------
+  # Parallel build jobs
+  # ---------------------------------------------------------------------------
 
+  fetch-kernel:
+    runs-on: ubuntu-26.04-arm
     steps:
-      # -----------------------------------------------------------------------
-      # 1. Checkout
-      # -----------------------------------------------------------------------
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch kata kernel
+        run: make fetch-kernel
+
+      - name: Upload kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel
+          path: .artifacts/kernel/vmlinux
+
+  build-kanata-probe:
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/kanata-probe/go.mod
+
+      - name: Build kanata-probe
+        run: make build-kanata-probe
+
+      - name: Upload kanata-probe
+        uses: actions/upload-artifact@v4
+        with:
+          name: kanata-probe
+          path: .build/kanata-probe/kanata-probe
+
+  build-nat-kernel:
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout containerization kernel sources
+        uses: actions/checkout@v4
+        with:
+          repository: apple/containerization
+          ref: 0.33.4
+          path: .build/checkouts/containerization
+          sparse-checkout: kernel
+
+      - name: Build NAT kernel
+        run: make build-nat-kernel
+
+      - name: Upload NAT kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: nat-kernel
+          path: .artifacts/nat-kernel/vmlinux
+
+  build-gw-image:
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build gateway image
+        run: make build-gw-image
+
+      - name: Upload gateway image
+        uses: actions/upload-artifact@v4
+        with:
+          name: gw-image
+          path: .artifacts/gw-image/
+
+  build-swift:
+    runs-on: macos-26
+    steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # full history required for git describe
+          fetch-depth: 0
 
-      # -----------------------------------------------------------------------
-      # 2. Resolve version
-      # -----------------------------------------------------------------------
       - name: Resolve version
-        id: version
         run: |
           KANATA_VERSION=$(git describe --tags --match 'v*' --abbrev=0)
           echo "KANATA_VERSION=${KANATA_VERSION}" >> "$GITHUB_ENV"
-          echo "version=${KANATA_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "==> Release version: ${KANATA_VERSION}"
 
-      # -----------------------------------------------------------------------
-      # 3. Select Xcode 26
-      # -----------------------------------------------------------------------
-      - name: Select Xcode 26
-        run: |
-          if [ -d /Applications/Xcode26.app ]; then
-            sudo xcode-select -s /Applications/Xcode26.app
-          elif [ -d /Applications/Xcode_26.app ]; then
-            sudo xcode-select -s /Applications/Xcode_26.app
-          else
-            echo "WARNING: Xcode 26 not found at expected path. Using current xcode-select."
-            echo "  Current: $(xcode-select -p)"
-          fi
-          echo "==> Active developer dir: $(xcode-select -p)"
-          swift --version
-
-      # -----------------------------------------------------------------------
-      # 4. Generate version file (generate-version target embeds the version)
-      # -----------------------------------------------------------------------
       - name: Generate version file
         run: make generate-version KANATA_VERSION="${KANATA_VERSION}"
 
-      # -----------------------------------------------------------------------
-      # 5. Release build + signing + tarball generation
-      #    - make release runs the following in one step:
-      #        swift build -c release
-      #        make sign RELEASE=1  (codesign against RELEASE_DIR)
-      #        make build-nat-kernel  (requires Docker)
-      #        make build-gw-image    (requires Docker)
-      #        make build-kanata-probe
-      #        make fetch-kernel
-      #        scripts/bundle.sh is called internally to produce the tarball
-      # -----------------------------------------------------------------------
-      - name: Build and bundle (make release)
-        run: make release KANATA_VERSION="${KANATA_VERSION}"
+      - name: Build release binary
+        run: swift build -c release
 
-      # -----------------------------------------------------------------------
-      # 6. Generate SHA-256 checksum
-      # -----------------------------------------------------------------------
+      - name: Sign release
+        run: make sign-release
+
+      - name: Upload signed binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: swift-binary
+          path: .build/arm64-apple-macosx/release/kanata
+
+  # ---------------------------------------------------------------------------
+  # Release: assemble + publish (waits for all build jobs)
+  # ---------------------------------------------------------------------------
+
+  release:
+    runs-on: macos-26
+    needs: [fetch-kernel, build-kanata-probe, build-nat-kernel, build-gw-image, build-swift]
+    environment: Release
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        run: |
+          KANATA_VERSION=$(git describe --tags --match 'v*' --abbrev=0)
+          echo "KANATA_VERSION=${KANATA_VERSION}" >> "$GITHUB_ENV"
+          echo "==> Release version: ${KANATA_VERSION}"
+
+      - name: Download kernel
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel
+          path: .artifacts/kernel
+
+      - name: Download NAT kernel
+        uses: actions/download-artifact@v4
+        with:
+          name: nat-kernel
+          path: .artifacts/nat-kernel
+
+      - name: Download gateway image
+        uses: actions/download-artifact@v4
+        with:
+          name: gw-image
+          path: .artifacts/gw-image
+
+      - name: Download kanata-probe
+        uses: actions/download-artifact@v4
+        with:
+          name: kanata-probe
+          path: .build/kanata-probe
+
+      - name: Download signed binary
+        uses: actions/download-artifact@v4
+        with:
+          name: swift-binary
+          path: .build/arm64-apple-macosx/release
+
+      - name: Bundle
+        run: bash scripts/bundle.sh "${KANATA_VERSION}" ".build/arm64-apple-macosx/release"
+
       - name: Generate SHA-256 checksum
         run: |
           TARBALL="kanata-${KANATA_VERSION}-arm64-macos.tar.gz"
@@ -104,10 +198,6 @@ jobs:
             kanata
             homebrew-tap
 
-      # -----------------------------------------------------------------------
-      # 7. Create GitHub Release + upload assets
-      #    Repository: mazrean/kanata
-      # -----------------------------------------------------------------------
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
@@ -120,11 +210,6 @@ jobs:
             "${TARBALL}" \
             "${TARBALL}.sha256"
 
-      # -----------------------------------------------------------------------
-      # 8. Update Homebrew tap
-      #    Push the updated Formula/kanata.rb in mazrean/homebrew-tap directly to main.
-      #    Uses the GitHub App token (vars.APP_ID / secrets.APP_PRIVATE_KEY).
-      # -----------------------------------------------------------------------
       - name: Update Homebrew tap formula
         env:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
@@ -132,15 +217,12 @@ jobs:
           TARBALL="kanata-${KANATA_VERSION}-arm64-macos.tar.gz"
           SHA256=$(awk '{print $1}' "${TARBALL}.sha256")
 
-          # Clone mazrean/homebrew-tap
           gh repo clone mazrean/homebrew-tap /tmp/homebrew-tap -- --depth=1
 
           cd /tmp/homebrew-tap
 
-          # Rewrite remote URL to allow pushing with the App token
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/mazrean/homebrew-tap.git"
 
-          # Replace url / sha256 / version in Formula/kanata.rb
           RELEASE_URL="https://github.com/mazrean/kanata/releases/download/${KANATA_VERSION}/${TARBALL}"
           sed -i '' \
             -e "s|url \".*\"|url \"${RELEASE_URL}\"|" \
@@ -152,7 +234,6 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Formula/kanata.rb
 
-          # Only commit & push if there are changes (avoids empty-commit failure when nothing changed)
           if ! git diff --quiet || ! git diff --staged --quiet; then
             git commit -m "Update kanata formula to ${KANATA_VERSION}"
             git push origin HEAD:main
