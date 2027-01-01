@@ -224,6 +224,18 @@ private final class VIPCallbackRecorder: @unchecked Sendable {
     }
 }
 
+/// Polls `condition` until it holds, giving up after 600 polls (at least 30 seconds).
+///
+/// Counts polls instead of comparing against a wall-clock deadline: when the test run starves the
+/// cooperative thread pool, a single `Task.sleep` can outlast the whole deadline, and the following
+/// wait would then give up without giving the reconciler a chance to run.
+private func pollUntil(_ condition: () -> Bool) async throws {
+    for _ in 0..<600 {
+        if condition() { return }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+}
+
 // MARK: - ServiceStatusReconciler Tests
 
 @Suite("ServiceStatusReconciler")
@@ -412,19 +424,12 @@ struct ServiceStatusReconcilerTests {
 
         let task = Task { await reconciler.run() }
 
-        let deadline = ContinuousClock().now + .seconds(30)
-        while ContinuousClock().now < deadline {
-            if recorder.calls.count >= 1 && fakeClient.watchContinuation != nil { break }
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        try await pollUntil { recorder.calls.count >= 1 && fakeClient.watchContinuation != nil }
 
         // Send a deletion event via watch
         fakeClient.sendWatchEvent(.deleted(svc))
 
-        while ContinuousClock().now < deadline {
-            if recorder.calls.count >= 2 { break }
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        try await pollUntil { recorder.calls.count >= 2 }
         task.cancel()
 
         // Allocation callback + deletion callback must have been called at least twice
@@ -455,20 +460,13 @@ struct ServiceStatusReconcilerTests {
 
         let task = Task { await reconciler.run() }
 
-        let deadline = ContinuousClock().now + .seconds(30)
-        while ContinuousClock().now < deadline {
-            if recorder.calls.count >= 1 && fakeClient.watchContinuation != nil { break }
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        try await pollUntil { recorder.calls.count >= 1 && fakeClient.watchContinuation != nil }
 
         // Send a modified event via watch with type changed to ClusterIP
         let clusterIPSvc = makeService(name: "lb-type", uid: "uid-type", type: "ClusterIP")
         fakeClient.sendWatchEvent(.modified(clusterIPSvc))
 
-        while ContinuousClock().now < deadline {
-            if recorder.calls.count >= 2 { break }
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        try await pollUntil { recorder.calls.count >= 2 }
         task.cancel()
 
         // The callback after the type change should have an empty VIP set
