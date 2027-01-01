@@ -35,13 +35,13 @@ jobs:
     runs-on: ubuntu-26.04-arm
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
 
       - name: Fetch kata kernel
         run: make fetch-kernel
 
       - name: Upload kernel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: kernel
           path: .artifacts/kernel/vmlinux
@@ -50,10 +50,10 @@ jobs:
     runs-on: ubuntu-26.04-arm
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v5.6.0
         with:
           go-version-file: tools/kanata-probe/go.mod
 
@@ -61,7 +61,7 @@ jobs:
         run: make build-kanata-probe
 
       - name: Upload kanata-probe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: kanata-probe
           path: .build/kanata-probe/kanata-probe
@@ -70,13 +70,13 @@ jobs:
     runs-on: ubuntu-26.04-arm
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
 
       - name: Build gateway image
         run: make build-gw-image
 
       - name: Upload gateway image
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: gw-image
           path: .artifacts/gw-image/
@@ -85,12 +85,12 @@ jobs:
     runs-on: macos-26
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
           fetch-depth: 0
 
       - name: Cache SPM dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v4.3.0
         with:
           path: .build
           key: ${{ runner.os }}-spm-release-${{ hashFiles('Package.resolved') }}
@@ -113,7 +113,7 @@ jobs:
         run: make sign-release
 
       - name: Upload signed binary and resource bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: swift-binary
           path: |
@@ -131,7 +131,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
           fetch-depth: 0
 
@@ -142,13 +142,13 @@ jobs:
           echo "==> Release version: ${KANATA_VERSION}"
 
       - name: Download kernel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v4.3.0
         with:
           name: kernel
           path: .artifacts/kernel
 
       - name: Setup oras
-        uses: oras-project/setup-oras@v1
+        uses: oras-project/setup-oras@v1.2.4
 
       - name: Pull NAT kernel from GHCR
         env:
@@ -160,19 +160,19 @@ jobs:
             -o .artifacts/nat-kernel
 
       - name: Download gateway image
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v4.3.0
         with:
           name: gw-image
           path: .artifacts/gw-image
 
       - name: Download kanata-probe
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v4.3.0
         with:
           name: kanata-probe
           path: .build/kanata-probe
 
       - name: Download signed binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v4.3.0
         with:
           name: swift-binary
           path: .build/arm64-apple-macosx/release
@@ -189,7 +189,7 @@ jobs:
 
       - name: Generate a token
         id: generate-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@v3.5.0
         with:
           client-id: ${{ vars.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
