@@ -90,21 +90,15 @@ struct PKIBootstrapperIdempotencyTests {
         return dir
     }
 
-    @Test("ensurePKI: calling twice does not change the mtime of existing files (idempotent)")
-    func idempotentOnSecondCall() throws {
+    @Test("ensurePKI: does not change the mtime of existing files (idempotent)")
+    func idempotentOnSecondCall() async throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
-        let apiserverIP = "192.168.210.2"
-        let etcdIP = "192.168.210.3"
+        let apiserverIP = PKIFixture.apiserverIP
+        let etcdIP = PKIFixture.etcdIP
 
-        // First call
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: apiserverIP,
-            etcdIP: etcdIP,
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         // Record mtime of representative files
         let probeFiles = ["ca.crt", "admin.crt", "etcd/ca.crt", "apiserver.crt"]
@@ -116,9 +110,8 @@ struct PKIBootstrapperIdempotencyTests {
         }
 
         // Wait briefly to ensure mtime granularity
-        Thread.sleep(forTimeInterval: 1.1)
+        try await Task.sleep(for: .milliseconds(1100))
 
-        // Second call
         try PKIBootstrapper.ensurePKI(
             pkiDir: pkiDir,
             apiserverIP: apiserverIP,
@@ -133,25 +126,20 @@ struct PKIBootstrapperIdempotencyTests {
             let mtimeAfter = attrs[.modificationDate] as? Date
             #expect(
                 mtimesBefore[rel] == mtimeAfter,
-                "Second call regenerated \(rel) (before=\(String(describing: mtimesBefore[rel])), after=\(String(describing: mtimeAfter)))"
+                "ensurePKI regenerated \(rel) (before=\(String(describing: mtimesBefore[rel])), after=\(String(describing: mtimeAfter)))"
             )
         }
     }
 
-    @Test("ensurePKI: file content (bytes) does not change on the second call")
+    @Test("ensurePKI: does not change the content (bytes) of existing files")
     func idempotentContentUnchanged() throws {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
-        let apiserverIP = "192.168.210.2"
-        let etcdIP = "192.168.210.3"
+        let apiserverIP = PKIFixture.apiserverIP
+        let etcdIP = PKIFixture.etcdIP
 
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: apiserverIP,
-            etcdIP: etcdIP,
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         let probeFiles = ["ca.crt", "admin.crt", "etcd/ca.crt"]
         var contentsBefore: [String: Data] = [:]
@@ -172,7 +160,7 @@ struct PKIBootstrapperIdempotencyTests {
             let contentsAfter = try Data(contentsOf: URL(fileURLWithPath: path))
             #expect(
                 contentsBefore[rel] == contentsAfter,
-                "Second call changed the content of \(rel)"
+                "ensurePKI changed the content of \(rel)"
             )
         }
     }
@@ -182,8 +170,6 @@ struct PKIBootstrapperIdempotencyTests {
 
 @Suite("PKIBootstrapper.ensurePKI — certificate content")
 struct PKIBootstrapperCertContentTests {
-    private let logger = Logger(label: "test.pki.content")
-
     private func makeTmpPKIDir() throws -> String {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("pki-cert-\(UUID().uuidString)")
@@ -203,12 +189,7 @@ struct PKIBootstrapperCertContentTests {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: "192.168.210.2",
-            etcdIP: "192.168.210.3",
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "ca.crt")
 
@@ -233,12 +214,7 @@ struct PKIBootstrapperCertContentTests {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: "192.168.210.2",
-            etcdIP: "192.168.210.3",
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "etcd/ca.crt")
         let cn = dnAttribute(cert.subject, oid: .RDNAttributeType.commonName)
@@ -261,12 +237,7 @@ struct PKIBootstrapperCertContentTests {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: "192.168.210.2",
-            etcdIP: "192.168.210.3",
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "front-proxy-ca.crt")
         let cn = dnAttribute(cert.subject, oid: .RDNAttributeType.commonName)
@@ -289,12 +260,7 @@ struct PKIBootstrapperCertContentTests {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: "192.168.210.2",
-            etcdIP: "192.168.210.3",
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "admin.crt")
 
@@ -317,13 +283,8 @@ struct PKIBootstrapperCertContentTests {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
-        let apiserverIP = "192.168.210.2"
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: apiserverIP,
-            etcdIP: "192.168.210.3",
-            logger: logger
-        )
+        let apiserverIP = PKIFixture.apiserverIP
+        try PKIFixture.populate(pkiDir)
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "apiserver.crt")
 
@@ -368,13 +329,8 @@ struct PKIBootstrapperCertContentTests {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
-        let etcdIP = "192.168.210.3"
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: "192.168.210.2",
-            etcdIP: etcdIP,
-            logger: logger
-        )
+        let etcdIP = PKIFixture.etcdIP
+        try PKIFixture.populate(pkiDir)
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "etcd/server.crt")
 
@@ -412,12 +368,7 @@ struct PKIBootstrapperCertContentTests {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: "192.168.210.2",
-            etcdIP: "192.168.210.3",
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "controller-manager.crt")
         let cn = dnAttribute(cert.subject, oid: .RDNAttributeType.commonName)
@@ -435,12 +386,7 @@ struct PKIBootstrapperCertContentTests {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: "192.168.210.2",
-            etcdIP: "192.168.210.3",
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         let cert = try loadCert(pkiDir: pkiDir, rel: "scheduler.crt")
         let cn = dnAttribute(cert.subject, oid: .RDNAttributeType.commonName)
@@ -458,12 +404,7 @@ struct PKIBootstrapperCertContentTests {
         let pkiDir = try makeTmpPKIDir()
         defer { try? FileManager.default.removeItem(atPath: pkiDir) }
 
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: "192.168.210.2",
-            etcdIP: "192.168.210.3",
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         let caCerts = ["ca.crt", "etcd/ca.crt", "front-proxy-ca.crt"]
         let now = Date()
