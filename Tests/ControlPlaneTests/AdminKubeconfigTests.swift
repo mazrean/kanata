@@ -22,9 +22,8 @@ import Yams
 struct AdminKubeconfigTests {
     private let logger = Logger(label: "test.adminkubeconfig")
 
-    // Helper: generate test PKI into a temporary directory
+    // Helper: put test PKI into a temporary directory and generate admin.kubeconfig from it
     private func makePKIAndGenerate(
-        apiserverIP: String = "192.168.210.2",
         clusterName: String = "kanata",
         contextName: String = "kanata",
         userName: String = "kanata-admin"
@@ -35,12 +34,7 @@ struct AdminKubeconfigTests {
         let pkiDir = (base as NSString).appendingPathComponent("pki")
         let outPath = (base as NSString).appendingPathComponent("admin.kubeconfig")
 
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: apiserverIP,
-            etcdIP: "192.168.210.3",
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         try AdminKubeconfig.generate(
             pkiDir: pkiDir,
@@ -82,8 +76,8 @@ struct AdminKubeconfigTests {
     func serverURLFormat() throws {
         // Policy Z: admin kubeconfig server is fixed to 127.0.0.1, pointing at the host-side TCP proxy.
         // Verify that 127.0.0.1:6443 is used regardless of the apiserverIP argument value.
-        let apiserverIP = "192.168.210.2"
-        let (_, outPath) = try makePKIAndGenerate(apiserverIP: apiserverIP)
+        let apiserverIP = PKIFixture.apiserverIP
+        let (_, outPath) = try makePKIAndGenerate()
         defer { try? FileManager.default.removeItem(atPath: (outPath as NSString).deletingLastPathComponent) }
 
         let content = try String(contentsOfFile: outPath, encoding: .utf8)
@@ -184,12 +178,7 @@ struct AdminKubeconfigTests {
             .appendingPathComponent("nested/sub/admin.kubeconfig")
         defer { try? FileManager.default.removeItem(atPath: base) }
 
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: "192.168.210.2",
-            etcdIP: "192.168.210.3",
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         #expect(throws: Never.self) {
             try AdminKubeconfig.generate(
@@ -222,12 +211,7 @@ struct AdminKubeconfigComponentTests {
         let pkiDir = (base as NSString).appendingPathComponent("pki")
         let outPath = (pkiDir as NSString).appendingPathComponent("\(certName).conf")
 
-        try PKIBootstrapper.ensurePKI(
-            pkiDir: pkiDir,
-            apiserverIP: apiserverIP,
-            etcdIP: "192.168.210.3",
-            logger: logger
-        )
+        try PKIFixture.populate(pkiDir)
 
         try AdminKubeconfig.generateComponentKubeconfig(
             pkiDir: pkiDir,
