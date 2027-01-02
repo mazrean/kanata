@@ -18,6 +18,10 @@ workflows:
         - 'actions/setup-go@v5.6.0'
         - 'actions/upload-artifact@v4.6.2'
         - 'oras-project/setup-oras@v1.2.4'
+    '.github/workflows/renovate.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/create-github-app-token@v3.5.0'
+        - 'renovatebot/github-action@v46.3.15'
 dependencies:
     'actions/cache@v4.3.0':
         ref: 'v4.3.0'
@@ -27,6 +31,11 @@ dependencies:
     'actions/checkout@v4.4.0':
         ref: 'v4.4.0'
         commit: 'sha1-11d5960a326750d5838078e36cf38b85af677262'
+        owner_id: 44036562
+        repo_id: 197814629
+    'actions/checkout@v7.0.1':
+        ref: 'v7.0.1'
+        commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
     'actions/create-github-app-token@v3.5.0':
@@ -59,3 +68,8 @@ dependencies:
         commit: 'sha1-22ce207df3b08e061f537244349aac6ae1d214f6'
         owner_id: 81890686
         repo_id: 590286646
+    'renovatebot/github-action@v46.3.15':
+        ref: 'v46.3.15'
+        commit: 'sha1-ebcbb513d07ead4d9c0c2139064301db05e84a3e'
+        owner_id: 38656520
+        repo_id: 252754603
